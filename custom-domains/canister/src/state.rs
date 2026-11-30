@@ -51,8 +51,7 @@ pub struct DomainEntry {
     pub canister_id: Option<Principal>,
     /// Timestamp when the domain entry was created (set once and never updated)
     pub created_at: UtcTimestamp,
-    /// Timestamp when the current task was taken by a worker, which is also its ID (a few
-    /// seconds later if several tasks of the domain were taken within a second, see `last_task_id`)
+    /// Timestamp when the current task was taken by a worker
     pub taken_at: Option<UtcTimestamp>,
     /// Timestamp when the current task was created
     pub task_created_at: Option<UtcTimestamp>,
@@ -77,8 +76,10 @@ pub struct DomainEntry {
     /// `Delete` fails, the renewal is restored with it, so it keeps its back-off and priority.
     #[serde(default)]
     pub replaced_renewal: Option<RetryState>,
-    /// ID of the last task dispatched for the domain. IDs are kept strictly increasing, so a
-    /// retried result of an earlier attempt can never be taken for a later one's.
+    /// ID of the last task dispatched for the domain, or 0 if none was since IDs are tracked
+    /// (a task taken before then has its `taken_at` timestamp as ID). IDs are kept strictly
+    /// increasing and above their dispatch time, so a retried result of an earlier attempt
+    /// (timestamp-based ones included) can never be taken for a later one's.
     #[serde(default)]
     pub last_task_id: u64,
 }
@@ -336,10 +337,10 @@ impl CanisterState {
         // Schedule the oldest task if exists
         match oldest_candidate_task {
             Some((domain, mut domain_entry)) => {
-                // Mark task as taken (with a unique ID: several tasks of a domain may be
-                // dispatched within the same second) and update the value
-                let task_id = now.max(domain_entry.last_task_id.saturating_add(1));
-                domain_entry.taken_at = Some(task_id);
+                // Mark task as taken with a unique ID (several tasks of a domain may be
+                // dispatched within the same second, see `last_task_id`) and update the value
+                let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
+                domain_entry.taken_at = Some(now);
                 domain_entry.last_task_id = task_id;
                 self.domains.insert(domain.clone(), domain_entry.clone());
 
@@ -688,9 +689,12 @@ impl CanisterState {
             .get(&domain)
             .ok_or_else(|| SubmitTaskError::DomainNotFound(domain.clone()))?;
 
-        // Validate task ID matches `taken_at` and kind matches the current task (a due renewal
-        // may replace a failed task, possibly getting the same timestamp-based ID)
-        if entry.taken_at != Some(task_id) || entry.task != Some(task_result.task_kind) {
+        // Validate the result is for the current attempt (see `last_task_id`) of the current task
+        let current_task_id = match entry.last_task_id {
+            0 => entry.taken_at,
+            id => entry.taken_at.and(Some(id)),
+        };
+        if current_task_id != Some(task_id) || entry.task != Some(task_result.task_kind) {
             return Err(SubmitTaskError::NonExistingTaskSubmitted(task_id));
         }
 
@@ -2545,7 +2549,7 @@ mod tests {
         let expected_task = Some(ScheduledTask::new(
             TaskKindApi::Issue,
             "task1.com".to_string(),
-            now,
+            now + 1,
             None,
             Some(false),
             None,
@@ -2555,7 +2559,7 @@ mod tests {
         let expected_task = Some(ScheduledTask::new(
             TaskKindApi::Issue,
             "task2.com".to_string(),
-            now,
+            now + 1,
             None,
             Some(false),
             None,
@@ -2591,7 +2595,7 @@ mod tests {
         let expected_task = Some(ScheduledTask::new(
             TaskKindApi::Renew,
             "renewal.com".to_string(),
-            now - 3000,
+            now - 3000 + 1,
             Some(b"cert_data".to_vec()),
             Some(false),
             None,
@@ -2628,7 +2632,7 @@ mod tests {
         let expected_task = Some(ScheduledTask::new(
             TaskKindApi::Issue,
             "bypass.com".to_string(),
-            now,
+            now + 1,
             None,
             Some(false),
             Some(bypass_canister_id),
@@ -2659,7 +2663,7 @@ mod tests {
         let expected_task = Some(ScheduledTask::new(
             TaskKindApi::Update,
             "normal.com".to_string(),
-            now,
+            now + 1,
             None,
             Some(false),
             None,
@@ -2673,7 +2677,7 @@ mod tests {
         // skipping ownership verification) and let that task succeed.
         let mut state = create_test_empty_state();
         let now = 1000;
-        let task_id = now;
+        let task_id = now + 1;
         let bypass_canister_id = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
         let domain = "bypass-renew.com".to_string();
 
@@ -2733,7 +2737,7 @@ mod tests {
         let expected_task = Some(ScheduledTask::new(
             TaskKindApi::Renew,
             domain,
-            renewal_time,
+            renewal_time + 1,
             Some(b"cert".to_vec()),
             Some(false),
             Some(bypass_canister_id),
@@ -3073,7 +3077,7 @@ mod tests {
         state.submit_task_result(stale.clone(), renewal_at).unwrap();
         let renew = state.fetch_next_task(renewal_at).unwrap().unwrap();
         assert_eq!(renew.kind, TaskKind::Renew);
-        assert_eq!(renew.id, renewal_at);
+        assert_eq!(renew.id, renewal_at + 1);
 
         // A retried submission of the update's result must not touch the renewal
         let before = state.domains.get(&"victim.com".to_string()).unwrap();
@@ -3185,6 +3189,68 @@ mod tests {
         let task = state.fetch_next_task(expiry).unwrap().unwrap();
         assert_eq!(task.kind, TaskKind::Renew);
         assert_eq!(task.domain, "victim.com");
+    }
+
+    #[test]
+    fn test_task_ids_are_unique_and_leases_keep_dispatch_time() {
+        let now = 50_000;
+        let mut state = create_test_empty_state();
+        insert_registered(&mut state, "d.com", now + 100_000);
+        let canister_id = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+        let update_success = |task_id| TaskResult {
+            domain: "d.com".to_string(),
+            outcome: TaskOutcome::Success(TaskOutput::Update(canister_id)),
+            task_id,
+            task_kind: TaskKind::Update,
+            duration_secs: 1,
+        };
+
+        // A task taken before IDs were tracked has its `taken_at` timestamp as ID
+        let mut entry = state.domains.get(&"d.com".to_string()).unwrap();
+        entry.task = Some(TaskKind::Update);
+        entry.task_created_at = Some(now);
+        entry.taken_at = Some(now);
+        state.domains.insert("d.com".to_string(), entry);
+        state.submit_task_result(update_success(now), now).unwrap();
+
+        // Further tasks dispatched within the same second get IDs distinct from it and from
+        // each other, while their lease still starts at the actual dispatch time
+        let mut ids = vec![now];
+        for _ in 0..5 {
+            state
+                .try_add_task(input_task("d.com", TaskKind::Update), now)
+                .unwrap();
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            assert!(task.id > *ids.last().unwrap());
+            assert_eq!(
+                state.domains.get(&"d.com".to_string()).unwrap().taken_at,
+                Some(now)
+            );
+
+            // Retried results of earlier attempts are rejected
+            for &id in &ids {
+                assert!(matches!(
+                    state.submit_task_result(update_success(id), now),
+                    Err(SubmitTaskError::NonExistingTaskSubmitted(_))
+                ));
+            }
+            ids.push(task.id);
+            state
+                .submit_task_result(update_success(task.id), now)
+                .unwrap();
+        }
+
+        // A lease is reclaimed exactly `TASK_TIMEOUT` after its dispatch
+        state
+            .try_add_task(input_task("d.com", TaskKind::Update), now)
+            .unwrap();
+        state.fetch_next_task(now).unwrap().unwrap();
+        let expiry = now + TASK_TIMEOUT.as_secs();
+        assert!(state.fetch_next_task(expiry - 1).unwrap().is_none());
+        assert_eq!(
+            state.fetch_next_task(expiry).unwrap().unwrap().kind,
+            TaskKind::Update
+        );
     }
 
     #[test]
