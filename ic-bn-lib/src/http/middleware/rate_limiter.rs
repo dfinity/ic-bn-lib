@@ -71,24 +71,37 @@ impl<K: Hash + Eq + Clone> StateStore for BoundedStateStore<K> {
             return v.measure_and_replace(&NotKeyed::NonKey, f);
         }
 
-        // Reserve a slot while holding the entry's lock, so that the bound is exact and
-        // concurrent requests for the same key can't split between its bucket and overflow
-        let Ok(v) = self.map.entry(key.clone()).or_try_insert_with(|| {
+        // While holding the entry's lock, reserve a slot so that the bound is exact, or charge
+        // the overflow bucket if there's none. Holding the lock means that a concurrent request
+        // for the same key can't take a slot freed by a sweep before this one charged overflow.
+        let v = match self.map.entry(key.clone()).or_try_insert_with(|| {
             // `fetch_update` is deprecated in favour of `try_update`, which older toolchains lack
             #[allow(deprecated)]
-            self.count
+            let reserved = self
+                .count
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
                     (c < self.max_keys).then_some(c + 1)
                 })
-                .map(|_| InMemoryState::default())
-        }) else {
-            return self.overflow.measure_and_replace(&NotKeyed::NonKey, f);
+                .is_ok();
+            if !reserved {
+                return Err(self.overflow.measure_and_replace(&NotKeyed::NonKey, &f));
+            }
+
+            // A new key starts from the overflow bucket's state, even if its first request
+            // is then rejected, so that a client that has just used overflow doesn't get
+            // a full burst on top once a slot frees up
+            let state = InMemoryState::default();
+            if let Some(t) = tat(&self.overflow) {
+                let _: Result<(), ()> =
+                    state.measure_and_replace(&NotKeyed::NonKey, |_| Ok(((), t)));
+            }
+            Ok(state)
+        }) {
+            Ok(v) => v,
+            Err(overflow_result) => return overflow_result,
         };
 
-        // A new key starts from the overflow bucket's state, so that a client that has just
-        // used it doesn't get a full burst on top once a slot frees up
-        let overflow_tat = tat(&self.overflow);
-        v.measure_and_replace(&NotKeyed::NonKey, |tat| f(tat.or(overflow_tat)))
+        v.measure_and_replace(&NotKeyed::NonKey, f)
     }
 }
 
@@ -964,10 +977,12 @@ mod test {
         // doesn't get a fresh burst on top of it
         limiter.retain_recent();
         assert!(limiter.is_empty());
-        assert_eq!(
-            send_request(&mut app, "2.2.2.2").await.unwrap().status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                send_request(&mut app, "2.2.2.2").await.unwrap().status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
         assert_eq!(limiter.len(), 1);
 
         clock.advance(Duration::from_secs(1));
