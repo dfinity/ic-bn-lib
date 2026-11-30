@@ -72,6 +72,19 @@ pub struct DomainEntry {
     /// after upgrade (they predate this field and default to `false`).
     #[serde(default)]
     pub bypass_validation: bool,
+    /// Retry state of the renewal that the current `Delete` task replaced, if any. If the
+    /// `Delete` fails, the renewal is restored with it, so it keeps its back-off.
+    #[serde(default)]
+    pub replaced_renewal: Option<RetryState>,
+}
+
+/// Failure history of a task, which determines its retry back-off
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryState {
+    pub last_fail_time: Option<UtcTimestamp>,
+    pub last_failure_reason: Option<TaskFailReason>,
+    pub failures_count: u32,
+    pub rate_limit_failures_count: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +302,8 @@ impl CanisterState {
                 if task_kind == TaskKind::Renew && domain_entry.task != Some(TaskKind::Renew) {
                     domain_entry.task = Some(task_kind);
                     domain_entry.task_created_at = Some(now);
+                    // Not taken until dispatched below (the replaced task's lease may have expired)
+                    domain_entry.taken_at = None;
                     domain_entry.last_fail_time = None;
                     domain_entry.failures_count = 0;
                     domain_entry.last_failure_reason = None;
@@ -527,15 +542,17 @@ impl CanisterState {
                 // Prevent scheduling concurrent tasks for domain if:
                 // - there is already a task for the domain that is not a renewal task
                 // - there is a renewal task for the domain, unless it is a `Delete` (which only
-                //   the owner can pass validation for) of a near-expiry or failing renewal not
-                //   yet taken (a failed `Delete` gives way to the renewal again right away)
+                //   the owner can pass validation for) of a renewal not yet taken that is near
+                //   expiry or backing off after a failure (if the `Delete` fails, the renewal is
+                //   restored with its retry state, see `replaced_renewal`)
                 // - a renewal is due but not yet created, and the task is an `Issue`/`Update`
                 // Submissions must never replace or defer a renewal.
                 if (entry.task.is_some() && entry.task != Some(TaskKind::Renew))
                     || (entry.task == Some(TaskKind::Renew)
                         && (task.kind != TaskKind::Delete
                             || !(entry.is_nearing_expiration(now)
-                                || entry.last_fail_time.is_some())
+                                || (entry.last_fail_time.is_some()
+                                    && !retry_allowed(&entry, now)))
                             || entry.taken_at.is_some()))
                     || (matches!(task.kind, TaskKind::Issue | TaskKind::Update)
                         && next_pending_task(&entry, now) == Some(TaskKind::Renew))
@@ -558,6 +575,15 @@ impl CanisterState {
                 if task.kind == TaskKind::Update && entry.not_after.is_none() {
                     return Err(TryAddTaskError::MissingCertificateForUpdate(domain));
                 }
+
+                // Keep aside the retry state of a renewal replaced by a `Delete`
+                entry.replaced_renewal =
+                    (entry.task == Some(TaskKind::Renew)).then(|| RetryState {
+                        last_fail_time: entry.last_fail_time,
+                        last_failure_reason: entry.last_failure_reason.clone(),
+                        failures_count: entry.failures_count,
+                        rate_limit_failures_count: entry.rate_limit_failures_count,
+                    });
 
                 // Set the task field
                 entry.task = Some(task.kind);
@@ -693,6 +719,18 @@ impl CanisterState {
                         entry.canister_id = Some(canister_id);
                     }
                 }
+            }
+
+            // A failed `Delete` gives way to the renewal it replaced, restored with its own
+            // retry state (so neither its back-off nor its schedule is affected)
+            TaskOutcome::Failure(_) if let Some(renewal) = entry.replaced_renewal.take() => {
+                entry.task = Some(TaskKind::Renew);
+                entry.taken_at = None;
+                entry.task_created_at = Some(now);
+                entry.last_fail_time = renewal.last_fail_time;
+                entry.last_failure_reason = renewal.last_failure_reason;
+                entry.failures_count = renewal.failures_count;
+                entry.rate_limit_failures_count = renewal.rate_limit_failures_count;
             }
 
             TaskOutcome::Failure(failure) => {
@@ -2958,26 +2996,47 @@ mod tests {
             .try_add_task(input_task("victim.com", TaskKind::Delete), renewal_at)
             .unwrap();
 
-        // A failed `Delete` gives way to the renewal right away, after which the owner can
-        // retry the deletion as soon as the renewal fails again
+        // A failed `Delete` gives way to the renewal, restored with its retry state: the
+        // renewal is retried exactly when its back-off elapses
+        let delete_entry = state.domains.get(&"victim.com".to_string()).unwrap();
         let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
         assert_eq!(task.kind, TaskKind::Delete);
         fail_task(
             &mut state,
             &task,
-            TaskFailReason::ValidationFailed("x".into()),
-            renewal_at,
+            TaskFailReason::ValidationFailed("y".into()),
+            renewal_at + 5,
         );
-        let task = state.fetch_next_task(renewal_at + 1).unwrap().unwrap();
+        let entry = state.domains.get(&"victim.com".to_string()).unwrap();
+        assert_eq!(entry.task, Some(TaskKind::Renew));
+        assert_eq!(entry.replaced_renewal, None);
+        assert_eq!(entry.last_fail_time, Some(renewal_at));
+        assert_eq!(entry.failures_count, 1);
+        assert_eq!(
+            entry.last_failure_reason,
+            Some(TaskFailReason::GenericFailure("boom".into()))
+        );
+        assert!(delete_entry.replaced_renewal.is_some());
+        let retry_at = renewal_at + MIN_TASK_RETRY_DELAY.as_secs();
+        assert!(state.fetch_next_task(retry_at - 1).unwrap().is_none());
+
+        // Once its back-off elapsed, a `Delete` can't take the renewal's turn
+        assert!(matches!(
+            state.try_add_task(input_task("victim.com", TaskKind::Delete), retry_at),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        let task = state.fetch_next_task(retry_at).unwrap().unwrap();
         assert_eq!(task.kind, TaskKind::Renew);
+
+        // The owner can retry the deletion as soon as the renewal fails again
         fail_task(
             &mut state,
             &task,
             TaskFailReason::ValidationFailed("x".into()),
-            renewal_at + 1,
+            retry_at,
         );
         state
-            .try_add_task(input_task("victim.com", TaskKind::Delete), renewal_at + 1)
+            .try_add_task(input_task("victim.com", TaskKind::Delete), retry_at + 1)
             .unwrap();
     }
 
@@ -3015,6 +3074,35 @@ mod tests {
             state.domains.get(&"victim.com".to_string()).unwrap(),
             before
         );
+
+        // Renew -> Delete -> Renew within the same second can't happen, so the renewal's
+        // stale result can't match a later attempt: the restored renewal keeps its back-off
+        let renew_failure = TaskResult {
+            domain: "victim.com".to_string(),
+            outcome: TaskOutcome::Failure(TaskFailReason::ValidationFailed("x".into())),
+            task_id: renew.id,
+            task_kind: TaskKind::Renew,
+            duration_secs: 1,
+        };
+        state
+            .submit_task_result(renew_failure.clone(), renewal_at)
+            .unwrap();
+        state
+            .try_add_task(input_task("victim.com", TaskKind::Delete), renewal_at)
+            .unwrap();
+        let delete = state.fetch_next_task(renewal_at).unwrap().unwrap();
+        assert_eq!(delete.kind, TaskKind::Delete);
+        fail_task(
+            &mut state,
+            &delete,
+            TaskFailReason::ValidationFailed("x".into()),
+            renewal_at,
+        );
+        assert!(state.fetch_next_task(renewal_at).unwrap().is_none());
+        assert!(matches!(
+            state.submit_task_result(renew_failure, renewal_at),
+            Err(SubmitTaskError::NonExistingTaskSubmitted(_))
+        ));
     }
 
     #[test]
@@ -3032,10 +3120,26 @@ mod tests {
         entry.taken_at = Some(renewal_at - 100);
         state.domains.insert("victim.com".to_string(), entry);
 
+        // An older renewal of another domain is dispatched first
+        insert_registered(&mut state, "other.com", renewal_at);
+        let mut other = state.domains.get(&"other.com".to_string()).unwrap();
+        other.task = Some(TaskKind::Renew);
+        other.task_created_at = Some(renewal_at - 1000);
+        state.domains.insert("other.com".to_string(), other);
+
         let expiry = renewal_at - 100 + TASK_TIMEOUT.as_secs();
-        assert!(state.fetch_next_task(expiry - 1).unwrap().is_none());
+        let entry = state.domains.get(&"victim.com".to_string()).unwrap();
+        assert_eq!(next_pending_task(&entry, expiry - 1), None);
+
+        // The replacing renewal is pending (not taken) until dispatched
+        let task = state.fetch_next_task(expiry).unwrap().unwrap();
+        assert_eq!(task.domain, "other.com");
+        let entry = state.domains.get(&"victim.com".to_string()).unwrap();
+        assert_eq!(entry.task, Some(TaskKind::Renew));
+        assert_eq!(entry.taken_at, None);
         let task = state.fetch_next_task(expiry).unwrap().unwrap();
         assert_eq!(task.kind, TaskKind::Renew);
+        assert_eq!(task.domain, "victim.com");
     }
 
     #[test]
