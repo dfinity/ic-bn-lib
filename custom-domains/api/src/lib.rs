@@ -38,7 +38,8 @@ pub const EXPIRED_DOMAIN_EXPIRATION_TIME: Duration = Duration::from_secs(7 * 24 
 
 // If a task fails this many times with a recoverable error, it is no longer rescheduled.
 // The same limit applies to rate-limited attempts of domains that never had a certificate issued.
-// User is expected to resubmit the task.
+// User is expected to resubmit the task. Renewals are exempt: they are retried (with back-off)
+// until the domain is cleaned up.
 pub const MAX_TASK_FAILURES: u32 = 20;
 
 // If a task fails, it will not be rescheduled earlier than this interval.
@@ -226,7 +227,7 @@ pub enum RegistrationStatus {
     Registered,
     /// The domain registration has expired
     Expired,
-    /// The registration failed with an error message
+    /// The registration, or the renewal of its still valid certificate, failed with an error message
     Failed(String),
 }
 

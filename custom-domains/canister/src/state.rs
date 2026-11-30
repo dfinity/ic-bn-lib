@@ -161,11 +161,18 @@ impl DomainEntry {
         // `submit_task_result`), so its presence is a reliable, cheap proxy for "certificate
         // issued" that avoids a `certificates` map lookup on this hot, per-entry path.
         if let Some(not_after) = self.not_after {
-            if now < not_after {
-                return RegistrationStatus::Registered;
+            if now >= not_after {
+                return RegistrationStatus::Expired;
             }
 
-            RegistrationStatus::Expired
+            // A failing renewal must not look like a healthy registration to the owner
+            if self.task == Some(TaskKind::Renew)
+                && let Some(reason) = &self.last_failure_reason
+            {
+                return RegistrationStatus::Failed(reason.to_string());
+            }
+
+            RegistrationStatus::Registered
         } else if self.task == Some(TaskKind::Issue) {
             RegistrationStatus::Registering
         } else {
@@ -276,10 +283,16 @@ impl CanisterState {
             let mut domain_entry = entry.value();
 
             if let Some(task_kind) = next_pending_task(&domain_entry, now) {
-                // Create Renew task
-                if task_kind == TaskKind::Renew && domain_entry.task.is_none() {
+                // Create Renew task (possibly replacing a failing task, see `next_pending_task`).
+                // It starts with a fresh retry budget and back-off, so failures of earlier
+                // tasks can't delay it.
+                if task_kind == TaskKind::Renew && domain_entry.task != Some(TaskKind::Renew) {
                     domain_entry.task = Some(task_kind);
                     domain_entry.task_created_at = Some(now);
+                    domain_entry.last_fail_time = None;
+                    domain_entry.failures_count = 0;
+                    domain_entry.last_failure_reason = None;
+                    domain_entry.rate_limit_failures_count = 0;
                     domains_to_update.push((domain.clone(), domain_entry.clone()));
                 }
 
@@ -514,13 +527,15 @@ impl CanisterState {
                 // Prevent scheduling concurrent tasks for domain if:
                 // - there is already a task for the domain that is not a renewal task
                 // - there is a renewal task for the domain, unless it is a `Delete` (which only
-                //   the owner can pass validation for) of a near-expiry renewal not yet taken
+                //   the owner can pass validation for) of a near-expiry or persistently failing
+                //   renewal not yet taken (a failed `Delete` gives way to the renewal again)
                 // - a renewal is due but not yet created, and the task is an `Issue`/`Update`
                 // Submissions must never replace or defer a renewal.
                 if (entry.task.is_some() && entry.task != Some(TaskKind::Renew))
                     || (entry.task == Some(TaskKind::Renew)
                         && (task.kind != TaskKind::Delete
-                            || !entry.is_nearing_expiration(now)
+                            || !(entry.is_nearing_expiration(now)
+                                || entry.failures_count >= MAX_TASK_FAILURES)
                             || entry.taken_at.is_some()))
                     || (matches!(task.kind, TaskKind::Issue | TaskKind::Update)
                         && next_pending_task(&entry, now) == Some(TaskKind::Renew))
@@ -816,38 +831,32 @@ impl CanisterState {
 
 /// Determines the next pending task for a domain entry based on current state and time.
 fn next_pending_task(entry: &DomainEntry, now: UtcTimestamp) -> Option<TaskKind> {
-    // Normal existing tasks are always prioritized over scheduling renewals
-    let normal_task = entry
-        .task
-        .and_then(|task| handle_existing_task(entry, task, now));
+    // A due renewal is scheduled unless a renewal or a not yet failed task is pending.
+    // Failures of other tasks (which any API caller can submit) are deliberately ignored:
+    // they must neither defer nor suppress the renewal. A failing `Renew` itself is
+    // retried with back-off below, and never given up on (see `retries_exhausted`).
+    let replaceable_task = match entry.task {
+        None => true,
+        Some(TaskKind::Renew) => false,
+        Some(_) => entry.taken_at.is_none() && entry.last_fail_time.is_some(),
+    };
 
-    if let Some(task) = normal_task {
-        return Some(task);
-    }
-
-    // Check if a renewal task should be scheduled. This must respect the same
-    // failure back-off/cap as an existing task's retry (see `retry_allowed`):
-    // `submit_task_result` clears `entry.task` back to `None` once
-    // `failures_count` hits `MAX_TASK_FAILURES`, and without this check we'd
-    // recreate a fresh `Renew` task here on the very next call, ignoring both
-    // `MIN_TASK_RETRY_DELAY` and the failure cap that was just enforced.
-    if let (None, Some(not_before), Some(not_after)) =
-        (entry.task, entry.not_before, entry.not_after)
-        && renewal_needed(not_before, not_after, now)
-        && retry_allowed(entry, now)
-    {
+    if replaceable_task && renewal_due(entry, now) {
         return Some(TaskKind::Renew);
     }
 
-    None
+    entry
+        .task
+        .and_then(|task| handle_existing_task(entry, task, now))
 }
 
 /// Whether a domain entry's failures reached the retry limit. Rate-limited attempts are
-/// capped too for domains that never had a certificate issued; for registered domains they
-/// are only backed off, as renewals must keep being attempted until the domain is cleaned up.
+/// capped too for domains that never had a certificate issued. Renewals are never given
+/// up on, only backed off, as they must keep being attempted until the domain is cleaned up.
 fn retries_exhausted(entry: &DomainEntry) -> bool {
-    entry.failures_count >= MAX_TASK_FAILURES
-        || (entry.not_after.is_none() && entry.rate_limit_failures_count >= MAX_TASK_FAILURES)
+    entry.task != Some(TaskKind::Renew)
+        && (entry.failures_count >= MAX_TASK_FAILURES
+            || (entry.not_after.is_none() && entry.rate_limit_failures_count >= MAX_TASK_FAILURES))
 }
 
 /// Whether a domain entry's failure history currently permits starting/retrying a task.
@@ -2765,40 +2774,181 @@ mod tests {
         domain.failures_count = MAX_TASK_FAILURES - 1;
         state.domains.insert("flaky.com".to_string(), domain);
 
-        // One more failure pushes `failures_count` to `MAX_TASK_FAILURES`,
-        // which resets `task` back to `None` (see `submit_task_result`).
-        let task_result = TaskResult {
-            domain: "flaky.com".to_string(),
-            task_id,
-            task_kind: TaskKind::Renew,
-            outcome: TaskOutcome::Failure(TaskFailReason::GenericFailure("boom".to_string())),
-            duration_secs: 1,
-        };
-        state.submit_task_result(task_result, now).unwrap();
+        // Failures past `MAX_TASK_FAILURES` keep the `Renew` task: renewals are only backed off.
+        let (mut task_id, mut fail_time) = (task_id, now);
+        for i in 0..3 {
+            let task_result = TaskResult {
+                domain: "flaky.com".to_string(),
+                task_id,
+                task_kind: TaskKind::Renew,
+                outcome: TaskOutcome::Failure(TaskFailReason::GenericFailure("boom".to_string())),
+                duration_secs: 1,
+            };
+            state.submit_task_result(task_result, fail_time).unwrap();
+            state.cleanup_stale_domains(fail_time);
 
-        let domain_entry = state.domains.get(&"flaky.com".to_string()).unwrap();
-        assert_eq!(domain_entry.task, None);
-        assert_eq!(domain_entry.failures_count, MAX_TASK_FAILURES);
-        assert_eq!(domain_entry.last_fail_time, Some(now));
+            let domain_entry = state.domains.get(&"flaky.com".to_string()).unwrap();
+            assert_eq!(domain_entry.task, Some(TaskKind::Renew));
+            assert_eq!(domain_entry.failures_count, MAX_TASK_FAILURES + i);
+            assert_eq!(domain_entry.last_fail_time, Some(fail_time));
 
-        // A worker fetching again immediately (no sleep in between, as
-        // `base/types/worker.rs` does after submitting a result) must not get
-        // a freshly-recreated `Renew` task for this domain.
-        let result = state.fetch_next_task(now).unwrap();
-        assert!(
-            result.is_none(),
-            "must not immediately recreate a Renew task after hitting MAX_TASK_FAILURES"
+            // A worker fetching again immediately must not get the task before the back-off
+            let retry_at = fail_time + MAX_TASK_RETRY_DELAY.as_secs();
+            assert!(state.fetch_next_task(fail_time).unwrap().is_none());
+            assert!(state.fetch_next_task(retry_at - 1).unwrap().is_none());
+
+            // But once the back-off elapsed, the renewal is retried
+            let task = state.fetch_next_task(retry_at).unwrap().unwrap();
+            assert_eq!(task.kind, TaskKind::Renew);
+            (task_id, fail_time) = (task.id, retry_at);
+        }
+    }
+
+    #[test]
+    fn test_abandoned_task_does_not_suppress_renewal() {
+        let renewal_at = 100_000;
+
+        // Exhausted entries, as left by an abandoned `Update`/`Delete`, or by a `Renew`
+        // abandoned before renewals were exempt from the failure cap
+        for kind in [TaskKind::Update, TaskKind::Delete, TaskKind::Renew] {
+            let mut state = create_test_empty_state();
+            insert_registered(&mut state, "victim.com", renewal_at);
+            let mut entry = state.domains.get(&"victim.com".to_string()).unwrap();
+            entry.task = Some(kind);
+            entry.task_created_at = Some(renewal_at - 100);
+            entry.taken_at = Some(renewal_at - 100);
+            entry.failures_count = MAX_TASK_FAILURES - 1;
+            state.domains.insert("victim.com".to_string(), entry);
+            let task = ScheduledTask::new(
+                kind,
+                "victim.com".to_string(),
+                renewal_at - 100,
+                None,
+                None,
+                None,
+            );
+            fail_task(
+                &mut state,
+                &task,
+                TaskFailReason::ValidationFailed("x".into()),
+                renewal_at - 10,
+            );
+
+            let entry = state.domains.get(&"victim.com".to_string()).unwrap();
+            if kind == TaskKind::Renew {
+                // Simulate the legacy state left by an abandoned `Renew`
+                let mut entry = entry;
+                entry.task = None;
+                state.domains.insert("victim.com".to_string(), entry);
+            } else {
+                assert_eq!(entry.task, None);
+                assert_eq!(entry.failures_count, MAX_TASK_FAILURES);
+            }
+
+            // Not yet due: nothing to do
+            assert!(state.fetch_next_task(renewal_at - 1).unwrap().is_none());
+
+            // Due: the renewal is offered right away, with a fresh retry budget
+            let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
+            assert_eq!(task.kind, TaskKind::Renew);
+            let entry = state.domains.get(&"victim.com".to_string()).unwrap();
+            assert_eq!(entry.failures_count, 0);
+            assert_eq!(entry.last_fail_time, None);
+        }
+    }
+
+    #[test]
+    fn test_failing_update_does_not_change_renewal_schedule() {
+        let renewal_at = 100_000;
+        let mut state = create_test_empty_state();
+        insert_registered(&mut state, "victim.com", renewal_at);
+
+        // Updates submitted (by anyone) right before the renewal is due, whose validation fails
+        let now = renewal_at - 20;
+        for _ in 0..3 {
+            state
+                .try_add_task(input_task("victim.com", TaskKind::Update), now)
+                .unwrap();
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            assert_eq!(task.kind, TaskKind::Update);
+            let mut entry = state.domains.get(&"victim.com".to_string()).unwrap();
+            entry.failures_count = MAX_TASK_FAILURES - 1;
+            state.domains.insert("victim.com".to_string(), entry);
+            fail_task(
+                &mut state,
+                &task,
+                TaskFailReason::ValidationFailed("x".into()),
+                now,
+            );
+        }
+        let entry = state.domains.get(&"victim.com".to_string()).unwrap();
+        assert_eq!(entry.task, None);
+        assert_eq!(entry.failures_count, MAX_TASK_FAILURES);
+        state
+            .try_add_task(input_task("victim.com", TaskKind::Update), now)
+            .unwrap();
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::ValidationFailed("x".into()),
+            now,
         );
 
-        // Even well past `MIN_TASK_RETRY_DELAY`, a domain that has exhausted
-        // its failure cap must stay untouched (only an explicit reset of
-        // `failures_count`, not elapsed time, should ever unblock it again).
-        let later = now + MIN_TASK_RETRY_DELAY.as_secs() + 10_000;
-        let result = state.fetch_next_task(later).unwrap();
-        assert!(
-            result.is_none(),
-            "must not retry a domain that has exhausted MAX_TASK_FAILURES, regardless of elapsed time"
+        // Still registered, as the failing update does not affect the certificate
+        assert_eq!(
+            state
+                .get_domain_status("victim.com".to_string(), now)
+                .unwrap()
+                .unwrap()
+                .status,
+            RegistrationStatus::Registered
         );
+
+        // Exactly when due, the renewal takes over from the failing update
+        assert!(state.fetch_next_task(renewal_at - 1).unwrap().is_none());
+        let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
+        assert_eq!(task.kind, TaskKind::Renew);
+
+        // Further updates are refused while the renewal is pending
+        assert!(matches!(
+            state.try_add_task(input_task("victim.com", TaskKind::Update), renewal_at),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+
+        // A failing renewal is visible in the status while the certificate is still valid
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::GenericFailure("boom".into()),
+            renewal_at,
+        );
+        assert_eq!(
+            state
+                .get_domain_status("victim.com".to_string(), renewal_at)
+                .unwrap()
+                .unwrap()
+                .status,
+            RegistrationStatus::Failed("generic_failure: boom".into())
+        );
+
+        // Before it is near expiry, the renewal can only be replaced by a `Delete` once it
+        // failed persistently (as it is never given up on)
+        let mut entry = state.domains.get(&"victim.com".to_string()).unwrap();
+        assert!(!entry.is_nearing_expiration(renewal_at));
+        entry.failures_count = MAX_TASK_FAILURES - 1;
+        state
+            .domains
+            .insert("victim.com".to_string(), entry.clone());
+        assert!(matches!(
+            state.try_add_task(input_task("victim.com", TaskKind::Delete), renewal_at),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        entry.failures_count = MAX_TASK_FAILURES;
+        state.domains.insert("victim.com".to_string(), entry);
+        state
+            .try_add_task(input_task("victim.com", TaskKind::Delete), renewal_at)
+            .unwrap();
     }
 
     #[test]
