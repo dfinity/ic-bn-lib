@@ -133,20 +133,18 @@ impl<S: AsyncReadWrite> Session<S> {
                     return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
                 }
                 Ok(Ok(bytes_read)) => {
-                    if bytes_read > 0 {
-                        self.metrics
-                            .bytes_rx
-                            .with_label_values(&self.labels)
-                            .inc_by(bytes_read as u64);
+                    self.metrics
+                        .bytes_rx
+                        .with_label_values(&self.labels)
+                        .inc_by(bytes_read as u64);
 
-                        self.reply(
-                            "501",
-                            "5.7.1",
-                            "Client sent command before greeting banner.",
-                        )
-                        .await?;
-                        return Err(SessionError::SendsBeforeGreeting);
-                    }
+                    self.reply(
+                        "501",
+                        "5.7.1",
+                        "Client sent command before greeting banner.",
+                    )
+                    .await?;
+                    return Err(SessionError::SendsBeforeGreeting);
                 }
                 Ok(Err(e)) => return Err(e.into()),
                 Err(_) => {}
