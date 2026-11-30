@@ -73,8 +73,8 @@ pub struct LoadShedConf {
     stats: Mutex<ConfStats>,
     /// Number of requests that were served
     requests: AtomicU64,
-    /// How many latency samples must be recorded after the control loop
-    /// (that adjusts the concurrency) ran before it may run again.
+    /// How many latency samples must be recorded after changing the concurrency
+    /// before the control loop may run again.
     min_samples: u64,
 }
 
@@ -96,7 +96,7 @@ struct ConfStats {
     last_changed: Instant,
     /// Average throughput when at the previous concurrency value.
     previous_throughput: f64,
-    /// The number of latency samples recorded since the control loop last ran.
+    /// The number of latency samples recorded since the concurrency was last changed.
     samples: u64,
 }
 
@@ -114,6 +114,12 @@ struct ConfStats {
 
 impl LoadShedConf {
     pub fn new(ewma_param: f64, target: f64, passthrough_count: u64) -> Self {
+        // Increasing the concurrency adjusts the averages by at most
+        // `target / concurrency` (see `stop()`), and this many samples
+        // can move them back by up to that much (see `MAX_STEP`).
+        // The cast saturates on bad input instead of panicking.
+        let min_samples = (1.0 / (ewma_param * MAX_STEP)).ceil() as u64;
+
         Self {
             passthrough_count,
             target,
@@ -130,14 +136,11 @@ impl LoadShedConf {
                 previous_concurrency: 0,
                 last_changed: Instant::now(),
                 previous_throughput: 0.0,
-                samples: 0,
+                // Nothing to wait for before the concurrency is first changed
+                samples: min_samples,
             }),
             requests: AtomicU64::new(0),
-            // Increasing the concurrency adjusts the averages by at most
-            // `target / concurrency` (see `stop()`), and this many samples
-            // can move them back by up to that much (see `MAX_STEP`).
-            // The cast saturates on bad input instead of panicking.
-            min_samples: (1.0 / (ewma_param * MAX_STEP)).ceil() as u64,
+            min_samples,
         }
     }
 
@@ -259,6 +262,7 @@ impl LoadShedConf {
             // Plausibly should be using average latency at capacity here and
             // stats.concurrency but this appears to work. It might do weird
             // things if it's been running under capacity for a while then spikes.
+            let concurrency = stats.concurrency;
             let current_concurrency = stats.concurrency - available_permits;
             let throughput = current_concurrency as f64 / stats.average_latency;
             // Was the throughput better or worse than it was previously.
@@ -316,7 +320,11 @@ impl LoadShedConf {
 
             stats.previous_throughput = throughput;
             stats.previous_concurrency = current_concurrency;
-            stats.samples = 0;
+            // Only a change adjusts the averages, so there's nothing to wait for otherwise
+            // (e.g. when the concurrency can't go below 1).
+            if stats.concurrency != concurrency {
+                stats.samples = 0;
+            }
             stats.last_changed = Instant::now()
         }
     }
@@ -621,7 +629,8 @@ mod test {
         assert_close(stats.average_latency, 1.5);
         assert_close(stats.average_latency_at_capacity, 1.5);
         assert_close(stats.previous_throughput, 0.0);
-        assert_eq!(stats.samples, 0);
+        // Nothing to wait for before the concurrency is first changed
+        assert_eq!(stats.samples, 16);
     }
 
     #[test]
@@ -835,6 +844,69 @@ mod test {
         // 2 in-flight requests / 0.5s average latency
         assert_close(stats.previous_throughput, 4.0);
         assert_eq!(stats.previous_concurrency, 2);
+    }
+
+    #[test]
+    fn test_little_first_change_doesnt_wait_for_samples() {
+        // A small EWMA parameter needs many samples after changing the concurrency,
+        // but before the first change there's nothing to wait for: it's only rate
+        // limited by time (~10s here).
+        let conf = LoadShedConf::new(0.01, 1.0, 0);
+        assert_eq!(conf.min_samples, 400);
+        let _held = conf
+            .available_concurrency
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+
+        conf.stats.lock().unwrap().last_changed = Instant::now() - Duration::from_secs(60);
+        conf.stop(Duration::from_millis(900), None);
+
+        let stats = conf.stats.lock().unwrap();
+        assert_eq!(stats.concurrency, 2, "{stats:?}");
+        assert_eq!(stats.samples, 0);
+    }
+
+    #[test]
+    fn test_little_unchanged_concurrency_doesnt_reset_samples() {
+        // Right after the concurrency went down to 1, the latency is a bit below the
+        // target, but every 5th request is a bit over it and takes the average over the
+        // target. The control loop can't go below 1 then, and that mustn't make the next
+        // samples wait again: otherwise it'd only ever run on those slower samples and
+        // the concurrency would never grow.
+        let conf = LoadShedConf::new(0.8, 1.0, 0);
+        assert_eq!(conf.min_samples, 5);
+        set_healthy(&conf, 1, 0.95);
+        conf.stats.lock().unwrap().samples = 0;
+        let _held = conf
+            .available_concurrency
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+
+        let latencies = [0.95, 0.95, 0.95, 0.95, 1.05].into_iter().cycle();
+        for (n, latency) in latencies.take(20).enumerate() {
+            conf.stats.lock().unwrap().last_changed = Instant::now() - Duration::from_secs(10);
+            conf.stop(Duration::from_secs_f64(latency), None);
+
+            let stats = conf.stats.lock().unwrap();
+            if n < 4 {
+                // Still waiting for samples
+                assert_eq!(stats.concurrency, 1, "{n} {stats:?}");
+                assert_eq!(stats.previous_concurrency, 0, "{n} {stats:?}");
+            } else if n == 4 {
+                // The control loop ran with the average over the target: nothing to do
+                assert!(stats.average_latency > conf.target, "{stats:?}");
+                assert_eq!(stats.concurrency, 1, "{stats:?}");
+                assert_eq!(stats.previous_concurrency, 1, "{stats:?}");
+            } else {
+                // The very next one is below the target again -> grow
+                assert_eq!(stats.concurrency, 2, "{stats:?}");
+                return;
+            }
+        }
+
+        unreachable!("the concurrency didn't grow");
     }
 
     #[test]
@@ -1286,8 +1358,10 @@ mod test {
                 .try_acquire_many_owned(c as u32)
                 .unwrap();
 
-            // Requests complete at the healthy latency. Only the sample rate limit applies.
-            for n in 1..=conf.min_samples {
+            // Requests complete at the healthy latency. Only the sample rate limit applies,
+            // which is satisfied before the first change.
+            let needed = if c == 1 { 1 } else { conf.min_samples };
+            for n in 1..=needed {
                 assert_eq!(conf.stats.lock().unwrap().concurrency, c, "sample {n}");
                 conf.stats.lock().unwrap().last_changed = Instant::now() - Duration::from_secs(10);
                 conf.stop(Duration::from_millis(900), None);
