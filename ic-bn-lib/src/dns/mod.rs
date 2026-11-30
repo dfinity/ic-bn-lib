@@ -244,6 +244,7 @@ pub(crate) mod test {
     use hickory_resolver::{
         net::{DnsHandle, dnssec::DnssecDnsHandle, runtime::TokioRuntimeProvider},
         proto::{
+            dnssec::Proof,
             op::{DnsRequest, DnsResponse, Message, Query, ResponseCode},
             rr::{Name, RData, Record, RecordType, rdata::SOA},
         },
@@ -300,6 +301,29 @@ pub(crate) mod test {
             "unexpected error: {err:?}"
         );
         assert!(!is_error_negative_lookup(&err));
+    }
+
+    #[tokio::test]
+    async fn test_nsec_negative_lookup_depends_on_proof() {
+        let err = forged_dnssec_denial("_canister-id.example.com.", RecordType::TXT).await;
+
+        for (want_proof, want_negative) in [
+            (Proof::Insecure, true),
+            (Proof::Bogus, false),
+            (Proof::Indeterminate, false),
+        ] {
+            let mut err = err.clone();
+            let NetError::Dns(HickoryDnsError::Nsec { proof, .. }) = &mut err else {
+                panic!("unexpected error: {err:?}");
+            };
+            *proof = want_proof;
+
+            assert_eq!(
+                is_error_negative_lookup(&err),
+                want_negative,
+                "proof: {want_proof:?}"
+            );
+        }
     }
 
     #[test]
