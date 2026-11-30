@@ -53,6 +53,25 @@ use crate::{
     tls::{Pem, ProvidesCertificates},
 };
 
+/// Upper bound on the number of pages fetched by `all_registrations()`
+#[cfg(not(test))]
+const MAX_PAGES: usize = 10_000;
+#[cfg(test)]
+const MAX_PAGES: usize = 5;
+
+/// Associated data names binding an encrypted blob to its role in a record
+const FIELD_CERT: &str = "cert";
+const FIELD_PRIV_KEY: &str = "priv_key";
+
+/// Associated data that binds an encrypted blob to the field & the domain it belongs to
+fn aad(field: &str, domain: &str) -> Vec<u8> {
+    format!(
+        "{field}\0{}",
+        domain.trim_end_matches('.').to_ascii_lowercase()
+    )
+    .into_bytes()
+}
+
 #[derive(new)]
 pub struct CanisterClient {
     agent: Agent,
@@ -77,7 +96,9 @@ impl std::fmt::Debug for CanisterClient {
 }
 
 impl CanisterClient {
-    /// Fetch and cache registrations if changes happened
+    /// Fetch and cache registrations if changes happened.
+    /// All data that ends up in the cache or decides whether to refresh it is obtained with
+    /// update (replicated) calls, so that it is certified by the subnet and not by a single replica.
     async fn update_cache_conditional(&self) -> Result<(), anyhow::Error> {
         let last_change = self.get_last_change_time().await?;
         let cached_timestamp = self.last_change_time.load(Ordering::SeqCst);
@@ -86,15 +107,11 @@ impl CanisterClient {
             return Ok(());
         }
 
-        self.update_cache(Some(last_change), true).await
+        self.update_cache(Some(last_change)).await
     }
 
-    /// Fetch and cache registrations
-    async fn update_cache(
-        &self,
-        last_change: Option<u64>,
-        use_update: bool,
-    ) -> Result<(), anyhow::Error> {
+    /// Fetch and cache registrations using update calls
+    async fn update_cache(&self, last_change: Option<u64>) -> Result<(), anyhow::Error> {
         // TODO update canister to send last change together with domains?
         let last_change = if let Some(v) = last_change {
             v
@@ -103,7 +120,7 @@ impl CanisterClient {
         };
 
         let (certificates, custom_domains) = self
-            .fetch_data(use_update)
+            .fetch_data(true)
             .await
             .context("unable to fetch registrations data")?;
 
@@ -141,17 +158,33 @@ impl CanisterClient {
     }
 
     /// Encrypts sensitive data before sending it to canister
-    fn encrypt_field(&self, field_name: &str, data: &[u8]) -> Result<Vec<u8>, RepositoryError> {
-        self.certificate_cipher.encrypt(data).map_err(|err| {
-            RepositoryError::InternalError(anyhow!("Failed to encrypt {field_name}: {err}"))
-        })
+    fn encrypt_field(
+        &self,
+        field: &str,
+        domain: &str,
+        data: &[u8],
+    ) -> Result<Vec<u8>, RepositoryError> {
+        self.certificate_cipher
+            .encrypt(data, &aad(field, domain))
+            .map_err(|err| {
+                RepositoryError::InternalError(anyhow!("Failed to encrypt {field}: {err}"))
+            })
     }
 
     /// Decrypts sensitive data received from canister
-    fn decrypt_field(&self, data: &[u8]) -> Result<Vec<u8>, RepositoryError> {
+    fn decrypt_field(
+        &self,
+        field: &str,
+        domain: &str,
+        data: &[u8],
+    ) -> Result<Vec<u8>, RepositoryError> {
         self.certificate_cipher
-            .decrypt(data)
-            .map_err(|err| RepositoryError::InternalError(anyhow!("Failed to decrypt data: {err}")))
+            .decrypt(data, &aad(field, domain))
+            .map_err(|err| {
+                RepositoryError::InternalError(anyhow!(
+                    "Failed to decrypt data ({field} of {domain}): {err}"
+                ))
+            })
     }
 
     /// Makes a query call to the canister, decodes the response, and handles canister API errors
@@ -284,7 +317,9 @@ impl Repository for CanisterClient {
                 // Decrypt certificate if present
                 let certificate = api_task
                     .enc_cert
-                    .map(|encrypted_cert| self.decrypt_field(encrypted_cert.as_slice()))
+                    .map(|encrypted_cert| {
+                        self.decrypt_field(FIELD_CERT, &api_task.domain, &encrypted_cert)
+                    })
                     .transpose()?;
 
                 let domain = FQDN::from_str(&api_task.domain).map_err(|err| {
@@ -309,11 +344,13 @@ impl Repository for CanisterClient {
         if let TaskOutcome::Success(TaskOutput::Issue(issued_certificate)) =
             &mut task_result.outcome
         {
+            let domain = task_result.domain.to_string();
+
             issued_certificate.cert =
-                self.encrypt_field("certificate", &issued_certificate.cert)?;
+                self.encrypt_field(FIELD_CERT, &domain, &issued_certificate.cert)?;
 
             issued_certificate.priv_key =
-                self.encrypt_field("private key", &issued_certificate.priv_key)?;
+                self.encrypt_field(FIELD_PRIV_KEY, &domain, &issued_certificate.priv_key)?;
         }
 
         self.update::<TaskResultApi, (), SubmitTaskError>(
@@ -338,7 +375,7 @@ impl Repository for CanisterClient {
 
     async fn get_last_change_time(&self) -> Result<UtcTimestamp, RepositoryError> {
         let response = self
-            .query::<(), UtcTimestamp, GetLastChangeTimeError>("get_last_change_time", &())
+            .update::<(), UtcTimestamp, GetLastChangeTimeError>("get_last_change_time", &())
             .await?;
 
         Ok(response)
@@ -351,7 +388,7 @@ impl Repository for CanisterClient {
         let mut registered_domains = vec![];
         let mut start_key = None;
 
-        loop {
+        for _ in 0..MAX_PAGES {
             let response = if use_update {
                 self.update::<ListCertificatesPageInput, CertificatesPage, ListCertificatesPageError>(
                     "list_certificates_page",
@@ -376,8 +413,9 @@ impl Repository for CanisterClient {
                 .items
                 .into_iter()
                 .map(|mut reg| {
-                    reg.enc_cert = self.decrypt_field(&reg.enc_cert)?;
-                    reg.enc_priv_key = self.decrypt_field(&reg.enc_priv_key)?;
+                    reg.enc_cert = self.decrypt_field(FIELD_CERT, &reg.domain, &reg.enc_cert)?;
+                    reg.enc_priv_key =
+                        self.decrypt_field(FIELD_PRIV_KEY, &reg.domain, &reg.enc_priv_key)?;
 
                     RegisteredDomain::try_from(reg).map_err(|err| {
                         RepositoryError::InternalError(anyhow!(
@@ -391,11 +429,13 @@ impl Repository for CanisterClient {
             start_key = response.next_key;
 
             if start_key.is_none() {
-                break;
+                return Ok(registered_domains);
             }
         }
 
-        Ok(registered_domains)
+        Err(RepositoryError::InternalError(anyhow!(
+            "Too many pages of registrations (more than {MAX_PAGES})"
+        )))
     }
 }
 
@@ -442,7 +482,7 @@ impl Run for CanisterClient {
                 },
 
                 _ = interval_refresh.tick() => {
-                    if let Err(e) = self.update_cache(None, false).await {
+                    if let Err(e) = self.update_cache(None).await {
                         warn!("Unable to refresh data: {e:#}");
                     }
                 }
@@ -509,19 +549,24 @@ mod test {
     // ---------------------------------------------------------------------------------------
 
     /// Reversible, observable stand-in for the real cipher: encryption prepends a marker and
-    /// decryption removes it, so tests can tell whether data went through the cipher at all
-    /// and in which direction.
+    /// the associated data, decryption removes them, so tests can tell whether data went
+    /// through the cipher at all, in which direction and in which context.
     #[derive(Debug)]
     struct PrefixCipher;
 
+    /// What [`PrefixCipher`] produces for `data` in the context of `field` of `domain`.
+    fn enc(field: &str, domain: &str, data: &[u8]) -> Vec<u8> {
+        [ENC, &aad(field, domain), b"|", data].concat()
+    }
+
     impl CiphersCertificates for PrefixCipher {
-        fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError> {
-            Ok([ENC, data].concat())
+        fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+            Ok([ENC, aad, b"|", data].concat())
         }
 
-        fn decrypt(&self, encrypted_data: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
             encrypted_data
-                .strip_prefix(ENC)
+                .strip_prefix([ENC, aad, b"|"].concat().as_slice())
                 .map(<[u8]>::to_vec)
                 .ok_or_else(|| CipherError::DecryptionFailed("missing marker".into()))
         }
@@ -532,11 +577,11 @@ mod test {
     struct FailingCipher;
 
     impl CiphersCertificates for FailingCipher {
-        fn encrypt(&self, _: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn encrypt(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, CipherError> {
             Err(CipherError::EncryptionFailed("no key".into()))
         }
 
-        fn decrypt(&self, _: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn decrypt(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, CipherError> {
             Err(CipherError::DecryptionFailed("no key".into()))
         }
     }
@@ -778,8 +823,12 @@ mod test {
         RegisteredDomainApi {
             domain: domain.to_string(),
             canister_id: principal!("aaaaa-aa"),
-            enc_cert: [ENC, b"CERT-", suffix.as_bytes()].concat(),
-            enc_priv_key: [ENC, b"KEY-", suffix.as_bytes()].concat(),
+            enc_cert: enc(FIELD_CERT, domain, &[b"CERT-", suffix.as_bytes()].concat()),
+            enc_priv_key: enc(
+                FIELD_PRIV_KEY,
+                domain,
+                &[b"KEY-", suffix.as_bytes()].concat(),
+            ),
         }
     }
 
@@ -896,13 +945,13 @@ mod test {
     #[tokio::test]
     async fn canister_internal_error_keeps_its_message() {
         let mock = Mock::start().await;
-        mock.reply::<u64, _>(
-            "get_last_change_time",
-            Err(GetLastChangeTimeError::InternalError("db is down".into())),
+        mock.reply::<bool, _>(
+            "has_next_task",
+            Err(HasNextTaskError::InternalError("db is down".into())),
         );
 
         let client = mock.client(Arc::new(PrefixCipher));
-        let err = client.get_last_change_time().await.unwrap_err();
+        let err = client.has_next_task().await.unwrap_err();
 
         assert!(
             matches!(err, RepositoryError::InternalError(_)),
@@ -936,13 +985,10 @@ mod test {
     #[tokio::test]
     async fn replica_rejection_is_an_internal_error() {
         let mock = Mock::start().await;
-        mock.push(
-            "get_last_change_time",
-            Reply::Reject("canister trapped".into()),
-        );
+        mock.push("has_next_task", Reply::Reject("canister trapped".into()));
 
         let client = mock.client(Arc::new(PrefixCipher));
-        let err = client.get_last_change_time().await.unwrap_err();
+        let err = client.has_next_task().await.unwrap_err();
 
         assert!(
             matches!(err, RepositoryError::InternalError(_)),
@@ -950,7 +996,7 @@ mod test {
         );
         assert!(
             err.to_string()
-                .contains("Canister query get_last_change_time failed"),
+                .contains("Canister query has_next_task failed"),
             "unexpected error: {err}"
         );
         // The wrapper must not swallow the cause: the canister's reject message survives.
@@ -1025,12 +1071,21 @@ mod test {
     }
 
     #[tokio::test]
-    async fn get_last_change_time_returns_the_timestamp() {
+    async fn get_last_change_time_is_an_update_call() {
         let mock = Mock::start().await;
-        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(12_345));
 
         let client = mock.client(Arc::new(PrefixCipher));
-        assert_eq!(client.get_last_change_time().await.unwrap(), 12_345);
+        // Update calls cannot be served by the mock: assert on what was sent.
+        let err = client.get_last_change_time().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Canister update get_last_change_time failed"),
+            "unexpected error: {err}"
+        );
+
+        let state = mock.state();
+        assert_eq!(state.methods(), ["get_last_change_time"]);
+        assert!(state.calls[0].update, "must be an update, not a query");
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1231,8 +1286,11 @@ mod test {
         let TaskOutcomeApi::Success(TaskOutputApi::Issue(issued)) = sent.outcome else {
             panic!("expected a successful issuance outcome");
         };
-        assert_eq!(issued.enc_cert, b"ENC:CERT");
-        assert_eq!(issued.enc_priv_key, b"ENC:KEY");
+        assert_eq!(issued.enc_cert, enc(FIELD_CERT, "example.com", b"CERT"));
+        assert_eq!(
+            issued.enc_priv_key,
+            enc(FIELD_PRIV_KEY, "example.com", b"KEY")
+        );
         assert_eq!(issued.canister_id, principal!("aaaaa-aa"));
         assert_eq!(issued.not_before, 1);
         assert_eq!(issued.not_after, 2);
@@ -1251,7 +1309,7 @@ mod test {
         );
         // The certificate is encrypted first, so it is the field that is reported.
         assert!(
-            err.to_string().contains("Failed to encrypt certificate"),
+            err.to_string().contains("Failed to encrypt cert"),
             "unexpected error: {err}"
         );
         // Nothing must be sent to the canister if encryption failed.
@@ -1335,36 +1393,22 @@ mod test {
     // Caching
     // ---------------------------------------------------------------------------------------
 
-    /// Programs a `get_last_change_time` + single-page `list_certificates_page` pair.
-    fn program_refresh(mock: &Mock, timestamp: u64) {
-        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(timestamp));
-        mock.reply::<_, ListCertificatesPageError>(
-            "list_certificates_page",
-            Ok(CertificatesPage::new(
-                vec![api_domain("a.example.com", "A")],
-                None,
-            )),
-        );
+    fn page_a() -> CertificatesPage {
+        CertificatesPage::new(vec![api_domain("a.example.com", "A")], None)
     }
 
     #[tokio::test]
-    async fn update_cache_fills_both_caches() {
+    async fn fetch_data_converts_registrations() {
         let mock = Mock::start().await;
-        program_refresh(&mock, 555);
+        mock.reply::<_, ListCertificatesPageError>("list_certificates_page", Ok(page_a()));
 
         let client = mock.client(Arc::new(PrefixCipher));
-        assert!(client.get_certificates().await.unwrap().is_empty());
-        assert!(client.get_custom_domains().await.unwrap().is_empty());
-
-        client.update_cache(None, false).await.unwrap();
+        let (certificates, custom_domains) = client.fetch_data(false).await.unwrap();
 
         // The certificate cache holds the decrypted cert followed by the private key.
+        assert_eq!(certificates, vec![Pem(b"CERT-AKEY-A".to_vec())]);
         assert_eq!(
-            client.get_certificates().await.unwrap(),
-            vec![Pem(b"CERT-AKEY-A".to_vec())]
-        );
-        assert_eq!(
-            client.get_custom_domains().await.unwrap(),
+            custom_domains,
             vec![CustomDomain {
                 name: fqdn!("a.example.com"),
                 canister_id: principal!("aaaaa-aa"),
@@ -1373,36 +1417,87 @@ mod test {
                 flags: Some(DomainFlags::new([FLAG_TEST])),
             }]
         );
-        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
-        assert_eq!(
-            mock.methods(),
-            ["get_last_change_time", "list_certificates_page"]
-        );
     }
 
     #[tokio::test]
-    async fn update_cache_uses_the_supplied_timestamp_without_querying() {
+    async fn all_registrations_rejects_blobs_of_another_record() {
+        // Certificate & key of `a.example.com` attached to another domain
+        let mut forged = api_domain("a.example.com", "A");
+        forged.domain = "b.example.com".into();
+        // Certificate & key swapped within the same record
+        let mut swapped = api_domain("a.example.com", "A");
+        std::mem::swap(&mut swapped.enc_cert, &mut swapped.enc_priv_key);
+
+        for reg in [forged, swapped] {
+            let mock = Mock::start().await;
+            mock.reply::<_, ListCertificatesPageError>(
+                "list_certificates_page",
+                Ok(CertificatesPage::new(vec![reg], None)),
+            );
+
+            let client = mock.client(Arc::new(PrefixCipher));
+            let err = client.all_registrations(false).await.unwrap_err();
+            assert!(
+                err.to_string().contains("Failed to decrypt data"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn all_registrations_stops_after_max_pages() {
         let mock = Mock::start().await;
-        program_refresh(&mock, 555);
+        for _ in 0..MAX_PAGES {
+            mock.reply::<_, ListCertificatesPageError>(
+                "list_certificates_page",
+                Ok(CertificatesPage::new(vec![], Some("a.example.com".into()))),
+            );
+        }
 
         let client = mock.client(Arc::new(PrefixCipher));
-        client.update_cache(Some(77), false).await.unwrap();
+        let err = client.all_registrations(false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Too many pages"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(mock.methods().len(), MAX_PAGES);
+    }
 
-        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 77);
-        assert_eq!(mock.methods(), ["list_certificates_page"]);
+    #[tokio::test]
+    async fn update_cache_uses_only_update_calls() {
+        let mock = Mock::start().await;
+        // Even if a replica would answer queries, they must not be used.
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(555));
+        mock.reply::<_, ListCertificatesPageError>("list_certificates_page", Ok(page_a()));
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        assert!(client.update_cache(None).await.is_err());
+        assert!(client.update_cache(Some(77)).await.is_err());
+
+        let state = mock.state();
+        assert_eq!(
+            state.methods(),
+            ["get_last_change_time", "list_certificates_page"]
+        );
+        assert!(state.calls.iter().all(|x| x.update), "must be update calls");
+
+        // Nothing was cached
+        assert!(client.get_certificates().await.unwrap().is_empty());
+        assert!(client.get_custom_domains().await.unwrap().is_empty());
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn failed_refresh_leaves_the_cache_intact() {
         let mock = Mock::start().await;
-        program_refresh(&mock, 555);
 
         let client = mock.client(Arc::new(PrefixCipher));
-        client.update_cache(None, false).await.unwrap();
+        client
+            .certificates
+            .store(Arc::new(vec![Pem(b"CERT-AKEY-A".to_vec())]));
+        client.last_change_time.store(555, Ordering::SeqCst);
 
-        // Only the timestamp is programmed this time, so fetching the pages fails.
-        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(999));
-        let err = client.update_cache(None, false).await.unwrap_err();
+        let err = client.update_cache(Some(999)).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("unable to fetch registrations data"),
             "unexpected error: {err:#}"
@@ -1416,43 +1511,23 @@ mod test {
     }
 
     #[tokio::test]
-    async fn conditional_update_skips_the_fetch_when_nothing_changed() {
+    async fn conditional_update_probes_with_an_update_call() {
         let mock = Mock::start().await;
+        // A queried timestamp must not be used to decide on the refresh.
         mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(42));
 
         let client = mock.client(Arc::new(PrefixCipher));
         client.last_change_time.store(42, Ordering::SeqCst);
 
-        client.update_cache_conditional().await.unwrap();
-
-        assert_eq!(mock.methods(), ["get_last_change_time"]);
-    }
-
-    #[tokio::test]
-    async fn conditional_update_refetches_when_the_timestamp_moved() {
-        let mock = Mock::start().await;
-        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(43));
-
-        let client = mock.client(Arc::new(PrefixCipher));
-        client.last_change_time.store(42, Ordering::SeqCst);
-
-        // A changed timestamp triggers a full refresh, which uses update calls.
         let err = client.update_cache_conditional().await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("unable to fetch registrations data"),
+            format!("{err:#}").contains("Canister update get_last_change_time failed"),
             "unexpected error: {err:#}"
         );
 
         let state = mock.state();
-        assert_eq!(
-            state.methods(),
-            ["get_last_change_time", "list_certificates_page"]
-        );
-        assert!(
-            state.calls[1].update,
-            "a conditional refresh must use update calls"
-        );
-        // The cached timestamp must only advance after a successful refresh.
+        assert_eq!(state.methods(), ["get_last_change_time"]);
+        assert!(state.calls[0].update, "the change probe must be an update");
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 42);
     }
 }

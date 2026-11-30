@@ -54,6 +54,12 @@ pub struct CustomDomainsCli {
     #[clap(env, long, required = false)]
     pub custom_domains_encryption_key: String,
 
+    /// Reject certificates stored in the legacy encrypted format, which is not bound to the domain
+    /// it belongs to. Enable once all stored certificates were issued or renewed by a version that
+    /// binds them.
+    #[clap(env, long)]
+    pub custom_domains_encryption_reject_legacy: bool,
+
     /// Domain that the clients delegate their entries (ACME & canister) to
     #[clap(env, long, default_value = "icp2.io")]
     pub custom_domains_delegation_domain: FQDN,
@@ -469,6 +475,7 @@ mod test {
             "custom_domains_cloudflare_url",
             "custom_domains_cloudflare_token",
             "custom_domains_encryption_key",
+            "custom_domains_encryption_reject_legacy",
             "custom_domains_delegation_domain",
             "custom_domains_acme_url",
             "custom_domains_acme_account",

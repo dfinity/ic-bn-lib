@@ -59,7 +59,7 @@ pub async fn setup(
         }
 
         let key = Key::from_slice(&key);
-        let cipher = CertificateCipher::new(key);
+        let cipher = CertificateCipher::new(key, !cli.custom_domains_encryption_reject_legacy);
         Arc::new(cipher)
     };
 
@@ -183,6 +183,7 @@ mod test {
             custom_domains_cloudflare_url: Url::parse("http://127.0.0.1:1/").unwrap(),
             custom_domains_cloudflare_token: "token".to_string(),
             custom_domains_encryption_key: encryption_key.to_string(),
+            custom_domains_encryption_reject_legacy: false,
             custom_domains_delegation_domain: FQDN::from_str("icp2.io").unwrap(),
             custom_domains_acme_url: AcmeUrl::LetsEncryptStaging,
             custom_domains_acme_account: PathBuf::from("/nonexistent/ic-bn-lib-test/acme.json"),

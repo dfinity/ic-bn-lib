@@ -17,10 +17,13 @@ pub enum CipherError {
 }
 
 /// Trait for encrypting and decrypting certificate data.
+///
+/// `aad` is the associated data that the ciphertext is bound to: decryption must only
+/// succeed when given the same `aad` that was used for encryption.
 pub trait CiphersCertificates: Send + Sync + std::fmt::Debug {
-    /// Encrypts the provided data.
-    fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError>;
+    /// Encrypts the provided data, binding it to `aad`.
+    fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError>;
 
-    /// Decrypts the provided encrypted data.
-    fn decrypt(&self, encrypted_data: &[u8]) -> Result<Vec<u8>, CipherError>;
+    /// Decrypts the provided encrypted data, which must have been bound to `aad`.
+    fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError>;
 }

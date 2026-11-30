@@ -1,6 +1,6 @@
 use chacha20poly1305::{
     Key, KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{Aead, OsRng, rand_core::RngCore},
+    aead::{Aead, OsRng, Payload, rand_core::RngCore},
 };
 
 use crate::custom_domains::base::traits::cipher::{CipherError, CiphersCertificates};
@@ -14,8 +14,15 @@ const AUTH_TAG_LEN: usize = 16;
 /// Minimum encrypted data length: nonce + auth tag + at least 1 byte of data.
 const MIN_ENCRYPTED_DATA_LEN: usize = NONCE_LEN + AUTH_TAG_LEN + 1;
 
+/// Marks the format that binds the ciphertext to associated data: `MAGIC || nonce || ciphertext`.
+/// Legacy blobs (`nonce || ciphertext`, no associated data) have no marker.
+const MAGIC: &[u8] = b"CDv2";
+
 /// A cryptographic cipher for encrypting and decrypting certificate data.
-pub struct CertificateCipher(XChaCha20Poly1305);
+pub struct CertificateCipher {
+    cipher: XChaCha20Poly1305,
+    allow_legacy: bool,
+}
 
 // Custom Debug implementation to avoiding exposing any sensitive data.
 impl std::fmt::Debug for CertificateCipher {
@@ -26,38 +33,18 @@ impl std::fmt::Debug for CertificateCipher {
 
 impl CertificateCipher {
     /// Creates a new CertificateCipher.
-    pub fn new(key: &Key) -> Self {
-        Self(XChaCha20Poly1305::new(key))
-    }
-}
-
-impl CiphersCertificates for CertificateCipher {
-    /// Encrypts the provided data using XChaCha20Poly1305.
-    fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError> {
-        if data.is_empty() {
-            return Err(CipherError::InvalidInput(
-                "Cannot encrypt empty data".to_string(),
-            ));
+    ///
+    /// `allow_legacy` makes it also decrypt blobs written in the legacy format, which is not bound
+    /// to any associated data. It exists only to migrate existing data and should be disabled once
+    /// all stored blobs have been re-encrypted (i.e. their certificates re-issued or renewed).
+    pub fn new(key: &Key, allow_legacy: bool) -> Self {
+        Self {
+            cipher: XChaCha20Poly1305::new(key),
+            allow_legacy,
         }
-
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = XNonce::from_slice(&nonce_bytes);
-
-        let encrypted_data = self
-            .0
-            .encrypt(nonce, data)
-            .map_err(|e| CipherError::EncryptionFailed(format!("Encryption failed: {e}")))?;
-
-        let mut result = Vec::with_capacity(NONCE_LEN + encrypted_data.len());
-        result.extend_from_slice(&nonce_bytes);
-        result.extend_from_slice(&encrypted_data);
-
-        Ok(result)
     }
 
-    /// Decrypts the provided encrypted data.
-    fn decrypt(&self, encrypted_data: &[u8]) -> Result<Vec<u8>, CipherError> {
+    fn decrypt_raw(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
         // Validate input length
         if encrypted_data.len() < MIN_ENCRYPTED_DATA_LEN {
             return Err(CipherError::InvalidInput(format!(
@@ -70,12 +57,70 @@ impl CiphersCertificates for CertificateCipher {
         let (nonce_bytes, ciphertext) = encrypted_data.split_at(NONCE_LEN);
         let nonce = XNonce::from_slice(nonce_bytes);
 
-        let decrypted_data = self
-            .0
-            .decrypt(nonce, ciphertext)
-            .map_err(|e| CipherError::DecryptionFailed(format!("Decryption failed: {e}")))?;
+        self.cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|e| CipherError::DecryptionFailed(format!("Decryption failed: {e}")))
+    }
+}
 
-        Ok(decrypted_data)
+impl CiphersCertificates for CertificateCipher {
+    /// Encrypts the provided data using XChaCha20Poly1305, binding it to `aad`.
+    fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+        if data.is_empty() {
+            return Err(CipherError::InvalidInput(
+                "Cannot encrypt empty data".to_string(),
+            ));
+        }
+
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = XNonce::from_slice(&nonce_bytes);
+
+        // The format marker is authenticated too
+        let aad = [MAGIC, aad].concat();
+        let encrypted_data = self
+            .cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: data,
+                    aad: &aad,
+                },
+            )
+            .map_err(|e| CipherError::EncryptionFailed(format!("Encryption failed: {e}")))?;
+
+        let mut result = Vec::with_capacity(MAGIC.len() + NONCE_LEN + encrypted_data.len());
+        result.extend_from_slice(MAGIC);
+        result.extend_from_slice(&nonce_bytes);
+        result.extend_from_slice(&encrypted_data);
+
+        Ok(result)
+    }
+
+    /// Decrypts the provided encrypted data, which must be bound to `aad`.
+    fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+        let res = encrypted_data.strip_prefix(MAGIC).map_or_else(
+            || {
+                Err(CipherError::DecryptionFailed(
+                    "Data is not bound to its context (legacy format)".into(),
+                ))
+            },
+            |data| self.decrypt_raw(data, &[MAGIC, aad].concat()),
+        );
+
+        // Legacy blobs have a random nonce in place of the marker, so a legacy blob may start with
+        // it by chance: try the legacy format on any failure. A bound blob can't be decrypted this
+        // way since the nonce & ciphertext would be misaligned.
+        match res {
+            Err(_) if self.allow_legacy => self.decrypt_raw(encrypted_data, &[]),
+            res => res,
+        }
     }
 }
 
@@ -89,9 +134,11 @@ mod tests {
         /// Creates a new CertificateCipher with a randomly generated key.
         pub fn new_with_random_key() -> Self {
             let key = XChaCha20Poly1305::generate_key(&mut OsRng);
-            Self::new(&key)
+            Self::new(&key, false)
         }
     }
+
+    const AAD: &[u8] = b"cert\0example.com";
 
     fn create_test_cipher() -> CertificateCipher {
         CertificateCipher::new_with_random_key()
@@ -128,10 +175,10 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
         let original_data = b"This is a test message.";
 
         let encrypted = cipher
-            .encrypt(original_data)
+            .encrypt(original_data, AAD)
             .expect("Encryption should succeed");
         let decrypted = cipher
-            .decrypt(&encrypted)
+            .decrypt(&encrypted, AAD)
             .expect("Decryption should succeed");
 
         assert_eq!(original_data, decrypted.as_slice());
@@ -146,10 +193,10 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
 
         // Act
         let encrypted = cipher
-            .encrypt(cert_data)
+            .encrypt(cert_data, AAD)
             .expect("Certificate encryption should succeed");
         let decrypted = cipher
-            .decrypt(&encrypted)
+            .decrypt(&encrypted, AAD)
             .expect("Certificate decryption should succeed");
 
         assert_eq!(cert_data, decrypted.as_slice());
@@ -170,11 +217,11 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
 
         // Act
         let encrypted = cipher
-            .encrypt(key_data)
+            .encrypt(key_data, AAD)
             .expect("Private key encryption should succeed");
 
         let decrypted = cipher
-            .decrypt(&encrypted)
+            .decrypt(&encrypted, AAD)
             .expect("Private key decryption should succeed");
 
         // Assert
@@ -183,5 +230,64 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
             String::from_utf8(decrypted).expect("Decrypted private key should be valid UTF-8");
         assert!(decrypted_str.contains("-----BEGIN PRIVATE KEY-----"));
         assert!(decrypted_str.contains("-----END PRIVATE KEY-----"));
+    }
+
+    /// Produces a blob in the legacy format: `nonce || ciphertext`, without associated data.
+    fn encrypt_legacy(key: &Key, data: &[u8]) -> Vec<u8> {
+        let mut nonce = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+        let ct = XChaCha20Poly1305::new(key)
+            .encrypt(XNonce::from_slice(&nonce), data)
+            .unwrap();
+        [nonce.as_slice(), &ct].concat()
+    }
+
+    #[test]
+    fn test_decrypt_requires_the_same_aad() {
+        let cipher = create_test_cipher();
+        let encrypted = cipher.encrypt(b"secret", AAD).unwrap();
+
+        for aad in [b"cert\0other.com".as_slice(), b"key\0example.com", b""] {
+            assert!(cipher.decrypt(&encrypted, aad).is_err());
+        }
+
+        // Even when legacy blobs are accepted, a bound blob can't be decrypted with another context
+        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let cipher = CertificateCipher::new(&key, true);
+        let encrypted = cipher.encrypt(b"secret", AAD).unwrap();
+        assert!(cipher.decrypt(&encrypted, b"cert\0other.com").is_err());
+        assert_eq!(cipher.decrypt(&encrypted, AAD).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn test_legacy_blobs_only_decrypt_when_allowed() {
+        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let legacy = encrypt_legacy(&key, b"secret");
+
+        assert!(
+            CertificateCipher::new(&key, false)
+                .decrypt(&legacy, AAD)
+                .is_err()
+        );
+        assert_eq!(
+            CertificateCipher::new(&key, true)
+                .decrypt(&legacy, AAD)
+                .unwrap(),
+            b"secret"
+        );
+
+        // A legacy blob whose random nonce happens to start with the marker is still accepted
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce[..MAGIC.len()].copy_from_slice(MAGIC);
+        let ct = XChaCha20Poly1305::new(&key)
+            .encrypt(XNonce::from_slice(&nonce), b"secret".as_slice())
+            .unwrap();
+        let legacy = [nonce.as_slice(), &ct].concat();
+        assert_eq!(
+            CertificateCipher::new(&key, true)
+                .decrypt(&legacy, AAD)
+                .unwrap(),
+            b"secret"
+        );
     }
 }
