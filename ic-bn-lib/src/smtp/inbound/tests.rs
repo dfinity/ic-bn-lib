@@ -234,8 +234,9 @@ async fn test_client_closes_connection() {
     // timeouts below can't fire: let the session TTL bound the test instead
     let ttl = Duration::from_secs(3);
 
-    // Before the banner (during the greeting delay): client half-closes the connection
-    let (server, mut client) = duplex(8192);
+    // Before the banner (during the greeting delay): client half-closes the connection.
+    // The 1-byte buffer means that trying to write the banner would block.
+    let (server, mut client) = duplex(1);
     client.shutdown().await.unwrap();
     let mut session = create_session(server, Some(Duration::from_secs(1)));
     Arc::get_mut(&mut session.cfg).unwrap().max_session_duration = ttl;
@@ -249,6 +250,11 @@ async fn test_client_closes_connection() {
         matches!(&res, Err(SessionError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof),
         "{res:?}"
     );
+    // No banner must have been sent
+    drop(session);
+    let mut buf = vec![];
+    client.read_to_end(&mut buf).await.unwrap();
+    assert!(buf.is_empty(), "{buf:?}");
 
     let streams = [
         // Right after the banner

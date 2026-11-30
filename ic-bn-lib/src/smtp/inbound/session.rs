@@ -128,6 +128,10 @@ impl<S: AsyncReadWrite> Session<S> {
         if let Some(v) = self.cfg.greeting_delay {
             let mut buf = [0; 256];
             match self.stream.read(&mut buf).timeout(v).await {
+                // Zero-length read means that the client has closed the connection
+                Ok(Ok(0)) => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
                 Ok(Ok(bytes_read)) => {
                     if bytes_read > 0 {
                         self.metrics
