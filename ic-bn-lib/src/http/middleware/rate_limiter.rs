@@ -3,7 +3,10 @@ use std::{
     hash::Hash,
     net::{IpAddr, Ipv6Addr},
     num::NonZeroU32,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -40,9 +43,12 @@ pub const MAX_KEYS: usize = 1_000_000;
 
 /// `DashMap`-backed keyed state store that tracks at most `max_keys` keys. When it is full,
 /// untracked keys are all metered against one shared `overflow` bucket. The bound is soft:
-/// concurrent inserts can overshoot it by the number of requests in flight.
+/// `count` is re-synced with the map after each sweep and can drift by the inserts that
+/// race with it.
 struct BoundedStateStore<K: Hash + Eq + Clone> {
     map: DashMapStateStore<K>,
+    /// Number of keys in `map`, so that the capacity check doesn't lock every shard
+    count: AtomicUsize,
     overflow: InMemoryState,
     max_keys: usize,
 }
@@ -54,25 +60,34 @@ impl<K: Hash + Eq + Clone> StateStore for BoundedStateStore<K> {
     where
         F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>,
     {
-        if !self.map.contains_key(key) && self.map.len() >= self.max_keys {
+        if let Some(v) = self.map.get(key) {
+            return v.measure_and_replace(&NotKeyed::NonKey, f);
+        }
+
+        if self.count.load(Ordering::Relaxed) >= self.max_keys {
             return self.overflow.measure_and_replace(&NotKeyed::NonKey, f);
         }
 
-        self.map.measure_and_replace(key, f)
+        let v = self.map.entry(key.clone()).or_insert_with(|| {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            InMemoryState::default()
+        });
+        v.measure_and_replace(&NotKeyed::NonKey, f)
     }
 }
 
 impl<K: Hash + Eq + Clone> ShrinkableKeyedStateStore<K> for BoundedStateStore<K> {
     fn retain_recent(&self, drop_below: Nanos) {
         self.map.retain_recent(drop_below);
+        self.count.store(self.map.len(), Ordering::Relaxed);
     }
 
     fn len(&self) -> usize {
-        self.map.len()
+        self.count.load(Ordering::Relaxed)
     }
 
     fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 }
 
@@ -169,6 +184,7 @@ struct RateLimiterState<K: KeyExtractor, R, BP: Bypasser = NeverBypasser, C: Clo
     rate_limited_response: R,
     bypasser: BP,
     last_cleanup: ArcSwap<C::Instant>,
+    max_keys: usize,
 }
 
 /// Ratelimiter that implements Tower Service
@@ -201,15 +217,28 @@ where
     fn call(&mut self, request: Request) -> Self::Future {
         /// Stale entries cleanup interval - 5 minutes
         const CLEANUP_INTERVAL: Nanos = Nanos::new(300_000_000_000);
+        /// Cleanup interval while the store is full - 5 seconds
+        const CLEANUP_INTERVAL_FULL: Nanos = Nanos::new(5_000_000_000);
 
         // Check that bypasser is configured and tells us to bypass
         let bypass = self.state.bypasser.should_bypass(&request);
 
-        // Clean up stale entries from time to time. The sweep walks the whole map,
-        // so run it off the request path.
+        // Clean up stale entries from time to time, and sooner when the store is full so that
+        // new keys don't stay on the overflow bucket. The sweep walks the whole map, so run it
+        // off the request path, and only from the request that wins the timestamp swap.
         let now = self.state.limiter.clock().now();
-        if now.duration_since(*self.state.last_cleanup.load_full()) > CLEANUP_INTERVAL {
-            self.state.last_cleanup.store(Arc::new(now));
+        let last_cleanup = self.state.last_cleanup.load();
+        let since = now.duration_since(**last_cleanup);
+        if (since > CLEANUP_INTERVAL
+            || (since > CLEANUP_INTERVAL_FULL && self.state.limiter.len() >= self.state.max_keys))
+            && Arc::ptr_eq(
+                &self
+                    .state
+                    .last_cleanup
+                    .compare_and_swap(&last_cleanup, Arc::new(now)),
+                &last_cleanup,
+            )
+        {
             let state = self.state.clone();
             tokio::task::spawn_blocking(move || state.limiter.retain_recent());
         }
@@ -358,6 +387,7 @@ fn layer_with_clock<
 
     let store = BoundedStateStore {
         map: DashMapStateStore::default(),
+        count: AtomicUsize::new(0),
         overflow: InMemoryState::default(),
         max_keys,
     };
@@ -371,6 +401,7 @@ fn layer_with_clock<
             rate_limited_response,
             bypasser,
             last_cleanup,
+            max_keys,
         }),
     })
 }
@@ -404,6 +435,20 @@ mod test {
             .extensions_mut()
             .insert(RemoteAddr(IpAddr::from_str(ip).unwrap()));
         router.call(request).await
+    }
+
+    /// Sends a request without a key, which triggers a due sweep but leaves the store
+    /// untouched, and waits for the background sweep to empty the store
+    async fn sweep(router: &mut Router, limiter: &GovRateLimiter<IpAddr, FakeRelativeClock>) {
+        let request = Request::post("/").body(Body::empty()).unwrap();
+        router.call(request).await.unwrap();
+        for _ in 0..500 {
+            if limiter.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("sweep didn't empty the store");
     }
 
     fn retry_after_header(response: &http::Response<Body>) -> u32 {
@@ -720,15 +765,10 @@ mod test {
 
         // Once the cleanup interval has elapsed, the next request triggers a background
         // sweep that drops entries indistinguishable from a fresh bucket -- i.e. all three
-        // previously-seen keys. The new key's bucket isn't refilled yet, so it is kept.
+        // previously-seen keys.
         clock.advance(Duration::from_secs(600));
+        sweep(&mut app, limiter).await;
         send_request(&mut app, "4.4.4.4").await.unwrap();
-        for _ in 0..500 {
-            if limiter.len() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
         assert_eq!(limiter.len(), 1);
     }
 
@@ -847,6 +887,17 @@ mod test {
             send_request(&mut app, "1.1.1.1").await.unwrap().status(),
             StatusCode::OK
         );
+
+        // While full, a sweep runs well before the regular interval and drops the refilled
+        // buckets, so new keys get their own buckets again
+        clock.advance(Duration::from_secs(10));
+        sweep(&mut app, limiter).await;
+
+        assert_eq!(
+            send_request(&mut app, "7.7.7.7").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(limiter.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
