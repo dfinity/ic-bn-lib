@@ -1,7 +1,7 @@
 use std::{
     future::ready,
     hash::Hash,
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     num::NonZeroU32,
     sync::Arc,
     task::{Context, Poll},
@@ -18,7 +18,10 @@ use governor::{
     clock::{Clock, DefaultClock, Reference},
     middleware::NoOpMiddleware,
     nanos::Nanos,
-    state::keyed::DashMapStateStore,
+    state::{
+        InMemoryState, NotKeyed, StateStore,
+        keyed::{DashMapStateStore, ShrinkableKeyedStateStore},
+    },
 };
 use http::{HeaderName, HeaderValue, StatusCode, header::RETRY_AFTER};
 use tower::{Layer, Service};
@@ -27,11 +30,57 @@ use crate::{constant_time_eq, hname, http::middleware::RemoteAddr};
 
 pub const BYPASS_TOKEN_HEADER: HeaderName = hname!("x-ratelimit-bypass-token");
 
+/// IPv6 prefix length that `IpKeyExtractor` groups addresses by. A single client usually
+/// controls at least a /64, so keying on the full address would give it unlimited buckets.
+pub const IPV6_PREFIX_LEN: u32 = 64;
+
+/// Maximum number of keys a rate limiter tracks. Once reached, requests with keys that are
+/// not tracked yet all share a single bucket, so they're limited rather than exempt.
+pub const MAX_KEYS: usize = 1_000_000;
+
+/// `DashMap`-backed keyed state store that tracks at most `max_keys` keys. When it is full,
+/// untracked keys are all metered against one shared `overflow` bucket. The bound is soft:
+/// concurrent inserts can overshoot it by the number of requests in flight.
+struct BoundedStateStore<K: Hash + Eq + Clone> {
+    map: DashMapStateStore<K>,
+    overflow: InMemoryState,
+    max_keys: usize,
+}
+
+impl<K: Hash + Eq + Clone> StateStore for BoundedStateStore<K> {
+    type Key = K;
+
+    fn measure_and_replace<T, F, E>(&self, key: &Self::Key, f: F) -> Result<T, E>
+    where
+        F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>,
+    {
+        if !self.map.contains_key(key) && self.map.len() >= self.max_keys {
+            return self.overflow.measure_and_replace(&NotKeyed::NonKey, f);
+        }
+
+        self.map.measure_and_replace(key, f)
+    }
+}
+
+impl<K: Hash + Eq + Clone> ShrinkableKeyedStateStore<K> for BoundedStateStore<K> {
+    fn retain_recent(&self, drop_below: Nanos) {
+        self.map.retain_recent(drop_below);
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
 /// The `governor` rate limiter type that backs this middleware, generic over the clock so
 /// that tests can inject `governor::clock::FakeRelativeClock` instead of the real-time
 /// default clock.
 type GovRateLimiter<K, C> =
-    governor::RateLimiter<K, DashMapStateStore<K>, C, NoOpMiddleware<<C as Clock>::Instant>>;
+    governor::RateLimiter<K, BoundedStateStore<K>, C, NoOpMiddleware<<C as Clock>::Instant>>;
 
 /// Converts a `governor` wait-time into a whole-second `Retry-After` value. Rounds down, but
 /// never advertises less than 1 second.
@@ -52,7 +101,9 @@ pub trait Bypasser: Clone + Send + Sync + 'static {
     fn should_bypass<B>(&self, req: &Request<B>) -> bool;
 }
 
-/// Extracts an IP from the request as a rate-limiting key
+/// Extracts an IP from the request as a rate-limiting key.
+/// IPv4 addresses are used as is (IPv4-mapped IPv6 ones are converted to IPv4),
+/// IPv6 addresses are truncated to their `IPV6_PREFIX_LEN` prefix.
 #[derive(Clone)]
 pub struct IpKeyExtractor;
 
@@ -60,7 +111,14 @@ impl KeyExtractor for IpKeyExtractor {
     type Key = IpAddr;
 
     fn extract<B>(&self, req: &Request<B>) -> Option<Self::Key> {
-        req.extensions().get::<RemoteAddr>().map(|x| x.0)
+        req.extensions()
+            .get::<RemoteAddr>()
+            .map(|x| match x.0.to_canonical() {
+                IpAddr::V6(v) => IpAddr::V6(Ipv6Addr::from_bits(
+                    v.to_bits() & (u128::MAX << (128 - IPV6_PREFIX_LEN)),
+                )),
+                v4 => v4,
+            })
     }
 }
 
@@ -147,11 +205,13 @@ where
         // Check that bypasser is configured and tells us to bypass
         let bypass = self.state.bypasser.should_bypass(&request);
 
-        // Clean up stale entries from time to time
+        // Clean up stale entries from time to time. The sweep walks the whole map,
+        // so run it off the request path.
         let now = self.state.limiter.clock().now();
         if now.duration_since(*self.state.last_cleanup.load_full()) > CLEANUP_INTERVAL {
             self.state.last_cleanup.store(Arc::new(now));
-            self.state.limiter.retain_recent();
+            let state = self.state.clone();
+            tokio::task::spawn_blocking(move || state.limiter.retain_recent());
         }
 
         // If bypassing - call the wrapped service directly
@@ -265,6 +325,7 @@ pub fn layer<K: KeyExtractor, R: IntoResponse + Clone + Send + Sync + 'static, B
         rate_limited_response,
         bypasser,
         DefaultClock::default(),
+        MAX_KEYS,
     )
 }
 
@@ -283,6 +344,7 @@ fn layer_with_clock<
     rate_limited_response: R,
     bypasser: BP,
     clock: C,
+    max_keys: usize,
 ) -> Result<RateLimiterLayer<K, R, BP, C>, Error> {
     let period = Duration::from_secs(1)
         .checked_div(rps)
@@ -294,7 +356,12 @@ fn layer_with_clock<
         .ok_or_else(|| anyhow!("period is zero"))?
         .allow_burst(burst);
 
-    let limiter = GovRateLimiter::<K::Key, C>::dashmap_with_clock(quota, clock);
+    let store = BoundedStateStore {
+        map: DashMapStateStore::default(),
+        overflow: InMemoryState::default(),
+        max_keys,
+    };
+    let limiter = GovRateLimiter::<K::Key, C>::new(quota, store, clock);
     let last_cleanup = ArcSwap::new(limiter.clock().now().into());
 
     Ok(RateLimiterLayer {
@@ -407,6 +474,7 @@ mod test {
             (StatusCode::TOO_MANY_REQUESTS, "foo"),
             NeverBypasser,
             clock.clone(),
+            MAX_KEYS,
         )
         .expect("failed to build middleware");
 
@@ -469,6 +537,7 @@ mod test {
             (StatusCode::TOO_MANY_REQUESTS, "foo"),
             NeverBypasser,
             clock.clone(),
+            MAX_KEYS,
         )
         .expect("failed to build middleware");
 
@@ -501,6 +570,7 @@ mod test {
             (StatusCode::TOO_MANY_REQUESTS, "foo"),
             NeverBypasser,
             clock.clone(),
+            MAX_KEYS,
         )
         .expect("failed to build middleware");
 
@@ -624,6 +694,7 @@ mod test {
             (StatusCode::TOO_MANY_REQUESTS, "foo"),
             NeverBypasser,
             clock.clone(),
+            MAX_KEYS,
         )
         .expect("failed to build middleware");
 
@@ -647,12 +718,135 @@ mod test {
         send_request(&mut app, "3.3.3.3").await.unwrap();
         assert_eq!(limiter.len(), 3);
 
-        // Once the cleanup interval has elapsed, the next request triggers a sweep
-        // that drops entries indistinguishable from a fresh bucket -- i.e. all three
-        // previously-seen keys -- before the new key is inserted.
+        // Once the cleanup interval has elapsed, the next request triggers a background
+        // sweep that drops entries indistinguishable from a fresh bucket -- i.e. all three
+        // previously-seen keys. The new key's bucket isn't refilled yet, so it is kept.
         clock.advance(Duration::from_secs(600));
         send_request(&mut app, "4.4.4.4").await.unwrap();
+        for _ in 0..500 {
+            if limiter.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(limiter.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_groups_ipv6_by_prefix() {
+        let clock = FakeRelativeClock::default();
+        let rate_limiter_mw = layer_with_clock(
+            1,
+            3,
+            IpKeyExtractor,
+            (StatusCode::TOO_MANY_REQUESTS, "foo"),
+            NeverBypasser,
+            clock.clone(),
+            MAX_KEYS,
+        )
+        .expect("failed to build middleware");
+
+        let mut app = Router::new()
+            .route("/", post(handler))
+            .layer(rate_limiter_mw);
+
+        // Different addresses in the same /64 draw from one bucket, exactly
+        // like the same number of requests from a single address would
+        for ip in ["2001:db8::1", "2001:db8::ffff:2", "2001:db8::abcd:0:0:3"] {
+            assert_eq!(
+                send_request(&mut app, ip).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            send_request(&mut app, "2001:db8::4")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Another /64 has its own bucket
+        assert_eq!(
+            send_request(&mut app, "2001:db8:0:1::1")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // IPv4 is unchanged, and an IPv4-mapped address shares the IPv4 bucket
+        for _ in 0..3 {
+            assert_eq!(
+                send_request(&mut app, "1.1.1.1").await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            send_request(&mut app, "::ffff:1.1.1.1")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            send_request(&mut app, "1.1.1.2").await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_bounds_tracked_keys() {
+        let clock = FakeRelativeClock::default();
+        let rate_limiter_mw = layer_with_clock(
+            1,
+            1,
+            IpKeyExtractor,
+            (StatusCode::TOO_MANY_REQUESTS, "foo"),
+            NeverBypasser,
+            clock.clone(),
+            2,
+        )
+        .expect("failed to build middleware");
+
+        let state = rate_limiter_mw.state.clone();
+        let limiter = &state.limiter;
+
+        let mut app = Router::new()
+            .route("/", post(handler))
+            .layer(rate_limiter_mw);
+
+        // Fill up the store
+        for ip in ["1.1.1.1", "2.2.2.2"] {
+            assert_eq!(
+                send_request(&mut app, ip).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+
+        // New keys are not tracked, they share a single overflow bucket instead
+        assert_eq!(
+            send_request(&mut app, "3.3.3.3").await.unwrap().status(),
+            StatusCode::OK
+        );
+        for ip in ["4.4.4.4", "5.5.5.5", "2001:db8::1"] {
+            assert_eq!(
+                send_request(&mut app, ip).await.unwrap().status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(limiter.len(), 2);
+
+        // Tracked keys keep their own buckets
+        assert_eq!(
+            send_request(&mut app, "1.1.1.1").await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            send_request(&mut app, "1.1.1.1").await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test(start_paused = true)]
