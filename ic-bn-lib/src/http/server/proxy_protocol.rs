@@ -20,6 +20,10 @@ const MINIMUM_LEN: usize = PREFIX_LEN + 4;
 const LENGTH_INDEX: usize = PREFIX_LEN + 2;
 /// The length of the read buffer used to read the Proxy Protocol header
 const BUFFER_LEN: usize = 512;
+/// The maximum accepted length of a Proxy Protocol v2 header (including the prefix).
+/// This fits the address block plus the TLVs that load balancers usually send,
+/// while not letting a peer make us allocate up to 64KB per connection.
+const MAX_HEADER_LEN: usize = 2048;
 
 /// Data extracted from a Proxy Protocol header
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,10 +85,13 @@ impl<T: AsyncReadWrite> ProxyProtocolStream<T> {
         // Parse the header length
         let len = u16::from_be_bytes([buf[LENGTH_INDEX], buf[LENGTH_INDEX + 1]]) as usize;
         let full_len = MINIMUM_LEN + len;
+        if full_len > MAX_HEADER_LEN {
+            return Err(Error::Generic(anyhow!(
+                "proxy header is too long ({full_len} > {MAX_HEADER_LEN})"
+            )));
+        }
 
-        // Switch to dynamic buffer if the header is too long.
-        // v2 has no maximum length (up to 2^16)
-        // TODO should we limit this even lower to avoid abuse?
+        // Switch to dynamic buffer if the header is too long
         #[allow(unused_assignments)]
         let mut dyn_buf = Vec::new();
         let hdr = if full_len > BUFFER_LEN {
@@ -263,7 +270,8 @@ mod test {
             v2::Protocol::Stream,
             addrs,
         );
-        for _ in 0..7000 {
+        // Longer than BUFFER_LEN but within MAX_HEADER_LEN
+        for _ in 0..200 {
             hdr = hdr.write_tlv(v2::Type::NoOp, &b"foobar"[..]).unwrap();
         }
         let mut hdr = hdr.build()?;
@@ -290,6 +298,31 @@ mod test {
         assert_eq!(buf, &b"foobar foobaz foobar"[..]);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_proxy_protocol_accept_with_too_long_proxy_header() {
+        // Only send the prefix declaring the maximum length - it must be rejected right away
+        let mut hdr = v2::PROTOCOL_PREFIX.to_vec();
+        hdr.extend_from_slice(&[0x21, 0x11, 0xff, 0xff]);
+
+        let (recv, mut send) = MockStream::pair();
+        tokio::task::spawn(async move {
+            send.write_all(&hdr).await.unwrap();
+            // Keep the stream open
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ProxyProtocolStream::accept(recv),
+        )
+        .await
+        .expect("too long header was not rejected right away");
+        let Err(err) = res else {
+            panic!("too long header must be rejected");
+        };
+        assert!(err.to_string().contains("too long"), "{err}");
     }
 
     #[tokio::test]
