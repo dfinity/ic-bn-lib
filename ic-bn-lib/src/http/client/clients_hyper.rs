@@ -64,6 +64,15 @@ impl Body for TimeoutBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
 
+        // Check the timers before the inner body so that frames buffered past a deadline
+        // aren't handed out. A body that has already ended can't time out anymore.
+        if !this.inner.is_end_stream()
+            && ((this.read_armed && this.read.as_mut().poll(cx).is_ready())
+                || this.deadline.as_mut().poll(cx).is_ready())
+        {
+            return Poll::Ready(Some(Err(Error::BodyTimedOut)));
+        }
+
         if let Poll::Ready(v) = Pin::new(&mut this.inner).poll_frame(cx) {
             this.read_armed = false;
             return Poll::Ready(v.map(|x| x.map_err(Error::HyperError)));
@@ -73,10 +82,11 @@ impl Body for TimeoutBody {
         if !this.read_armed {
             this.read_armed = true;
             this.read.set(sleep(this.timeout_read));
-        }
 
-        if this.read.as_mut().poll(cx).is_ready() || this.deadline.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(Error::BodyTimedOut)));
+            // Poll it once to register the waker
+            if this.read.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Some(Err(Error::BodyTimedOut)));
+            }
         }
 
         Poll::Pending
@@ -907,6 +917,20 @@ mod test {
         let (err, elapsed) = read_body_err(resp.into_body()).await;
         assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn timeout_applies_to_a_body_read_after_the_deadline() {
+        let addr = spawn_http_mock_server(MockState::new()).await;
+        let cli: TestClient = HyperClient::new(timeout_opts(200, 10_000), empty_resolver());
+
+        let (res, _) = execute_timed(&cli, format!("http://{addr}/hello")).await;
+        let resp = res.expect("the server answers right away");
+
+        // The body is already buffered, but we only start reading it after the deadline
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (err, _) = read_body_err(resp.into_body()).await;
+        assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
     }
 
     #[tokio::test]

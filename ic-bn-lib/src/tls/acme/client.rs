@@ -526,6 +526,8 @@ mod test {
 
     #[tokio::test]
     async fn test_http_client_timeout() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
         // Accepts connections and never answers
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
