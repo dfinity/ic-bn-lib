@@ -507,8 +507,16 @@ async fn bypass_canister_id_e2e(ctx: &TestContext) -> anyhow::Result<()> {
          MockValidator::validate() would have derived"
     );
 
-    // Clean up so later registration-count assertions remain valid
+    // A bypass-registered domain can't be deleted without the bypass token
     let response = client.delete(&base_url).send().await?;
+    assert!(!response.status().is_success());
+
+    // Clean up so later registration-count assertions remain valid
+    let response = client
+        .delete(&base_url)
+        .bearer_auth(BYPASS_TOKEN)
+        .send()
+        .await?;
     assert!(response.status().is_success());
     verify_domains_deletion(ctx, vec![domain]).await?;
 

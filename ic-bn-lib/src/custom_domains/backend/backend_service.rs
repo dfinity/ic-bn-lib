@@ -57,11 +57,24 @@ impl BackendService {
         Ok(resolved_canister_id)
     }
 
-    /// Validates domain can be deleted and submits a delete task
-    pub async fn submit_delete_task(&self, domain: &str) -> Result<(), ApiError> {
+    /// Validates domain can be deleted and submits a delete task.
+    ///
+    /// `bypass_authorized` tells whether the request presented the bypass token. It is
+    /// signalled by setting `canister_id` on the `Delete` task (the canister never stores
+    /// it); the canister rejects deletion of a bypass-registered domain without it.
+    pub async fn submit_delete_task(
+        &self,
+        domain: &str,
+        bypass_authorized: bool,
+    ) -> Result<(), ApiError> {
         let fqdn = parse_domain(domain)?;
         self.validator.validate_deletion(&fqdn).await?;
-        let task = InputTask::new(TaskKind::Delete, fqdn, false, None);
+        let task = InputTask::new(
+            TaskKind::Delete,
+            fqdn,
+            false,
+            bypass_authorized.then(Principal::anonymous),
+        );
 
         self.repository.try_add_task(task).await?;
         Ok(())
@@ -308,7 +321,29 @@ mod tests {
         let svc = service(repository, validator, None);
 
         // Act & Assert
-        svc.submit_delete_task("example.org").await.unwrap();
+        svc.submit_delete_task("example.org", false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_delete_task_signals_bypass_authorization_via_canister_id() {
+        // Arrange
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_deletion()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let mut repository = MockRepository::new();
+        repository
+            .expect_try_add_task()
+            .withf(|task| task.kind == TaskKind::Delete && task.canister_id.is_some())
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let svc = service(repository, validator, None);
+
+        // Act & Assert
+        svc.submit_delete_task("example.org", true).await.unwrap();
     }
 
     #[tokio::test]
@@ -331,7 +366,10 @@ mod tests {
         let svc = service(repository, validator, None);
 
         // Act
-        let err = svc.submit_delete_task("example.org").await.unwrap_err();
+        let err = svc
+            .submit_delete_task("example.org", false)
+            .await
+            .unwrap_err();
 
         // Assert
         assert!(matches!(err, ApiError::BadRequest(_)));

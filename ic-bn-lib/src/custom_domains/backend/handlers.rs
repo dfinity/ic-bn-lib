@@ -281,8 +281,22 @@ pub async fn validate_handler(
 pub async fn delete_handler(
     State(backend_service): State<BackendService>,
     Path(domain): Path<String>,
+    authorization: Option<TypedHeader<Authorization<Bearer>>>,
 ) -> axum::response::Response {
-    match backend_service.submit_delete_task(&domain).await {
+    // Domains registered via the bypass token can only be deleted with that token
+    // (enforced by the canister), so tell it whether the request carried it.
+    let bypass_authorized = authorization
+        .as_ref()
+        .map(|x| x.token())
+        .zip(backend_service.bypass_token.as_ref())
+        .is_some_and(|(token, bypass_token)| {
+            constant_time_eq(token.as_bytes(), bypass_token.as_bytes())
+        });
+
+    match backend_service
+        .submit_delete_task(&domain, bypass_authorized)
+        .await
+    {
         Ok(()) => success_response(
             StatusCode::ACCEPTED,
             DeleteResponse {
@@ -857,6 +871,7 @@ mod test {
         let resp = delete_handler(
             service(repository, validator, None),
             Path("example.org".to_string()),
+            None,
         )
         .await;
 
@@ -871,6 +886,41 @@ mod test {
             body["message"],
             "Delete domain registration request accepted and may take a few minutes to process"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_handler_signals_bypass_only_with_a_matching_token() {
+        // (configured token, presented token, expect the bypass signal)
+        let cases = [
+            (Some(BYPASS_TOKEN), Some(BYPASS_TOKEN), true),
+            (Some(BYPASS_TOKEN), Some(WRONG_TOKEN), false),
+            (Some(BYPASS_TOKEN), None, false),
+            (None, Some(BYPASS_TOKEN), false),
+        ];
+
+        for (configured, presented, expected) in cases {
+            let mut validator = MockValidatesDomains::new();
+            validator
+                .expect_validate_deletion()
+                .times(1)
+                .returning(|_| Box::pin(async { Ok(()) }));
+
+            let mut repository = MockRepository::new();
+            repository
+                .expect_try_add_task()
+                .withf(move |t| t.kind == TaskKind::Delete && t.canister_id.is_some() == expected)
+                .times(1)
+                .returning(|_| Box::pin(async { Ok(()) }));
+
+            let resp = delete_handler(
+                service(repository, validator, configured),
+                Path("example.org".to_string()),
+                presented.and_then(bearer),
+            )
+            .await;
+
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        }
     }
 
     #[tokio::test]
@@ -891,6 +941,7 @@ mod test {
         let resp = delete_handler(
             service(MockRepository::new(), validator, None),
             Path("example.org".to_string()),
+            None,
         )
         .await;
 
@@ -1069,6 +1120,7 @@ mod test {
         let resp = delete_handler(
             service(repository, validator, None),
             Path("example.org".to_string()),
+            None,
         )
         .await;
 
