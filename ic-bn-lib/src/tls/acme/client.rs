@@ -28,9 +28,11 @@ use crate::{
     },
 };
 
-pub struct HttpClient<R>(
-    HyperClient<hyper_rustls::HttpsConnector<HttpConnector<R>>, BodyWrapper<Bytes>>,
-);
+pub struct HttpClient<R> {
+    cli: HyperClient<hyper_rustls::HttpsConnector<HttpConnector<R>>, BodyWrapper<Bytes>>,
+    timeout: Duration,
+    timeout_read: Duration,
+}
 
 impl Default for HttpClient<Resolver> {
     fn default() -> Self {
@@ -57,7 +59,11 @@ impl HttpClient<Resolver> {
 impl<R: CloneableHyperDnsResolver> HttpClient<R> {
     /// Create a new ACME HTTP client
     pub fn new(opts: ClientOptions, resolver: R) -> Self {
-        Self(clients_hyper::new(opts, resolver))
+        Self {
+            timeout: opts.timeout,
+            timeout_read: opts.timeout_read,
+            cli: clients_hyper::new(opts, resolver),
+        }
     }
 }
 
@@ -66,7 +72,11 @@ impl<R: CloneableHyperDnsResolver> AcmeHttpClientTrait for HttpClient<R> {
         &self,
         req: Request<BodyWrapper<Bytes>>,
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, AcmeError>> + Send>> {
-        let fut = self.0.request(req);
+        let fut = clients_hyper::request_with_timeouts(
+            self.cli.request(req),
+            self.timeout,
+            self.timeout_read,
+        );
 
         Box::pin(async move {
             match fut.await {
@@ -513,6 +523,37 @@ mod test {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_http_client_timeout() {
+        // Accepts connections and never answers
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                // Keep the connection open, but silent
+                std::mem::forget(s);
+            }
+        });
+
+        let cli = HttpClient::new(
+            ClientOptions {
+                timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Resolver::default(),
+        );
+
+        let req = Request::builder()
+            .uri(format!("http://{addr}/directory"))
+            .body(BodyWrapper::default())
+            .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(5), cli.request(req))
+            .await
+            .expect("the request must not hang");
+        assert!(res.is_err());
+    }
 
     #[ignore]
     #[tokio::test]

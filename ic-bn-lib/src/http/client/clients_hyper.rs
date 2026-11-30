@@ -1,17 +1,21 @@
 use std::{
     fmt::Debug,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use ahash::RandomState;
 use async_trait::async_trait;
 use axum::body::Body as AxumBody;
+use bytes::Bytes;
 use http::{Request, Response, uri::Scheme};
-use http_body::Body;
+use http_body::{Body, Frame, SizeHint};
+use hyper::body::Incoming;
 use hyper_rustls::{FixedServerNameResolver, HttpsConnector};
 use hyper_util::{
     client::legacy::{Client as ClientHyper, connect::HttpConnector},
@@ -21,6 +25,7 @@ use moka::sync::{Cache, CacheBuilder};
 use prometheus::Registry;
 use rustls::pki_types::DnsName;
 use scopeguard::defer;
+use tokio::time::{Sleep, sleep, timeout_at};
 
 use super::Metrics;
 use crate::{
@@ -35,6 +40,80 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct HyperClient<B, R = Resolver> {
     cli: ClientHyper<HttpsConnector<HttpConnector<R>>, B>,
+    timeout: Duration,
+    timeout_read: Duration,
+}
+
+/// Response body that fails with `Error::BodyTimedOut` if a single read takes longer
+/// than `timeout_read` or if the overall request deadline passes.
+pub(crate) struct TimeoutBody {
+    inner: Incoming,
+    timeout_read: Duration,
+    read: Pin<Box<Sleep>>,
+    read_armed: bool,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl Body for TimeoutBody {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+
+        if let Poll::Ready(v) = Pin::new(&mut this.inner).poll_frame(cx) {
+            this.read_armed = false;
+            return Poll::Ready(v.map(|x| x.map_err(Error::HyperError)));
+        }
+
+        // Start the per-read timer when we begin waiting for the next frame
+        if !this.read_armed {
+            this.read_armed = true;
+            this.read.set(sleep(this.timeout_read));
+        }
+
+        if this.read.as_mut().poll(cx).is_ready() || this.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(Error::BodyTimedOut)));
+        }
+
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Awaits the response future produced by the client created with `new()`, enforcing
+/// `timeout` over the whole call (connecting, TLS, sending the request, receiving
+/// the headers and the body) and `timeout_read` over each read of the response body.
+pub(crate) async fn request_with_timeouts<F>(
+    fut: F,
+    timeout: Duration,
+    timeout_read: Duration,
+) -> Result<Response<TimeoutBody>, Error>
+where
+    F: Future<Output = Result<Response<Incoming>, hyper_util::client::legacy::Error>>,
+{
+    let deadline = Box::pin(sleep(timeout));
+    let resp = timeout_at(deadline.deadline(), fut)
+        .await
+        .map_err(|_| Error::RequestTimedOut)??;
+
+    Ok(resp.map(|inner| TimeoutBody {
+        inner,
+        timeout_read,
+        read: Box::pin(sleep(timeout_read)),
+        read_armed: false,
+        deadline,
+    }))
 }
 
 impl<B> Default for HyperClient<B>
@@ -48,7 +127,10 @@ where
     }
 }
 
-/// Creates a Hyper client from provided options & resolver
+/// Creates a Hyper client from provided options & resolver.
+///
+/// The returned client only applies `timeout_connect`: wrap its `request()` calls
+/// with `request_with_timeouts()` to also enforce `timeout` and `timeout_read`.
 pub fn new<B, R>(
     opts: ClientOptions,
     resolver: R,
@@ -122,6 +204,8 @@ where
 {
     pub fn new(opts: ClientOptions, resolver: R) -> Self {
         Self {
+            timeout: opts.timeout,
+            timeout_read: opts.timeout_read,
             cli: new(opts, resolver),
         }
     }
@@ -136,11 +220,8 @@ where
     R: CloneableHyperDnsResolver,
 {
     async fn execute(&self, req: Request<B>) -> Result<Response<AxumBody>, Error> {
-        let resp = self
-            .cli
-            .request(req)
-            .await
-            .map_err(Error::HyperClientError)?;
+        let resp =
+            request_with_timeouts(self.cli.request(req), self.timeout, self.timeout_read).await?;
 
         let (parts, body) = resp.into_parts();
         let body = AxumBody::new(body);
@@ -635,9 +716,8 @@ mod test {
     // ---------------------------------------------------------------------------------------
     // `ClientOptions` fields this client does not implement
     //
-    // The Reqwest client honours `user_agent`, `timeout`, `timeout_read` and `dns_overrides`;
-    // the Hyper one silently drops all four. Pin the asymmetry down so it can't change
-    // unnoticed in either direction.
+    // The Reqwest client honours `user_agent` and `dns_overrides`; the Hyper one silently
+    // drops both. Pin the asymmetry down so it can't change unnoticed in either direction.
     // ---------------------------------------------------------------------------------------
 
     #[tokio::test]
@@ -681,33 +761,180 @@ mod test {
         );
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Timeouts
+    // ---------------------------------------------------------------------------------------
+
+    fn timeout_opts(timeout: u64, timeout_read: u64) -> ClientOptions {
+        ClientOptions {
+            timeout: Duration::from_millis(timeout),
+            timeout_read: Duration::from_millis(timeout_read),
+            ..opts()
+        }
+    }
+
+    /// Accepts TCP connections and never sends a single byte back.
+    async fn spawn_silent_server() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                // Keep the connection open, but silent
+                std::mem::forget(s);
+            }
+        });
+
+        addr
+    }
+
+    /// Sends the headers and the first chunk, then streams further chunks every `interval`.
+    fn trickle_router(interval: Duration) -> Router {
+        Router::new().route(
+            "/trickle",
+            get(move || async move {
+                let stream = futures::stream::unfold(true, move |first| async move {
+                    if !first {
+                        tokio::time::sleep(interval).await;
+                    }
+                    Some((Ok::<_, std::io::Error>(Bytes::from_static(b"x")), false))
+                });
+                AxumBody::from_stream(stream)
+            }),
+        )
+    }
+
+    async fn spawn_trickle_server(interval: Duration) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, trickle_router(interval))
+                .await
+                .unwrap();
+        });
+        addr
+    }
+
+    async fn execute_timed(
+        cli: &TestClient,
+        uri: String,
+    ) -> (Result<Response<AxumBody>, Error>, Duration) {
+        let start = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(5), cli.execute(get_req(uri)))
+            .await
+            .expect("the call must not hang");
+        (res, start.elapsed())
+    }
+
+    /// Reads the body until it errors out and returns the inner error & elapsed time.
+    async fn read_body_err(body: AxumBody) -> (Error, Duration) {
+        let start = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(5), to_bytes(body, usize::MAX))
+            .await
+            .expect("body reading must not hang")
+            .expect_err("body reading must fail");
+        let elapsed = start.elapsed();
+
+        // Unwrap the nested `axum::Error`s down to ours
+        let mut err = err.into_inner();
+        while err.is::<axum::Error>() {
+            err = err.downcast::<axum::Error>().unwrap().into_inner();
+        }
+        (*err.downcast::<Error>().unwrap(), elapsed)
+    }
+
     #[tokio::test]
-    async fn total_and_read_timeouts_are_not_applied() {
+    async fn timeout_applies_while_waiting_for_headers() {
         let state = MockState::new();
         let addr = spawn_http_mock_server(state.clone()).await;
-        let cli: TestClient = HyperClient::new(
-            ClientOptions {
-                timeout: Duration::from_millis(50),
-                timeout_read: Duration::from_millis(50),
-                ..opts()
-            },
-            empty_resolver(),
-        );
+        let cli: TestClient = HyperClient::new(timeout_opts(200, 10_000), empty_resolver());
 
-        let uri = format!("http://{addr}/slow");
-        let fut = cli.execute(get_req(&uri));
-
-        // Well past both configured timeouts, yet the call is still in flight.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(700), fut)
-                .await
-                .is_err(),
-            "the hyper client doesn't implement `timeout`/`timeout_read`"
-        );
+        let (res, elapsed) = execute_timed(&cli, format!("http://{addr}/slow")).await;
+        let err = res.expect_err("the server never answers");
+        assert!(matches!(err, Error::RequestTimedOut), "{err:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert_eq!(state.entered.load(Ordering::SeqCst), 1);
 
-        // Let the parked handler go so the server task isn't left blocked.
         state.gate.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn timeout_applies_when_upstream_never_answers() {
+        let addr = spawn_silent_server().await;
+        let cli: TestClient = HyperClient::new(timeout_opts(200, 10_000), empty_resolver());
+
+        let (res, elapsed) = execute_timed(&cli, format!("http://{addr}/hello")).await;
+        let err = res.expect_err("the server never answers");
+        assert!(matches!(err, Error::RequestTimedOut), "{err:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn timeout_applies_to_a_stalled_tls_handshake() {
+        let addr = spawn_silent_server().await;
+        let cli: TestClient = HyperClient::new(timeout_opts(200, 10_000), empty_resolver());
+
+        let (res, elapsed) = execute_timed(&cli, format!("https://{addr}/hello")).await;
+        let err = res.expect_err("the server never answers the ClientHello");
+        assert!(matches!(err, Error::RequestTimedOut), "{err:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn timeout_read_applies_to_a_stalled_body() {
+        // The 2nd chunk never comes in time
+        let addr = spawn_trickle_server(Duration::from_secs(3600)).await;
+        let cli: TestClient = HyperClient::new(timeout_opts(10_000, 200), empty_resolver());
+
+        let (res, _) = execute_timed(&cli, format!("http://{addr}/trickle")).await;
+        let resp = res.expect("headers are sent right away");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let (err, elapsed) = read_body_err(resp.into_body()).await;
+        assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn timeout_applies_to_a_trickling_body() {
+        // Each chunk arrives well within `timeout_read`, but the body never ends
+        let addr = spawn_trickle_server(Duration::from_millis(20)).await;
+        let cli: TestClient = HyperClient::new(timeout_opts(300, 10_000), empty_resolver());
+
+        let (res, _) = execute_timed(&cli, format!("http://{addr}/trickle")).await;
+        let resp = res.expect("headers are sent right away");
+
+        let (err, elapsed) = read_body_err(resp.into_body()).await;
+        assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn least_loaded_applies_timeouts() {
+        let addr = spawn_silent_server().await;
+        let cli: TestClientLL =
+            HyperClientLeastLoaded::new(timeout_opts(200, 10_000), empty_resolver(), 2, None);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            cli.execute(get_req(format!("http://{addr}/hello"))),
+        )
+        .await
+        .expect("the call must not hang")
+        .expect_err("the server never answers");
+        assert!(matches!(err, Error::RequestTimedOut), "{err:?}");
+
+        // The outstanding counter is released
+        for inner in cli.inner.iter() {
+            assert_eq!(
+                inner
+                    .outstanding
+                    .get(addr.to_string().as_str())
+                    .unwrap()
+                    .load(Ordering::SeqCst),
+                0
+            );
+        }
     }
 
     // ---------------------------------------------------------------------------------------
