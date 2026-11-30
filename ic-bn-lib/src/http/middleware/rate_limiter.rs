@@ -42,15 +42,22 @@ pub const IPV6_PREFIX_LEN: u32 = 64;
 pub const MAX_KEYS: usize = 1_000_000;
 
 /// `DashMap`-backed keyed state store that tracks at most `max_keys` keys. When it is full,
-/// untracked keys are all metered against one shared `overflow` bucket. The bound is soft:
-/// `count` is re-synced with the map after each sweep and can drift by the inserts that
-/// race with it.
+/// untracked keys are all metered against one shared `overflow` bucket.
 struct BoundedStateStore<K: Hash + Eq + Clone> {
     map: DashMapStateStore<K>,
-    /// Number of keys in `map`, so that the capacity check doesn't lock every shard
+    /// Number of keys in `map`, so that the capacity check doesn't lock every shard.
+    /// It is only changed under the lock of the shard being inserted into or swept.
     count: AtomicUsize,
     overflow: InMemoryState,
     max_keys: usize,
+}
+
+/// Reads a bucket's theoretical arrival time without changing it, `None` meaning a fresh bucket
+fn tat(state: &InMemoryState) -> Option<Nanos> {
+    state
+        .measure_and_replace(&NotKeyed::NonKey, Err::<((), Nanos), _>)
+        .err()
+        .flatten()
 }
 
 impl<K: Hash + Eq + Clone> StateStore for BoundedStateStore<K> {
@@ -64,22 +71,37 @@ impl<K: Hash + Eq + Clone> StateStore for BoundedStateStore<K> {
             return v.measure_and_replace(&NotKeyed::NonKey, f);
         }
 
-        if self.count.load(Ordering::Relaxed) >= self.max_keys {
+        // Reserve a slot while holding the entry's lock, so that the bound is exact and
+        // concurrent requests for the same key can't split between its bucket and overflow
+        let Ok(v) = self.map.entry(key.clone()).or_try_insert_with(|| {
+            // `fetch_update` is deprecated in favour of `try_update`, which older toolchains lack
+            #[allow(deprecated)]
+            self.count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    (c < self.max_keys).then_some(c + 1)
+                })
+                .map(|_| InMemoryState::default())
+        }) else {
             return self.overflow.measure_and_replace(&NotKeyed::NonKey, f);
-        }
+        };
 
-        let v = self.map.entry(key.clone()).or_insert_with(|| {
-            self.count.fetch_add(1, Ordering::Relaxed);
-            InMemoryState::default()
-        });
-        v.measure_and_replace(&NotKeyed::NonKey, f)
+        // A new key starts from the overflow bucket's state, so that a client that has just
+        // used it doesn't get a full burst on top once a slot frees up
+        let overflow_tat = tat(&self.overflow);
+        v.measure_and_replace(&NotKeyed::NonKey, |tat| f(tat.or(overflow_tat)))
     }
 }
 
 impl<K: Hash + Eq + Clone> ShrinkableKeyedStateStore<K> for BoundedStateStore<K> {
     fn retain_recent(&self, drop_below: Nanos) {
-        self.map.retain_recent(drop_below);
-        self.count.store(self.map.len(), Ordering::Relaxed);
+        // Drop the buckets that have refilled, like `DashMapStateStore` does
+        self.map.retain(|_, v| {
+            let keep = tat(v).is_some_and(|t| t > drop_below);
+            if !keep {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
+            keep
+        });
     }
 
     fn len(&self) -> usize {
@@ -240,7 +262,13 @@ where
             )
         {
             let state = self.state.clone();
-            tokio::task::spawn_blocking(move || state.limiter.retain_recent());
+            let sweep = move || state.limiter.retain_recent();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(sweep);
+            } else {
+                // No Tokio runtime: use a plain thread. If it fails, a later sweep catches up.
+                let _ = std::thread::Builder::new().spawn(sweep);
+            }
         }
 
         // If bypassing - call the wrapped service directly
@@ -897,6 +925,125 @@ mod test {
             send_request(&mut app, "7.7.7.7").await.unwrap().status(),
             StatusCode::OK
         );
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_promoted_key_keeps_overflow_debt() {
+        let clock = FakeRelativeClock::default();
+        let rate_limiter_mw = layer_with_clock(
+            1,
+            1,
+            IpKeyExtractor,
+            (StatusCode::TOO_MANY_REQUESTS, "foo"),
+            NeverBypasser,
+            clock.clone(),
+            1,
+        )
+        .expect("failed to build middleware");
+
+        let state = rate_limiter_mw.state.clone();
+        let limiter = &state.limiter;
+
+        let mut app = Router::new()
+            .route("/", post(handler))
+            .layer(rate_limiter_mw);
+
+        // Fill the store, then use the overflow bucket from another key
+        assert_eq!(
+            send_request(&mut app, "1.1.1.1").await.unwrap().status(),
+            StatusCode::OK
+        );
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(
+            send_request(&mut app, "2.2.2.2").await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // A sweep frees the slot, but the key that just used the overflow bucket
+        // doesn't get a fresh burst on top of it
+        limiter.retain_recent();
+        assert!(limiter.is_empty());
+        assert_eq!(
+            send_request(&mut app, "2.2.2.2").await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(limiter.len(), 1);
+
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            send_request(&mut app, "2.2.2.2").await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn test_bounded_store_concurrent_accounting() {
+        let store = BoundedStateStore {
+            map: DashMapStateStore::default(),
+            count: AtomicUsize::new(0),
+            overflow: InMemoryState::default(),
+            max_keys: 100,
+        };
+
+        // Insert distinct keys from several threads while another one keeps sweeping
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let store = &store;
+                s.spawn(move || {
+                    for i in 0..10_000 {
+                        let _: Result<(), ()> = store
+                            .measure_and_replace(&(t * 10_000 + i), |_| Ok(((), Nanos::from(1))));
+                    }
+                });
+            }
+
+            s.spawn(|| {
+                for _ in 0..1_000 {
+                    store.retain_recent(Nanos::from(1));
+                }
+            });
+        });
+
+        // The count matches the map and the bound is never exceeded
+        assert_eq!(store.count.load(Ordering::Relaxed), store.map.len());
+        assert!(store.map.len() <= 100);
+    }
+
+    #[test]
+    fn test_rate_limiter_sweeps_without_tokio_runtime() {
+        let clock = FakeRelativeClock::default();
+        let rate_limiter_mw = layer_with_clock(
+            1,
+            1,
+            IpKeyExtractor,
+            (StatusCode::TOO_MANY_REQUESTS, "foo"),
+            NeverBypasser,
+            clock.clone(),
+            MAX_KEYS,
+        )
+        .expect("failed to build middleware");
+
+        let state = rate_limiter_mw.state.clone();
+        let limiter = &state.limiter;
+
+        let mut app = Router::new()
+            .route("/", post(handler))
+            .layer(rate_limiter_mw);
+
+        futures::executor::block_on(send_request(&mut app, "1.1.1.1")).unwrap();
+
+        // A due sweep runs on a plain thread instead of panicking
+        clock.advance(Duration::from_secs(600));
+        let result = futures::executor::block_on(send_request(&mut app, "2.2.2.2")).unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+
+        for _ in 0..500 {
+            if limiter.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(limiter.len(), 1);
     }
 
