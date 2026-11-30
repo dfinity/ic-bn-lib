@@ -21,7 +21,7 @@ use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
     CertificatesPage, DomainStatus as DomainStatusApi, FetchTaskError, GetDomainStatusError,
     GetLastChangeTimeError, HasNextTaskError, InputTask as InputTaskApi, ListCertificatesPageError,
-    ListCertificatesPageInput, MAX_PAGE_LIMIT, ScheduledTask as ScheduledTaskApi, SubmitTaskError,
+    ListCertificatesPageInput, ScheduledTask as ScheduledTaskApi, SubmitTaskError,
     TaskResult as TaskResultApi, TryAddTaskError,
 };
 use tokio::{
@@ -395,7 +395,7 @@ impl Repository for CanisterClient {
                     "list_certificates_page",
                     &ListCertificatesPageInput {
                         start_key,
-                        limit: Some(MAX_PAGE_LIMIT),
+                        limit: None,
                     },
                 )
                 .await?
@@ -404,7 +404,7 @@ impl Repository for CanisterClient {
                         "list_certificates_page",
                         &ListCertificatesPageInput {
                             start_key,
-                            limit: Some(MAX_PAGE_LIMIT),
+                            limit: None,
                         },
                     )
                     .await?
@@ -1229,10 +1229,10 @@ mod test {
         // First page starts at the beginning, the second continues from `next_key`.
         let first = state.arg::<ListCertificatesPageInput>(0);
         assert_eq!(first.start_key, None);
-        assert_eq!(first.limit, Some(MAX_PAGE_LIMIT));
+        assert_eq!(first.limit, None);
         let second = state.arg::<ListCertificatesPageInput>(1);
         assert_eq!(second.start_key, Some("b.example.com".into()));
-        assert_eq!(second.limit, Some(MAX_PAGE_LIMIT));
+        assert_eq!(second.limit, None);
     }
 
     #[tokio::test]
