@@ -104,6 +104,9 @@ impl CiphersCertificates for CertificateCipher {
     }
 
     /// Decrypts the provided encrypted data, which must be bound to `aad`.
+    ///
+    /// If `allow_legacy` is set, legacy blobs (encrypted without associated data) are also
+    /// accepted: they are NOT bound to `aad` and decrypt regardless of its value.
     fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
         let res = encrypted_data.strip_prefix(MAGIC).map_or_else(
             || {

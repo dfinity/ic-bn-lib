@@ -503,6 +503,7 @@ mod test {
         collections::{HashMap, VecDeque},
         net::SocketAddr,
         sync::Mutex,
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     use axum::{
@@ -520,7 +521,9 @@ mod test {
     };
     use ic_transport_types::{
         Envelope, EnvelopeContent, QueryResponse, RejectCode, RejectResponse, ReplyResponse,
+        TransportCallResponse,
     };
+    use ic_verify_bls_signature::PrivateKey;
 
     use super::*;
     use crate::{
@@ -533,6 +536,10 @@ mod test {
                 },
             },
             flags::FLAG_TEST,
+        },
+        ic_agent::{
+            Certificate,
+            hash_tree::{HashTree, fork, label, leaf},
         },
         principal,
         tests::{TEST_CERT_1, TEST_KEY_1},
@@ -710,8 +717,71 @@ mod test {
         }
 
         fn client(&self, cipher: Arc<dyn CiphersCertificates>) -> CanisterClient {
-            client_at(&self.url, cipher)
+            let client = client_at(&self.url, cipher);
+            client.agent.set_root_key(root_key());
+            client
         }
+    }
+
+    // ic_agent's DER prefix for BLS12-381 public keys and its state-root domain separator
+    // (not exported by the crate), needed to build certificates it accepts for update calls.
+    const DER_PREFIX: &[u8; 37] = b"\x30\x81\x82\x30\x1d\x06\x0d\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x01\x02\x01\x06\x0c\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x02\x01\x03\x61\x00";
+    const DOMAIN_SEPARATOR: &[u8; 14] = b"\x0dic-state-root";
+
+    /// Fake root key of the mock "subnet" that certifies update call replies.
+    fn root_sk() -> PrivateKey {
+        PrivateKey::deserialize(&[1; 32]).unwrap()
+    }
+
+    fn root_key() -> Vec<u8> {
+        [DER_PREFIX.as_slice(), &root_sk().public_key().serialize()].concat()
+    }
+
+    fn leb128(mut v: u64) -> Vec<u8> {
+        let mut buf = vec![];
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                buf.push(byte);
+                return buf;
+            }
+            buf.push(byte | 0x80);
+        }
+    }
+
+    /// Certified reply to an update call, like the replica's sync `call` endpoint returns.
+    fn certified_reply(request_id: &[u8], arg: Vec<u8>) -> Response {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+
+        // Labels must be sorted for the lookups to work
+        let request: HashTree<Vec<u8>> = fork(
+            label("reply", leaf(arg)),
+            label("status", leaf(b"replied".to_vec())),
+        );
+        let tree = fork(
+            label("request_status", label(request_id.to_vec(), request)),
+            label("time", leaf(leb128(now_ns))),
+        );
+
+        let msg = [DOMAIN_SEPARATOR.as_slice(), &tree.digest()].concat();
+        let cert = Certificate {
+            tree,
+            signature: root_sk().sign(&msg).serialize().to_vec(),
+            delegation: None,
+        };
+
+        (
+            [(CONTENT_TYPE, "application/cbor")],
+            serde_cbor::to_vec(&TransportCallResponse::Replied {
+                certificate: serde_cbor::to_vec(&cert).unwrap(),
+            })
+            .unwrap(),
+        )
+            .into_response()
     }
 
     fn cbor(response: &QueryResponse) -> Response {
@@ -757,6 +827,9 @@ mod test {
         };
 
         match reply {
+            Some(Reply::Candid(arg)) if update => {
+                certified_reply(&envelope.content.to_request_id().to_vec(), arg)
+            }
             Some(Reply::Candid(arg)) => cbor(&QueryResponse::Replied {
                 reply: ReplyResponse { arg },
                 signatures: vec![],
@@ -1071,21 +1144,31 @@ mod test {
     }
 
     #[tokio::test]
-    async fn get_last_change_time_is_an_update_call() {
+    async fn get_last_change_time_returns_the_certified_timestamp() {
         let mock = Mock::start().await;
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(12_345));
 
         let client = mock.client(Arc::new(PrefixCipher));
-        // Update calls cannot be served by the mock: assert on what was sent.
+        assert_eq!(client.get_last_change_time().await.unwrap(), 12_345);
+
+        let state = mock.state();
+        assert_eq!(state.methods(), ["get_last_change_time"]);
+        assert!(state.calls[0].update, "must be an update, not a query");
+    }
+
+    #[tokio::test]
+    async fn update_reply_signed_by_another_key_is_rejected() {
+        let mock = Mock::start().await;
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(12_345));
+
+        // The agent trusts a different root key than the one the mock signs with
+        let client = client_at(&mock.url, Arc::new(PrefixCipher));
         let err = client.get_last_change_time().await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("Canister update get_last_change_time failed"),
             "unexpected error: {err}"
         );
-
-        let state = mock.state();
-        assert_eq!(state.methods(), ["get_last_change_time"]);
-        assert!(state.calls[0].update, "must be an update, not a query");
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1393,22 +1476,36 @@ mod test {
     // Caching
     // ---------------------------------------------------------------------------------------
 
-    fn page_a() -> CertificatesPage {
-        CertificatesPage::new(vec![api_domain("a.example.com", "A")], None)
+    /// Programs a `get_last_change_time` + single-page `list_certificates_page` pair.
+    fn program_refresh(mock: &Mock, timestamp: u64) {
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(timestamp));
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("a.example.com", "A")],
+                None,
+            )),
+        );
     }
 
     #[tokio::test]
-    async fn fetch_data_converts_registrations() {
+    async fn update_cache_fills_both_caches_using_update_calls() {
         let mock = Mock::start().await;
-        mock.reply::<_, ListCertificatesPageError>("list_certificates_page", Ok(page_a()));
+        program_refresh(&mock, 555);
 
         let client = mock.client(Arc::new(PrefixCipher));
-        let (certificates, custom_domains) = client.fetch_data(false).await.unwrap();
+        assert!(client.get_certificates().await.unwrap().is_empty());
+        assert!(client.get_custom_domains().await.unwrap().is_empty());
+
+        client.update_cache(None).await.unwrap();
 
         // The certificate cache holds the decrypted cert followed by the private key.
-        assert_eq!(certificates, vec![Pem(b"CERT-AKEY-A".to_vec())]);
         assert_eq!(
-            custom_domains,
+            client.get_certificates().await.unwrap(),
+            vec![Pem(b"CERT-AKEY-A".to_vec())]
+        );
+        assert_eq!(
+            client.get_custom_domains().await.unwrap(),
             vec![CustomDomain {
                 name: fqdn!("a.example.com"),
                 canister_id: principal!("aaaaa-aa"),
@@ -1417,6 +1514,27 @@ mod test {
                 flags: Some(DomainFlags::new([FLAG_TEST])),
             }]
         );
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
+
+        let state = mock.state();
+        assert_eq!(
+            state.methods(),
+            ["get_last_change_time", "list_certificates_page"]
+        );
+        assert!(state.calls.iter().all(|x| x.update), "must be update calls");
+    }
+
+    #[tokio::test]
+    async fn update_cache_uses_the_supplied_timestamp_without_probing() {
+        let mock = Mock::start().await;
+        program_refresh(&mock, 555);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.update_cache(Some(77)).await.unwrap();
+
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 77);
+        assert_eq!(mock.methods(), ["list_certificates_page"]);
+        assert!(mock.state().calls[0].update);
     }
 
     #[tokio::test]
@@ -1464,40 +1582,16 @@ mod test {
     }
 
     #[tokio::test]
-    async fn update_cache_uses_only_update_calls() {
-        let mock = Mock::start().await;
-        // Even if a replica would answer queries, they must not be used.
-        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(555));
-        mock.reply::<_, ListCertificatesPageError>("list_certificates_page", Ok(page_a()));
-
-        let client = mock.client(Arc::new(PrefixCipher));
-        assert!(client.update_cache(None).await.is_err());
-        assert!(client.update_cache(Some(77)).await.is_err());
-
-        let state = mock.state();
-        assert_eq!(
-            state.methods(),
-            ["get_last_change_time", "list_certificates_page"]
-        );
-        assert!(state.calls.iter().all(|x| x.update), "must be update calls");
-
-        // Nothing was cached
-        assert!(client.get_certificates().await.unwrap().is_empty());
-        assert!(client.get_custom_domains().await.unwrap().is_empty());
-        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
     async fn failed_refresh_leaves_the_cache_intact() {
         let mock = Mock::start().await;
+        program_refresh(&mock, 555);
 
         let client = mock.client(Arc::new(PrefixCipher));
-        client
-            .certificates
-            .store(Arc::new(vec![Pem(b"CERT-AKEY-A".to_vec())]));
-        client.last_change_time.store(555, Ordering::SeqCst);
+        client.update_cache(None).await.unwrap();
 
-        let err = client.update_cache(Some(999)).await.unwrap_err();
+        // Only the timestamp is programmed this time, so fetching the pages fails.
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(999));
+        let err = client.update_cache(None).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("unable to fetch registrations data"),
             "unexpected error: {err:#}"
@@ -1511,23 +1605,58 @@ mod test {
     }
 
     #[tokio::test]
-    async fn conditional_update_probes_with_an_update_call() {
+    async fn conditional_update_skips_the_fetch_when_nothing_changed() {
         let mock = Mock::start().await;
-        // A queried timestamp must not be used to decide on the refresh.
         mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(42));
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.last_change_time.store(42, Ordering::SeqCst);
+
+        client.update_cache_conditional().await.unwrap();
+
+        let state = mock.state();
+        assert_eq!(state.methods(), ["get_last_change_time"]);
+        assert!(state.calls[0].update, "the change probe must be an update");
+        assert!(client.get_certificates().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn conditional_update_refetches_when_the_timestamp_moved() {
+        let mock = Mock::start().await;
+        program_refresh(&mock, 43);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.last_change_time.store(42, Ordering::SeqCst);
+
+        client.update_cache_conditional().await.unwrap();
+
+        let state = mock.state();
+        assert_eq!(
+            state.methods(),
+            ["get_last_change_time", "list_certificates_page"]
+        );
+        assert!(state.calls.iter().all(|x| x.update), "must be update calls");
+        assert_eq!(
+            client.get_certificates().await.unwrap(),
+            vec![Pem(b"CERT-AKEY-A".to_vec())]
+        );
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 43);
+    }
+
+    #[tokio::test]
+    async fn conditional_update_keeps_the_timestamp_when_the_refresh_fails() {
+        let mock = Mock::start().await;
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(43));
 
         let client = mock.client(Arc::new(PrefixCipher));
         client.last_change_time.store(42, Ordering::SeqCst);
 
         let err = client.update_cache_conditional().await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("Canister update get_last_change_time failed"),
+            format!("{err:#}").contains("unable to fetch registrations data"),
             "unexpected error: {err:#}"
         );
-
-        let state = mock.state();
-        assert_eq!(state.methods(), ["get_last_change_time"]);
-        assert!(state.calls[0].update, "the change probe must be an update");
+        // The cached timestamp must only advance after a successful refresh.
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 42);
     }
 }
