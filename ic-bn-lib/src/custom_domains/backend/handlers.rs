@@ -1,10 +1,10 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use axum_extra::{
     TypedHeader,
-    headers::{Authorization, authorization::Bearer},
+    headers::{Authorization, HeaderMapExt, authorization::Bearer},
 };
 use candid::Principal;
 use serde::Deserialize;
@@ -281,11 +281,14 @@ pub async fn validate_handler(
 pub async fn delete_handler(
     State(backend_service): State<BackendService>,
     Path(domain): Path<String>,
-    authorization: Option<TypedHeader<Authorization<Bearer>>>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
     // Domains registered via the bypass token can only be deleted with that token
     // (enforced by the canister), so tell it whether the request carried it.
-    let bypass_authorized = authorization
+    // A missing, malformed or non-Bearer header just means "no token" here: other
+    // domains stay deletable without one, so it must not reject the request.
+    let bypass_authorized = headers
+        .typed_get::<Authorization<Bearer>>()
         .as_ref()
         .map(|x| x.token())
         .zip(backend_service.bypass_token.as_ref())
@@ -364,6 +367,12 @@ mod test {
 
     fn bearer(token: &str) -> Option<TypedHeader<Authorization<Bearer>>> {
         Some(TypedHeader(Authorization::bearer(token).unwrap()))
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.typed_insert(Authorization::bearer(token).unwrap());
+        headers
     }
 
     fn query(wildcard: bool, canister_id: Option<&str>) -> Query<CreateQuery> {
@@ -871,7 +880,7 @@ mod test {
         let resp = delete_handler(
             service(repository, validator, None),
             Path("example.org".to_string()),
-            None,
+            HeaderMap::new(),
         )
         .await;
 
@@ -915,7 +924,7 @@ mod test {
             let resp = delete_handler(
                 service(repository, validator, configured),
                 Path("example.org".to_string()),
-                presented.and_then(bearer),
+                presented.map_or_else(HeaderMap::new, bearer_headers),
             )
             .await;
 
@@ -941,7 +950,7 @@ mod test {
         let resp = delete_handler(
             service(MockRepository::new(), validator, None),
             Path("example.org".to_string()),
-            None,
+            HeaderMap::new(),
         )
         .await;
 
@@ -1120,7 +1129,7 @@ mod test {
         let resp = delete_handler(
             service(repository, validator, None),
             Path("example.org".to_string()),
-            None,
+            HeaderMap::new(),
         )
         .await;
 
