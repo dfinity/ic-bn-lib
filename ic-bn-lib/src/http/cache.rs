@@ -3,7 +3,10 @@ use std::{
     hash::Hash,
     marker::PhantomData,
     mem::size_of,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -182,6 +185,30 @@ impl Entry {
         let ttl_left = (self.expires - now).as_secs_f64();
 
         xfetch > ttl_left
+    }
+}
+
+/// Number of consecutive uncacheable responses to the requests holding the lock,
+/// after which the requests for the key aren't coalesced anymore
+const UNCACHEABLE_THRESHOLD: u8 = 2;
+
+/// Per-key state used to coalesce the concurrent requests for the same key
+#[derive(Default)]
+struct KeyLock {
+    /// Held by the request that fetches the response to populate the cache
+    mutex: Mutex<()>,
+    /// Number of consecutive responses that couldn't be cached, to the requests holding the lock.
+    /// Once it reaches [`UNCACHEABLE_THRESHOLD`], the requests for the key aren't coalesced:
+    /// they'd gain nothing from waiting, and they'd be passed one at a time otherwise.
+    /// A single one isn't enough since it might be specific to its request (e.g. a `304`
+    /// to a conditional one), then the next waiting request takes over the lock instead.
+    /// Any cacheable response resets it.
+    uncacheable: AtomicU8,
+}
+
+impl KeyLock {
+    fn is_uncacheable(&self) -> bool {
+        self.uncacheable.load(Ordering::Relaxed) >= UNCACHEABLE_THRESHOLD
     }
 }
 
@@ -476,6 +503,10 @@ impl<K: KeyExtractor, B: Bypasser> CacheBuilder<K, B> {
     }
 
     /// Sets the cache lock timeout. Default 5 sec.
+    ///
+    /// The concurrent requests for the same key that miss the cache wait up to this long
+    /// for the first one to populate it. Requests that still have their body incoming and
+    /// requests for the keys that keep giving uncacheable responses don't wait.
     pub const fn lock_timeout(mut self, v: Duration) -> Self {
         self.opts.lock_timeout = v;
         self
@@ -528,7 +559,7 @@ impl<K: KeyExtractor, B: Bypasser> CacheBuilder<K, B> {
 /// HTTP Cache
 pub struct Cache<K: KeyExtractor, B: Bypasser = NoopBypasser> {
     store: MokaCache<K::Key, Arc<Entry>, RandomState>,
-    locks: MokaCache<K::Key, Arc<Mutex<()>>, RandomState>,
+    locks: MokaCache<K::Key, Arc<KeyLock>, RandomState>,
     key_extractor: K,
     bypasser: Option<B>,
     metrics: Metrics,
@@ -710,38 +741,64 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         // Get synchronization lock to handle parallel requests
         let lock = self
             .locks
-            .get_with_by_ref(&key, || Arc::new(Mutex::new(())));
+            .get_with_by_ref(&key, || Arc::new(KeyLock::default()));
 
         // Holds the guard (if we got one) so that it stays locked across the
         // backend call & cache insert below, actually serializing concurrent
         // requests for the same key instead of releasing it immediately.
         let mut guard = None;
-        select! {
-            // Only one parallel request should execute and populate the cache.
-            // Other requests will wait for the lock to be released and get results from the cache.
-            g = lock.lock() => {
-                guard = Some(g);
+
+        // Coalesce the request with the others for the same key, unless:
+        // - Its body is still incoming: the client controls how long that takes,
+        //   so it could keep the lock held & delay the other requests at will.
+        // - The key is known to give uncacheable responses: there's nothing to wait for.
+        if request.body().is_end_stream() && !lock.is_uncacheable() {
+            select! {
+                // Only one parallel request should execute and populate the cache.
+                // Other requests will wait for the lock to be released and get results from the cache.
+                g = lock.mutex.lock() => {
+                    guard = Some(g);
+                }
+
+                // We proceed with the request as is if takes too long to get the lock
+                _ = sleep(self.opts.lock_timeout) => {}
             }
 
-            // We proceed with the request as is if takes too long to get the lock
-            _ = sleep(self.opts.lock_timeout) => {}
-        }
+            // Record prometheus metrics for the time spent waiting for the lock
+            self.metrics
+                .lock_await
+                .with_label_values(&[if guard.is_some() { "yes" } else { "no" }])
+                .observe(now.elapsed().as_secs_f64());
 
-        // Record prometheus metrics for the time spent waiting for the lock
-        self.metrics
-            .lock_await
-            .with_label_values(&[if guard.is_some() { "yes" } else { "no" }])
-            .observe(now.elapsed().as_secs_f64());
+            // Check again the cache in case some other request filled it
+            // while we were waiting for the lock
+            if let Some((v, ttl_left)) = self.get(&key, now, 0.0) {
+                return Ok((CacheStatus::Hit(ttl_left), v));
+            }
 
-        // Check again the cache in case some other request filled it
-        // while we were waiting for the lock
-        if let Some((v, ttl_left)) = self.get(&key, now, 0.0) {
-            return Ok((CacheStatus::Hit(ttl_left), v));
+            // The responses we waited for turned out to be uncacheable: release the lock right
+            // away to let the other waiting requests go on in parallel instead of one at a time.
+            if lock.is_uncacheable() {
+                guard = None;
+            }
         }
 
         // Otherwise pass the request forward
         let now = Instant::now();
-        let result = match self.pass_request(request, next).await? {
+        let result = self.pass_request(request, next).await;
+
+        // Keep track of the uncacheable responses, before the lock is released below.
+        // Only the request holding the lock counts them, the others weren't coalesced anyway
+        // and might be specific to the caller (e.g. carry a body).
+        // The count can't go above the threshold: the holders get here one at a time,
+        // and only while it's below it.
+        if matches!(result, Ok(ResponseType::Fetched(..))) {
+            lock.uncacheable.store(0, Ordering::Relaxed);
+        } else if guard.is_some() {
+            lock.uncacheable.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let result = match result? {
             // If the body was fetched - cache it
             ResponseType::Fetched(v, ttl) => {
                 let delta = now.elapsed();
@@ -1042,6 +1099,68 @@ mod tests {
         }
 
         "test_body"
+    }
+
+    /// Reads the request body first (like the IC handler does), then takes as long as
+    /// "medium_response" above. The response can't be cached if the request has a cookie.
+    async fn handler_proxy_cache_lock_cookie(request: Request<Body>) -> Response<Body> {
+        let (parts, body) = request.into_parts();
+        let _ = to_bytes(body, usize::MAX).await;
+        sleep(PROXY_LOCK_TIMEOUT / 4).await;
+
+        if parts.headers.contains_key(COOKIE) {
+            ([(SET_COOKIE, "session=foo")], "test_body").into_response()
+        } else {
+            "test_body".into_response()
+        }
+    }
+
+    /// Sends concurrent GET requests with an optional header,
+    /// returns their cache statuses & the time it took for all of them to complete
+    async fn dispatch_concurrent(
+        app: &Router,
+        uri: &'static str,
+        count: usize,
+        header: Option<(HeaderName, &'static str)>,
+    ) -> (Vec<CacheStatus>, Duration) {
+        let start = tokio::time::Instant::now();
+
+        let tasks = (0..count)
+            .map(|_| {
+                let (app, header) = (app.clone(), header.clone());
+                tokio::spawn(async move {
+                    let mut req = Request::get(uri).body(Body::empty()).unwrap();
+                    if let Some((k, v)) = header {
+                        req.headers_mut().insert(k, HeaderValue::from_static(v));
+                    }
+
+                    let result = app.oneshot(req).await.unwrap();
+                    assert_eq!(result.status(), StatusCode::OK);
+                    result.extensions().get::<CacheStatus>().cloned().unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut statuses = vec![];
+        for task in tasks {
+            statuses.push(task.await.unwrap());
+        }
+
+        (statuses, start.elapsed())
+    }
+
+    /// Counts the misses & hits among the given cache statuses
+    fn count_misses_hits(statuses: &[CacheStatus]) -> (usize, usize) {
+        (
+            statuses
+                .iter()
+                .filter(|x| matches!(x, CacheStatus::Miss(_)))
+                .count(),
+            statuses
+                .iter()
+                .filter(|x| matches!(x, CacheStatus::Hit(_)))
+                .count(),
+        )
     }
 
     async fn handler_too_big(_request: Request<Body>) -> impl IntoResponse {
@@ -2387,6 +2506,129 @@ mod tests {
             cache.housekeep();
             cache.clear();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_cache_lock_uncacheable() {
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
+
+        let app = Router::new()
+            .route("/{key}", get(handler_proxy_cache_lock_cookie))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+        let cookie = Some((COOKIE, "foo"));
+        let set_cookie = CacheStatus::Bypass(CacheBypassReason::SetCookie);
+
+        // The requests wait only for the first two: once their responses turn out to be
+        // uncacheable, the rest go on in parallel instead of one at a time until the lock times out.
+        let (statuses, elapsed) =
+            dispatch_concurrent(&app, "/key", req_count, cookie.clone()).await;
+        assert!(statuses.iter().all(|x| *x == set_cookie));
+        assert!(elapsed <= 3 * backend_time, "took {elapsed:?}");
+
+        // The key is known to be uncacheable now, so the requests aren't coalesced at all
+        let (statuses, elapsed) =
+            dispatch_concurrent(&app, "/key", req_count, cookie.clone()).await;
+        assert!(statuses.iter().all(|x| *x == set_cookie));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+
+        // A cacheable response is still stored
+        let (statuses, _) = dispatch_concurrent(&app, "/key", 1, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, 0));
+
+        // And it makes the requests coalesced again once the entry is gone
+        cache.store.invalidate_all();
+        cache.store.run_pending_tasks();
+
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+
+        // A single uncacheable response might be specific to its request, so it doesn't release
+        // the waiting requests to the backend: the next one takes over the lock & populates the cache.
+        let leader = tokio::spawn({
+            let app = app.clone();
+            let cookie = cookie.clone();
+            async move { dispatch_concurrent(&app, "/key2", 1, cookie).await }
+        });
+        sleep(backend_time / 10).await;
+
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key2", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+        assert_eq!(leader.await.unwrap().0, vec![set_cookie]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_cache_lock_request_body() {
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
+
+        let app = Router::new()
+            .route("/{key}", get(handler_proxy_cache_lock_cookie))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+
+        // A request whose body never arrives gets to the handler first
+        let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+        let req = Request::get("/key").body(body).unwrap();
+        let stalled = tokio::spawn(app.clone().oneshot(req));
+        sleep(backend_time / 10).await;
+
+        // It doesn't hold the other requests for the same key, they're still coalesced
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+
+        assert!(!stalled.is_finished());
+        stalled.abort();
+
+        // Requests with a body that complete only after the cache is populated,
+        // and get uncacheable responses
+        let late = (0..2)
+            .map(|_| {
+                let body = Body::from_stream(futures::stream::once(async move {
+                    sleep(2 * backend_time).await;
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"foo"))
+                }));
+                let mut req = Request::get("/key2").body(body).unwrap();
+                req.headers_mut().insert(COOKIE, hval!("foo"));
+                tokio::spawn(app.clone().oneshot(req))
+            })
+            .collect::<Vec<_>>();
+        sleep(backend_time / 10).await;
+
+        let (statuses, _) = dispatch_concurrent(&app, "/key2", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+
+        for req in late {
+            let result = req.await.unwrap().unwrap();
+            assert_eq!(
+                result.extensions().get::<CacheStatus>(),
+                Some(&CacheStatus::Bypass(CacheBypassReason::SetCookie))
+            );
+        }
+
+        // They don't stop the coalescing for the key once the entry is gone
+        cache.store.invalidate_all();
+        cache.store.run_pending_tasks();
+
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key2", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
     }
 
     #[test]
