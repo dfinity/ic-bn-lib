@@ -12,10 +12,10 @@ use async_trait::async_trait;
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use bytes::Bytes;
 use http::{
-    HeaderMap, HeaderName, Method,
+    HeaderMap, HeaderName, Method, StatusCode,
     header::{
         ACCEPT_ENCODING, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        AUTHORIZATION, CACHE_CONTROL, ORIGIN, RANGE, SET_COOKIE, VARY,
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, IF_RANGE, ORIGIN, RANGE, SET_COOKIE, VARY,
     },
 };
 use http_body::Body as _;
@@ -71,9 +71,12 @@ pub trait KeyExtractor: Clone + Send + Sync + Debug + 'static {
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, CacheError>;
 
     /// Request headers whose values are fully included in the extracted key.
+    /// All the values of each header must be included, and an absent header must give
+    /// a different key than an empty one.
     ///
     /// A response that varies (as per its `Vary` header) only on these headers can be cached,
     /// any other `Vary` value makes the response uncacheable.
+    /// Partial responses can be cached only if `Range` is among these headers.
     /// Defaults to none, i.e. any `Vary` prevents caching.
     fn vary_headers(&self) -> &[HeaderName] {
         &[]
@@ -112,6 +115,8 @@ pub enum CacheBypassReason<R: CustomBypassReason> {
     SetCookie,
     /// Response varies on request headers that aren't part of the cache key
     Vary,
+    /// Response is partial but the request's range isn't part of the cache key
+    PartialContent,
     Custom(R),
 }
 
@@ -501,7 +506,8 @@ impl<K: KeyExtractor, B: Bypasser> CacheBuilder<K, B> {
     ///
     /// Regardless of this setting, requests with `Authorization` bypass the cache, and
     /// responses that have `Set-Cookie` or `Vary` on any header not covered by the cache key
-    /// (see [`KeyExtractor::vary_headers`]) are never stored.
+    /// (see [`KeyExtractor::vary_headers`]) are never stored. Neither are partial responses
+    /// (`206` or `Content-Range`) unless the request has `Range` and it's covered by the key.
     pub const fn obey_cache_control(mut self, v: bool) -> Self {
         self.opts.obey_cache_control = v;
         self
@@ -766,6 +772,11 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         request: Request,
         next: Next,
     ) -> Result<ResponseType<B::BypassReason>, CacheError> {
+        // A partial response can be shared only between the requests for the same range,
+        // i.e. when the request asks for one & `Range` is part of the cache key.
+        let range_in_key = request.headers().contains_key(RANGE)
+            && self.key_extractor.vary_headers().contains(&RANGE);
+
         // Execute the response & get the headers
         let response = next.run(request).await;
 
@@ -774,6 +785,17 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             return Ok(ResponseType::Streamed(
                 response,
                 CacheBypassReason::HTTPError,
+            ));
+        }
+
+        // Do not cache partial responses unless they're stored under the key of their range,
+        // otherwise they'd be served to the requests for the full content (or other ranges).
+        let is_partial = response.status() == StatusCode::PARTIAL_CONTENT
+            || response.headers().contains_key(CONTENT_RANGE);
+        if is_partial && !range_in_key {
+            return Ok(ResponseType::Streamed(
+                response,
+                CacheBypassReason::PartialContent,
             ));
         }
 
@@ -887,11 +909,13 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
 ///
 /// Canisters choose the content encoding based on `Accept-Encoding` (often without `Vary`),
 /// and might reflect `Origin` in CORS headers, so the responses differ between their values.
+/// `If-Range` makes the request a range one upstream, even without `Range`.
 /// CORS preflight headers are absent in regular requests, they're included so that
 /// the responses with a common `Vary: Origin, Access-Control-Request-Method,
 /// Access-Control-Request-Headers` can still be cached.
-static KEY_HEADERS: [HeaderName; 5] = [
+static KEY_HEADERS: [HeaderName; 6] = [
     RANGE,
+    IF_RANGE,
     ACCEPT_ENCODING,
     ORIGIN,
     ACCESS_CONTROL_REQUEST_METHOD,
@@ -905,7 +929,7 @@ fn hash_field(hash: &mut Sha1, field: &[u8]) {
 }
 
 /// Key extractor that is keyed by method, authority, path & query and the values of
-/// `Range`, `Accept-Encoding`, `Origin` and CORS preflight request headers.
+/// `Range`, `If-Range`, `Accept-Encoding`, `Origin` and CORS preflight request headers.
 #[derive(Clone, Debug)]
 pub struct KeyExtractorUriRange;
 
@@ -1146,6 +1170,49 @@ mod tests {
         response
     }
 
+    /// Serves a chunked asset the way `ic-http-gateway-protocol` does: a request with
+    /// `Range` or `If-Range` gets the first chunk as `206`, the others get the full content.
+    async fn handler_chunked(request: Request<Body>) -> Response<Body> {
+        let headers = request.headers();
+        if !headers.contains_key(RANGE) && !headers.contains_key(IF_RANGE) {
+            return Response::new(Body::from("0123456789"));
+        }
+
+        let mut response = Response::new(Body::from("01234"));
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response
+            .headers_mut()
+            .insert(CONTENT_RANGE, hval!("bytes 0-4/10"));
+        response
+    }
+
+    async fn handler_content_range_200(_request: Request<Body>) -> impl IntoResponse {
+        ([(CONTENT_RANGE, "bytes 0-4/10")], "01234")
+    }
+
+    /// Sends a GET request with given headers, returns the response status, cache status & body
+    async fn dispatch_with_headers(
+        router: &mut Router,
+        uri: &str,
+        headers: &[(HeaderName, &'static str)],
+    ) -> (StatusCode, CacheStatus, String) {
+        let mut req = Request::get(uri).body(Body::from("")).unwrap();
+        for (k, v) in headers {
+            req.headers_mut().append(k, HeaderValue::from_static(v));
+        }
+
+        let result = router.call(req).await.unwrap();
+        let status = result.status();
+        let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+        let body = to_bytes(result.into_body(), usize::MAX).await.unwrap();
+
+        (
+            status,
+            cache_status,
+            String::from_utf8_lossy(&body).to_string(),
+        )
+    }
+
     /// Sends a GET request with an optional header, returns the cache status, response headers & body
     async fn dispatch_with_header(
         router: &mut Router,
@@ -1293,6 +1360,9 @@ mod tests {
 
         // Headers outside of the key don't affect it
         assert_eq!(key(&[(&COOKIE, "foo")]), key1);
+
+        // If-Range w/o Range makes the request a range one upstream, so it changes the key
+        assert_ne!(key(&[(&IF_RANGE, "\"etag\"")]), key1);
 
         let mut keys = HashSet::new();
         for name in &KEY_HEADERS {
@@ -2161,6 +2231,112 @@ mod tests {
 
         cache.housekeep();
         assert_eq!(cache.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_cache_partial_content() {
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorUriRange).build().unwrap());
+
+        let mut app = Router::new()
+            .route("/chunked", get(handler_chunked))
+            .route("/content_range_200", get(handler_content_range_200))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let uri = "http://example.com/chunked";
+        let common = [
+            (ACCEPT_ENCODING, "gzip, deflate, br"),
+            (ORIGIN, "https://a.example"),
+        ];
+        let with = |extra: &[(HeaderName, &'static str)]| [&common[..], extra].concat();
+
+        // If-Range w/o Range gets the first chunk, which isn't stored
+        let (status, cache_status, body) =
+            dispatch_with_headers(&mut app, uri, &with(&[(IF_RANGE, "\"etag\"")])).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::PartialContent)
+        );
+        assert_eq!(body, "01234");
+        cache.housekeep();
+        assert_eq!(cache.len(), 0);
+
+        // So the plain request with the same headers gets the full content, then from the cache
+        for hit in [false, true] {
+            let (status, cache_status, body) = dispatch_with_headers(&mut app, uri, &common).await;
+            assert_eq!(status, StatusCode::OK, "{hit}");
+            assert!(
+                matches!(
+                    (hit, cache_status),
+                    (false, CacheStatus::Miss(_)) | (true, CacheStatus::Hit(_))
+                ),
+                "{hit}"
+            );
+            assert_eq!(body, "0123456789", "{hit}");
+        }
+
+        // Partial response to the request with Range is stored under the key of that range
+        let range = with(&[(RANGE, "bytes=0-4")]);
+        for hit in [false, true] {
+            let (status, cache_status, body) = dispatch_with_headers(&mut app, uri, &range).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{hit}");
+            assert!(
+                matches!(
+                    (hit, cache_status),
+                    (false, CacheStatus::Miss(_)) | (true, CacheStatus::Hit(_))
+                ),
+                "{hit}"
+            );
+            assert_eq!(body, "01234", "{hit}");
+        }
+
+        // ... & doesn't affect the plain request
+        let (status, cache_status, body) = dispatch_with_headers(&mut app, uri, &common).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(cache_status, CacheStatus::Hit(_)));
+        assert_eq!(body, "0123456789");
+
+        // Range with If-Range doesn't share the entry with the Range alone
+        let (status, cache_status, _) = dispatch_with_headers(
+            &mut app,
+            uri,
+            &with(&[(RANGE, "bytes=0-4"), (IF_RANGE, "\"etag\"")]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert!(matches!(cache_status, CacheStatus::Miss(_)));
+
+        // Content-Range makes the response partial whatever its status
+        let (status, cache_status, _) =
+            dispatch_with_headers(&mut app, "http://example.com/content_range_200", &common).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::PartialContent)
+        );
+
+        cache.housekeep();
+        assert_eq!(cache.len(), 3);
+
+        // Partial responses aren't stored if Range isn't part of the key
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorTest).build().unwrap());
+        let mut app = Router::new()
+            .route("/chunked", get(handler_chunked))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let (status, cache_status, body) =
+            dispatch_with_headers(&mut app, "/chunked", &[(RANGE, "bytes=0-4")]).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::PartialContent)
+        );
+        assert_eq!(body, "01234");
+
+        let (status, cache_status, body) = dispatch_with_headers(&mut app, "/chunked", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(cache_status, CacheStatus::Miss(_)));
+        assert_eq!(body, "0123456789");
     }
 
     #[tokio::test(start_paused = true)]
