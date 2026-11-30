@@ -21,7 +21,7 @@ use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
     CertificatesPage, DomainStatus as DomainStatusApi, FetchTaskError, GetDomainStatusError,
     GetLastChangeTimeError, HasNextTaskError, InputTask as InputTaskApi, ListCertificatesPageError,
-    ListCertificatesPageInput, ScheduledTask as ScheduledTaskApi, SubmitTaskError,
+    ListCertificatesPageInput, MAX_PAGE_LIMIT, ScheduledTask as ScheduledTaskApi, SubmitTaskError,
     TaskResult as TaskResultApi, TryAddTaskError,
 };
 use tokio::{
@@ -387,6 +387,7 @@ impl Repository for CanisterClient {
     ) -> Result<Vec<RegisteredDomain>, RepositoryError> {
         let mut registered_domains = vec![];
         let mut start_key = None;
+        let mut legacy = 0;
 
         for _ in 0..MAX_PAGES {
             let response = if use_update {
@@ -394,7 +395,7 @@ impl Repository for CanisterClient {
                     "list_certificates_page",
                     &ListCertificatesPageInput {
                         start_key,
-                        limit: None,
+                        limit: Some(MAX_PAGE_LIMIT),
                     },
                 )
                 .await?
@@ -403,7 +404,7 @@ impl Repository for CanisterClient {
                         "list_certificates_page",
                         &ListCertificatesPageInput {
                             start_key,
-                            limit: None,
+                            limit: Some(MAX_PAGE_LIMIT),
                         },
                     )
                     .await?
@@ -413,6 +414,12 @@ impl Repository for CanisterClient {
                 .items
                 .into_iter()
                 .map(|mut reg| {
+                    if self.certificate_cipher.is_legacy(&reg.enc_cert)
+                        || self.certificate_cipher.is_legacy(&reg.enc_priv_key)
+                    {
+                        legacy += 1;
+                    }
+
                     reg.enc_cert = self.decrypt_field(FIELD_CERT, &reg.domain, &reg.enc_cert)?;
                     reg.enc_priv_key =
                         self.decrypt_field(FIELD_PRIV_KEY, &reg.domain, &reg.enc_priv_key)?;
@@ -429,6 +436,13 @@ impl Repository for CanisterClient {
             start_key = response.next_key;
 
             if start_key.is_none() {
+                if legacy > 0 {
+                    warn!(
+                        "{legacy} of {} registrations are stored in the legacy encryption format",
+                        registered_domains.len()
+                    );
+                }
+
                 return Ok(registered_domains);
             }
         }
@@ -1215,10 +1229,10 @@ mod test {
         // First page starts at the beginning, the second continues from `next_key`.
         let first = state.arg::<ListCertificatesPageInput>(0);
         assert_eq!(first.start_key, None);
-        assert_eq!(first.limit, None);
+        assert_eq!(first.limit, Some(MAX_PAGE_LIMIT));
         let second = state.arg::<ListCertificatesPageInput>(1);
         assert_eq!(second.start_key, Some("b.example.com".into()));
-        assert_eq!(second.limit, None);
+        assert_eq!(second.limit, Some(MAX_PAGE_LIMIT));
     }
 
     #[tokio::test]

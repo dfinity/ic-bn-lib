@@ -18,10 +18,25 @@ const MIN_ENCRYPTED_DATA_LEN: usize = NONCE_LEN + AUTH_TAG_LEN + 1;
 /// Legacy blobs (`nonce || ciphertext`, no associated data) have no marker.
 const MAGIC: &[u8] = b"CDv2";
 
+/// Which format is written and which formats are accepted. Allows rolling out the bound format
+/// without breaking instances that run older versions sharing the same canister.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum EncryptionMode {
+    /// Write the legacy format (not bound to its context), read both formats.
+    /// Data written in this mode is readable by older versions.
+    #[default]
+    Legacy,
+    /// Write the bound format, read both formats.
+    /// Data written in this mode is NOT readable by versions that predate the bound format.
+    Bound,
+    /// Write and read only the bound format.
+    Strict,
+}
+
 /// A cryptographic cipher for encrypting and decrypting certificate data.
 pub struct CertificateCipher {
     cipher: XChaCha20Poly1305,
-    allow_legacy: bool,
+    mode: EncryptionMode,
 }
 
 // Custom Debug implementation to avoiding exposing any sensitive data.
@@ -34,13 +49,14 @@ impl std::fmt::Debug for CertificateCipher {
 impl CertificateCipher {
     /// Creates a new CertificateCipher.
     ///
-    /// `allow_legacy` makes it also decrypt blobs written in the legacy format, which is not bound
-    /// to any associated data. It exists only to migrate existing data and should be disabled once
-    /// all stored blobs have been re-encrypted (i.e. their certificates re-issued or renewed).
-    pub fn new(key: &Key, allow_legacy: bool) -> Self {
+    /// The legacy format is not bound to any associated data, `mode` controls whether it's still
+    /// written and accepted (see [`EncryptionMode`]). Accepting it exists only to migrate existing
+    /// data and should be disabled once all stored blobs have been re-encrypted in the bound
+    /// format (i.e. their certificates re-issued or renewed in [`EncryptionMode::Bound`]).
+    pub fn new(key: &Key, mode: EncryptionMode) -> Self {
         Self {
             cipher: XChaCha20Poly1305::new(key),
-            allow_legacy,
+            mode,
         }
     }
 
@@ -71,6 +87,8 @@ impl CertificateCipher {
 
 impl CiphersCertificates for CertificateCipher {
     /// Encrypts the provided data using XChaCha20Poly1305, binding it to `aad`.
+    ///
+    /// In [`EncryptionMode::Legacy`] the legacy format is written instead, which ignores `aad`.
     fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
         if data.is_empty() {
             return Err(CipherError::InvalidInput(
@@ -82,8 +100,14 @@ impl CiphersCertificates for CertificateCipher {
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = XNonce::from_slice(&nonce_bytes);
 
-        // The format marker is authenticated too
-        let aad = [MAGIC, aad].concat();
+        // The legacy format has no marker & no associated data
+        let (magic, aad) = if self.mode == EncryptionMode::Legacy {
+            (&[][..], vec![])
+        } else {
+            // The format marker is authenticated too
+            (MAGIC, [MAGIC, aad].concat())
+        };
+
         let encrypted_data = self
             .cipher
             .encrypt(
@@ -95,8 +119,8 @@ impl CiphersCertificates for CertificateCipher {
             )
             .map_err(|e| CipherError::EncryptionFailed(format!("Encryption failed: {e}")))?;
 
-        let mut result = Vec::with_capacity(MAGIC.len() + NONCE_LEN + encrypted_data.len());
-        result.extend_from_slice(MAGIC);
+        let mut result = Vec::with_capacity(magic.len() + NONCE_LEN + encrypted_data.len());
+        result.extend_from_slice(magic);
         result.extend_from_slice(&nonce_bytes);
         result.extend_from_slice(&encrypted_data);
 
@@ -105,8 +129,8 @@ impl CiphersCertificates for CertificateCipher {
 
     /// Decrypts the provided encrypted data, which must be bound to `aad`.
     ///
-    /// If `allow_legacy` is set, legacy blobs (encrypted without associated data) are also
-    /// accepted: they are NOT bound to `aad` and decrypt regardless of its value.
+    /// Unless in [`EncryptionMode::Strict`], legacy blobs (encrypted without associated data) are
+    /// also accepted: they are NOT bound to `aad` and decrypt regardless of its value.
     fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
         let res = encrypted_data.strip_prefix(MAGIC).map_or_else(
             || {
@@ -121,9 +145,13 @@ impl CiphersCertificates for CertificateCipher {
         // it by chance: try the legacy format on any failure. A bound blob can't be decrypted this
         // way since the nonce & ciphertext would be misaligned.
         match res {
-            Err(_) if self.allow_legacy => self.decrypt_raw(encrypted_data, &[]),
+            Err(_) if self.mode != EncryptionMode::Strict => self.decrypt_raw(encrypted_data, &[]),
             res => res,
         }
+    }
+
+    fn is_legacy(&self, encrypted_data: &[u8]) -> bool {
+        !encrypted_data.starts_with(MAGIC)
     }
 }
 
@@ -137,7 +165,7 @@ mod tests {
         /// Creates a new CertificateCipher with a randomly generated key.
         pub fn new_with_random_key() -> Self {
             let key = XChaCha20Poly1305::generate_key(&mut OsRng);
-            Self::new(&key, false)
+            Self::new(&key, EncryptionMode::Strict)
         }
     }
 
@@ -256,7 +284,7 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
 
         // Even when legacy blobs are accepted, a bound blob can't be decrypted with another context
         let key = XChaCha20Poly1305::generate_key(&mut OsRng);
-        let cipher = CertificateCipher::new(&key, true);
+        let cipher = CertificateCipher::new(&key, EncryptionMode::Bound);
         let encrypted = cipher.encrypt(b"secret", AAD).unwrap();
         assert!(cipher.decrypt(&encrypted, b"cert\0other.com").is_err());
         assert_eq!(cipher.decrypt(&encrypted, AAD).unwrap(), b"secret");
@@ -268,12 +296,12 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
         let legacy = encrypt_legacy(&key, b"secret");
 
         assert!(
-            CertificateCipher::new(&key, false)
+            CertificateCipher::new(&key, EncryptionMode::Strict)
                 .decrypt(&legacy, AAD)
                 .is_err()
         );
         assert_eq!(
-            CertificateCipher::new(&key, true)
+            CertificateCipher::new(&key, EncryptionMode::Bound)
                 .decrypt(&legacy, AAD)
                 .unwrap(),
             b"secret"
@@ -287,10 +315,50 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
             .unwrap();
         let legacy = [nonce.as_slice(), &ct].concat();
         assert_eq!(
-            CertificateCipher::new(&key, true)
+            CertificateCipher::new(&key, EncryptionMode::Bound)
                 .decrypt(&legacy, AAD)
                 .unwrap(),
             b"secret"
         );
+    }
+
+    #[test]
+    fn test_legacy_mode_writes_the_legacy_format() {
+        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let cipher = CertificateCipher::new(&key, EncryptionMode::Legacy);
+        let encrypted = cipher.encrypt(b"secret", AAD).unwrap();
+        assert!(cipher.is_legacy(&encrypted));
+
+        // Readable the way older versions read it: no marker, no associated data
+        let (nonce, ct) = encrypted.split_at(NONCE_LEN);
+        assert_eq!(
+            XChaCha20Poly1305::new(&key)
+                .decrypt(XNonce::from_slice(nonce), ct)
+                .unwrap(),
+            b"secret"
+        );
+
+        // Accepted by all modes except Strict
+        for mode in [EncryptionMode::Legacy, EncryptionMode::Bound] {
+            assert_eq!(
+                CertificateCipher::new(&key, mode)
+                    .decrypt(&encrypted, AAD)
+                    .unwrap(),
+                b"secret"
+            );
+        }
+        assert!(
+            CertificateCipher::new(&key, EncryptionMode::Strict)
+                .decrypt(&encrypted, AAD)
+                .is_err()
+        );
+
+        // Bound data written by other instances is readable in Legacy mode too
+        let bound = CertificateCipher::new(&key, EncryptionMode::Bound)
+            .encrypt(b"secret", AAD)
+            .unwrap();
+        assert!(!cipher.is_legacy(&bound));
+        assert_eq!(cipher.decrypt(&bound, AAD).unwrap(), b"secret");
+        assert!(cipher.decrypt(&bound, b"cert\0other.com").is_err());
     }
 }

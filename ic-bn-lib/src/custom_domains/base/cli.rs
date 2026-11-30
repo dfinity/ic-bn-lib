@@ -6,7 +6,10 @@ use fqdn::FQDN;
 use humantime::parse_duration;
 use reqwest::Url;
 
-use crate::tls::acme::{AcmeUrl, dns::cloudflare::DEFAULT_CLOUDFLARE_URL};
+use crate::{
+    custom_domains::base::types::cipher::EncryptionMode,
+    tls::acme::{AcmeUrl, dns::cloudflare::DEFAULT_CLOUDFLARE_URL},
+};
 
 #[derive(Debug, Args)]
 pub struct CustomDomainsCli {
@@ -54,11 +57,17 @@ pub struct CustomDomainsCli {
     #[clap(env, long, required = false)]
     pub custom_domains_encryption_key: String,
 
-    /// Reject certificates stored in the legacy encrypted format, which is not bound to the domain
-    /// it belongs to. Enable once all stored certificates were issued or renewed by a version that
-    /// binds them.
-    #[clap(env, long)]
-    pub custom_domains_encryption_reject_legacy: bool,
+    /// How certificates are encrypted in the canister storage. Binding them to their domain is
+    /// rolled out in stages, since versions before `bound` can't read bound data:
+    /// - `legacy`: write the legacy (unbound) format, read both. Compatible with older versions.
+    /// - `bound`: write the bound format, read both. Switch to it once all instances sharing the
+    ///   canister run a version that supports it. Rolling back to an older version is unsafe
+    ///   after that, until all certificates written in this mode are re-issued in `legacy` mode.
+    /// - `strict`: read & write only the bound format. Switch to it once no legacy data is left
+    ///   (i.e. the client no longer logs legacy-format certificates). Any remaining legacy data
+    ///   fails the whole refresh, and the renewal & deletion of that domain.
+    #[clap(env, long, value_enum, default_value_t = EncryptionMode::Legacy)]
+    pub custom_domains_encryption_mode: EncryptionMode,
 
     /// Domain that the clients delegate their entries (ACME & canister) to
     #[clap(env, long, default_value = "icp2.io")]
@@ -431,6 +440,28 @@ mod test {
     }
 
     #[test]
+    fn encryption_mode_defaults_to_legacy_and_accepts_the_stages() {
+        assert_eq!(
+            parse(&[]).custom_domains_encryption_mode,
+            EncryptionMode::Legacy
+        );
+
+        for (v, mode) in [
+            ("legacy", EncryptionMode::Legacy),
+            ("bound", EncryptionMode::Bound),
+            ("strict", EncryptionMode::Strict),
+        ] {
+            assert_eq!(
+                parse(&[&format!("--custom-domains-encryption-mode={v}")])
+                    .custom_domains_encryption_mode,
+                mode
+            );
+        }
+
+        assert!(try_parse(&["--custom-domains-encryption-mode=v2"]).is_err());
+    }
+
+    #[test]
     fn workers_count_is_an_unvalidated_usize() {
         // No lower bound is enforced by the CLI itself
         assert_eq!(
@@ -475,7 +506,7 @@ mod test {
             "custom_domains_cloudflare_url",
             "custom_domains_cloudflare_token",
             "custom_domains_encryption_key",
-            "custom_domains_encryption_reject_legacy",
+            "custom_domains_encryption_mode",
             "custom_domains_delegation_domain",
             "custom_domains_acme_url",
             "custom_domains_acme_account",
