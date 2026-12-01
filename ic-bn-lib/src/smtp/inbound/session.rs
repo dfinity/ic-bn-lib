@@ -128,21 +128,23 @@ impl<S: AsyncReadWrite> Session<S> {
         if let Some(v) = self.cfg.greeting_delay {
             let mut buf = [0; 256];
             match self.stream.read(&mut buf).timeout(v).await {
+                // Zero-length read means that the client has closed the connection
+                Ok(Ok(0)) => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
                 Ok(Ok(bytes_read)) => {
-                    if bytes_read > 0 {
-                        self.metrics
-                            .bytes_rx
-                            .with_label_values(&self.labels)
-                            .inc_by(bytes_read as u64);
+                    self.metrics
+                        .bytes_rx
+                        .with_label_values(&self.labels)
+                        .inc_by(bytes_read as u64);
 
-                        self.reply(
-                            "501",
-                            "5.7.1",
-                            "Client sent command before greeting banner.",
-                        )
-                        .await?;
-                        return Err(SessionError::SendsBeforeGreeting);
-                    }
+                    self.reply(
+                        "501",
+                        "5.7.1",
+                        "Client sent command before greeting banner.",
+                    )
+                    .await?;
+                    return Err(SessionError::SendsBeforeGreeting);
                 }
                 Ok(Err(e)) => return Err(e.into()),
                 Err(_) => {}
@@ -442,6 +444,10 @@ impl<S: AsyncReadWrite> Session<S> {
                 // Read from the client with a timeout
                 res = self.stream.read(&mut buf).timeout(self.cfg.timeout) => {
                     match res {
+                        // Zero-length read means that the client has closed the connection
+                        Ok(Ok(0)) => {
+                            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                        }
                         Ok(Ok(bytes_read)) => {
                             let upgrade = self.ingest(&buf[..bytes_read]).await?;
                             if matches!(upgrade, SessionUpgrade::StartTls) {
