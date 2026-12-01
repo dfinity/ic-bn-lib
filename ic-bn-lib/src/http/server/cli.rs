@@ -38,7 +38,7 @@ pub struct HttpServerCli {
     #[clap(env, long, value_parser = parse_duration)]
     pub http_server_idle_timeout: Option<Duration>,
 
-    /// TLS handshake timeout
+    /// TLS handshake timeout. Also limits the time to read the Proxy Protocol header, if enabled
     #[clap(env, long, default_value = "15s", value_parser = parse_duration)]
     pub http_server_tls_handshake_timeout: Duration,
 

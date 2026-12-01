@@ -140,11 +140,19 @@ impl Conn {
         // Wrap with traffic counter
         let (stream, stats) = AsyncCounter::new(stream);
 
-        // Read & parse Proxy Protocol v2 header if configured
+        // Read & parse Proxy Protocol v2 header if configured.
+        // Bound it with the TLS handshake timeout & stop on shutdown since nothing else does at this point.
         let (stream, proxy_hdr): (Box<dyn AsyncReadWrite>, Option<ProxyHeader>) =
             if self.options.proxy_protocol_mode != ProxyProtocolMode::Off {
-                let (stream, hdr) = ProxyProtocolStream::accept(stream)
+                let (stream, hdr) = self
+                    .token_graceful
+                    .run_until_cancelled(timeout(
+                        self.options.tls_handshake_timeout,
+                        ProxyProtocolStream::accept(stream),
+                    ))
                     .await
+                    .context("shutting down while waiting for Proxy Protocol header")?
+                    .context("Proxy Protocol header read timed out")?
                     .context("unable to accept Proxy Protocol")?;
 
                 if self.options.proxy_protocol_mode == ProxyProtocolMode::Forced && hdr.is_none() {
@@ -1703,6 +1711,69 @@ mod test {
             err.to_string().contains("TLS handshake timed out"),
             "{err:#}"
         );
+        assert!(is_empty(&registry, "conn_total"));
+    }
+
+    #[tokio::test]
+    async fn test_conn_handle_proxy_protocol_header_timeout() {
+        // Silent client, partial prefix & full prefix followed by silence
+        let mut full_prefix = ppp::v2::PROTOCOL_PREFIX.to_vec();
+        full_prefix.extend_from_slice(&[0x21, 0x11, 0x01, 0x00]);
+        let inputs: [&[u8]; 3] = [b"", &ppp::v2::PROTOCOL_PREFIX[..8], &full_prefix];
+
+        for mode in [ProxyProtocolMode::Enabled, ProxyProtocolMode::Forced] {
+            for input in inputs {
+                let registry = Registry::new();
+                let opts = ServerOptions {
+                    proxy_protocol_mode: mode,
+                    tls_handshake_timeout: Duration::from_millis(100),
+                    ..test_opts()
+                };
+                let conn = make_conn(opts, &registry, Router::new(), None);
+
+                let (mut client, server) = tcp_pair().await;
+                client.write_all(input).await.unwrap();
+
+                let res = timeout(Duration::from_secs(5), conn.handle(Box::new(server)))
+                    .await
+                    .expect("Proxy Protocol header timeout did not fire");
+
+                let err = res.expect_err("header read must have timed out");
+                assert!(
+                    err.to_string()
+                        .contains("Proxy Protocol header read timed out"),
+                    "{err:#}"
+                );
+                assert!(is_empty(&registry, "conn_total"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_conn_handle_proxy_protocol_header_shutdown() {
+        let registry = Registry::new();
+        let opts = ServerOptions {
+            proxy_protocol_mode: ProxyProtocolMode::Enabled,
+            tls_handshake_timeout: Duration::from_secs(60),
+            ..test_opts()
+        };
+        let conn = make_conn(opts, &registry, Router::new(), None);
+
+        // The client connects but never sends anything
+        let (_client, server) = tcp_pair().await;
+
+        let token = conn.token_graceful.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            token.cancel();
+        });
+
+        let res = timeout(Duration::from_secs(5), conn.handle(Box::new(server)))
+            .await
+            .expect("shutdown did not stop the Proxy Protocol header read");
+
+        let err = res.expect_err("header read must have been cancelled");
+        assert!(err.to_string().contains("shutting down"), "{err:#}");
         assert!(is_empty(&registry, "conn_total"));
     }
 }

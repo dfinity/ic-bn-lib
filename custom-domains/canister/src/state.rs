@@ -549,10 +549,21 @@ impl CanisterState {
                     entry.wildcard = task.wildcard.unwrap_or(false);
                 }
 
+                // Deletion validation only checks that the `_canister-id` TXT record is
+                // absent, which a bypass-registered domain never needed, so it proves
+                // nothing for it. Deleting one requires the bypass token instead, which
+                // the submitter signals (as for `Issue`/`Update`) by setting `canister_id`.
+                if task.kind == TaskKind::Delete
+                    && entry.bypass_validation
+                    && task.canister_id.is_none()
+                {
+                    return Err(TryAddTaskError::Unauthorized);
+                }
+
                 // Prevent scheduling concurrent tasks for domain if:
                 // - there is already a task for the domain that is not a renewal task
                 // - there is a renewal task for the domain, unless it is a `Delete` (which only
-                //   the owner can pass validation for) of a renewal not yet taken that is near
+                //   the owner can be authorized for) of a renewal not yet taken that is near
                 //   expiry or backing off after a failure (if the `Delete` fails, the renewal is
                 //   restored with its retry state, see `replaced_renewal`)
                 // - a renewal is due but not yet created, and the task is an `Issue`/`Update`
@@ -2191,8 +2202,9 @@ mod tests {
 
     #[test]
     fn test_try_add_task_delete_does_not_disturb_bypass_validation() {
-        // A Delete never carries a canister_id; it must not clear bypass_validation for
-        // a domain it fails to actually delete (e.g. DNS validation rejects it later).
+        // A Delete's canister_id only signals bypass authorization; it must not clear or
+        // retarget bypass_validation for a domain it fails to actually delete (e.g. DNS
+        // validation rejects it later).
         let mut state = create_test_empty_state();
         let now = 1000;
         let bypass_canister_id = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
@@ -2221,7 +2233,7 @@ mod tests {
                     domain: domain.clone(),
                     kind: TaskKind::Delete,
                     wildcard: None,
-                    canister_id: None,
+                    canister_id: Some(Principal::anonymous()),
                 },
                 now,
             )
@@ -2230,6 +2242,79 @@ mod tests {
         let entry = state.domains.get(&domain).unwrap();
         assert!(entry.bypass_validation);
         assert_eq!(entry.canister_id, Some(bypass_canister_id));
+    }
+
+    #[test]
+    fn test_try_add_task_delete_of_bypass_domain_requires_bypass_authorization() {
+        let mut state = create_test_empty_state();
+        let now = 1000;
+        let bypass_canister_id = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+        let delete = |domain: &str, canister_id| InputTask {
+            domain: domain.to_string(),
+            kind: TaskKind::Delete,
+            wildcard: None,
+            canister_id,
+        };
+
+        // A bypass-registered and a fully validated domain, each with a near-expiry
+        // certificate and a pending Renew.
+        for (domain, canister_id) in [
+            ("bypass.example.com", Some(bypass_canister_id)),
+            ("full.example.com", None),
+        ] {
+            state
+                .try_add_task(
+                    InputTask {
+                        domain: domain.to_string(),
+                        kind: TaskKind::Issue,
+                        wildcard: None,
+                        canister_id,
+                    },
+                    0,
+                )
+                .unwrap();
+            let mut entry = state.domains.get(&domain.to_string()).unwrap();
+            entry.task = Some(TaskKind::Renew);
+            entry.not_before = Some(0);
+            entry.not_after = Some(now + 1);
+            state.domains.insert(domain.to_string(), entry);
+        }
+
+        // Without the bypass authorization the Delete is rejected and nothing changes,
+        // in particular it does not replace the pending Renew.
+        let before = state
+            .domains
+            .get(&"bypass.example.com".to_string())
+            .unwrap();
+        assert!(matches!(
+            state.try_add_task(delete("bypass.example.com", None), now),
+            Err(TryAddTaskError::Unauthorized)
+        ));
+        assert_eq!(
+            state
+                .domains
+                .get(&"bypass.example.com".to_string())
+                .unwrap(),
+            before
+        );
+
+        // With it, the Delete is accepted.
+        state
+            .try_add_task(
+                delete("bypass.example.com", Some(Principal::anonymous())),
+                now,
+            )
+            .expect("authorized delete should be accepted");
+        let entry = state
+            .domains
+            .get(&"bypass.example.com".to_string())
+            .unwrap();
+        assert_eq!(entry.task, Some(TaskKind::Delete));
+
+        // A fully validated domain is still deletable without it.
+        state
+            .try_add_task(delete("full.example.com", None), now)
+            .expect("delete of a fully validated domain should be accepted");
     }
 
     #[test]

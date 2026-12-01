@@ -59,7 +59,7 @@ pub async fn setup(
         }
 
         let key = Key::from_slice(&key);
-        let cipher = CertificateCipher::new(key);
+        let cipher = CertificateCipher::new(key, cli.custom_domains_encryption_mode);
         Arc::new(cipher)
     };
 
@@ -167,7 +167,10 @@ mod test {
     use fqdn::FQDN;
 
     use super::*;
-    use crate::{principal, reqwest::Url, tls::acme::AcmeUrl};
+    use crate::{
+        custom_domains::base::types::cipher::EncryptionMode, principal, reqwest::Url,
+        tls::acme::AcmeUrl,
+    };
 
     /// A CLI config whose file paths do not exist, so `setup()` can never reach
     /// the network: it fails on the first thing it needs from disk.
@@ -183,6 +186,7 @@ mod test {
             custom_domains_cloudflare_url: Url::parse("http://127.0.0.1:1/").unwrap(),
             custom_domains_cloudflare_token: "token".to_string(),
             custom_domains_encryption_key: encryption_key.to_string(),
+            custom_domains_encryption_mode: EncryptionMode::Legacy,
             custom_domains_delegation_domain: FQDN::from_str("icp2.io").unwrap(),
             custom_domains_acme_url: AcmeUrl::LetsEncryptStaging,
             custom_domains_acme_account: PathBuf::from("/nonexistent/ic-bn-lib-test/acme.json"),

@@ -1475,6 +1475,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_delete_domain_ignores_non_bearer_authorization_header() {
+        // Unlike POST/PATCH, a non-Bearer Authorization header must not reject a DELETE:
+        // it just carries no bypass token.
+        let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_deletion()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let mut mock_repository = MockRepository::new();
+        mock_repository
+            .expect_try_add_task()
+            .withf(|task| task.kind == TaskKind::Delete && task.canister_id.is_none())
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let router = create_test_router_with_bypass_token(
+            mock_repository,
+            mock_validator,
+            Some(BYPASS_TOKEN.to_string()),
+        );
+
+        let (status, _) = domain_request_with_query_and_auth(
+            router,
+            "DELETE",
+            "example.org",
+            None,
+            Some("Basic dXNlcjpwYXNz"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
     async fn test_patch_domain_bypass_token_and_canister_id_uses_limited_validation() {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();

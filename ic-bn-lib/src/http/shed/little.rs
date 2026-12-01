@@ -73,6 +73,9 @@ pub struct LoadShedConf {
     stats: Mutex<ConfStats>,
     /// Number of requests that were served
     requests: AtomicU64,
+    /// How many latency samples must be recorded after changing the concurrency
+    /// before the control loop may run again.
+    min_samples: u64,
 }
 
 #[derive(Debug)]
@@ -93,6 +96,8 @@ struct ConfStats {
     last_changed: Instant,
     /// Average throughput when at the previous concurrency value.
     previous_throughput: f64,
+    /// The number of latency samples recorded since the concurrency was last changed.
+    samples: u64,
 }
 
 // size of system [req] = target latency [s] * throughput [r/s]
@@ -109,6 +114,12 @@ struct ConfStats {
 
 impl LoadShedConf {
     pub fn new(ewma_param: f64, target: f64, passthrough_count: u64) -> Self {
+        // Increasing the concurrency adjusts the averages by at most
+        // `target / concurrency` (see `stop()`), and this many samples
+        // can move them back by up to that much (see `MAX_STEP`).
+        // The cast saturates on bad input instead of panicking.
+        let min_samples = (1.0 / (ewma_param * MAX_STEP)).ceil() as u64;
+
         Self {
             passthrough_count,
             target,
@@ -125,8 +136,11 @@ impl LoadShedConf {
                 previous_concurrency: 0,
                 last_changed: Instant::now(),
                 previous_throughput: 0.0,
+                // Nothing to wait for before the concurrency is first changed
+                samples: min_samples,
             }),
             requests: AtomicU64::new(0),
+            min_samples,
         }
     }
 
@@ -227,24 +241,38 @@ impl LoadShedConf {
         if at_max_concurrency {
             stats.average_latency_at_capacity = ewma(stats.average_latency_at_capacity);
         }
+        stats.samples = stats.samples.saturating_add(1);
 
         // Only ever change max concurrency if we're at the limit as we need
         // measurements to have happened at the current limit.
         // Also, introduce a max rate of change that's somewhat magically
         // related to the latency and ewma parameter to prevent this from
         // changing too quickly.
+        // And wait for enough samples to be able to correct the estimate that
+        // the averages were adjusted by when the concurrency was last changed:
+        // the samples can only move them by a bounded step each. Acting before
+        // that would mean acting on that estimate instead of the measurements,
+        // e.g. reading it as an overload right after increasing the concurrency
+        // and decreasing it again, which would keep it stuck at 1-2.
         if stats.last_changed.elapsed().as_secs_f64()
             > (stats.average_latency / self.ewma_param) / 10.0
+            && stats.samples >= self.min_samples
             && at_max_concurrency
         {
             // Plausibly should be using average latency at capacity here and
             // stats.concurrency but this appears to work. It might do weird
             // things if it's been running under capacity for a while then spikes.
+            let concurrency = stats.concurrency;
             let current_concurrency = stats.concurrency - available_permits;
             let throughput = current_concurrency as f64 / stats.average_latency;
             // Was the throughput better or worse than it was previously.
-            let negative_gradient = (throughput > stats.previous_throughput)
-                ^ (current_concurrency > stats.previous_concurrency);
+            // If the concurrency in use didn't change then that doesn't tell anything
+            // about the gradient: leave it to the target latency to decide. Otherwise
+            // a slightly better latency would count as a negative gradient each time
+            // (and decrease the concurrency), e.g. when the requests complete in bunches.
+            let negative_gradient = current_concurrency != stats.previous_concurrency
+                && ((throughput > stats.previous_throughput)
+                    ^ (current_concurrency > stats.previous_concurrency));
             if negative_gradient || (stats.average_latency > self.target) {
                 // Don't reduce concurrency below 1 or everything stops.
                 if stats.concurrency > 1 {
@@ -279,13 +307,24 @@ impl LoadShedConf {
                 // Adjust the average latency assuming that the change in
                 // concurrency doesn't affect the service latency, which is
                 // closer to the truth than the latency not changing.
+                // But don't let this estimate alone push the averages over the target:
+                // at low concurrency the factor is large (2x when going from 1 to 2).
+                // Whether the new concurrency is too much is left for the measurements
+                // to tell. This also bounds the adjustment by `target / concurrency`.
+                // Don't use f64::clamp() as it panics on bad input.
                 let latency_factor = stats.concurrency as f64 / (stats.concurrency as f64 - 1.0);
-                stats.average_latency *= latency_factor;
-                stats.average_latency_at_capacity *= latency_factor;
+                let rescale = |avg: f64| (avg * latency_factor).min(self.target.max(avg));
+                stats.average_latency = rescale(stats.average_latency);
+                stats.average_latency_at_capacity = rescale(stats.average_latency_at_capacity);
             }
 
             stats.previous_throughput = throughput;
             stats.previous_concurrency = current_concurrency;
+            // Only a change adjusts the averages, so there's nothing to wait for otherwise
+            // (e.g. when the concurrency can't go below 1).
+            if stats.concurrency != concurrency {
+                stats.samples = 0;
+            }
             stats.last_changed = Instant::now()
         }
     }
@@ -555,10 +594,12 @@ mod test {
         assert!((got - want).abs() < 1e-9, "expected {want}, got {got}");
     }
 
-    /// Rewind the "concurrency last changed" timestamp so that the control loop
-    /// is not rate-limited during the next `stop()` call.
+    /// Rewind the "concurrency last changed" timestamp and count enough samples
+    /// so that the control loop is not rate-limited during the next `stop()` call.
     fn unthrottle(conf: &LoadShedConf) {
-        conf.stats.lock().unwrap().last_changed = Instant::now() - Duration::from_secs(10);
+        let mut stats = conf.stats.lock().unwrap();
+        stats.last_changed = Instant::now() - Duration::from_secs(10);
+        stats.samples = conf.min_samples;
     }
 
     #[test]
@@ -573,6 +614,8 @@ mod test {
         assert_eq!(conf.max_queue_wait, Duration::from_millis(1500));
         assert_eq!(conf.max_hold, Duration::from_secs(6));
         assert_eq!(conf.requests.load(Ordering::SeqCst), 0);
+        // 1 / (ewma_param * MAX_STEP) samples between concurrency changes
+        assert_eq!(conf.min_samples, 16);
 
         // Both semaphores start with a single permit and the latency averages
         // start out at the target, so nothing is shed before any measurement.
@@ -586,6 +629,8 @@ mod test {
         assert_close(stats.average_latency, 1.5);
         assert_close(stats.average_latency_at_capacity, 1.5);
         assert_close(stats.previous_throughput, 0.0);
+        // Nothing to wait for before the concurrency is first changed
+        assert_eq!(stats.samples, 16);
     }
 
     #[test]
@@ -660,9 +705,10 @@ mod test {
 
         let stats = conf.stats.lock().unwrap();
         assert_eq!(stats.concurrency, 2);
-        // Averages are scaled by concurrency / (concurrency - 1) == 2.0
-        assert_close(stats.average_latency, 1.75);
-        assert_close(stats.average_latency_at_capacity, 1.75);
+        // Averages are scaled by concurrency / (concurrency - 1) == 2.0,
+        // but not over the target
+        assert_close(stats.average_latency, 1.0);
+        assert_close(stats.average_latency_at_capacity, 1.0);
         assert_close(stats.previous_throughput, 0.0);
         assert_eq!(stats.previous_concurrency, 0);
     }
@@ -767,6 +813,100 @@ mod test {
         // 1 in-flight request / 0.1s average latency
         assert_close(stats.previous_throughput, 10.0);
         assert_eq!(stats.previous_concurrency, 1);
+    }
+
+    #[test]
+    fn test_little_unchanged_concurrency_in_use_is_no_gradient() {
+        // As many requests in flight as at the last adjustment, with a slightly better
+        // latency than back then: that says nothing about the gradient, so it's up to
+        // the target latency to decide -> below it -> grow.
+        let conf = LoadShedConf::new(0.5, 1.0, 0);
+        conf.available_concurrency.add_permits(1);
+        {
+            let mut stats = conf.stats.lock().unwrap();
+            stats.concurrency = 2;
+            stats.average_latency = 0.5;
+            stats.average_latency_at_capacity = 0.5;
+            stats.previous_concurrency = 2;
+            stats.previous_throughput = 2.0 / 0.6;
+        }
+        unthrottle(&conf);
+
+        let _held = conf
+            .available_concurrency
+            .clone()
+            .try_acquire_many_owned(2)
+            .unwrap();
+        conf.stop(Duration::from_millis(500), None);
+
+        let stats = conf.stats.lock().unwrap();
+        assert_eq!(stats.concurrency, 3);
+        // 2 in-flight requests / 0.5s average latency
+        assert_close(stats.previous_throughput, 4.0);
+        assert_eq!(stats.previous_concurrency, 2);
+    }
+
+    #[test]
+    fn test_little_first_change_doesnt_wait_for_samples() {
+        // A small EWMA parameter needs many samples after changing the concurrency,
+        // but before the first change there's nothing to wait for: it's only rate
+        // limited by time (~10s here).
+        let conf = LoadShedConf::new(0.01, 1.0, 0);
+        assert_eq!(conf.min_samples, 400);
+        let _held = conf
+            .available_concurrency
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+
+        conf.stats.lock().unwrap().last_changed = Instant::now() - Duration::from_secs(60);
+        conf.stop(Duration::from_millis(900), None);
+
+        let stats = conf.stats.lock().unwrap();
+        assert_eq!(stats.concurrency, 2, "{stats:?}");
+        assert_eq!(stats.samples, 0);
+    }
+
+    #[test]
+    fn test_little_unchanged_concurrency_doesnt_reset_samples() {
+        // Right after the concurrency went down to 1, the latency is a bit below the
+        // target, but every 5th request is a bit over it and takes the average over the
+        // target. The control loop can't go below 1 then, and that mustn't make the next
+        // samples wait again: otherwise it'd only ever run on those slower samples and
+        // the concurrency would never grow.
+        let conf = LoadShedConf::new(0.8, 1.0, 0);
+        assert_eq!(conf.min_samples, 5);
+        set_healthy(&conf, 1, 0.95);
+        conf.stats.lock().unwrap().samples = 0;
+        let _held = conf
+            .available_concurrency
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+
+        let latencies = [0.95, 0.95, 0.95, 0.95, 1.05].into_iter().cycle();
+        for (n, latency) in latencies.take(20).enumerate() {
+            conf.stats.lock().unwrap().last_changed = Instant::now() - Duration::from_secs(10);
+            conf.stop(Duration::from_secs_f64(latency), None);
+
+            let stats = conf.stats.lock().unwrap();
+            if n < 4 {
+                // Still waiting for samples
+                assert_eq!(stats.concurrency, 1, "{n} {stats:?}");
+                assert_eq!(stats.previous_concurrency, 0, "{n} {stats:?}");
+            } else if n == 4 {
+                // The control loop ran with the average over the target: nothing to do
+                assert!(stats.average_latency > conf.target, "{stats:?}");
+                assert_eq!(stats.concurrency, 1, "{stats:?}");
+                assert_eq!(stats.previous_concurrency, 1, "{stats:?}");
+            } else {
+                // The very next one is below the target again -> grow
+                assert_eq!(stats.concurrency, 2, "{stats:?}");
+                return;
+            }
+        }
+
+        unreachable!("the concurrency didn't grow");
     }
 
     #[test]
@@ -1139,22 +1279,24 @@ mod test {
         assert_eq!(conf.available_queue.available_permits(), 100);
     }
 
-    /// Runs `rounds` rounds of `burst` concurrent requests with the given latency,
-    /// one round every `period`, returns the number of requests shed in the last half of the rounds.
+    /// Runs `rounds` rounds of `burst` concurrent requests, one round every `period`,
+    /// the latency of the n-th request is `latency(n)`.
+    /// Returns the number of requests shed in the last half of the rounds.
     async fn run_bursts(
         svc: &LoadShed<StubService>,
         rounds: usize,
         burst: usize,
         period: Duration,
-        latency: Duration,
+        latency: impl Fn(usize) -> Duration,
     ) -> usize {
         let shedded = Arc::new(AtomicUsize::new(0));
         let tracker = TaskTracker::new();
 
         for round in 0..rounds {
-            for _ in 0..burst {
+            for i in 0..burst {
                 let svc = svc.clone();
                 let shedded = shedded.clone();
+                let latency = latency(round * burst + i);
 
                 tracker.spawn(async move {
                     let resp = svc.oneshot(latency).await.unwrap();
@@ -1180,27 +1322,201 @@ mod test {
         // 100ms target, bursts of 150 requests of 20ms every 500ms
         let layer = LoadShedLayer::new(0.8, Duration::from_millis(100), 0);
         let svc = layer.layer(StubService);
-        let shedded = run_bursts(
-            &svc,
-            40,
-            150,
-            Duration::from_millis(500),
-            Duration::from_millis(20),
-        )
+        let shedded = run_bursts(&svc, 40, 150, Duration::from_millis(500), |_| {
+            Duration::from_millis(20)
+        })
         .await;
         assert_eq!(shedded, 0, "bursty: {:?}", layer.0.stats.lock().unwrap());
 
         // 100ms target, 1 request of 20ms every 1ms
         let layer = LoadShedLayer::new(0.8, Duration::from_millis(100), 0);
         let svc = layer.layer(StubService);
-        let shedded = run_bursts(
-            &svc,
-            10000,
-            1,
-            Duration::from_millis(1),
-            Duration::from_millis(20),
-        )
+        let shedded = run_bursts(&svc, 10000, 1, Duration::from_millis(1), |_| {
+            Duration::from_millis(20)
+        })
         .await;
         assert_eq!(shedded, 0, "steady: {:?}", layer.0.stats.lock().unwrap());
+    }
+
+    #[test]
+    fn test_little_growth_doesnt_undo_itself() {
+        // Healthy latency at 90% of the target, starting from a single permit.
+        // Growing the concurrency rescales the averages by concurrency / (concurrency - 1),
+        // i.e. 2x when going from 1 to 2, and a sample can move them back only by a bounded
+        // step. That must not put the average over the target by itself, and the control
+        // loop must wait for the samples to correct it, or it would shrink the concurrency
+        // again and it'd never get past 1-2.
+        let conf = LoadShedConf::new(0.8, 1.0, 0);
+        set_healthy(&conf, 1, 0.9);
+        assert_eq!(conf.min_samples, 5);
+
+        for c in 1..20 {
+            // All permits are in use (at capacity)
+            let _held = conf
+                .available_concurrency
+                .clone()
+                .try_acquire_many_owned(c as u32)
+                .unwrap();
+
+            // Requests complete at the healthy latency. Only the sample rate limit applies,
+            // which is satisfied before the first change.
+            let needed = if c == 1 { 1 } else { conf.min_samples };
+            for n in 1..=needed {
+                assert_eq!(conf.stats.lock().unwrap().concurrency, c, "sample {n}");
+                conf.stats.lock().unwrap().last_changed = Instant::now() - Duration::from_secs(10);
+                conf.stop(Duration::from_millis(900), None);
+            }
+
+            let stats = conf.stats.lock().unwrap();
+            assert_eq!(stats.concurrency, c + 1, "{stats:?}");
+            assert!(stats.average_latency <= conf.target, "{stats:?}");
+            assert!(
+                stats.average_latency_at_capacity <= conf.target,
+                "{stats:?}"
+            );
+        }
+    }
+
+    /// Deterministic pseudo-random latency jitter factor in [1 - amplitude, 1 + amplitude)
+    fn jitter(n: usize, amplitude: f64) -> f64 {
+        let r = (n.wrapping_mul(2_654_435_761) % 1000) as f64 / 1000.0;
+        (2.0 * amplitude).mul_add(r, 1.0 - amplitude)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_little_warmup_near_target() {
+        // Starting from scratch with no passthrough allowance, steady traffic with a latency
+        // below the target, up to close to it, must make the shedder grow to fit the demand.
+        // 100ms target, CLI default EWMA, 1 request every 1ms -> 50-90 concurrent requests.
+        // (latency as a fraction of the target, jitter amplitude)
+        for (factor, amplitude) in [
+            (0.5, 0.0),
+            (0.7, 0.0),
+            (0.9, 0.0),
+            (0.5, 0.25),
+            (0.7, 0.25),
+            (0.9, 0.25),
+            (0.95, 0.25),
+        ] {
+            let layer = LoadShedLayer::new(0.8, Duration::from_millis(100), 0);
+            let svc = layer.layer(StubService);
+            let latency = |n| Duration::from_secs_f64(0.1 * factor * jitter(n, amplitude));
+
+            let shedded = run_bursts(&svc, 20000, 1, Duration::from_millis(1), latency).await;
+
+            let stats = layer.0.stats.lock().unwrap();
+            // Out of 10k requests in the last half
+            assert!(
+                shedded <= 10,
+                "{factor} +-{amplitude}: shed {shedded} {stats:?}"
+            );
+            assert!(
+                stats.concurrency as f64 >= factor * 100.0,
+                "{factor} +-{amplitude}: {stats:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_little_recovers_after_collapse() {
+        // Healthy traffic: 1 request of 70ms (+-10%) or of exactly 90ms every 1ms
+        for (factor, amplitude) in [(0.7, 0.1), (0.9, 0.0)] {
+            // 100ms target, CLI default EWMA
+            let layer = LoadShedLayer::new(0.8, Duration::from_millis(100), 0);
+            let svc = layer.layer(StubService);
+            let healthy = |n| Duration::from_secs_f64(0.1 * factor * jitter(n, amplitude));
+            let demand = (factor * 100.0) as usize;
+
+            run_bursts(&svc, 5000, 1, Duration::from_millis(1), healthy).await;
+            assert!(svc.concurrency() >= demand, "{}", svc.concurrency());
+
+            // Then a flood of slow requests (e.g. trickled bodies) collapses the concurrency
+            for _ in 0..60 {
+                run_bursts(&svc, 1000, 1, Duration::from_millis(1), |_| {
+                    Duration::from_secs(1)
+                })
+                .await;
+
+                if svc.concurrency() == 1 {
+                    break;
+                }
+            }
+            assert_eq!(svc.concurrency(), 1);
+
+            // Once it stops, the healthy traffic alone gets the shedder out of it
+            let shedded = run_bursts(&svc, 10000, 1, Duration::from_millis(1), healthy).await;
+            let stats = layer.0.stats.lock().unwrap();
+            // Out of 5k requests in the last half
+            assert!(shedded <= 5, "{factor}: shed {shedded} {stats:?}");
+            assert!(stats.concurrency >= demand, "{factor}: {stats:?}");
+        }
+    }
+
+    /// Inner service with a fixed number of workers: requests wait for a free one,
+    /// so the latency grows with the concurrency once they're all busy.
+    #[derive(Debug, Clone)]
+    struct WorkersService(Arc<Semaphore>);
+
+    impl Service<Duration> for WorkersService {
+        type Response = ();
+        type Error = Error;
+        type Future = BoxFuture<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: Duration) -> Self::Future {
+            let workers = self.0.clone();
+
+            Box::pin(async move {
+                let _worker = workers.acquire_owned().await.unwrap();
+                tokio::time::sleep(req).await;
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_little_sheds_on_bottleneck() {
+        // 5 workers with exponentially distributed service times averaging 50ms can do
+        // ~100 req/s, while the demand is 1000 req/s. The shedder must keep the latency
+        // around the 100ms target instead of letting the requests pile up in front of
+        // the workers, i.e. it mustn't grow the concurrency way over what they can do.
+        let layer = LoadShedLayer::new(0.8, Duration::from_millis(100), 0);
+        let svc = layer.layer(WorkersService(Arc::new(Semaphore::new(5))));
+
+        let rounds = 20000usize;
+        let served = Arc::new(Mutex::new((0usize, Duration::ZERO)));
+        let tracker = TaskTracker::new();
+        for n in 0..rounds {
+            let svc = svc.clone();
+            let served = served.clone();
+            // Inverse CDF of the exponential distribution
+            let r = (n.wrapping_mul(2_654_435_761) % 1000) as f64 / 1000.0;
+            let latency = Duration::from_secs_f64(-0.05 * (1.0f64 - r).ln());
+
+            tracker.spawn(async move {
+                let start = Instant::now();
+                let resp = svc.oneshot(latency).await.unwrap();
+                if n >= rounds / 2 && matches!(resp, LoadShedResponse::Inner(())) {
+                    let mut served = served.lock().unwrap();
+                    served.0 += 1;
+                    served.1 += start.elapsed();
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        tracker.close();
+        tracker.wait().await;
+
+        let (count, total) = *served.lock().unwrap();
+        let stats = layer.0.stats.lock().unwrap();
+        // Out of 10k requests in the last half: ~1k fit, i.e. 90% need to be shed
+        assert!((800..=1100).contains(&count), "served {count} {stats:?}");
+        let avg = total.as_secs_f64() / count as f64;
+        assert!(avg < 0.15, "average latency {avg} {stats:?}");
     }
 }
