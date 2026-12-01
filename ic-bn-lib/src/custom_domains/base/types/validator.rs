@@ -392,6 +392,7 @@ mod test {
     use ::http::Response as HttpResponse;
 
     use crate::{
+        dns::test::forged_dnssec_denial,
         hickory_resolver::{
             net::{NetError, NoRecords},
             proto::{
@@ -695,6 +696,20 @@ mod test {
     }
 
     #[tokio::test]
+    async fn no_txt_challenge_fails_on_forged_dnssec_denial() {
+        let err = forged_dnssec_denial("_acme-challenge.id.ai.", RecordType::TXT).await;
+        let resolver = MockResolver::new(move |_, _| Err(err.clone()));
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+
+        let err = validator
+            .validate_no_txt_challenge(&fqdn!("id.ai"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ValidationError::UnexpectedError(_)));
+    }
+
+    #[tokio::test]
     async fn no_txt_challenge_propagates_unexpected_resolver_error() {
         let resolver = MockResolver::new(|_, _| Err(NetError::Timeout));
         let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
@@ -894,6 +909,20 @@ mod test {
             err,
             ValidationError::ExistingDnsTxtCanisterId { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn no_canister_id_record_fails_on_forged_dnssec_denial() {
+        let err = forged_dnssec_denial("_canister-id.example.com.", RecordType::TXT).await;
+        let resolver = MockResolver::new(move |_, _| Err(err.clone()));
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+
+        let err = validator
+            .validate_deletion(&fqdn!("example.com"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ValidationError::UnexpectedError(_)));
     }
 
     #[tokio::test]

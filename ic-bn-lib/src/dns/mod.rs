@@ -225,16 +225,106 @@ pub enum DnsError {
     Other(#[from] anyhow::Error),
 }
 
-/// Checks if given Hickory error means there was a negative lookup
+/// Checks if given Hickory error means there was a negative lookup.
+///
+/// A DNSSEC denial of existence counts only if it was proven `Insecure` (the zone is
+/// provably unsigned). `Bogus` or `Indeterminate` proofs (e.g. a forged or stripped
+/// denial in a signed zone) are treated as resolution failures.
 pub fn is_error_negative_lookup(e: &NetError) -> bool {
     e.is_no_records_found()
         || e.is_nx_domain()
-        || matches!(e, NetError::Dns(HickoryDnsError::Nsec { .. }))
+        || matches!(e, NetError::Dns(HickoryDnsError::Nsec { proof, .. }) if proof.is_insecure())
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
+    use std::pin::Pin;
+
+    use futures::{Stream, stream};
+    use hickory_resolver::{
+        net::{DnsHandle, dnssec::DnssecDnsHandle, runtime::TokioRuntimeProvider},
+        proto::{
+            dnssec::Proof,
+            op::{DnsRequest, DnsResponse, Message, Query, ResponseCode},
+            rr::{Name, RData, Record, RecordType, rdata::SOA},
+        },
+    };
+
     use super::*;
+
+    /// Upstream that answers every query with an unsigned NXDOMAIN (SOA only, no
+    /// NSEC/NSEC3/RRSIG), i.e. what a forged or stripped denial looks like.
+    #[derive(Clone)]
+    struct ForgedDenialUpstream;
+
+    impl DnsHandle for ForgedDenialUpstream {
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+        type Runtime = TokioRuntimeProvider;
+
+        fn send(&self, request: DnsRequest) -> Self::Response {
+            let mut msg = Message::error_msg(
+                request.metadata.id,
+                request.metadata.op_code,
+                ResponseCode::NXDomain,
+            );
+            msg.queries = request.queries.clone();
+            let zone = request.queries[0].name().base_name();
+            msg.add_authority(Record::from_rdata(
+                zone.clone(),
+                300,
+                RData::SOA(SOA::new(zone.clone(), zone, 1, 3600, 600, 86400, 300)),
+            ));
+
+            Box::pin(stream::once(async move {
+                Ok(DnsResponse::from_message(msg).unwrap())
+            }))
+        }
+    }
+
+    /// Returns the error a DNSSEC-validating resolver produces for a negative answer
+    /// whose denial-of-existence proof is missing.
+    pub async fn forged_dnssec_denial(name: &str, record_type: RecordType) -> NetError {
+        let handle = DnssecDnsHandle::new(ForgedDenialUpstream);
+        let query = Query::query(Name::from_ascii(name).unwrap(), record_type);
+        let mut responses = handle.lookup(query, Default::default());
+        futures::StreamExt::next(&mut responses)
+            .await
+            .unwrap()
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn test_forged_dnssec_denial_is_not_negative_lookup() {
+        let err = forged_dnssec_denial("_canister-id.example.com.", RecordType::TXT).await;
+        assert!(
+            matches!(&err, NetError::Dns(HickoryDnsError::Nsec { proof, .. }) if !proof.is_secure() && !proof.is_insecure()),
+            "unexpected error: {err:?}"
+        );
+        assert!(!is_error_negative_lookup(&err));
+    }
+
+    #[tokio::test]
+    async fn test_nsec_negative_lookup_depends_on_proof() {
+        let err = forged_dnssec_denial("_canister-id.example.com.", RecordType::TXT).await;
+
+        for (want_proof, want_negative) in [
+            (Proof::Insecure, true),
+            (Proof::Bogus, false),
+            (Proof::Indeterminate, false),
+        ] {
+            let mut err = err.clone();
+            let NetError::Dns(HickoryDnsError::Nsec { proof, .. }) = &mut err else {
+                panic!("unexpected error: {err:?}");
+            };
+            *proof = want_proof;
+
+            assert_eq!(
+                is_error_negative_lookup(&err),
+                want_negative,
+                "proof: {want_proof:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_protocol_from_str_defaults() {
