@@ -123,6 +123,9 @@ pub enum CacheBypassReason<R: CustomBypassReason> {
     /// Request has `If-Range`, which decides whether the response is partial,
     /// but isn't part of the cache key
     IfRange,
+    /// Request is conditional, so its response might be specific to it (e.g. a `304`)
+    /// and isn't stored. It's still served the cached response if there's one.
+    Conditional,
     /// Response sets a cookie, so it's specific to the caller
     SetCookie,
     /// Response varies on request headers that aren't part of the cache key
@@ -820,8 +823,8 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
 
         // Conditional requests might get a response specific to them (e.g. `304 Not Modified`),
         // so they don't fetch it on behalf of the others: they're served the cached response
-        // (also when it's filled while they wait for the lock), but they don't refresh entries
-        // and don't hold the lock while passed to the backend.
+        // (also when it's filled while they wait for the lock), but they don't refresh entries,
+        // don't hold the lock while passed to the backend, and their responses aren't stored.
         let conditional = CONDITIONAL_HEADERS
             .iter()
             .any(|x| request.headers().contains_key(x));
@@ -855,6 +858,15 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
                 let (v, ttl_left) = entry.to_response(now);
                 return Ok((CacheStatus::Hit(ttl_left), v));
             };
+
+            // Another request might have refreshed the entry & released the lock since we've
+            // looked it up, then serve the new entry instead of refreshing it again.
+            if let Some(v) = self.store.get(&key)
+                && !Arc::ptr_eq(&v, &entry)
+            {
+                let (v, ttl_left) = v.to_response(now);
+                return Ok((CacheStatus::Hit(ttl_left), v));
+            }
             self.metrics.x_fetch.inc();
 
             // Hold it even if the responses are uncacheable (e.g. the backend is failing),
@@ -892,6 +904,15 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             if lock.is_uncacheable() || conditional {
                 guard = None;
             }
+        }
+
+        // Even a full response to a conditional request isn't stored: it wasn't fetched
+        // under the lock, so it could replace a newer response stored meanwhile.
+        if conditional {
+            return Ok((
+                CacheStatus::Bypass(CacheBypassReason::Conditional),
+                next.run(request).await,
+            ));
         }
 
         // Otherwise pass the request forward
@@ -1400,6 +1421,12 @@ mod tests {
             0 => "1".into_response(),
             _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
+    }
+
+    /// Takes as long as "medium_response" below to fail
+    async fn handler_unavailable(_request: Request<Body>) -> StatusCode {
+        sleep(PROXY_LOCK_TIMEOUT / 4).await;
+        StatusCode::SERVICE_UNAVAILABLE
     }
 
     /// Takes as long as "medium_response" below, answers the conditional requests with `304`
@@ -3122,7 +3149,7 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_MODIFIED);
             assert_eq!(
                 cache_status,
-                CacheStatus::Bypass(CacheBypassReason::HTTPError)
+                CacheStatus::Bypass(CacheBypassReason::Conditional)
             );
         }
 
@@ -3145,6 +3172,53 @@ mod tests {
             assert!(matches!(cache_status, CacheStatus::Hit(_)));
         }
         assert_eq!(count_misses_hits(&leader.await.unwrap().0), (1, 0));
+
+        // Their responses aren't stored even if they're full, since they weren't fetched
+        // under the lock & could replace a newer response stored meanwhile
+        let since = [(IF_MODIFIED_SINCE, "Wed, 21 Oct 2015 07:28:00 GMT")];
+        let results = dispatch_concurrent_full(&app, "/key3", 1, &since).await;
+        assert_eq!(results[0].0, StatusCode::OK);
+        assert_eq!(
+            results[0].1,
+            CacheStatus::Bypass(CacheBypassReason::Conditional)
+        );
+
+        let (statuses, _) = dispatch_concurrent(&app, "/key3", 1, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_cache_lock_failing() {
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
+
+        let app = Router::new()
+            .route("/{key}", get(handler_unavailable))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+
+        // Errors are uncacheable responses too, so while the backend is failing the requests
+        // aren't passed to it one at a time, each waiting for the previous one to fail first.
+        for _ in 0..2 {
+            let start = tokio::time::Instant::now();
+            let results = dispatch_concurrent_full(&app, "/key", req_count, &[]).await;
+            let elapsed = start.elapsed();
+            assert!(elapsed <= 3 * backend_time, "took {elapsed:?}");
+
+            for (status, cache_status, _) in results {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    cache_status,
+                    CacheStatus::Bypass(CacheBypassReason::HTTPError)
+                );
+            }
+        }
     }
 
     #[test]
