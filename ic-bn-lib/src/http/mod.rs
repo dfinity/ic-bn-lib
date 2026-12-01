@@ -26,6 +26,8 @@ use crate::{http::headers::X_FORWARDED_HOST, network::AsyncReadWrite};
 pub enum Error {
     #[error("HTTP body reading timed out")]
     BodyTimedOut,
+    #[error("HTTP request timed out")]
+    RequestTimedOut,
     #[error("HTTP body is too big")]
     BodyTooBig,
     #[error("HTTP body reading failed: {0}")]

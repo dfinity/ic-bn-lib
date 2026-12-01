@@ -39,6 +39,15 @@ where
 
     let body = body
         .map_err(|e| {
+            // The body itself could have timed out (e.g. the one returned by the Hyper client)
+            let mut chain =
+                std::iter::successors(Some(&*e as &(dyn std::error::Error + 'static)), |x| {
+                    x.source()
+                });
+            if chain.any(|x| matches!(x.downcast_ref::<Error>(), Some(Error::BodyTimedOut))) {
+                return Error::BodyTimedOut;
+            }
+
             // TODO improve the inferring somehow
             e.downcast_ref::<LengthLimitError>().map_or_else(
                 || Error::BodyReadingFailed(e.to_string()),
@@ -264,6 +273,27 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[tokio::test]
+    async fn test_buffer_body_keeps_nested_timeout() {
+        // A body that times out by itself is reported as a timeout
+        let body = Body::from_stream(futures::stream::once(async {
+            Err::<Bytes, _>(Error::BodyTimedOut)
+        }));
+        let err = buffer_body(body, 1024, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+
+        // Other body errors are still reading failures
+        let body = Body::from_stream(futures::stream::once(async {
+            Err::<Bytes, _>(Error::BodyTooBig)
+        }));
+        let err = buffer_body(body, 1024, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::BodyReadingFailed(_)), "{err:?}");
+    }
 
     #[tokio::test]
     async fn test_counting_body_stream() {
