@@ -356,23 +356,26 @@ struct Budget {
 impl Budget {
     /// Reserves the given number of bytes, returns false if the limit would be exceeded
     fn acquire(&self, size: usize) -> bool {
-        let Ok(prev) = self
+        if self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
                 x.checked_add(size).filter(|&x| x <= self.max)
             })
-        else {
+            .is_err()
+        {
             return false;
-        };
+        }
 
-        self.gauge.set((prev + size) as i64);
+        // Apply deltas instead of setting totals: concurrent updates
+        // might be applied out of order & leave the gauge stale.
+        self.gauge.add(size as i64);
         true
     }
 
     /// Releases the given number of bytes reserved with `acquire()`
     fn release(&self, size: usize) {
-        let prev = self.used.fetch_sub(size, Ordering::Relaxed);
-        self.gauge.set((prev - size) as i64);
+        self.used.fetch_sub(size, Ordering::Relaxed);
+        self.gauge.sub(size as i64);
     }
 }
 
@@ -1191,6 +1194,39 @@ mod test {
         let mut e = json!({"foo": ""});
         e["foo"] = Value::String(s);
         assert_eq!(event_size(&e), b);
+    }
+
+    /// Make sure that the gauge matches the budget after concurrent updates
+    #[test]
+    fn test_budget_concurrent() {
+        let metrics = Metrics::new(&Registry::new());
+        let budget = Budget {
+            used: AtomicUsize::new(0),
+            max: usize::MAX,
+            gauge: metrics.buffer_bytes.with_label_values(&[""]),
+        };
+
+        let barrier = std::sync::Barrier::new(8);
+
+        for _ in 0..500 {
+            // Release concurrently so that the last updates race with each other
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        for _ in 0..1000 {
+                            assert!(budget.acquire(1));
+                        }
+                        barrier.wait();
+                        for _ in 0..1000 {
+                            budget.release(1);
+                        }
+                    });
+                }
+            });
+
+            assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+            assert_eq!(budget.gauge.get(), 0);
+        }
     }
 
     #[test]
