@@ -282,11 +282,12 @@ fn event_size(event: &Value) -> usize {
 
 /// Releases the unused capacity in the event and then, if it's still needed,
 /// truncates the longest strings so that its estimated size fits into `max`.
-/// Returns the new estimated size, or `None` if the event can't fit even with all strings emptied.
-fn truncate_event(event: &mut Value, max: usize) -> Option<usize> {
+/// Returns the new estimated size & whether any content was cut,
+/// or `None` if the event can't fit even with all strings emptied.
+fn truncate_event(event: &mut Value, max: usize) -> Option<(usize, bool)> {
     let size = event_size(event);
     if size <= max {
-        return Some(size);
+        return Some((size, false));
     }
 
     // Release the unused capacity first since it doesn't lose any content,
@@ -310,7 +311,7 @@ fn truncate_event(event: &mut Value, max: usize) -> Option<usize> {
 
     let size = event_size(event);
     if size <= max {
-        return Some(size);
+        return Some((size, false));
     }
     let excess = size - max;
 
@@ -339,12 +340,16 @@ fn truncate_event(event: &mut Value, max: usize) -> Option<usize> {
     }
 
     // Cut the strings down & release their memory
+    let mut cut = false;
     let mut stack = vec![&mut *event];
     while let Some(v) = stack.pop() {
         match v {
             Value::String(s) => {
                 if s.capacity() > lo {
-                    s.truncate(s.floor_char_boundary(lo));
+                    if s.len() > lo {
+                        s.truncate(s.floor_char_boundary(lo));
+                        cut = true;
+                    }
                     s.shrink_to_fit();
                 }
             }
@@ -355,7 +360,9 @@ fn truncate_event(event: &mut Value, max: usize) -> Option<usize> {
     }
 
     // Check again since `shrink_to_fit()` might leave some extra capacity
-    Some(event_size(event)).filter(|&x| x <= max)
+    Some(event_size(event))
+        .filter(|&x| x <= max)
+        .map(|x| (x, cut))
 }
 
 /// Limits the estimated size of all events held by the client
@@ -537,7 +544,7 @@ impl Vector {
     pub fn send(&self, mut event: Value) {
         let mut size = event_size(&event);
         if size > self.max_event_size {
-            let Some(v) = truncate_event(&mut event, self.max_event_size) else {
+            let Some((v, cut)) = truncate_event(&mut event, self.max_event_size) else {
                 self.metrics
                     .oversized_events
                     .with_label_values(&[self.namespace.as_str(), "dropped"])
@@ -546,10 +553,13 @@ impl Vector {
             };
 
             size = v;
-            self.metrics
-                .oversized_events
-                .with_label_values(&[self.namespace.as_str(), "truncated"])
-                .inc();
+            // It might have fit just by releasing the unused capacity
+            if cut {
+                self.metrics
+                    .oversized_events
+                    .with_label_values(&[self.namespace.as_str(), "truncated"])
+                    .inc();
+            }
         }
 
         // If it fails we'll lose the event, but it's better than to block & eat memory.
@@ -1255,7 +1265,10 @@ mod test {
         // Event that fits is left as is
         let small = json!({"foo": "bar", "baz": 1});
         let mut e = small.clone();
-        assert_eq!(truncate_event(&mut e, 10_000), Some(event_size(&small)));
+        assert_eq!(
+            truncate_event(&mut e, 10_000),
+            Some((event_size(&small), false))
+        );
         assert_eq!(e, small);
 
         // The longest strings are cut down, the rest are left intact
@@ -1267,7 +1280,8 @@ mod test {
             "arr": ["d".repeat(20_000), "short"],
         });
         let max = 8 * 1024;
-        let size = truncate_event(&mut e, max).unwrap();
+        let (size, cut) = truncate_event(&mut e, max).unwrap();
+        assert!(cut);
         // The estimate counts the capacity, so it's released and not only the length
         assert!(size <= max);
         assert_eq!(size, event_size(&e));
@@ -1284,7 +1298,8 @@ mod test {
 
         // Multi-byte chars are not split
         let mut e = json!({"a": "🌍".repeat(10_000)});
-        let size = truncate_event(&mut e, 1001).unwrap();
+        let (size, cut) = truncate_event(&mut e, 1001).unwrap();
+        assert!(cut);
         assert!(size <= 1001);
         assert!(e["a"].as_str().unwrap().chars().all(|c| c == '🌍'));
 
@@ -1293,7 +1308,8 @@ mod test {
         s.push('x');
         let long = "y".repeat(60_000);
         let mut e = Value::Array(vec![Value::String(s), Value::String(long.clone())]);
-        let size = truncate_event(&mut e, 64 * 1024).unwrap();
+        let (size, cut) = truncate_event(&mut e, 64 * 1024).unwrap();
+        assert!(!cut);
         assert!(size <= 64 * 1024);
         assert_eq!(e, json!(["x", long]));
 
@@ -1301,7 +1317,8 @@ mod test {
         let mut a = Vec::with_capacity(100_000);
         a.push(json!(long));
         let mut e = Value::Array(a);
-        let size = truncate_event(&mut e, 64 * 1024).unwrap();
+        let (size, cut) = truncate_event(&mut e, 64 * 1024).unwrap();
+        assert!(!cut);
         assert!(size <= 64 * 1024);
         assert_eq!(e, json!([long]));
 
@@ -1330,6 +1347,12 @@ mod test {
                 .map(|i| (i.to_string(), json!(i)))
                 .collect::<serde_json::Map<_, _>>(),
         ));
+        // Fits after releasing the unused capacity, so it's not truncated
+        let mut s = String::with_capacity(1_000_000);
+        s.push_str("bar");
+        let mut e = json!({"foo": ""});
+        e["foo"] = Value::String(s);
+        vector.send(e);
         vector.stop().await;
 
         let m = &vector.metrics;
@@ -1343,11 +1366,11 @@ mod test {
             m.oversized_events.with_label_values(&["", "dropped"]).get(),
             1
         );
-        assert_eq!(m.sent_events.with_label_values(&[""]).get(), 1);
+        assert_eq!(m.sent_events.with_label_values(&[""]).get(), 2);
 
         let batches = client.0.lock().unwrap().clone();
         assert_eq!(batches.len(), 1);
-        assert!(batches[0] <= opts.max_event_size);
+        assert!(batches[0] <= 2 * opts.max_event_size);
     }
 
     #[tokio::test]
@@ -1401,7 +1424,7 @@ mod test {
 
         let event = json!({"uri": "x".repeat(20_000)});
         let mut truncated = event.clone();
-        let size = truncate_event(&mut truncated, opts.max_event_size).unwrap();
+        let (size, _) = truncate_event(&mut truncated, opts.max_event_size).unwrap();
         let mut sent = 0;
 
         for _ in 0..10 {
