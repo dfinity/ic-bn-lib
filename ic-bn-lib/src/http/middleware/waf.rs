@@ -269,13 +269,15 @@ pub fn normalize_path(path: &str) -> Cow<'_, str> {
     // Decode first so that encoded dots (`%2E`) are resolved as dot-segments too
     let decoded = decode_unreserved(path);
 
+    // Resolve the dot-segments like RFC 3986 section 5.2.4 does it: empty segments are kept
+    // at this point, so that `..` removes an empty segment (`/a//../b` -> `/a/b`)
     let mut segments = Vec::new();
     let mut trailing_slash = false;
     for seg in decoded[1..].split('/') {
         trailing_slash = true;
 
         match seg {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 segments.pop();
             }
@@ -286,14 +288,76 @@ pub fn normalize_path(path: &str) -> Cow<'_, str> {
         }
     }
 
-    let mut out = String::with_capacity(decoded.len());
-    out.push('/');
-    out.push_str(&segments.join("/"));
-    if trailing_slash && !segments.is_empty() {
-        out.push('/');
+    let mut resolved = String::with_capacity(decoded.len());
+    resolved.push('/');
+    resolved.push_str(&segments.join("/"));
+    if trailing_slash {
+        resolved.push('/');
+    }
+
+    // Then merge the repeated slashes
+    let mut out = String::with_capacity(resolved.len());
+    for c in resolved.chars() {
+        if !(c == '/' && out.ends_with('/')) {
+            out.push(c);
+        }
     }
 
     Cow::Owned(out)
+}
+
+/// Returns `true` if the regex contains a literal for which the predicate returns `true`.
+/// Literals that only match with case-insensitive matching (`(?i)`) are not literals here.
+fn regex_has_literal(re: &Regex, f: impl Fn(&[u8]) -> bool + Copy) -> bool {
+    use regex_syntax::hir::{Hir, HirKind};
+
+    fn walk(h: &Hir, f: impl Fn(&[u8]) -> bool + Copy) -> bool {
+        match h.kind() {
+            HirKind::Literal(v) => f(&v.0),
+            HirKind::Empty | HirKind::Class(_) | HirKind::Look(_) => false,
+            HirKind::Repetition(v) => walk(&v.sub, f),
+            HirKind::Capture(v) => walk(&v.sub, f),
+            HirKind::Concat(v) | HirKind::Alternation(v) => v.iter().any(|x| walk(x, f)),
+        }
+    }
+
+    // The regex is already compiled, so it parses
+    regex_syntax::parse(re.as_str()).is_ok_and(|x| walk(&x, f))
+}
+
+/// Returns `true` if the path has dot-segments (`.` or `..`) in any spelling.
+///
+/// That's any spelling a router or a backend could resolve: also when they're percent-encoded,
+/// or when the slashes around them are (`%2F`), or when they're separated by backslashes.
+/// Such paths can't be matched unambiguously, since the different consumers resolve them
+/// differently, or not at all.
+pub fn has_dot_segments(path: &str) -> bool {
+    if !path.contains('.') && !path.contains('%') {
+        return false;
+    }
+
+    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
+    let b = path.as_bytes();
+    let mut decoded = Vec::with_capacity(b.len());
+
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+
+        decoded.push(b[i]);
+        i += 1;
+    }
+
+    decoded
+        .split(|x| *x == b'/' || *x == b'\\')
+        .any(|x| x == b"." || x == b"..")
 }
 
 /// Extracts the host from the request and canonicalizes it.
@@ -765,8 +829,56 @@ impl Ruleset {
                 || self.responses.as_ref().map(|x| x.is_empty()) == Some(true))
     }
 
+    /// Request matchers of all the rules
+    fn request_matchers(&self) -> impl Iterator<Item = &RequestMatcher> {
+        self.requests.iter().flatten().map(|x| &x.matcher).chain(
+            self.responses
+                .iter()
+                .flatten()
+                .filter_map(|x| x.matcher_req.as_ref()),
+        )
+    }
+
+    /// Returns `true` if any of the rules matches on the path
+    fn has_path_rules(&self) -> bool {
+        self.request_matchers().any(|x| x.path.is_some())
+    }
+
+    /// Checks for the patterns that can never match the normalized values,
+    /// so that such rules aren't disabled silently
+    fn validate(&self) -> Result<(), Error> {
+        for m in self.request_matchers() {
+            if let Some(v) = &m.path
+                && regex_has_literal(v, |x| x.contains(&b'?'))
+            {
+                return Err(anyhow!(
+                    "path regex '{v}' contains a literal '?': the path is matched without the query, use the 'query' matcher for it"
+                )
+                .into());
+            }
+
+            if let Some(v) = &m.host
+                && regex_has_literal(v, |x| x.iter().any(u8::is_ascii_uppercase))
+            {
+                return Err(anyhow!(
+                    "host regex '{v}' contains uppercase letters: the host is matched in lowercase"
+                )
+                .into());
+            }
+        }
+
+        Ok(())
+    }
+
     /// Evaluate given request against ruleset
     fn evaluate_request<B>(&self, req: &Request<B>) -> Decision {
+        // Paths with dot-segments can't be matched unambiguously: the router and the backends
+        // get the original path and may resolve them differently, or not at all.
+        // So reject them if any rule depends on the path.
+        if self.has_path_rules() && has_dot_segments(req.uri().path()) {
+            return Decision::Block(StatusCode::BAD_REQUEST);
+        }
+
         let Some(v) = &self.requests else {
             return Decision::Pass;
         };
@@ -867,6 +979,7 @@ fn parse_ruleset(data: &[u8]) -> Result<Ruleset, Error> {
         .or_else(|_| serde_yaml_ng::from_slice(data))
         .context("unable to parse ruleset as YAML")?;
 
+    ruleset.validate().context("invalid ruleset")?;
     Ok(ruleset)
 }
 
@@ -907,6 +1020,12 @@ impl FetchesRuleset for RulesetFetcherUrl {
             .execute(req)
             .await
             .context("unable to execute request")?;
+
+        // Don't try to parse error responses: their body could parse as an empty ruleset
+        if !resp.status().is_success() {
+            return Err(anyhow!("unexpected response status: {}", resp.status()).into());
+        }
+
         let data = resp.bytes().await.context("unable to get response body")?;
 
         parse_ruleset(&data)
@@ -1455,6 +1574,7 @@ mod test {
             "/api/v2/foo/%2E%2E/canister/aaaaa-aa/call",
             "/api/v2/foo/%2e./canister/aaaaa-aa/call",
             "/../api/v2/canister/aaaaa-aa/call",
+            "/api/v2/canister/aaaaa-aa//../call",
         ] {
             let req = Request::builder().uri(uri).body("").unwrap();
             assert!(rule.evaluate(&req), "{uri}");
@@ -1498,6 +1618,11 @@ mod test {
             ("/foo/bar/../baz", "/foo/baz"),
             ("/foo/./bar/../../baz", "/baz"),
             ("/foo/..bar/.baz", "/foo/..bar/.baz"),
+            // `..` removes an empty segment, like in RFC 3986
+            ("/admin//../public", "/admin/public"),
+            ("/foo/bar//..", "/foo/bar/"),
+            ("/foo//./../bar", "/foo/bar"),
+            ("/foo/..//bar", "/bar"),
             // Percent-encodings
             ("/%66%6f%6F", "/foo"),
             ("/%41%5A%61%7A%30%39%2D%2E%5F%7E", "/AZaz09-._~"),
@@ -1515,6 +1640,161 @@ mod test {
             ("/foo%%41", "/foo%A"),
         ] {
             assert_eq!(normalize_path(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_has_dot_segments() {
+        for path in [
+            "/.",
+            "/..",
+            "/./foo",
+            "/foo/../bar",
+            "/foo/..",
+            "/foo/.",
+            "/foo/%2e%2E/bar",
+            "/foo/%2e./bar",
+            "/foo/.%2E",
+            // Encoded slashes
+            "/foo/..%2Fbar",
+            "/foo%2F..%2Fbar",
+            "/foo%2f.",
+            // Backslashes
+            "/foo\\..\\bar",
+            "/foo/%5C..%5Cbar",
+        ] {
+            assert!(has_dot_segments(path), "{path}");
+        }
+
+        for path in [
+            "/",
+            "*",
+            "/foo",
+            "/foo/bar.js",
+            "/foo/.well-known/bar",
+            "/foo/..bar/baz..",
+            "/foo/...",
+            "/foo/%2E%2E%2E",
+            "/foo%2Fbar",
+            "/foo%",
+            "/foo%2",
+        ] {
+            assert!(!has_dot_segments(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn test_ruleset_rejects_dot_segments() {
+        // Dot-segments are rejected if any rule matches on the path
+        for ruleset in [
+            json!({ "requests": [{ "match": { "path": "^/admin" }, "action": "block" }] }),
+            json!({
+                "responses": [{
+                    "match_req": { "path": "^/admin" },
+                    "match_resp": { "status": ["500"] },
+                    "action": "block"
+                }]
+            }),
+        ] {
+            let ruleset: Ruleset = serde_json::from_value(ruleset).unwrap();
+
+            for uri in [
+                "/admin/../public",
+                "/public/../admin",
+                "/admin/%2e%2e/public",
+                "/public/..%2Fadmin",
+                "/./admin",
+            ] {
+                let req = Request::builder().uri(uri).body("").unwrap();
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    Decision::Block(StatusCode::BAD_REQUEST),
+                    "{uri}"
+                );
+            }
+
+            let req = Request::builder().uri("/public/x").body("").unwrap();
+            assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
+        }
+
+        // Without path rules they're evaluated as usual
+        let ruleset: Ruleset = serde_json::from_value(
+            json!({ "requests": [{ "match": { "methods": ["POST"] }, "action": "block" }] }),
+        )
+        .unwrap();
+
+        let req = Request::builder().uri("/admin/../public").body("").unwrap();
+        assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
+    }
+
+    #[tokio::test]
+    async fn test_waf_path_rules_with_router() {
+        use axum::routing::get;
+
+        // The router gets the original path, so the WAF must not let through the paths that
+        // it resolves to something else than the router does
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::from_pointee(
+                parse_ruleset(b"requests:\n- match:\n    path: ^/admin(/|$)\n  action: block\n")
+                    .unwrap(),
+            )),
+            None,
+            Duration::ZERO,
+            false,
+        );
+
+        let mut router = Router::new()
+            .route("/admin/{*rest}", get(|| async { "admin" }))
+            .route("/public/{*rest}", get(|| async { "public" }))
+            .layer(layer);
+
+        for (uri, status) in [
+            ("/public/x", StatusCode::OK),
+            ("/admin/x", StatusCode::FORBIDDEN),
+            ("//admin/x", StatusCode::FORBIDDEN),
+            ("/%61dmin/x", StatusCode::FORBIDDEN),
+            ("/admin/x?/public", StatusCode::FORBIDDEN),
+            // Would be routed to the admin handler, while resolving to a public path
+            ("/admin/../public/x", StatusCode::BAD_REQUEST),
+            ("/admin/%2e%2e/public/x", StatusCode::BAD_REQUEST),
+            ("/admin//../public/x", StatusCode::BAD_REQUEST),
+            ("/public/..%2F..%2Fadmin/x", StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{uri}");
+        }
+    }
+
+    #[test]
+    fn test_ruleset_validate() {
+        // Patterns that can't match the normalized values are refused
+        for yaml in [
+            // Query in the path
+            "requests:\n- match:\n    path: ^/login\\?admin=1$\n  action: block\n",
+            "requests:\n- match:\n    path: ^/login[?]admin\n  action: block\n",
+            "requests:\n- match:\n    path: ^/login\\x3Fadmin\n  action: block\n",
+            "responses:\n- match_req:\n    path: ^/login\\?\n  match_resp: {}\n  action: block\n",
+            // Uppercase host
+            "requests:\n- match:\n    host: ^Example\\.com$\n  action: block\n",
+            "requests:\n- match:\n    host: ^(foo|BAR)\\.com$\n  action: block\n",
+        ] {
+            let err = parse_ruleset(yaml.as_bytes()).unwrap_err();
+            assert!(format!("{err:#}").contains("invalid ruleset"), "{yaml}");
+        }
+
+        for yaml in [
+            "requests:\n- match:\n    path: ^/login$\n    query: ^admin=1$\n  action: block\n",
+            "requests:\n- match:\n    path: ^/api/[^/]+/.*\\.js$\n  action: block\n",
+            "requests:\n- match:\n    host: ^example\\.com$\n  action: block\n",
+            "requests:\n- match:\n    host: (?i)^Example\\.com$\n  action: block\n",
+            "requests:\n- match:\n    host: ^[A-Za-z]+\\.com$\n  action: block\n",
+        ] {
+            assert!(parse_ruleset(yaml.as_bytes()).is_ok(), "{yaml}");
         }
     }
 
@@ -3001,6 +3281,52 @@ mod test {
         };
         let ruleset = fetcher.fetch_rules().await.unwrap();
         assert!(!ruleset.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ruleset_fetcher_url_error_status() {
+        // An error response whose body would parse as an empty ruleset
+        let mut mock = MockClient::new();
+        mock.expect_execute().returning(|_req| {
+            let resp: reqwest::Response = Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(r#"{"error":"unavailable"}"#.to_string())
+                .unwrap()
+                .into();
+            Ok(resp)
+        });
+        assert!(
+            parse_ruleset(br#"{"error":"unavailable"}"#)
+                .unwrap()
+                .is_empty()
+        );
+
+        let fetcher: Arc<dyn FetchesRuleset> = Arc::new(RulesetFetcherUrl {
+            http_client: Arc::new(mock),
+            url: Url::parse("http://example.com/waf.yaml").unwrap(),
+        });
+        assert!(fetcher.fetch_rules().await.is_err());
+
+        // Not loaded: requests stay rejected
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::empty()),
+            Some(fetcher.clone()),
+            Duration::ZERO,
+            false,
+        );
+        layer.update_ruleset().await;
+        assert!(!layer.is_loaded());
+
+        // Loaded: the current ruleset is kept
+        let ruleset = parse_ruleset(b"requests:\n- action: block:403\n  match: {}\n").unwrap();
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::from_pointee(ruleset)),
+            Some(fetcher),
+            Duration::ZERO,
+            false,
+        );
+        layer.update_ruleset().await;
+        assert!(!layer.ruleset.load_full().unwrap().is_empty());
     }
 
     #[tokio::test]
