@@ -228,6 +228,61 @@ async fn test_client_sends_before_greeting() {
     ));
 }
 
+/// A client that pipelines commands & never reads the replies must not stall the session:
+/// reply writes are bounded by both the idle timeout & the session TTL
+#[tokio::test]
+async fn test_client_does_not_read() {
+    // (idle timeout, session TTL)
+    for (timeout, ttl) in [
+        (Duration::from_millis(300), Duration::from_secs(600)),
+        (Duration::from_secs(600), Duration::from_millis(300)),
+    ] {
+        // The replies to these don't fit into the buffer
+        let (server, mut client) = duplex(256);
+        client.write_all(&b"NOOP\r\n".repeat(40)).await.unwrap();
+
+        let mut session = create_session(server, None);
+        let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+        cfg.timeout = timeout;
+        cfg.max_session_duration = ttl;
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.handle(CancellationToken::new()),
+        )
+        .await
+        .expect("session must not outlive its timeout/TTL");
+        assert!(matches!(res, Err(SessionError::Timeout)), "{res:?}");
+        drop(client);
+    }
+}
+
+/// An idle session must be closed at the end of its TTL, even if the idle timeout is longer
+#[tokio::test]
+async fn test_idle_session_ttl() {
+    let (server, mut client) = duplex(4096);
+    let mut session = create_session(server, None);
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.timeout = Duration::from_secs(600);
+    cfg.max_session_duration = Duration::from_millis(300);
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.handle(CancellationToken::new()),
+    )
+    .await
+    .expect("session must not outlive its TTL");
+    assert!(matches!(res, Err(SessionError::TtlExceeded(_))), "{res:?}");
+
+    drop(session);
+    let mut buf = vec![];
+    client.read_to_end(&mut buf).await.unwrap();
+    assert_eq!(
+        buf,
+        b"220 test ESMTP IC SMTP Gateway\r\n452 4.3.2 Session open for too long.\r\n"
+    );
+}
+
 #[tokio::test]
 async fn test_client_closes_connection() {
     // If the EOF handling regresses the session spins without yielding, so the

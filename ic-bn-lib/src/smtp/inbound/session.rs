@@ -34,8 +34,17 @@ use crate::{
 impl<S: AsyncReadWrite> Session<S> {
     /// Writes given bytes to the session & flushes the buffer
     pub async fn write(&mut self, bytes: &[u8]) -> SessionResult<()> {
-        self.stream.write_all(bytes).await?;
-        self.stream.flush().await?;
+        // Once the TTL is over the timeout is zero, but the write is still
+        // attempted once, so the final reply goes out if the socket has room.
+        let timeout = self.io_timeout();
+        let stream = &mut self.stream;
+        async {
+            stream.write_all(bytes).await?;
+            stream.flush().await
+        }
+        .timeout(timeout)
+        .await
+        .map_err(|_| SessionError::Timeout)??;
 
         self.metrics
             .bytes_tx
@@ -440,9 +449,10 @@ impl<S: AsyncReadWrite> Session<S> {
         }
 
         loop {
+            let timeout = self.io_timeout();
             select! {
                 // Read from the client with a timeout
-                res = self.stream.read(&mut buf).timeout(self.cfg.timeout) => {
+                res = self.stream.read(&mut buf).timeout(timeout) => {
                     match res {
                         // Zero-length read means that the client has closed the connection
                         Ok(Ok(0)) => {
@@ -458,6 +468,13 @@ impl<S: AsyncReadWrite> Session<S> {
                             return Err(e.into());
                         }
                         Err(_) => {
+                            if self.counters.started.elapsed() >= self.cfg.max_session_duration {
+                                self.reply("452", "4.3.2", "Session open for too long.").await?;
+                                return Err(SessionError::TtlExceeded(
+                                    self.cfg.max_session_duration.as_secs(),
+                                ));
+                            }
+
                             self.reply("221", "2.0.0", "Disconnecting due to inactivity.").await?;
                             return Err(SessionError::Timeout);
                         }
