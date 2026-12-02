@@ -205,6 +205,22 @@ impl DomainEntry {
         bounded
     }
 
+    /// Copy of the last failure reason with its message bounded, as entries stored before
+    /// the bound applied (and not shortened by the cleanup yet) may hold longer ones
+    fn bounded_failure_reason(&self) -> Option<TaskFailReason> {
+        let bound = |msg: &str| msg[..msg.floor_char_boundary(MAX_FAILURE_REASON_LEN)].to_string();
+
+        self.last_failure_reason
+            .as_ref()
+            .map(|reason| match reason {
+                TaskFailReason::ValidationFailed(msg) => {
+                    TaskFailReason::ValidationFailed(bound(msg))
+                }
+                TaskFailReason::GenericFailure(msg) => TaskFailReason::GenericFailure(bound(msg)),
+                other => other.clone(),
+            })
+    }
+
     pub fn registration_status(&self, now: UtcTimestamp) -> RegistrationStatus {
         // `not_after` is only ever set together with the certificate (see
         // `submit_task_result`), so its presence is a reliable, cheap proxy for "certificate
@@ -216,7 +232,7 @@ impl DomainEntry {
 
             // A failing renewal must not look like a healthy registration to the owner
             if self.task == Some(TaskKind::Renew)
-                && let Some(reason) = &self.last_failure_reason
+                && let Some(reason) = self.bounded_failure_reason()
             {
                 return RegistrationStatus::Failed(reason.to_string());
             }
@@ -226,8 +242,7 @@ impl DomainEntry {
             RegistrationStatus::Registering
         } else {
             RegistrationStatus::Failed(
-                self.last_failure_reason
-                    .clone()
+                self.bounded_failure_reason()
                     .map_or("".to_string(), |err| err.to_string()),
             )
         }
@@ -914,7 +929,7 @@ impl CanisterState {
                     domain,
                     task: e.task,
                     last_fail_time: e.last_fail_time,
-                    last_failure_reason: e.last_failure_reason.clone(),
+                    last_failure_reason: e.bounded_failure_reason(),
                     failures_count: e.failures_count,
                     rate_limit_failures_count: e.rate_limit_failures_count,
                     canister_id: e.canister_id,
@@ -1071,7 +1086,7 @@ fn domain_entry_to_api(entry: DomainEntry, cert: Option<CertificateEntry>) -> Do
     DomainEntryApi {
         task: entry.task,
         last_fail_time: entry.last_fail_time,
-        last_failure_reason: entry.last_failure_reason.clone(),
+        last_failure_reason: entry.bounded_failure_reason(),
         failures_count: entry.failures_count,
         rate_limit_failures_count: entry.rate_limit_failures_count,
         canister_id: entry.canister_id,
@@ -3024,6 +3039,46 @@ mod tests {
                 ..entry
             }
         );
+    }
+
+    #[test]
+    fn test_replies_bound_legacy_failure_reasons() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        let legacy = "é".repeat(100_000);
+        insert_registered(&mut state, "a.com", renewal_at);
+        let mut entry = state.domains.get(&"a.com".to_string()).unwrap();
+        entry.task = Some(TaskKind::Renew);
+        entry.last_failure_reason = Some(TaskFailReason::ValidationFailed(legacy.clone()));
+        state.domains.insert("a.com".to_string(), entry);
+        let bounded = |reason: Option<TaskFailReason>| match reason {
+            Some(TaskFailReason::ValidationFailed(m)) => {
+                m.len() <= MAX_FAILURE_REASON_LEN && legacy.starts_with(&m)
+            }
+            _ => false,
+        };
+
+        let api = state
+            .get_domain_entry("a.com".to_string())
+            .unwrap()
+            .unwrap();
+        assert!(bounded(api.last_failure_reason));
+        let page = state
+            .list_domains_page(ListDomainsPageInput {
+                start_key: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(bounded(page.items[0].last_failure_reason.clone()));
+        let status = state
+            .get_domain_status("a.com".to_string(), renewal_at)
+            .unwrap()
+            .unwrap()
+            .status;
+        let RegistrationStatus::Failed(status) = status else {
+            panic!("unexpected status {status:?}");
+        };
+        assert!(status.len() <= MAX_FAILURE_REASON_LEN + "validation_failed: ".len());
     }
 
     #[test]
