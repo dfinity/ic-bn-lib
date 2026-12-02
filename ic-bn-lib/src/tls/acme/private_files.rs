@@ -4,11 +4,12 @@
 use std::{
     fs::{self, DirBuilder, OpenOptions, Permissions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use nix::libc;
+use tempfile::NamedTempFile;
 use tracing::warn;
 
 /// Permission bits that give some access to the group or others
@@ -27,9 +28,18 @@ fn non_empty(path: &Path) -> &Path {
     }
 }
 
+/// Creates an owner-only temporary file in the directory `dir`
+fn temp_file_in(dir: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".tmp-")
+        .permissions(Permissions::from_mode(MODE_FILE))
+        .tempfile_in(dir)
+}
+
 /// Makes sure that the given directory exists, creating it with owner-only permissions if needed
-/// (missing parents are created with default permissions).
-/// Warns if an existing directory is accessible by group or others.
+/// (missing parents are created with default permissions), and that files can be created in it.
+/// Warns if an existing directory is accessible by group or others,
+/// or if it's owned by a user other than us or root.
 ///
 /// Such a directory is not refused: the secrets are protected by the permissions of the files
 /// themselves (see [`write_private_sync`] & [`read_private_sync`]).
@@ -63,6 +73,29 @@ fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
         );
     }
 
+    // Files are stored by replacing them (see `write_private_sync`), so being able to write
+    // to an existing file is not enough: it must be possible to create files in the directory.
+    let probe = temp_file_in(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "unable to create files in directory '{}', it must be writable: {e}",
+                path.display()
+            ),
+        )
+    })?;
+
+    // The new file is owned by the user that we act as (as the storage sees it,
+    // e.g. NFS can map it to another one), so compare the directory owner with it
+    let uid = probe.as_file().metadata()?.uid();
+    if meta.uid() != uid && meta.uid() != 0 {
+        warn!(
+            "ACME: directory '{}' is owned by another user (uid {}) who can replace the files in it, it should be owned by uid {uid}",
+            path.display(),
+            meta.uid()
+        );
+    }
+
     Ok(())
 }
 
@@ -75,11 +108,7 @@ fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
 fn write_private_sync(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = non_empty(path.parent().unwrap_or_else(|| Path::new(".")));
 
-    let mut file = tempfile::Builder::new()
-        .prefix(".tmp-")
-        .permissions(Permissions::from_mode(MODE_FILE))
-        .tempfile_in(dir)?;
-
+    let mut file = temp_file_in(dir)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
@@ -204,6 +233,17 @@ mod test {
             assert_eq!(mode(&dir), m);
         }
         chmod(&dir, 0o700);
+
+        // No temporary files are left behind
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Directory where files can't be created is refused (root can create them anyway)
+        chmod(&dir, 0o500);
+        let res = ensure_private_dir_sync(&dir);
+        chmod(&dir, 0o700);
+        if fs::metadata(tmp.path()).unwrap().uid() != 0 {
+            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
 
         // Path that is a file is refused
         let file = tmp.path().join("file");

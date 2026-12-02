@@ -202,7 +202,8 @@ impl AcmeDns {
             .with_token_manager(opts.token_manager);
         let account_path = opts.path.join("account.json");
 
-        // Make sure that the directory where we store the private keys exists and is safe to use
+        // Make sure that the directory where we store the private keys exists and that files
+        // can be created in it, before anything is issued that we would be unable to store
         ensure_private_dir(opts.path.clone())
             .await
             .context("unable to prepare the ACME cache directory")?;

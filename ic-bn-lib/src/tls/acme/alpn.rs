@@ -57,7 +57,11 @@ impl PrivateDirCache {
     }
 
     async fn read(&self, file_name: String) -> Result<Option<Vec<u8>>, io::Error> {
-        ensure_private_dir(self.0.clone()).await?;
+        // A directory where new files can't be stored must not prevent loading the stored ones,
+        // otherwise the certificates & accounts would be needlessly issued & created again
+        if let Err(e) = ensure_private_dir(self.0.clone()).await {
+            warn!("ACME-ALPN: cache directory: {e}");
+        }
 
         match read_private(self.0.join(file_name)).await {
             Ok(v) => Ok(Some(v)),
@@ -248,7 +252,7 @@ mod test {
 
     #[tokio::test]
     async fn test_private_dir_cache() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         use rustls_acme::caches::DirCache;
 
@@ -328,6 +332,17 @@ mod test {
         );
         for f in std::fs::read_dir(&path).unwrap() {
             assert_eq!(mode(&f.unwrap().path()) & 0o077, 0);
+        }
+
+        // Directory where files can't be created: the stored ones can still be loaded (with a warning),
+        // but storing fails (root can create files anyway)
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let loaded = cache.load_cert(&domains, url).await;
+        let stored = cache.store_cert(&domains, url, b"cert4").await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(loaded.unwrap(), Some(b"cert3".to_vec()));
+        if std::fs::metadata(tmp.path()).unwrap().uid() != 0 {
+            assert!(stored.is_err());
         }
     }
 
