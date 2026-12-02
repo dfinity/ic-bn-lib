@@ -362,6 +362,31 @@ async fn test_bdat() {
     );
 }
 
+/// A chunk size that overflows when added to the buffered bytes must be rejected, not panic
+#[tokio::test]
+async fn test_bdat_chunk_size_overflow() {
+    let stream = create_basic_stream()
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<dead@beef>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"BDAT 10\r\n0123456789")
+        .write(b"250 2.6.0 Chunk accepted.\r\n")
+        // The parser rejects exactly `usize::MAX`, so use the largest value it accepts
+        .read(format!("BDAT {}\r\n", usize::MAX - 1).as_bytes())
+        .build();
+
+    let mut session = create_session(stream, None);
+    let res = session.handle(CancellationToken::new()).await;
+
+    // The oversized chunk is being discarded when the client goes away
+    assert!(matches!(session.state, SessionState::DataTooLarge(_)));
+    assert!(
+        matches!(&res, Err(SessionError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof),
+        "{res:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_data() {
     let mut builder = create_basic_stream();
