@@ -35,6 +35,9 @@ pub type UtcTimestamp = u64;
 /// Maximum length (in bytes) of the message of a stored task failure reason
 const MAX_FAILURE_REASON_LEN: usize = 512;
 
+/// Maximum number of entries whose oversized failure reasons are shortened per cleanup run
+const MAX_BOUNDED_ENTRIES_PER_CLEANUP: usize = 1000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEntry {
     /// Current task being processed for the domain, if any
@@ -195,6 +198,7 @@ impl DomainEntry {
                 && msg.len() > MAX_FAILURE_REASON_LEN
             {
                 msg.truncate(msg.floor_char_boundary(MAX_FAILURE_REASON_LEN));
+                msg.shrink_to_fit();
                 bounded = true;
             }
         }
@@ -479,6 +483,7 @@ impl CanisterState {
     pub fn cleanup_stale_domains(&mut self, now: UtcTimestamp) {
         let mut domains_to_remove = Vec::new();
         let mut domains_to_update = Vec::new();
+        let mut bounded_entries = 0;
 
         for entry in self.domains.iter() {
             let domain = entry.key().clone();
@@ -490,9 +495,6 @@ impl CanisterState {
             if task_exhausted {
                 domain_entry.task = None;
             }
-
-            // Shorten failure reasons stored before they were bounded
-            let reasons_bounded = domain_entry.bound_failure_reasons();
 
             // Remove domain if it stayed unregistered for more than UNREGISTERED_DOMAIN_EXPIRATION_TIME
             // This covers new registrations that fail to be completed
@@ -513,7 +515,17 @@ impl CanisterState {
 
             if unregistered_too_long || cert_expired_too_long_ago {
                 domains_to_remove.push(domain);
-            } else if task_exhausted || reasons_bounded {
+                continue;
+            }
+
+            // Shorten failure reasons stored before they were bounded. Rewriting such an entry
+            // decodes its oversized value again, so only a limited number is done per run
+            // (the next runs resume, as shortened entries are no longer oversized).
+            let reasons_bounded = bounded_entries < MAX_BOUNDED_ENTRIES_PER_CLEANUP
+                && domain_entry.bound_failure_reasons();
+            bounded_entries += usize::from(reasons_bounded);
+
+            if task_exhausted || reasons_bounded {
                 domains_to_update.push((domain, domain_entry));
             }
         }
@@ -3012,6 +3024,37 @@ mod tests {
                 ..entry
             }
         );
+    }
+
+    #[test]
+    fn test_cleanup_bounds_a_limited_number_of_legacy_failure_reasons_per_run() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        let total = MAX_BOUNDED_ENTRIES_PER_CLEANUP + 5;
+        let legacy = "x".repeat(MAX_FAILURE_REASON_LEN + 1);
+        for i in 0..total {
+            let domain = format!("d{i}.com");
+            insert_registered(&mut state, &domain, renewal_at);
+            let mut entry = state.domains.get(&domain).unwrap();
+            entry.last_failure_reason = Some(TaskFailReason::GenericFailure(legacy.clone()));
+            state.domains.insert(domain, entry);
+        }
+        let oversized = |state: &CanisterState| {
+            state
+                .domains
+                .iter()
+                .filter(|e| {
+                    matches!(e.value().last_failure_reason,
+                        Some(TaskFailReason::GenericFailure(m)) if m.len() > MAX_FAILURE_REASON_LEN)
+                })
+                .count()
+        };
+
+        state.cleanup_stale_domains(renewal_at);
+        assert_eq!(oversized(&state), total - MAX_BOUNDED_ENTRIES_PER_CLEANUP);
+        state.cleanup_stale_domains(renewal_at);
+        assert_eq!(oversized(&state), 0);
+        assert_eq!(state.domains.len(), total as u64);
     }
 
     #[test]
