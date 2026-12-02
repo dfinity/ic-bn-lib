@@ -290,9 +290,9 @@ impl CanisterState {
     pub fn fetch_next_task(&mut self, now: UtcTimestamp) -> FetchTaskResult {
         let mut domains_to_update = Vec::new();
         let mut oldest_candidate_task = None;
-        // (not renewal-critical, task_created_at): tasks of registrations whose certificate
-        // needs renewal are always scheduled first, so they can't be starved by any number
-        // of other (e.g. new registration) tasks.
+        // (not renewal-critical, task_created_at): renewals of certificates that need it are
+        // scheduled first (see `renewal_critical`), so they can't be starved by any number of
+        // other (e.g. new registration) tasks.
         let mut oldest_task_key = (true, u64::MAX);
 
         // Pass through all domains:
@@ -320,7 +320,7 @@ impl CanisterState {
 
                 // Keep track of the oldest task
                 if let Some(task_created_at) = domain_entry.task_created_at
-                    && let task_key = (!renewal_due(&domain_entry, now), task_created_at)
+                    && let task_key = (!renewal_critical(&domain_entry, now), task_created_at)
                     && task_key < oldest_task_key
                 {
                     oldest_task_key = task_key;
@@ -951,6 +951,20 @@ fn retry_allowed(entry: &DomainEntry, now: UtcTimestamp) -> bool {
         }
         None => true,
     }
+}
+
+/// Whether the entry's task is scheduled ahead of all other tasks as its certificate needs
+/// renewal. Only `MAX_TASK_FAILURES` failed attempts of a renewal (which the registrant can
+/// make fail at will, and which is never given up on) get this priority. Afterwards it is
+/// retried in FIFO order with all other tasks, so failing renewals can't starve them. A
+/// `Delete` never gets it, as it can be resubmitted over a renewal with a fresh failure count.
+fn renewal_critical(entry: &DomainEntry, now: UtcTimestamp) -> bool {
+    entry.task != Some(TaskKind::Delete)
+        && renewal_due(entry, now)
+        && entry
+            .failures_count
+            .saturating_add(entry.rate_limit_failures_count)
+            < MAX_TASK_FAILURES
 }
 
 /// Whether the entry has a certificate that needs renewal.
@@ -1781,6 +1795,100 @@ mod tests {
         // The backlog is still served afterwards
         let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
         assert_eq!(task.kind, TaskKind::Issue);
+    }
+
+    #[test]
+    fn test_failing_renewals_do_not_starve_other_tasks() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        // A single worker, each attempt taking the worker's whole task timeout
+        let attempt = 6 * 60;
+
+        // Enough always-failing renewals to keep the worker busy, as their attempts take far
+        // longer than the maximum back-off
+        let failing = 30;
+        for i in 0..failing {
+            insert_registered(&mut state, &format!("failing-{i}.com"), renewal_at);
+        }
+        // A new registration, and a registration whose renewal becomes due later
+        state
+            .try_add_task(input_task("new.com", TaskKind::Issue), renewal_at)
+            .unwrap();
+        insert_registered(&mut state, "healthy.com", renewal_at + 24 * 3600);
+
+        let mut now = renewal_at;
+        let mut dispatches = 0;
+        let mut healthy_attempts = 0;
+        loop {
+            assert!(
+                dispatches <= failing * MAX_TASK_FAILURES + 2,
+                "the new registration was starved"
+            );
+            let Some(task) = state.fetch_next_task(now).unwrap() else {
+                now += 60;
+                continue;
+            };
+            dispatches += 1;
+            now += attempt;
+
+            match task.domain.as_str() {
+                "new.com" => break,
+                // The other renewal fails once and then succeeds, both ahead of `new.com`
+                "healthy.com" if healthy_attempts == 0 => {
+                    healthy_attempts += 1;
+                    fail_task(&mut state, &task, TaskFailReason::RateLimited, now);
+                }
+                "healthy.com" => {
+                    healthy_attempts += 1;
+                    state
+                        .submit_task_result(
+                            TaskResult {
+                                domain: task.domain.clone(),
+                                outcome: TaskOutcome::Success(TaskOutput::Issue(
+                                    IssueCertificateOutput {
+                                        canister_id: Principal::anonymous(),
+                                        enc_cert: b"cert".to_vec(),
+                                        enc_priv_key: b"key".to_vec(),
+                                        not_before: now,
+                                        not_after: now + 90 * 24 * 3600,
+                                    },
+                                )),
+                                task_id: task.id,
+                                task_kind: task.kind,
+                                duration_secs: attempt,
+                            },
+                            now,
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    assert_eq!(task.kind, TaskKind::Renew);
+                    fail_task(
+                        &mut state,
+                        &task,
+                        TaskFailReason::ValidationFailed("no".into()),
+                        now,
+                    );
+                }
+            }
+        }
+        assert_eq!(healthy_attempts, 2);
+        assert_eq!(
+            state.domains.get(&"healthy.com".to_string()).unwrap().task,
+            None
+        );
+
+        // The failing renewals are still retried
+        let retry_deadline = now + MAX_TASK_RETRY_DELAY.as_secs();
+        loop {
+            assert!(now <= retry_deadline, "the failing renewals were dropped");
+            if let Some(task) = state.fetch_next_task(now).unwrap() {
+                assert_eq!(task.kind, TaskKind::Renew);
+                assert!(task.domain.starts_with("failing-"));
+                break;
+            }
+            now += 60;
+        }
     }
 
     #[test]
