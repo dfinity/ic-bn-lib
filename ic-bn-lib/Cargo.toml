@@ -102,7 +102,6 @@ regex = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-acme = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 scopeguard = { workspace = true }
 serde = { workspace = true }
