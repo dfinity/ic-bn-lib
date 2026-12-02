@@ -908,6 +908,18 @@ impl CanisterState {
 
 /// Determines the next pending task for a domain entry based on current state and time.
 fn next_pending_task(entry: &DomainEntry, now: UtcTimestamp) -> Option<TaskKind> {
+    // Never dispatch tasks of never-issued entries due for removal by `cleanup_stale_domains`,
+    // so that re-leasing them can't keep them alive (an attempt already leased can still
+    // submit its result)
+    if entry.not_after.is_none()
+        && now
+            >= entry
+                .created_at
+                .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs())
+    {
+        return None;
+    }
+
     // A due renewal is scheduled unless a renewal or a not yet failed task is pending.
     // Failures of other tasks (which any API caller can submit) are deliberately ignored:
     // they must neither defer nor suppress the renewal. A failing `Renew` itself is
@@ -1767,7 +1779,8 @@ mod tests {
     fn test_renewal_scheduled_ahead_of_failing_backlog() {
         let mut state = create_test_empty_state();
         let start = 1000;
-        let renewal_at = 100_000;
+        // Within UNREGISTERED_DOMAIN_EXPIRATION_TIME of `start`, so the backlog is still served
+        let renewal_at = 50_000;
 
         // A large backlog of `Issue` tasks, all queued and failing before the renewal is due
         let backlog = 200;
@@ -3935,7 +3948,10 @@ mod tests {
         state.cleanup_stale_domains(expiry - 1);
         assert_eq!(state.domains.len(), state.max_domains);
 
-        // ... and reclaimed after it, although their tasks are still queued
+        // ... and neither dispatched nor reclaimed later than that, although their tasks are
+        // still queued (so re-leasing can't keep them alive)
+        assert!(!state.has_next_task(expiry).unwrap());
+        assert!(state.fetch_next_task(expiry).unwrap().is_none());
         state.cleanup_stale_domains(expiry);
         assert_eq!(state.domains.len(), 0);
         state

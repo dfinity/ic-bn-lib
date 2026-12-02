@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use axum::{
     Router,
-    extract::Request,
+    extract::{ConnectInfo, Request},
     middleware::{Next, from_fn},
     response::Response,
 };
@@ -179,12 +179,16 @@ pub async fn setup(
 /// so that they are rate limited instead of being refused for lack of a rate-limiting key.
 async fn default_remote_addr(mut request: Request, next: Next) -> Response {
     if request.extensions().get::<RemoteAddr>().is_none() {
-        let ip = request
-            .extensions()
+        let extensions = request.extensions();
+        let ip = extensions
             .get::<Arc<ConnInfo>>()
-            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |conn| {
-                conn.remote_addr.ip()
-            });
+            .map(|conn| conn.remote_addr.ip())
+            .or_else(|| {
+                extensions
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|conn| conn.0.ip().to_canonical())
+            })
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         request.extensions_mut().insert(RemoteAddr(ip));
     }
 
@@ -271,6 +275,30 @@ mod test {
         assert_eq!(send(None, Some(peer)).await, StatusCode::TOO_MANY_REQUESTS);
         let other_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
         assert_eq!(send(None, Some(other_peer)).await, StatusCode::ACCEPTED);
+
+        // ... also when it comes from Axum's `ConnectInfo`
+        let send_connect_info = |ip: IpAddr| {
+            let router = router.clone();
+            async move {
+                let mut request = Request::post("/").body(Body::empty()).unwrap();
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::new(ip, 4433)));
+                router.oneshot(request).await.unwrap().status()
+            }
+        };
+        let axum_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4));
+        assert_eq!(send_connect_info(axum_peer).await, StatusCode::ACCEPTED);
+        assert_eq!(send_connect_info(axum_peer).await, StatusCode::ACCEPTED);
+        assert_eq!(
+            send_connect_info(axum_peer).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let other_axum_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+        assert_eq!(
+            send_connect_info(other_axum_peer).await,
+            StatusCode::ACCEPTED
+        );
     }
 
     async fn setup_err(encryption_key: &str) -> String {
