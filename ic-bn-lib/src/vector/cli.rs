@@ -27,6 +27,7 @@ pub struct VectorCli {
 
     /// Vector batch size limit in bytes (estimated in-memory size of the events).
     /// When it's reached then the batch is closed & queued for sending.
+    /// It's lowered if needed so that the buffer size limit can fit the batch plus one more event.
     #[clap(env, long, default_value = "64MiB", value_parser = parse_size_usize)]
     pub log_vector_batch_bytes: usize,
 
@@ -51,7 +52,7 @@ pub struct VectorCli {
 
     /// Limit on the estimated in-memory size (in bytes) of a single event.
     /// The longest strings of a larger event are truncated to fit, if that's not enough - the event is dropped.
-    /// It's lowered to the batch & buffer size limits if they're smaller.
+    /// It's lowered to the batch size limit & half of the buffer size limit if they're smaller.
     #[clap(env, long, default_value = "64KiB", value_parser = parse_size_usize)]
     pub log_vector_max_event_size: usize,
 

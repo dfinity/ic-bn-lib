@@ -444,11 +444,19 @@ impl Vector {
             gauge: metrics.buffer_bytes.with_label_values(&[namespace]),
         });
 
-        // A single event must fit into a batch & into the budget
-        let max_event_size = opts
-            .max_event_size
-            .min(opts.batch_bytes)
-            .min(opts.buffer_bytes);
+        // An open batch is always smaller than its size limit, so if the budget can fit
+        // the batch plus one more event then the limit can always be reached.
+        // Otherwise the batch could exhaust the budget & new events would be dropped
+        // until the flush interval passes. A single event must also fit into a batch.
+        let max_event_size = opts.max_event_size.min(opts.buffer_bytes / 2);
+        let batch_bytes = opts.batch_bytes.min(opts.buffer_bytes - max_event_size);
+        let max_event_size = max_event_size.min(batch_bytes);
+
+        if batch_bytes < opts.batch_bytes {
+            warn!(
+                "Vector({namespace}): batch size limit lowered to {batch_bytes} bytes to leave room for one more event in the buffer size limit"
+            );
+        }
         if max_event_size < opts.max_event_size {
             warn!(
                 "Vector({namespace}): max event size lowered to {max_event_size} bytes to fit into batch & buffer size limits"
@@ -468,7 +476,7 @@ impl Vector {
             tx: tx_batch,
             batch: Vec::with_capacity(opts.batch_size),
             batch_bytes: 0,
-            batch_bytes_max: opts.batch_bytes,
+            batch_bytes_max: batch_bytes,
             budget: budget.clone(),
             interval,
             token: token_batcher.child_token(),
@@ -1515,5 +1523,45 @@ mod test {
         vector.stop().await;
         assert_eq!(vector.budget.used.load(Ordering::SeqCst), 0);
         assert_eq!(vector.metrics.sent_events.with_label_values(&[""]).get(), 2);
+    }
+
+    /// Make sure that a batch size limit above the budget can't block new events
+    /// until the flush interval passes
+    #[tokio::test(start_paused = true)]
+    async fn test_vector_batch_bytes_above_buffer_bytes() {
+        let mut opts = make_opts();
+        opts.batch_size = 100_000;
+        opts.batch_bytes = 1024 * 1024;
+        opts.buffer_bytes = 256 * 1024;
+
+        let client = Arc::new(TestClientRecord::default());
+        let vector = Vector::new(opts.clone(), client.clone(), "", &Registry::new());
+        let event = json!({"uri": "x".repeat(4000)});
+
+        for _ in 0..2000 {
+            vector.send(event.clone());
+            // Let the batcher & flushers process everything.
+            // The flush interval is much longer than the whole test.
+            sleep(Duration::from_millis(1)).await;
+        }
+
+        assert_eq!(
+            vector.metrics.buffer_drops.with_label_values(&[""]).get(),
+            0
+        );
+
+        // Batches are closed by size before they fill the budget
+        let batches = client.0.lock().unwrap().clone();
+        assert!(batches.len() > 30, "{}", batches.len());
+        for &b in &batches {
+            assert!(b < opts.buffer_bytes, "{b}");
+        }
+
+        vector.stop().await;
+        assert_eq!(vector.budget.used.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            vector.metrics.sent_events.with_label_values(&[""]).get(),
+            2000
+        );
     }
 }

@@ -20,7 +20,8 @@ pub struct VectorOptions {
     pub user: Option<String>,
     pub pass: Option<String>,
     pub batch_size: usize,
-    /// Batch is closed when the estimated size of its events reaches this (bytes)
+    /// Batch is closed when the estimated size of its events reaches this (bytes).
+    /// It's capped so that `buffer_bytes` can fit the batch plus one more event.
     pub batch_bytes: usize,
     pub batch_queue: usize,
     pub batch_flush_interval: Duration,
@@ -29,7 +30,7 @@ pub struct VectorOptions {
     /// the incoming buffer, the batch being built and the batches that are queued or being flushed.
     /// New events are dropped when it's reached.
     pub buffer_bytes: usize,
-    /// Limit on the estimated size of a single event (bytes), capped by `batch_bytes` and `buffer_bytes`.
+    /// Limit on the estimated size of a single event (bytes), capped by `batch_bytes` and half of `buffer_bytes`.
     /// The longest strings of a larger event are truncated to fit, if that's not enough - the event is dropped.
     pub max_event_size: usize,
     pub flushers: usize,
