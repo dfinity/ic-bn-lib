@@ -6,7 +6,10 @@ use fqdn::FQDN;
 
 use super::models::{ApiError, ValidationStatus};
 use crate::custom_domains::base::{
-    traits::{repository::Repository, validation::ValidatesDomains},
+    traits::{
+        repository::{Repository, RepositoryError},
+        validation::ValidatesDomains,
+    },
     types::{
         domain::DomainStatus,
         task::{InputTask, TaskKind},
@@ -69,6 +72,13 @@ impl BackendService {
     ) -> Result<(), ApiError> {
         let fqdn = parse_domain(domain)?;
         self.validator.validate_deletion(&fqdn).await?;
+
+        // Cheap query first: don't spend an update call on a domain that isn't registered.
+        // If the query itself fails, leave the decision to the update call, as before.
+        if matches!(self.repository.get_domain_status(&fqdn).await, Ok(None)) {
+            return Err(RepositoryError::DomainNotFound(fqdn).into());
+        }
+
         let task = InputTask::new(
             TaskKind::Delete,
             fqdn,
@@ -118,12 +128,32 @@ fn parse_domain(domain: &str) -> Result<FQDN, ApiError> {
 mod tests {
     use super::*;
     use crate::{
-        custom_domains::base::traits::{
-            repository::{MockRepository, RepositoryError},
-            validation::{MockValidatesDomains, ValidationError},
+        custom_domains::base::{
+            traits::{
+                repository::MockRepository,
+                validation::{MockValidatesDomains, ValidationError},
+            },
+            types::domain::RegistrationStatus,
         },
         principal,
     };
+
+    /// Makes `get_domain_status` report the domain as registered
+    fn expect_registered(repository: &mut MockRepository) {
+        repository
+            .expect_get_domain_status()
+            .times(1)
+            .returning(|d| {
+                let domain = d.clone();
+                Box::pin(async move {
+                    Ok(Some(DomainStatus {
+                        domain,
+                        canister_id: None,
+                        status: RegistrationStatus::Registered,
+                    }))
+                })
+            });
+    }
 
     fn service(
         repository: MockRepository,
@@ -312,6 +342,7 @@ mod tests {
             .returning(|_| Box::pin(async { Ok(()) }));
 
         let mut repository = MockRepository::new();
+        expect_registered(&mut repository);
         repository
             .expect_try_add_task()
             .withf(|task| task.kind == TaskKind::Delete && task.canister_id.is_none())
@@ -334,6 +365,7 @@ mod tests {
             .returning(|_| Box::pin(async { Ok(()) }));
 
         let mut repository = MockRepository::new();
+        expect_registered(&mut repository);
         repository
             .expect_try_add_task()
             .withf(|task| task.kind == TaskKind::Delete && task.canister_id.is_some())
@@ -373,5 +405,61 @@ mod tests {
 
         // Assert
         assert!(matches!(err, ApiError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn submit_delete_task_of_unknown_domain_is_not_found_without_an_update_call() {
+        // Arrange
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_deletion()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let mut repository = MockRepository::new();
+        repository
+            .expect_get_domain_status()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(None) }));
+        repository.expect_try_add_task().never();
+
+        let svc = service(repository, validator, None);
+
+        // Act
+        let err = svc
+            .submit_delete_task("example.org", false)
+            .await
+            .unwrap_err();
+
+        // Assert
+        assert!(matches!(err, ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn submit_delete_task_falls_back_to_the_update_call_when_the_status_query_fails() {
+        // Arrange
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_deletion()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let mut repository = MockRepository::new();
+        repository
+            .expect_get_domain_status()
+            .times(1)
+            .returning(|_| {
+                Box::pin(async { Err(RepositoryError::InternalError(anyhow::anyhow!("boom"))) })
+            });
+        repository
+            .expect_try_add_task()
+            .withf(|task| task.kind == TaskKind::Delete)
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let svc = service(repository, validator, None);
+
+        // Act & Assert
+        svc.submit_delete_task("example.org", false).await.unwrap();
     }
 }

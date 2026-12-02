@@ -192,6 +192,23 @@ mod tests {
 
     const BODY_LIMIT: usize = 5000;
 
+    /// Makes `get_domain_status` report every queried domain as registered
+    fn expect_registered(mock_repository: &mut MockRepository, times: usize) {
+        mock_repository
+            .expect_get_domain_status()
+            .times(times)
+            .returning(|d| {
+                let domain = d.clone();
+                Box::pin(async move {
+                    Ok(Some(DomainStatus {
+                        domain,
+                        canister_id: None,
+                        status: RegistrationStatus::Registered,
+                    }))
+                })
+            });
+    }
+
     /// Helper function to create a router with mocked dependencies
     fn create_test_router(
         mock_repository: MockRepository,
@@ -988,6 +1005,7 @@ mod tests {
             false,
             None,
         );
+        expect_registered(&mut mock_repository, 2);
         mock_repository
             .expect_try_add_task()
             .withf(move |task| *task == expected_task_normal)
@@ -1032,10 +1050,12 @@ mod tests {
             .returning(|_| Box::pin(async { Ok(()) }));
 
         let mut mock_repository = MockRepository::new();
-        mock_repository.expect_try_add_task().returning(|_| {
-            let domain = FQDN::from_str("example.org").unwrap();
-            Box::pin(async { Err(RepositoryError::DomainNotFound(domain)) })
-        });
+        mock_repository
+            .expect_get_domain_status()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(None) }));
+        // An unregistered domain must not cost an update call
+        mock_repository.expect_try_add_task().never();
 
         let router = create_test_router(mock_repository, mock_validator);
 
@@ -1485,6 +1505,7 @@ mod tests {
             .returning(|_| Box::pin(async { Ok(()) }));
 
         let mut mock_repository = MockRepository::new();
+        expect_registered(&mut mock_repository, 1);
         mock_repository
             .expect_try_add_task()
             .withf(|task| task.kind == TaskKind::Delete && task.canister_id.is_none())

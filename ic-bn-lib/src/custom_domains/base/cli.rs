@@ -11,6 +11,10 @@ use crate::{
     tls::acme::{AcmeUrl, dns::cloudflare::DEFAULT_CLOUDFLARE_URL},
 };
 
+/// Largest accepted per-route rate limit (requests per second): a higher one has a refill
+/// period below a nanosecond, which the rate limiter can't represent
+const MAX_RATE_LIMIT: i64 = 1_000_000_000;
+
 #[derive(Debug, Args)]
 pub struct CustomDomainsCli {
     /// Domain name to access the IC (used to interact with the Custom Domains management canister).
@@ -85,6 +89,26 @@ pub struct CustomDomainsCli {
     /// How many worker tasks to spawn
     #[clap(env, long, default_value = "1")]
     pub custom_domains_workers_count: usize,
+
+    /// Per-client-IP rate limit (requests per second, burst is twice that) for `GET /v1/{id}`
+    #[clap(env, long, default_value = "5", value_parser = clap::value_parser!(u32).range(1..=MAX_RATE_LIMIT))]
+    pub custom_domains_rate_limit_get: u32,
+
+    /// Per-client-IP rate limit (requests per second, burst is twice that) for `POST /v1/{id}`
+    #[clap(env, long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=MAX_RATE_LIMIT))]
+    pub custom_domains_rate_limit_create: u32,
+
+    /// Per-client-IP rate limit (requests per second, burst is twice that) for `PATCH /v1/{id}`
+    #[clap(env, long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=MAX_RATE_LIMIT))]
+    pub custom_domains_rate_limit_update: u32,
+
+    /// Per-client-IP rate limit (requests per second, burst is twice that) for `DELETE /v1/{id}`
+    #[clap(env, long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=MAX_RATE_LIMIT))]
+    pub custom_domains_rate_limit_delete: u32,
+
+    /// Per-client-IP rate limit (requests per second, burst is twice that) for `GET /v1/{id}/validate`
+    #[clap(env, long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=MAX_RATE_LIMIT))]
+    pub custom_domains_rate_limit_validate: u32,
 }
 
 #[cfg(test)]
@@ -175,6 +199,12 @@ mod test {
         // Doc comment promises the staging ACME endpoint by default
         assert_eq!(c.custom_domains_acme_url, AcmeUrl::LetsEncryptStaging);
         assert_eq!(c.custom_domains_workers_count, 1);
+        // Every API route is rate limited by default
+        assert_eq!(c.custom_domains_rate_limit_get, 5);
+        assert_eq!(c.custom_domains_rate_limit_create, 1);
+        assert_eq!(c.custom_domains_rate_limit_update, 1);
+        assert_eq!(c.custom_domains_rate_limit_delete, 1);
+        assert_eq!(c.custom_domains_rate_limit_validate, 1);
 
         // And the required ones come through verbatim
         assert_eq!(
@@ -511,6 +541,11 @@ mod test {
             "custom_domains_acme_url",
             "custom_domains_acme_account",
             "custom_domains_workers_count",
+            "custom_domains_rate_limit_get",
+            "custom_domains_rate_limit_create",
+            "custom_domains_rate_limit_update",
+            "custom_domains_rate_limit_delete",
+            "custom_domains_rate_limit_validate",
         ] {
             assert_eq!(env_of(id), id.to_uppercase());
         }
@@ -552,6 +587,24 @@ mod test {
                 Err(e) => assert_eq!(e.kind(), ErrorKind::ArgumentConflict, "{arg}: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn rate_limits_must_be_positive() {
+        assert_eq!(
+            parse(&["--custom-domains-rate-limit-delete=7"]).custom_domains_rate_limit_delete,
+            7
+        );
+        // Zero is rejected: a limiter can't be built with it, and it must not mean "unlimited"
+        assert!(try_parse(&["--custom-domains-rate-limit-get=0"]).is_err());
+        assert!(try_parse(&["--custom-domains-rate-limit-validate=-1"]).is_err());
+        // So is a limit too high for the rate limiter to be built with
+        assert_eq!(
+            parse(&["--custom-domains-rate-limit-create=1000000000"])
+                .custom_domains_rate_limit_create,
+            1_000_000_000
+        );
+        assert!(try_parse(&["--custom-domains-rate-limit-create=1000000001"]).is_err());
     }
 
     #[test]
