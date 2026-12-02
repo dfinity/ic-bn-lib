@@ -1,6 +1,10 @@
 use std::{
     fmt::Display,
-    sync::Arc,
+    mem,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -8,8 +12,9 @@ use anyhow::{Context, Error, anyhow};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
 use prometheus::{
-    HistogramVec, IntCounterVec, IntGaugeVec, Registry, register_histogram_vec_with_registry,
-    register_int_counter_vec_with_registry, register_int_gauge_vec_with_registry,
+    HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Registry,
+    register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
+    register_int_gauge_vec_with_registry,
 };
 use reqwest::{Method, Request, header::HeaderValue};
 use serde_json::Value;
@@ -40,8 +45,10 @@ pub struct Metrics {
     sent_compressed: IntCounterVec,
     sent_events: IntCounterVec,
     buffer_event_size: IntGaugeVec,
+    buffer_bytes: IntGaugeVec,
     batch_size: IntGaugeVec,
     buffer_drops: IntCounterVec,
+    oversized_events: IntCounterVec,
     encoding_failures: IntCounterVec,
     batch_buffer_size: IntGaugeVec,
     batch_flush_retries: IntCounterVec,
@@ -87,6 +94,14 @@ impl Metrics {
             )
             .unwrap(),
 
+            buffer_bytes: register_int_gauge_vec_with_registry!(
+                "vector_buffer_bytes",
+                "Estimated size of all events held by the client (bytes)",
+                &["namespace"],
+                registry
+            )
+            .unwrap(),
+
             batch_size: register_int_gauge_vec_with_registry!(
                 "vector_batch_size",
                 "Current size of the events queued for the next batch",
@@ -99,6 +114,14 @@ impl Metrics {
                 "vector_buffer_drops",
                 "Number of events that were dropped due to buffer overflow",
                 &["namespace"],
+                registry
+            )
+            .unwrap(),
+
+            oversized_events: register_int_counter_vec_with_registry!(
+                "vector_oversized_events",
+                "Number of events that exceeded the size limit and were truncated or dropped",
+                &["namespace", "action"],
                 registry
             )
             .unwrap(),
@@ -211,6 +234,154 @@ pub fn encode_batch(batch: Vec<Value>) -> Result<Bytes, Error> {
     Ok(buf.freeze())
 }
 
+/// Estimated overhead of each event on top of its value:
+/// its slot in the batch, and the Protobuf envelope & length prefix added by the encoder.
+const EVENT_OVERHEAD: usize = 64;
+/// Estimated size of each value on top of its heap data: its in-memory representation,
+/// which also exceeds its Protobuf framing.
+const VALUE_OVERHEAD: usize = size_of::<Value>();
+/// Estimated overhead of each object entry on top of its key data & value:
+/// the key `String` itself, a spare slot in a partially filled B-tree node & bookkeeping.
+const ENTRY_OVERHEAD: usize = 2 * size_of::<String>() + size_of::<Value>() + 16;
+/// Estimated overhead of each non-empty object: it allocates at least one B-tree node (11 slots)
+const OBJECT_OVERHEAD: usize = 11 * (size_of::<String>() + size_of::<Value>()) + 16;
+
+/// Estimates the memory used by the event (in bytes).
+/// The estimate is also an upper bound of the event's encoded size.
+fn event_size(event: &Value) -> usize {
+    let mut size = EVENT_OVERHEAD;
+    let mut stack = Vec::with_capacity(64);
+    stack.push(event);
+
+    while let Some(v) = stack.pop() {
+        size += VALUE_OVERHEAD;
+
+        match v {
+            Value::String(s) => size += s.capacity(),
+            Value::Array(a) => {
+                // Unused capacity is allocated too
+                size += (a.capacity() - a.len()) * VALUE_OVERHEAD;
+                stack.extend(a);
+            }
+            Value::Object(o) => {
+                if !o.is_empty() {
+                    size += OBJECT_OVERHEAD;
+                }
+
+                for (k, v) in o {
+                    size += ENTRY_OVERHEAD + k.capacity();
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    size
+}
+
+/// Truncates the longest strings in the event so that its estimated size fits into `max`.
+/// Returns the new estimated size, or `None` if the event can't fit even with all strings emptied.
+fn truncate_event(event: &mut Value, max: usize) -> Option<usize> {
+    let size = event_size(event);
+    if size <= max {
+        return Some(size);
+    }
+    let excess = size - max;
+
+    // Collect the memory taken by each string
+    let mut strings = vec![];
+    let mut stack = vec![&*event];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => strings.push(s.capacity()),
+            Value::Array(a) => stack.extend(a),
+            Value::Object(o) => stack.extend(o.values()),
+            _ => {}
+        }
+    }
+
+    // How much is freed when all strings are cut down to the given limit
+    let freed = |limit: usize| {
+        strings
+            .iter()
+            .map(|x| x.saturating_sub(limit))
+            .sum::<usize>()
+    };
+
+    if freed(0) < excess {
+        return None;
+    }
+
+    // Find the largest limit that frees enough.
+    // Invariant: freed(lo) >= excess > freed(hi)
+    let (mut lo, mut hi) = (0, strings.iter().copied().max().unwrap_or_default());
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if freed(mid) >= excess {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    // Cut the strings down & release their memory
+    let mut stack = vec![&mut *event];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => {
+                if s.capacity() > lo {
+                    s.truncate(s.floor_char_boundary(lo));
+                    s.shrink_to_fit();
+                }
+            }
+            Value::Array(a) => stack.extend(a),
+            Value::Object(o) => stack.extend(o.values_mut()),
+            _ => {}
+        }
+    }
+
+    // Check again since `shrink_to_fit()` might leave some extra capacity
+    Some(event_size(event)).filter(|&x| x <= max)
+}
+
+/// Limits the estimated size of all events held by the client
+#[derive(Debug)]
+struct Budget {
+    used: AtomicUsize,
+    max: usize,
+    gauge: IntGauge,
+}
+
+impl Budget {
+    /// Reserves the given number of bytes, returns false if the limit would be exceeded
+    fn acquire(&self, size: usize) -> bool {
+        let Ok(prev) = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                x.checked_add(size).filter(|&x| x <= self.max)
+            })
+        else {
+            return false;
+        };
+
+        self.gauge.set((prev + size) as i64);
+        true
+    }
+
+    /// Releases the given number of bytes reserved with `acquire()`
+    fn release(&self, size: usize) {
+        let prev = self.used.fetch_sub(size, Ordering::Relaxed);
+        self.gauge.set((prev - size) as i64);
+    }
+}
+
+/// Event with its estimated size reserved in the `Budget`
+struct Event {
+    value: Value,
+    size: usize,
+}
+
 #[derive(Debug)]
 pub struct Vector {
     namespace: String,
@@ -219,7 +390,9 @@ pub struct Vector {
     token_flushers_drain: CancellationToken,
     tracker_batcher: TaskTracker,
     tracker_flushers: TaskTracker,
-    tx: mpsc::Sender<Value>,
+    tx: mpsc::Sender<Event>,
+    budget: Arc<Budget>,
+    max_event_size: usize,
     metrics: Metrics,
 }
 
@@ -249,6 +422,23 @@ impl Vector {
         let (tx_event, rx_event) = mpsc::channel(opts.buffer);
         let (tx_batch, rx_batch) = async_channel::bounded(opts.batch_queue);
 
+        let budget = Arc::new(Budget {
+            used: AtomicUsize::new(0),
+            max: opts.buffer_bytes,
+            gauge: metrics.buffer_bytes.with_label_values(&[namespace]),
+        });
+
+        // A single event must fit into a batch & into the budget
+        let max_event_size = opts
+            .max_event_size
+            .min(opts.batch_bytes)
+            .min(opts.buffer_bytes);
+        if max_event_size < opts.max_event_size {
+            warn!(
+                "Vector({namespace}): max event size lowered to {max_event_size} bytes to fit into batch & buffer size limits"
+            );
+        }
+
         // Start batcher
         warn!("Vector({namespace}): starting batcher");
         let token_batcher = CancellationToken::new();
@@ -261,6 +451,9 @@ impl Vector {
             rx: rx_event,
             tx: tx_batch,
             batch: Vec::with_capacity(opts.batch_size),
+            batch_bytes: 0,
+            batch_bytes_max: opts.batch_bytes,
+            budget: budget.clone(),
             interval,
             token: token_batcher.child_token(),
             namespace: namespace.to_string(),
@@ -311,14 +504,42 @@ impl Vector {
             tracker_batcher,
             tracker_flushers,
             tx: tx_event,
+            budget,
+            max_event_size,
             metrics,
         }
     }
 
-    pub fn send(&self, event: Value) {
-        // If it fails we'll lose the event, but it's better than to block & eat memory.
+    pub fn send(&self, mut event: Value) {
+        let mut size = event_size(&event);
+        if size > self.max_event_size {
+            let Some(v) = truncate_event(&mut event, self.max_event_size) else {
+                self.metrics
+                    .oversized_events
+                    .with_label_values(&[self.namespace.as_str(), "dropped"])
+                    .inc();
+                return;
+            };
 
-        if self.tx.try_send(event).is_err() {
+            size = v;
+            self.metrics
+                .oversized_events
+                .with_label_values(&[self.namespace.as_str(), "truncated"])
+                .inc();
+        }
+
+        // If it fails we'll lose the event, but it's better than to block & eat memory.
+        // The reservation is released when the batch with this event is processed by a Flusher.
+        if !self.budget.acquire(size) {
+            self.metrics
+                .buffer_drops
+                .with_label_values(&[&self.namespace])
+                .inc();
+            return;
+        }
+
+        if self.tx.try_send(Event { value: event, size }).is_err() {
+            self.budget.release(size);
             self.metrics
                 .buffer_drops
                 .with_label_values(&[&self.namespace])
@@ -350,12 +571,25 @@ impl Vector {
 
 struct Batch {
     events: Vec<Value>,
+    /// Estimated size of the events, reserved in the `Budget`
+    size: usize,
+    budget: Arc<Budget>,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.budget.release(self.size);
+    }
 }
 
 struct Batcher {
-    rx: mpsc::Receiver<Value>,
+    rx: mpsc::Receiver<Event>,
     tx: async_channel::Sender<Batch>,
     batch: Vec<Value>,
+    /// Estimated size of the events in `batch`
+    batch_bytes: usize,
+    batch_bytes_max: usize,
+    budget: Arc<Budget>,
     interval: Interval,
     token: CancellationToken,
     namespace: String,
@@ -369,8 +603,16 @@ impl Display for Batcher {
 }
 
 impl Batcher {
-    async fn add_to_batch(&mut self, event: Value) {
-        self.batch.push(event);
+    async fn add_to_batch(&mut self, event: Event) {
+        // Close the batch first if this event would push it over the size limit
+        if !self.batch.is_empty() && self.batch_bytes + event.size > self.batch_bytes_max {
+            self.flush().await;
+            // Reset the timer so that we don't flush again too soon
+            self.interval.reset();
+        }
+
+        self.batch.push(event.value);
+        self.batch_bytes += event.size;
 
         let len = self.rx.max_capacity() - self.rx.capacity();
         self.metrics
@@ -382,8 +624,8 @@ impl Batcher {
             .with_label_values(&[&self.namespace])
             .set(self.batch.len() as i64);
 
-        // If we've reached the capacity - it's time to flush
-        if self.batch.len() == self.batch.capacity() {
+        // If we've reached the capacity or the size limit - it's time to flush
+        if self.batch.len() == self.batch.capacity() || self.batch_bytes >= self.batch_bytes_max {
             self.flush().await;
             // Reset the timer so that we don't flush again too soon
             self.interval.reset();
@@ -400,12 +642,16 @@ impl Batcher {
         // Don't use `mem::take` as clippy suggests: it would drop the capacity
         // that `add_to_batch()` relies on to decide when to flush.
         #[allow(clippy::drain_collect)]
-        let batch = self.batch.drain(..).collect::<Vec<_>>();
+        let batch = Batch {
+            events: self.batch.drain(..).collect::<Vec<_>>(),
+            size: mem::take(&mut self.batch_bytes),
+            budget: self.budget.clone(),
+        };
         debug!("{self}: queueing batch ({len} events)");
 
         let start = Instant::now();
         // In our case the Batcher is dropped before the Flusher, so no error can occur
-        let _ = self.tx.send(Batch { events: batch }).await;
+        let _ = self.tx.send(batch).await;
         let dur = start.elapsed().as_secs_f64();
 
         debug!("{self}: batch ({len} events) queued in {dur}s");
@@ -519,8 +765,10 @@ impl Flusher {
     async fn send_batch_retry(&self, batch: Bytes) -> Result<(), Error> {
         let raw_size = batch.len();
 
-        let batch = zstd::encode_all(batch.reader(), self.zstd_level as i32)
+        let mut batch = zstd::encode_all(batch.reader(), self.zstd_level as i32)
             .context("unable to compress batch")?;
+        // Release the unused capacity since we might hold the batch for a long time while retrying
+        batch.shrink_to_fit();
         let batch = Bytes::from(batch);
 
         // Retry
@@ -594,8 +842,10 @@ impl Flusher {
         Err(anyhow!("unable to flush batch: retries exhausted"))
     }
 
+    /// Encodes & sends the batch.
+    /// Its reservation in the `Budget` is held until we're done & the batch is dropped.
     #[allow(clippy::cognitive_complexity)]
-    async fn process_batch(&self, batch: Batch) {
+    async fn process_batch(&self, mut batch: Batch) {
         let len = batch.events.len();
         self.metrics
             .batch_buffer_size
@@ -606,7 +856,7 @@ impl Flusher {
 
         // Encode the batch into wire format
         let start = Instant::now();
-        match encode_batch(batch.events) {
+        match encode_batch(mem::take(&mut batch.events)) {
             Ok(v) => {
                 self.metrics
                     .batch_encode_duration
@@ -684,7 +934,7 @@ impl Flusher {
 
 #[cfg(test)]
 mod test {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::*;
     use async_trait::async_trait;
@@ -767,7 +1017,10 @@ mod test {
             user: None,
             pass: None,
             batch_size: 50,
+            batch_bytes: 64 * 1024 * 1024,
             buffer: 5000,
+            buffer_bytes: 1024 * 1024 * 1024,
+            max_event_size: 64 * 1024,
             batch_flush_interval: Duration::from_secs(100),
             flush_timeout: Duration::from_secs(10),
             flushers: 4,
@@ -876,5 +1129,325 @@ mod test {
         }
 
         vector.stop().await;
+    }
+
+    /// Records the uncompressed size of each batch
+    #[derive(Debug, Default)]
+    struct TestClientRecord(std::sync::Mutex<Vec<usize>>);
+
+    #[async_trait]
+    impl HttpClient for TestClientRecord {
+        async fn execute(
+            &self,
+            req: reqwest::Request,
+        ) -> Result<reqwest::Response, reqwest::Error> {
+            let body = zstd::decode_all(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            self.0.lock().unwrap().push(body.len());
+            Ok(http::Response::new(vec![]).into())
+        }
+    }
+
+    fn encoded_len(event: &Value) -> usize {
+        let mut buf = BytesMut::new();
+        encode_event(event.clone(), &mut buf).unwrap();
+        buf.len()
+    }
+
+    #[test]
+    fn test_event_size() {
+        let events = [
+            json!(null),
+            json!({}),
+            json!([]),
+            json!(""),
+            json!({"": ""}),
+            json!({"a": null, "b": true, "c": -1, "d": i64::MIN, "e": u64::MAX, "f": 1.5}),
+            json!([i64::MIN, u64::MAX, -0.5, f64::MAX, null, false, "", [], {}]),
+            json!({"foo": "x".repeat(100_000), "bar": "中🌍".repeat(1000)}),
+            json!({"a": {"b": {"c": [[[{"d": "e"}]]]}}}),
+            json!({"k".repeat(1000): ["v".repeat(1000), {"k".repeat(1000): "v".repeat(1000)}]}),
+            Value::Object(
+                (0..1000)
+                    .map(|i| (i.to_string(), json!(i)))
+                    .collect::<serde_json::Map<_, _>>(),
+            ),
+            Value::Array((0..1000).map(|i| json!(-i)).collect()),
+        ];
+
+        // The estimate must not be less than the encoded size
+        for e in events {
+            let (size, enc) = (event_size(&e), encoded_len(&e));
+            assert!(size >= enc, "{size} < {enc}: {e}");
+        }
+
+        // Grows with the string contents
+        let a = event_size(&json!({"foo": "bar"}));
+        let b = event_size(&json!({"foo": "x".repeat(10_000)}));
+        assert_eq!(b - a, 10_000 - 3);
+
+        // Unused capacity counts too
+        let mut s = String::with_capacity(10_000);
+        s.push_str("bar");
+        let mut e = json!({"foo": ""});
+        e["foo"] = Value::String(s);
+        assert_eq!(event_size(&e), b);
+    }
+
+    #[test]
+    fn test_truncate_event() {
+        // Event that fits is left as is
+        let small = json!({"foo": "bar", "baz": 1});
+        let mut e = small.clone();
+        assert_eq!(truncate_event(&mut e, 10_000), Some(event_size(&small)));
+        assert_eq!(e, small);
+
+        // The longest strings are cut down, the rest are left intact
+        let mut e = json!({
+            "a": "a".repeat(100_000),
+            "b": "b".repeat(50_000),
+            "c": "c".repeat(1000),
+            "n": 1,
+            "arr": ["d".repeat(20_000), "short"],
+        });
+        let max = 8 * 1024;
+        let size = truncate_event(&mut e, max).unwrap();
+        // The estimate counts the capacity, so it's released and not only the length
+        assert!(size <= max);
+        assert_eq!(size, event_size(&e));
+        assert!(e["a"].as_str().unwrap().len() < 8 * 1024);
+        assert_eq!(
+            e["a"].as_str().unwrap().len(),
+            e["b"].as_str().unwrap().len()
+        );
+        assert_eq!(e["a"], e["arr"][0].as_str().unwrap().replace('d', "a"));
+        assert_eq!(e["c"], "c".repeat(1000));
+        assert_eq!(e["n"], 1);
+        assert_eq!(e["arr"][1], "short");
+        assert!(encoded_len(&e) <= max);
+
+        // Multi-byte chars are not split
+        let mut e = json!({"a": "🌍".repeat(10_000)});
+        let size = truncate_event(&mut e, 1001).unwrap();
+        assert!(size <= 1001);
+        assert!(e["a"].as_str().unwrap().chars().all(|c| c == '🌍'));
+
+        // Can't fit if there's too much besides the strings
+        let mut e = Value::Object(
+            (0..1000)
+                .map(|i| (i.to_string(), json!(i)))
+                .collect::<serde_json::Map<_, _>>(),
+        );
+        assert_eq!(truncate_event(&mut e, 1024), None);
+        let mut e = json!({"a": "x".repeat(10_000)});
+        assert_eq!(truncate_event(&mut e, EVENT_OVERHEAD), None);
+    }
+
+    #[tokio::test]
+    async fn test_vector_oversized_events() {
+        let mut opts = make_opts();
+        opts.max_event_size = 4096;
+
+        let client = Arc::new(TestClientRecord::default());
+        let vector = Vector::new(opts.clone(), client.clone(), "", &Registry::new());
+
+        vector.send(json!({"foo": "x".repeat(1_000_000)}));
+        vector.send(Value::Object(
+            (0..1000)
+                .map(|i| (i.to_string(), json!(i)))
+                .collect::<serde_json::Map<_, _>>(),
+        ));
+        vector.stop().await;
+
+        let m = &vector.metrics;
+        assert_eq!(
+            m.oversized_events
+                .with_label_values(&["", "truncated"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            m.oversized_events.with_label_values(&["", "dropped"]).get(),
+            1
+        );
+        assert_eq!(m.sent_events.with_label_values(&[""]).get(), 1);
+
+        let batches = client.0.lock().unwrap().clone();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0] <= opts.max_event_size);
+    }
+
+    #[tokio::test]
+    async fn test_vector_batch_bytes() {
+        let mut opts = make_opts();
+        opts.batch_size = 100_000;
+        opts.batch_bytes = 16 * 1024;
+        opts.max_event_size = 4096;
+
+        let client = Arc::new(TestClientRecord::default());
+        let vector = Vector::new(opts.clone(), client.clone(), "", &Registry::new());
+
+        for i in 0..1000 {
+            // Mix of small events & huge ones that are truncated to the max size
+            let len = if i % 3 == 0 { 1_000_000 } else { 500 };
+            vector.send(json!({"id": i, "uri": "x".repeat(len), "ua": "y".repeat(len)}));
+        }
+        vector.stop().await;
+
+        assert_eq!(
+            vector.metrics.sent_events.with_label_values(&[""]).get(),
+            1000
+        );
+
+        // Batches are closed by size before the count is reached
+        let batches = client.0.lock().unwrap().clone();
+        assert!(batches.len() > 100, "{}", batches.len());
+        for &b in batches.iter() {
+            assert!(b <= opts.batch_bytes, "{b}");
+        }
+
+        assert_eq!(vector.budget.used.load(Ordering::SeqCst), 0);
+    }
+
+    /// Make sure that the memory is bounded when the endpoint is down
+    #[tokio::test(start_paused = true)]
+    async fn test_vector_buffer_bytes() {
+        let mut opts = make_opts();
+        opts.buffer = 1_000_000;
+        opts.batch_size = 100_000;
+        opts.batch_queue = 2;
+        opts.flushers = 2;
+        opts.batch_bytes = 64 * 1024;
+        opts.buffer_bytes = 1024 * 1024;
+        opts.max_event_size = 8192;
+        opts.batch_flush_interval = Duration::from_millis(100);
+
+        let client = Arc::new(TestClientDead);
+        let vector = Vector::new(opts.clone(), client, "", &Registry::new());
+        let used = || vector.budget.used.load(Ordering::SeqCst);
+
+        let event = json!({"uri": "x".repeat(20_000)});
+        let mut truncated = event.clone();
+        let size = truncate_event(&mut truncated, opts.max_event_size).unwrap();
+        let mut sent = 0;
+
+        for _ in 0..10 {
+            for _ in 0..2000 {
+                vector.send(event.clone());
+                sent += 1;
+            }
+
+            assert!(used() <= opts.buffer_bytes);
+            assert!(used() > opts.buffer_bytes - opts.max_event_size);
+            assert_eq!(
+                vector.metrics.buffer_bytes.with_label_values(&[""]).get(),
+                used() as i64
+            );
+
+            // Let the batcher & flushers work: the flushers keep their batches
+            // since the endpoint is dead, so the budget isn't freed.
+            sleep(Duration::from_secs(5)).await;
+        }
+
+        // Only what fits into the budget was accepted
+        let accepted = sent - vector.metrics.buffer_drops.with_label_values(&[""]).get();
+        assert_eq!(accepted as usize, opts.buffer_bytes / size);
+
+        // Everything is released after the batches are given up on
+        vector.stop().await;
+        assert_eq!(used(), 0);
+        assert_eq!(
+            vector.metrics.buffer_bytes.with_label_values(&[""]).get(),
+            0
+        );
+    }
+
+    /// Fails while the flag is false
+    #[derive(Debug)]
+    struct TestClientSwitch(AtomicBool);
+
+    #[async_trait]
+    impl HttpClient for TestClientSwitch {
+        async fn execute(
+            &self,
+            _req: reqwest::Request,
+        ) -> Result<reqwest::Response, reqwest::Error> {
+            let mut resp = http::Response::new(vec![]);
+            if !self.0.load(Ordering::SeqCst) {
+                *resp.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+            }
+            Ok(resp.into())
+        }
+    }
+
+    /// Make sure that the budget is freed when the endpoint comes back
+    #[tokio::test(start_paused = true)]
+    async fn test_vector_buffer_bytes_recovery() {
+        let mut opts = make_opts();
+        opts.buffer = 1_000_000;
+        opts.batch_size = 100_000;
+        opts.batch_queue = 2;
+        opts.flushers = 2;
+        opts.batch_bytes = 64 * 1024;
+        opts.buffer_bytes = 1024 * 1024;
+        opts.batch_flush_interval = Duration::from_millis(100);
+
+        let client = Arc::new(TestClientSwitch(AtomicBool::new(false)));
+        let vector = Vector::new(opts.clone(), client.clone(), "", &Registry::new());
+        let used = || vector.budget.used.load(Ordering::SeqCst);
+        let drops = || vector.metrics.buffer_drops.with_label_values(&[""]).get();
+        let event = json!({"uri": "x".repeat(4000)});
+
+        // Fill the budget while the endpoint is down
+        for _ in 0..1000 {
+            vector.send(event.clone());
+        }
+        sleep(Duration::from_secs(5)).await;
+        assert!(used() > opts.buffer_bytes - event_size(&event));
+        let drops_dead = drops();
+        assert!(drops_dead > 0);
+
+        // Everything is flushed & released when it's back
+        client.0.store(true, Ordering::SeqCst);
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(used(), 0);
+
+        // New events are accepted again
+        for _ in 0..100 {
+            vector.send(event.clone());
+        }
+        assert_eq!(drops(), drops_dead);
+
+        vector.stop().await;
+        assert_eq!(used(), 0);
+        assert_eq!(
+            vector.metrics.sent_events.with_label_values(&[""]).get(),
+            1100 - drops_dead
+        );
+    }
+
+    /// Make sure that the reservation is released if the event doesn't fit into the channel
+    #[tokio::test]
+    async fn test_vector_channel_full() {
+        let mut opts = make_opts();
+        opts.buffer = 2;
+
+        let vector = Vector::new(opts, Arc::new(TestClientOk), "", &Registry::new());
+        let event = json!({"foo": "bar"});
+
+        for _ in 0..10 {
+            vector.send(event.clone());
+        }
+        assert_eq!(
+            vector.budget.used.load(Ordering::SeqCst),
+            2 * event_size(&event)
+        );
+        assert_eq!(
+            vector.metrics.buffer_drops.with_label_values(&[""]).get(),
+            8
+        );
+
+        vector.stop().await;
+        assert_eq!(vector.budget.used.load(Ordering::SeqCst), 0);
+        assert_eq!(vector.metrics.sent_events.with_label_values(&[""]).get(), 2);
     }
 }

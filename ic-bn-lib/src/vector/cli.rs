@@ -3,7 +3,7 @@ use std::time::Duration;
 use humantime::parse_duration;
 use url::Url;
 
-use crate::parse_size_decimal_usize;
+use crate::{parse_size_decimal_usize, parse_size_usize};
 
 /// Vector CLI
 #[derive(clap::Args, Clone)]
@@ -25,6 +25,11 @@ pub struct VectorCli {
     #[clap(env, long, default_value = "100k", value_parser = parse_size_decimal_usize)]
     pub log_vector_batch: usize,
 
+    /// Vector batch size limit in bytes (estimated in-memory size of the events).
+    /// When it's reached then the batch is closed & queued for sending.
+    #[clap(env, long, default_value = "64MiB", value_parser = parse_size_usize)]
+    pub log_vector_batch_bytes: usize,
+
     /// Number of batches to store in the queue for the Flushers to consume.
     #[clap(env, long, default_value = "64")]
     pub log_vector_batch_queue: usize,
@@ -37,6 +42,18 @@ pub struct VectorCli {
     /// If the buffer is full then new events will be dropped.
     #[clap(env, long, default_value = "500k", value_parser = parse_size_decimal_usize)]
     pub log_vector_buffer: usize,
+
+    /// Limit on the estimated in-memory size (in bytes) of all events held by each Vector client instance:
+    /// the incoming buffer, the batch being built and the batches that are queued or being flushed.
+    /// If it's reached then new events will be dropped.
+    #[clap(env, long, default_value = "1GiB", value_parser = parse_size_usize)]
+    pub log_vector_buffer_bytes: usize,
+
+    /// Limit on the estimated in-memory size (in bytes) of a single event.
+    /// The longest strings of a larger event are truncated to fit, if that's not enough - the event is dropped.
+    /// It's lowered to the batch & buffer size limits if they're smaller.
+    #[clap(env, long, default_value = "64KiB", value_parser = parse_size_usize)]
+    pub log_vector_max_event_size: usize,
 
     /// Number of batch flusher tasks to spawn.
     /// If there's a big event volume - increasing this number might help.
@@ -107,9 +124,13 @@ mod test {
         assert_eq!(c.log_vector_pass, None);
         // Sizes are decimal: 100k is 100000, not 102400.
         assert_eq!(c.log_vector_batch, 100_000);
+        // Byte sizes are binary
+        assert_eq!(c.log_vector_batch_bytes, 64 * 1024 * 1024);
         assert_eq!(c.log_vector_batch_queue, 64);
         assert_eq!(c.log_vector_interval, Duration::from_secs(5));
         assert_eq!(c.log_vector_buffer, 500_000);
+        assert_eq!(c.log_vector_buffer_bytes, 1024 * 1024 * 1024);
+        assert_eq!(c.log_vector_max_event_size, 64 * 1024);
         assert_eq!(c.log_vector_flushers, 32);
         assert_eq!(c.log_vector_timeout, Duration::from_secs(30));
         assert_eq!(c.log_vector_retry_interval, Duration::from_secs(2));
@@ -128,12 +149,18 @@ mod test {
             "pass1",
             "--log-vector-batch",
             "1k",
+            "--log-vector-batch-bytes",
+            "1M",
             "--log-vector-batch-queue",
             "7",
             "--log-vector-interval",
             "1m 30s",
             "--log-vector-buffer",
             "2M",
+            "--log-vector-buffer-bytes",
+            "100MB",
+            "--log-vector-max-event-size",
+            "1KiB",
             "--log-vector-flushers",
             "3",
             "--log-vector-timeout",
@@ -153,9 +180,12 @@ mod test {
         assert_eq!(c.log_vector_user.as_deref(), Some("user1"));
         assert_eq!(c.log_vector_pass.as_deref(), Some("pass1"));
         assert_eq!(c.log_vector_batch, 1000);
+        assert_eq!(c.log_vector_batch_bytes, 1024 * 1024);
         assert_eq!(c.log_vector_batch_queue, 7);
         assert_eq!(c.log_vector_interval, Duration::from_secs(90));
         assert_eq!(c.log_vector_buffer, 2_000_000);
+        assert_eq!(c.log_vector_buffer_bytes, 100 * 1024 * 1024);
+        assert_eq!(c.log_vector_max_event_size, 1024);
         assert_eq!(c.log_vector_flushers, 3);
         assert_eq!(c.log_vector_timeout, Duration::from_secs(90));
         assert_eq!(c.log_vector_retry_interval, Duration::from_millis(250));
@@ -270,9 +300,18 @@ mod test {
             "18",
             "--log-vector-zstd-level",
             "19",
+            "--log-vector-batch-bytes",
+            "20",
+            "--log-vector-buffer-bytes",
+            "21",
+            "--log-vector-max-event-size",
+            "22",
         ]);
 
         let opts = VectorOptions::try_from(&cli).unwrap();
+        assert_eq!(opts.batch_bytes, 20);
+        assert_eq!(opts.buffer_bytes, 21);
+        assert_eq!(opts.max_event_size, 22);
         assert_eq!(opts.url, Url::parse("https://127.0.0.1:1234/foo").unwrap());
         assert_eq!(opts.user.as_deref(), Some("u"));
         assert_eq!(opts.pass.as_deref(), Some("p"));

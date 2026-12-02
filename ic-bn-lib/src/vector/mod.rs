@@ -20,9 +20,18 @@ pub struct VectorOptions {
     pub user: Option<String>,
     pub pass: Option<String>,
     pub batch_size: usize,
+    /// Batch is closed when the estimated size of its events reaches this (bytes)
+    pub batch_bytes: usize,
     pub batch_queue: usize,
     pub batch_flush_interval: Duration,
     pub buffer: usize,
+    /// Limit on the estimated size of all events held by the client (bytes):
+    /// the incoming buffer, the batch being built and the batches that are queued or being flushed.
+    /// New events are dropped when it's reached.
+    pub buffer_bytes: usize,
+    /// Limit on the estimated size of a single event (bytes), capped by `batch_bytes` and `buffer_bytes`.
+    /// The longest strings of a larger event are truncated to fit, if that's not enough - the event is dropped.
+    pub max_event_size: usize,
     pub flushers: usize,
     pub flush_timeout: Duration,
     pub retry_interval: Duration,
@@ -44,9 +53,12 @@ impl TryFrom<&VectorCli> for VectorOptions {
             user: v.log_vector_user.clone(),
             pass: v.log_vector_pass.clone(),
             batch_size: v.log_vector_batch,
+            batch_bytes: v.log_vector_batch_bytes,
             batch_queue: v.log_vector_batch_queue,
             batch_flush_interval: v.log_vector_interval,
             buffer: v.log_vector_buffer,
+            buffer_bytes: v.log_vector_buffer_bytes,
+            max_event_size: v.log_vector_max_event_size,
             flushers: v.log_vector_flushers,
             flush_timeout: v.log_vector_timeout,
             retry_interval: v.log_vector_retry_interval,
