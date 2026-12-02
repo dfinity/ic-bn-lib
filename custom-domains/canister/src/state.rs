@@ -424,6 +424,8 @@ impl CanisterState {
             .iter()
             .filter(|entry| entry.value().is_nearing_expiration(now))
             .map(|entry| entry.key().clone())
+            // A name that cannot fit even alone would otherwise stop the listing below.
+            .filter(|name| name.len() <= MAX_EXPIRING_DOMAINS_BYTES)
             .take(MAX_EXPIRING_DOMAINS_LISTED)
             .take_while(|name| {
                 // Each name after the first is preceded by a '\n' separator.
@@ -1353,6 +1355,22 @@ mod tests {
         // 63 names (63 * 4096 + 62 separators) fit, the 64th would exceed 256 KiB.
         assert_eq!(result.len(), 63);
         assert!(result[0].starts_with("d000."));
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_skips_names_over_the_byte_budget() {
+        let mut state = create_test_empty_state();
+        let oversized = format!("a.{}", "a".repeat(MAX_EXPIRING_DOMAINS_BYTES));
+        for name in [oversized.as_str(), "b.com", "c.com"] {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state.domains.insert(name.to_string(), entry);
+        }
+
+        // The oversized name sorts first, but must not hide the names after it.
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result, vec!["b.com", "c.com"]);
     }
 
     #[test]
