@@ -2,7 +2,7 @@
 //! they're accessible only by the owner of the process, regardless of the process umask.
 
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions, Permissions},
+    fs::{self, DirBuilder, OpenOptions, Permissions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -13,8 +13,6 @@ use tracing::warn;
 
 /// Permission bits that give some access to the group or others
 const MODE_GROUP_OTHER: u32 = 0o077;
-/// Permission bit that allows others to write
-const MODE_OTHER_WRITE: u32 = 0o002;
 /// Mode for the directories that we create
 const MODE_DIR: u32 = 0o700;
 /// Mode for the files that we create
@@ -29,28 +27,34 @@ fn non_empty(path: &Path) -> &Path {
     }
 }
 
-/// Makes sure that the given directory exists, creating it (and any missing parents)
-/// with owner-only permissions if needed.
-/// Refuses a world-writable directory & warns if it's otherwise accessible by group or others.
+/// Makes sure that the given directory exists, creating it with owner-only permissions if needed
+/// (missing parents are created with default permissions).
+/// Warns if an existing directory is accessible by group or others.
+///
+/// Such a directory is not refused: the secrets are protected by the permissions of the files
+/// themselves (see [`write_private_sync`] & [`read_private_sync`]).
 fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
     let path = non_empty(path);
-    DirBuilder::new()
-        .recursive(true)
-        .mode(MODE_DIR)
-        .create(path)?;
 
-    let mode = fs::metadata(path)?.permissions().mode();
-    if mode & MODE_OTHER_WRITE != 0 {
+    if let Some(parent) = path.parent().filter(|x| !x.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+
+    if let Err(e) = DirBuilder::new().mode(MODE_DIR).create(path)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+
+    let meta = fs::metadata(path)?;
+    if !meta.is_dir() {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "directory '{}' is world-writable (mode {:o}), refusing to store private keys in it",
-                path.display(),
-                mode & 0o7777
-            ),
+            io::ErrorKind::NotADirectory,
+            format!("'{}' is not a directory", path.display()),
         ));
     }
 
+    let mode = meta.permissions().mode();
     if mode & MODE_GROUP_OTHER != 0 {
         warn!(
             "ACME: directory '{}' is accessible by group or others (mode {:o}), it should be accessible only by its owner (chmod 700)",
@@ -83,56 +87,61 @@ fn write_private_sync(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads the file at `path` that contains secrets.
+/// Reads the file at `path` that contains secrets. It must be a regular file or a symlink to one.
 ///
-/// If it's a regular file that is accessible by group or others (e.g. it was written by
-/// an older version) then its permissions are restricted to the owner first.
-/// A symlink is followed, but its target is never changed, we only warn about it.
+/// If the file is accessible by group or others (e.g. it was written by an older version)
+/// then it's replaced with an owner-only copy using [`write_private_sync`].
+/// A new file is used instead of changing the permissions of the existing one so that
+/// the file descriptors that others might have opened already can't be used to access it,
+/// and so that a file that is hard-linked from elsewhere is never changed.
+///
+/// A symlink is never replaced. In that case, or if the file can't be replaced
+/// (e.g. read-only storage), only a warning is logged.
 fn read_private_sync(path: &Path) -> io::Result<Vec<u8>> {
-    // Do not follow symlinks so that we never change permissions of some unrelated file
-    let (mut file, symlink) = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
+    let open = |flags| OpenOptions::new().read(true).custom_flags(flags).open(path);
+
+    // Do not follow symlinks at first, so that we can tell if it's a symlink without races.
+    // Non-blocking mode avoids hanging on e.g. FIFOs and doesn't affect regular files.
+    let (mut file, symlink) = match open(libc::O_NOFOLLOW | libc::O_NONBLOCK) {
         Ok(v) => (v, false),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => (File::open(path)?, true),
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|x| x.is_symlink()) => {
+            (open(libc::O_NONBLOCK)?, true)
+        }
         Err(e) => return Err(e),
     };
 
+    // Check the opened file, not the path
     let meta = file.metadata()?;
-    let mode = meta.permissions().mode();
-
-    if meta.is_file() && mode & MODE_GROUP_OTHER != 0 {
-        if symlink {
-            warn!(
-                "ACME: file '{}' is a symlink to a file that is accessible by group or others (mode {:o}), it should be accessible only by its owner",
-                path.display(),
-                mode & 0o7777
-            );
-        } else {
-            warn!(
-                "ACME: file '{}' was accessible by group or others (mode {:o}), restricting it to the owner",
-                path.display(),
-                mode & 0o7777
-            );
-
-            // This is done on the opened file descriptor, not on the path
-            file.set_permissions(Permissions::from_mode(mode & 0o700))
-                .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!(
-                            "unable to restrict permissions of '{}' to the owner: {e}",
-                            path.display()
-                        ),
-                    )
-                })?;
-        }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
     }
 
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
+
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & MODE_GROUP_OTHER != 0 {
+        if symlink {
+            warn!(
+                "ACME: '{}' is a symlink to a file that is accessible by group or others (mode {mode:o}), it should be accessible only by its owner",
+                path.display()
+            );
+        } else if let Err(e) = write_private_sync(path, &buf) {
+            warn!(
+                "ACME: '{}' is accessible by group or others (mode {mode:o}) and it could not be replaced with an owner-only copy: {e}",
+                path.display()
+            );
+        } else {
+            warn!(
+                "ACME: '{}' was accessible by group or others (mode {mode:o}), replaced it with an owner-only copy",
+                path.display()
+            );
+        }
+    }
+
     Ok(buf)
 }
 
@@ -178,33 +187,31 @@ mod test {
     fn test_ensure_private_dir() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // Missing directories are created owner-only, including the parents
+        // Missing directory is created owner-only, together with the parents
         let dir = tmp.path().join("foo").join("bar");
         ensure_private_dir_sync(&dir).unwrap();
         assert!(dir.is_dir());
         assert_eq!(mode(&dir) & MODE_GROUP_OTHER, 0);
-        assert_eq!(mode(&tmp.path().join("foo")) & MODE_GROUP_OTHER, 0);
+        assert!(tmp.path().join("foo").is_dir());
 
         // Existing directory is accepted
         ensure_private_dir_sync(&dir).unwrap();
 
         // Existing directory accessible by others is accepted with a warning & is not changed
-        chmod(&dir, 0o755);
-        ensure_private_dir_sync(&dir).unwrap();
-        assert_eq!(mode(&dir), 0o755);
-
-        // World-writable directories are refused, also with a sticky bit
-        for m in [0o777, 0o1777] {
+        for m in [0o755, 0o777, 0o1777] {
             chmod(&dir, m);
-            let err = ensure_private_dir_sync(&dir).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            ensure_private_dir_sync(&dir).unwrap();
+            assert_eq!(mode(&dir), m);
         }
         chmod(&dir, 0o700);
 
         // Path that is a file is refused
         let file = tmp.path().join("file");
         fs::write(&file, b"foo").unwrap();
-        assert!(ensure_private_dir_sync(&file).is_err());
+        assert_eq!(
+            ensure_private_dir_sync(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
     }
 
     #[test]
@@ -250,6 +257,9 @@ mod test {
 
     #[test]
     fn test_read_private() {
+        use std::os::unix::fs::MetadataExt;
+
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("key.pem");
 
@@ -262,20 +272,117 @@ mod test {
         // Owner-only file is read as-is
         fs::write(&path, b"secret").unwrap();
         chmod(&path, 0o400);
+        let inode = ino(&path);
         assert_eq!(read_private_sync(&path).unwrap(), b"secret");
         assert_eq!(mode(&path), 0o400);
+        assert_eq!(ino(&path), inode);
 
-        // File accessible by others is restricted to the owner
+        // File accessible by others is replaced with an owner-only copy,
+        // so a file descriptor opened before can't be used to change it
+        chmod(&path, 0o666);
+        let mut old = OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(read_private_sync(&path).unwrap(), b"secret");
+        assert_eq!(mode(&path), 0o600);
+        assert_ne!(ino(&path), inode);
+        old.write_all(b"attacker").unwrap();
+        assert_eq!(read_private_sync(&path).unwrap(), b"secret");
+
+        // Hard link to a file accessible by others gets an owner-only copy,
+        // the file that it was linked to is not changed
+        let other = tmp.path().join("other");
+        fs::write(&other, b"shared").unwrap();
+        chmod(&other, 0o644);
+        let hardlink = tmp.path().join("hardlink.pem");
+        fs::hard_link(&other, &hardlink).unwrap();
+        assert_eq!(read_private_sync(&hardlink).unwrap(), b"shared");
+        assert_eq!(mode(&hardlink), 0o600);
+        assert_ne!(ino(&hardlink), ino(&other));
+        assert_eq!(mode(&other), 0o644);
+
+        // Symlink is followed but never replaced, its target is not changed
+        let link = tmp.path().join("link.pem");
+        symlink(&other, &link).unwrap();
+        assert_eq!(read_private_sync(&link).unwrap(), b"shared");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(mode(&other), 0o644);
+
+        // File that can't be replaced (here: in a read-only directory) is still read
+        let ro = tmp.path().join("ro");
+        fs::create_dir(&ro).unwrap();
+        let ro_file = ro.join("key.pem");
+        fs::write(&ro_file, b"secret").unwrap();
+        chmod(&ro_file, 0o644);
+        chmod(&ro, 0o500);
+        let res = read_private_sync(&ro_file);
+        chmod(&ro, 0o700);
+        assert_eq!(res.unwrap(), b"secret");
+
+        // Things other than regular files are refused, also FIFOs without hanging
+        let fifo = tmp.path().join("fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let dir_link = tmp.path().join("dir.pem");
+        symlink(tmp.path(), &dir_link).unwrap();
+        for p in [tmp.path(), &dir_link, &fifo] {
+            assert_eq!(
+                read_private_sync(p).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    const UMASK_CHILD_ENV: &str = "IC_BN_LIB_TEST_UMASK_CHILD";
+
+    /// Files & directories must be owner-only regardless of the umask.
+    /// The umask is per-process, so [`umask_000_child`] is run in a separate process.
+    #[test]
+    fn test_umask_000() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "tls::acme::private_files::test::umask_000_child",
+                "--exact",
+                "--include-ignored",
+            ])
+            .env(UMASK_CHILD_ENV, "1")
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        // Make sure that the test was actually run
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    #[test]
+    #[ignore = "run by test_umask_000"]
+    fn umask_000_child() {
+        if std::env::var_os(UMASK_CHILD_ENV).is_none() {
+            return;
+        }
+
+        // Make sure that the umask is really 000
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("probe");
+        fs::write(&probe, b"").unwrap();
+        assert_eq!(mode(&probe), 0o666);
+
+        let dir = tmp.path().join("cache");
+        ensure_private_dir_sync(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+
+        let path = dir.join("key.pem");
+        write_private_sync(&path, b"secret").unwrap();
+        assert_eq!(mode(&path), 0o600);
+
         chmod(&path, 0o644);
         assert_eq!(read_private_sync(&path).unwrap(), b"secret");
         assert_eq!(mode(&path), 0o600);
-
-        // Symlink is followed, but its target is not changed
-        let link = tmp.path().join("link.pem");
-        symlink(&path, &link).unwrap();
-        chmod(&path, 0o644);
-        assert_eq!(read_private_sync(&link).unwrap(), b"secret");
-        assert_eq!(mode(&path), 0o644);
     }
 
     #[tokio::test]

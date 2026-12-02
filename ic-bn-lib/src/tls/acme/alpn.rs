@@ -319,14 +319,16 @@ mod test {
         );
         assert_eq!(cache.load_account(&[], url).await.unwrap(), None);
 
-        // World-writable directory is refused
+        // Directory accessible by others still works (with a warning) & the files stay owner-only
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(cache.load_cert(&domains, url).await.is_err());
-        assert!(cache.store_cert(&domains, url, b"cert3").await.is_err());
+        cache.store_cert(&domains, url, b"cert3").await.unwrap();
         assert_eq!(
-            dir_cache.load_cert(&domains, url).await.unwrap(),
-            Some(b"cert2".to_vec())
+            cache.load_cert(&domains, url).await.unwrap(),
+            Some(b"cert3".to_vec())
         );
+        for f in std::fs::read_dir(&path).unwrap() {
+            assert_eq!(mode(&f.unwrap().path()) & 0o077, 0);
+        }
     }
 
     #[tokio::test]
