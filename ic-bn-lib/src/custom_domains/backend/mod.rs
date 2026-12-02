@@ -38,7 +38,7 @@ use crate::{
         client::CanisterClient,
     },
     dns::Options as DnsOptions,
-    http::middleware::RemoteAddr,
+    http::{middleware::RemoteAddr, server::conn::ConnInfo},
     ic_agent::{Agent, identity::Secp256k1Identity},
     reqwest,
     tls::acme::instant_acme::AccountCredentials,
@@ -156,7 +156,8 @@ pub async fn setup(
     // Throttle registrations per client IP, so that a single client can't fill the
     // registry with entries that are only cleaned up after UNREGISTERED_DOMAIN_EXPIRATION_TIME.
     // The rate limiter keys on the `RemoteAddr` request extension (set by the request-meta
-    // middleware); requests without it share a single bucket, see `default_remote_addr`.
+    // middleware); without it, the connection's peer address is used, and only requests
+    // without any known address share a single bucket, see `default_remote_addr`.
     let router = create_router(
         repository.clone(),
         validator,
@@ -173,14 +174,18 @@ pub async fn setup(
     Ok((workers, router, repository))
 }
 
-/// Gives requests without a client address (e.g. when the router isn't served behind the
-/// request-meta middleware) a common one, so that they are rate limited together instead
-/// of being refused for lack of a rate-limiting key.
+/// Gives requests without a client address (when the router isn't served behind the
+/// request-meta middleware) the connection's peer address if known, or else a common one,
+/// so that they are rate limited instead of being refused for lack of a rate-limiting key.
 async fn default_remote_addr(mut request: Request, next: Next) -> Response {
     if request.extensions().get::<RemoteAddr>().is_none() {
-        request
-            .extensions_mut()
-            .insert(RemoteAddr(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        let ip = request
+            .extensions()
+            .get::<Arc<ConnInfo>>()
+            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |conn| {
+                conn.remote_addr.ip()
+            });
+        request.extensions_mut().insert(RemoteAddr(ip));
     }
 
     next.run(request).await
@@ -233,25 +238,39 @@ mod test {
             .route("/", post(async || StatusCode::ACCEPTED).layer(limiter))
             .layer(from_fn(default_remote_addr));
 
-        let send = |remote_addr: Option<IpAddr>| {
+        let send = |remote_addr: Option<IpAddr>, peer_addr: Option<IpAddr>| {
             let router = router.clone();
             async move {
                 let mut request = Request::post("/").body(Body::empty()).unwrap();
                 if let Some(ip) = remote_addr {
                     request.extensions_mut().insert(RemoteAddr(ip));
                 }
+                if let Some(ip) = peer_addr {
+                    request.extensions_mut().insert(Arc::new(ConnInfo {
+                        remote_addr: crate::network::Addr::Tcp(SocketAddr::new(ip, 4433)),
+                        ..Default::default()
+                    }));
+                }
                 router.oneshot(request).await.unwrap().status()
             }
         };
 
-        // Requests without a client address share one bucket instead of failing
-        assert_eq!(send(None).await, StatusCode::ACCEPTED);
-        assert_eq!(send(None).await, StatusCode::ACCEPTED);
-        assert_eq!(send(None).await, StatusCode::TOO_MANY_REQUESTS);
+        // Requests without any client address share one bucket instead of failing
+        assert_eq!(send(None, None).await, StatusCode::ACCEPTED);
+        assert_eq!(send(None, None).await, StatusCode::ACCEPTED);
+        assert_eq!(send(None, None).await, StatusCode::TOO_MANY_REQUESTS);
 
         // A known client address keeps its own bucket
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        assert_eq!(send(Some(ip)).await, StatusCode::ACCEPTED);
+        assert_eq!(send(Some(ip), None).await, StatusCode::ACCEPTED);
+
+        // Without request metadata, the connection's peer address is used as the key
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        assert_eq!(send(None, Some(peer)).await, StatusCode::ACCEPTED);
+        assert_eq!(send(None, Some(peer)).await, StatusCode::ACCEPTED);
+        assert_eq!(send(None, Some(peer)).await, StatusCode::TOO_MANY_REQUESTS);
+        let other_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+        assert_eq!(send(None, Some(other_peer)).await, StatusCode::ACCEPTED);
     }
 
     async fn setup_err(encryption_key: &str) -> String {
