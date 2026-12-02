@@ -2928,8 +2928,8 @@ mod tests {
     fn test_submit_task_result_failure_reason_is_bounded() {
         let mut state = create_test_empty_state();
         let now = 1000;
-        // Multi-byte chars, so that the limit falls inside one of them
-        let long = "é".repeat(100_000);
+        // 3-byte chars, so that the limit falls inside one of them
+        let long = "€".repeat(100_000);
         let msg = |reason: &TaskFailReason| match reason {
             TaskFailReason::ValidationFailed(m) | TaskFailReason::GenericFailure(m) => m.clone(),
             _ => panic!("unexpected reason"),
@@ -3045,7 +3045,8 @@ mod tests {
     fn test_replies_bound_legacy_failure_reasons() {
         let mut state = create_test_empty_state();
         let renewal_at = 100_000;
-        let legacy = "é".repeat(100_000);
+        // 3-byte chars, so that the limit falls inside one of them
+        let legacy = "€".repeat(100_000);
         insert_registered(&mut state, "a.com", renewal_at);
         let mut entry = state.domains.get(&"a.com".to_string()).unwrap();
         entry.task = Some(TaskKind::Renew);
