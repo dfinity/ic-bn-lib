@@ -6,7 +6,10 @@ use fqdn::FQDN;
 
 use super::models::{ApiError, ValidationStatus};
 use crate::custom_domains::base::{
-    traits::{repository::Repository, validation::ValidatesDomains},
+    traits::{
+        repository::Repository,
+        validation::{ValidatesDomains, ValidationError},
+    },
     types::{
         domain::DomainStatus,
         task::{InputTask, TaskKind},
@@ -31,6 +34,8 @@ impl BackendService {
     ///
     /// `wildcard` requests that the issued certificate also covers `*.domain`. It is
     /// only meaningful for `Issue`; other task kinds should pass `false`.
+    /// The certificate scope stored for `Issue` is the one the domain's DNS opts into,
+    /// requesting a wildcard without that opt-in is rejected.
     pub async fn submit_task(
         &self,
         domain: &str,
@@ -47,6 +52,20 @@ impl BackendService {
             canister_id
         } else {
             self.validator.validate(&fqdn).await?
+        };
+
+        // The wildcard scope is chosen by the domain's DNS, not by the (anonymous) caller
+        let wildcard = if task == TaskKind::Issue {
+            let published = self.validator.validate_wildcard(&fqdn).await?;
+            if wildcard && !published {
+                return Err(ValidationError::MissingDnsTxtWildcard {
+                    src: format!("_wildcard.{fqdn}."),
+                }
+                .into());
+            }
+            published
+        } else {
+            false
         };
 
         // Carry forward only the caller-supplied (bypass) canister ID, not the resolved
@@ -139,6 +158,9 @@ mod tests {
         let canister_id = principal!("rrkah-fqaaa-aaaaa-aaaaq-cai");
 
         let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         validator
             .expect_validate_limited()
             .times(1)
@@ -259,6 +281,9 @@ mod tests {
     async fn submit_task_propagates_repository_error() {
         // Arrange
         let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         validator
             .expect_validate()
             .returning(|_| Box::pin(async { Ok(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")) }));

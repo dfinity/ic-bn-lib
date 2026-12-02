@@ -162,6 +162,11 @@ impl ValidatesDomains for MockValidator {
     async fn validate_deletion(&self, _domain: &FQDN) -> Result<(), ValidationError> {
         Ok(())
     }
+
+    // Only the wildcard test domain opts into a wildcard certificate
+    async fn validate_wildcard(&self, domain: &FQDN) -> Result<bool, ValidationError> {
+        Ok(domain.to_string().starts_with("wildcard-domain."))
+    }
 }
 
 #[allow(dead_code)]

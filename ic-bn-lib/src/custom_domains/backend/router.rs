@@ -243,6 +243,9 @@ mod tests {
     async fn test_post_domain_success_accepted() {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         let expected_canister_id = principal!("rrkah-fqaaa-aaaaa-aaaaq-cai");
         mock_validator
             .expect_validate()
@@ -310,6 +313,9 @@ mod tests {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
         mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
+        mock_validator
             .expect_validate()
             .returning(|_| Box::pin(async { Ok(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")) }));
 
@@ -345,6 +351,9 @@ mod tests {
     async fn test_post_domain_conflict_another_task_in_progress() {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         mock_validator
             .expect_validate()
             .returning(|_| Box::pin(async { Ok(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")) }));
@@ -428,6 +437,9 @@ mod tests {
     async fn test_post_domain_internal_server_error_repository_failure() {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         mock_validator
             .expect_validate()
             .returning(|_| Box::pin(async { Ok(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")) }));
@@ -1062,6 +1074,9 @@ mod tests {
 
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         let expected_canister_id = principal!("rrkah-fqaaa-aaaaa-aaaaq-cai");
         mock_validator
             .expect_validate()
@@ -1178,6 +1193,9 @@ mod tests {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
         mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
+        mock_validator
             .expect_validate_limited()
             .times(1)
             .returning(|_| Box::pin(async { Ok(()) }));
@@ -1224,6 +1242,9 @@ mod tests {
     async fn test_post_domain_wrong_bypass_token_falls_back_to_full_validation() {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         let derived_canister_id = principal!("rrkah-fqaaa-aaaaa-aaaaq-cai");
         mock_validator
             .expect_validate()
@@ -1278,6 +1299,9 @@ mod tests {
     async fn test_post_domain_canister_id_without_auth_header_uses_full_validation() {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         let derived_canister_id = principal!("rrkah-fqaaa-aaaaa-aaaaq-cai");
         mock_validator
             .expect_validate()
@@ -1323,6 +1347,9 @@ mod tests {
     async fn test_post_domain_valid_bypass_token_without_canister_id_uses_full_validation() {
         // Arrange
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         let derived_canister_id = principal!("rrkah-fqaaa-aaaaa-aaaaq-cai");
         mock_validator
             .expect_validate()
@@ -1368,6 +1395,9 @@ mod tests {
     async fn test_post_domain_no_bypass_token_configured_ignores_header_and_canister_id() {
         // Arrange: backend service has no bypass token configured at all
         let mut mock_validator = MockValidatesDomains::new();
+        mock_validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         let derived_canister_id = principal!("rrkah-fqaaa-aaaaa-aaaaq-cai");
         mock_validator
             .expect_validate()

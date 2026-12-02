@@ -48,7 +48,7 @@ fn log_error(err: &ApiError, domain: &str, operation: &str) {
         path = "/v1/{id}",
         params(
             ("id" = String, Path, description = "Domain name to register"),
-            ("wildcard" = Option<bool>, Query, description = "Also issue a *.domain wildcard SAN"),
+            ("wildcard" = Option<bool>, Query, description = "Also issue a *.domain wildcard SAN; requires DNS TXT _wildcard.{id} = \"true\", which alone sets the scope"),
             ("canister_id" = Option<String>, Query, description = "Canister ID to associate the domain with.")
         ),
         responses(
@@ -453,6 +453,9 @@ mod test {
     async fn create_handler_accepts_and_returns_derived_canister_id() {
         let mut validator = MockValidatesDomains::new();
         validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
+        validator
             .expect_validate()
             .times(1)
             .returning(|_| Box::pin(async { Ok(principal!(CANISTER_ID)) }));
@@ -490,33 +493,53 @@ mod test {
     }
 
     #[tokio::test]
-    async fn create_handler_forwards_wildcard_flag_to_the_task() {
-        let mut validator = MockValidatesDomains::new();
-        validator
-            .expect_validate()
-            .returning(|_| Box::pin(async { Ok(principal!(CANISTER_ID)) }));
+    async fn create_handler_takes_the_wildcard_scope_from_dns_not_the_request() {
+        // (requested, published in DNS) -> Some(stored) or None if rejected
+        for (requested, published, expected) in [
+            (true, true, Some(true)),
+            (false, true, Some(true)),
+            (false, false, Some(false)),
+            (true, false, None),
+        ] {
+            let mut validator = MockValidatesDomains::new();
+            validator
+                .expect_validate_wildcard()
+                .times(1)
+                .returning(move |_| Box::pin(async move { Ok(published) }));
+            validator
+                .expect_validate()
+                .returning(|_| Box::pin(async { Ok(principal!(CANISTER_ID)) }));
 
-        let mut repository = MockRepository::new();
-        repository
-            .expect_try_add_task()
-            .withf(|t| t.wildcard && t.kind == TaskKind::Issue)
-            .times(1)
-            .returning(|_| Box::pin(async { Ok(()) }));
+            let mut repository = MockRepository::new();
+            repository
+                .expect_try_add_task()
+                .withf(move |t| Some(t.wildcard) == expected && t.kind == TaskKind::Issue)
+                .times(usize::from(expected.is_some()))
+                .returning(|_| Box::pin(async { Ok(()) }));
 
-        let resp = create_handler(
-            service(repository, validator, None),
-            Path("example.org".to_string()),
-            query(true, None),
-            None,
-        )
-        .await;
+            let resp = create_handler(
+                service(repository, validator, None),
+                Path("example.org".to_string()),
+                query(requested, None),
+                None,
+            )
+            .await;
 
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+            let status = if expected.is_some() {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(resp.status(), status, "{requested} {published}");
+        }
     }
 
     #[tokio::test]
     async fn create_handler_uses_query_canister_id_only_with_a_matching_bypass_token() {
         let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(true) }));
         // `validate()` is intentionally not mocked: the bypass path must not call it.
         validator
             .expect_validate_limited()
@@ -548,6 +571,9 @@ mod test {
         // Same length as the configured token, differing only in the last byte.
         let mut validator = MockValidatesDomains::new();
         validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
+        validator
             .expect_validate()
             .times(1)
             .returning(|_| Box::pin(async { Ok(principal!(CANISTER_ID)) }));
@@ -577,6 +603,9 @@ mod test {
     #[tokio::test]
     async fn create_handler_ignores_canister_id_when_no_bypass_token_is_configured() {
         let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         validator
             .expect_validate()
             .times(1)
@@ -622,6 +651,9 @@ mod test {
     #[tokio::test]
     async fn create_handler_masks_unmapped_repository_errors_as_500() {
         let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         validator
             .expect_validate()
             .returning(|_| Box::pin(async { Ok(principal!(CANISTER_ID)) }));
@@ -996,6 +1028,9 @@ mod test {
         // `constant_time_eq` short-circuits on a length mismatch, so a truncated
         // token must not be accepted.
         let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         validator
             .expect_validate()
             .times(1)

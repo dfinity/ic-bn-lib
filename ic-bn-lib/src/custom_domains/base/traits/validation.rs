@@ -30,6 +30,9 @@ pub enum ValidationError {
     /// Domain is not listed in the canister's known domains
     #[error("domain is missing from canister {id} list of known domains")]
     MissingKnownDomains { id: String },
+    /// A wildcard certificate was requested, but the domain's DNS does not opt into it
+    #[error("wildcard certificate requested, but DNS TXT record {src} is not set to \"true\"")]
+    MissingDnsTxtWildcard { src: String },
     /// Unexpected error during validation
     #[error(transparent)]
     UnexpectedError(#[from] anyhow::Error),
@@ -51,6 +54,12 @@ pub trait ValidatesDomains: Send + Sync {
     /// * Canister ownership verification (.well-known/ic-domains)
     /// * DNS TXT record verification for canister ID
     async fn validate_limited(&self, domain: &FQDN) -> Result<(), ValidationError>;
+
+    /// Returns whether the domain's DNS opts into a `*.domain` wildcard certificate.
+    ///
+    /// The certificate scope must follow this, never a caller-supplied flag:
+    /// only the domain's controller can publish it.
+    async fn validate_wildcard(&self, domain: &FQDN) -> Result<bool, ValidationError>;
 
     /// Validates that a domain can be safely deleted.
     ///

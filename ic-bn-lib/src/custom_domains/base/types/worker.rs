@@ -220,7 +220,6 @@ impl Worker {
         let task_id = task.task_id;
         let task_kind = task.kind;
         let certificate = task.cert;
-        let wildcard = task.wildcard;
         let canister_id = task.canister_id;
 
         info!("Task execution started");
@@ -236,7 +235,6 @@ impl Worker {
                         self.acme_client.clone(),
                         task_id,
                         task_kind,
-                        wildcard,
                         canister_id,
                     )
                     .await
@@ -252,7 +250,6 @@ impl Worker {
                         self.acme_client.clone(),
                         task_id,
                         task_kind,
-                        wildcard,
                         canister_id,
                     )
                     .await;
@@ -644,7 +641,6 @@ async fn issue_task(
     acme_client: Arc<dyn AcmeCertificateClient>,
     task_id: UtcTimestamp,
     task_kind: TaskKind,
-    wildcard: bool,
     canister_id: Option<Principal>,
 ) -> TaskResult {
     // If a canister ID is provided, validate it with limited checks.
@@ -665,6 +661,13 @@ async fn issue_task(
     };
 
     Span::current().record("canister_id", canister_id.to_string());
+
+    // The wildcard scope follows the domain's DNS opt-in, not the stored flag, which
+    // any API caller may have set. This also lets the owner change it on renewal.
+    let wildcard = match validator.validate_wildcard(&domain).await {
+        Ok(v) => v,
+        Err(e) => return task_validation_failure(&domain, e, task_id, task_kind),
+    };
 
     match issue_certificate(&domain, canister_id, wildcard, acme_client).await {
         Ok(output) => TaskResult::success(domain.clone(), output, task_id, task_kind),
@@ -1005,6 +1008,9 @@ mod tests {
 
         let mut validator = MockValidatesDomains::new();
         validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
+        validator
             .expect_validate_limited()
             .returning(|_| Box::pin(async { Ok(()) }));
 
@@ -1048,6 +1054,9 @@ mod tests {
         // Arrange
         let repository = MockRepository::new();
         let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_wildcard()
+            .returning(|_| Box::pin(async { Ok(false) }));
         validator
             .expect_validate()
             .returning(|_| Box::pin(async { Ok(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")) }));
@@ -1112,6 +1121,63 @@ mod tests {
             assert_eq!(result.task_kind, task.kind);
             assert!(result.duration > Duration::ZERO);
             assert!(matches!(result.outcome, TaskOutcome::Success(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue_wildcard_scope_follows_dns_not_stored_flag() {
+        struct RecordingAcmeClient(std::sync::Mutex<Vec<Vec<String>>>);
+
+        #[async_trait]
+        impl AcmeCertificateClient for RecordingAcmeClient {
+            async fn issue(
+                &self,
+                names: Vec<String>,
+                private_key: Option<Vec<u8>>,
+            ) -> Result<AcmeCert, AcmeError> {
+                self.0.lock().unwrap().push(names.clone());
+                MockAcmeClient.issue(names, private_key).await
+            }
+
+            async fn revoke<'a>(&self, request: &RevocationRequest<'a>) -> Result<(), AcmeError> {
+                MockAcmeClient.revoke(request).await
+            }
+        }
+
+        for (kind, stored, published) in [
+            (TaskKind::Issue, true, false),
+            (TaskKind::Issue, false, true),
+            (TaskKind::Renew, true, false),
+            (TaskKind::Renew, false, true),
+        ] {
+            let mut validator = MockValidatesDomains::new();
+            validator
+                .expect_validate_wildcard()
+                .times(1)
+                .returning(move |_| Box::pin(async move { Ok(published) }));
+            validator
+                .expect_validate()
+                .returning(|_| Box::pin(async { Ok(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")) }));
+
+            let acme_client = Arc::new(RecordingAcmeClient(Default::default()));
+            let worker = Worker::new(
+                "test_worker".to_string(),
+                Arc::new(MockRepository::new()),
+                Arc::new(validator),
+                acme_client.clone(),
+                WorkerConfig::default(),
+                Arc::new(WorkerMetrics::new(&Registry::new())),
+                CancellationToken::new(),
+            );
+
+            let task = ScheduledTask::new(kind, fqdn!("example.org"), 123, None, stored, None);
+            worker.execute_task_with_timeout(task).await;
+
+            let mut expected = vec!["example.org".to_string()];
+            if published {
+                expected.push("*.example.org".to_string());
+            }
+            assert_eq!(*acme_client.0.lock().unwrap(), vec![expected]);
         }
     }
 

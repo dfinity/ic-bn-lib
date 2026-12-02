@@ -72,6 +72,29 @@ impl ValidatesDomains for Validator {
     }
 
     #[instrument(level = "info", skip_all, fields(domain = %domain))]
+    async fn validate_wildcard(&self, domain: &FQDN) -> Result<bool, ValidationError> {
+        let hostname = format!("_wildcard.{domain}.");
+        debug!("checking wildcard opt-in, resolving '{hostname}'");
+
+        match self.resolver.resolve(RecordType::TXT, &hostname).await {
+            Ok(v) => Ok(v
+                .iter()
+                // Filter out non-TXT records (e.g. RRSIG from DNSSEC)
+                .filter(|x| x.data.record_type() == RecordType::TXT)
+                .any(|x| x.data.to_string().trim().eq_ignore_ascii_case("true"))),
+            Err(err) => {
+                if is_error_negative_lookup(&err) {
+                    Ok(false)
+                } else {
+                    Err(ValidationError::UnexpectedError(anyhow!(
+                        "Failed to resolve TXT record for {hostname}: {err}"
+                    )))
+                }
+            }
+        }
+    }
+
+    #[instrument(level = "info", skip_all, fields(domain = %domain))]
     async fn validate_deletion(&self, domain: &FQDN) -> Result<(), ValidationError> {
         info!("Beginning deletion validation");
         self.validate_no_canister_id_record(domain).await?;
@@ -550,6 +573,44 @@ mod test {
             .unwrap()
             .into();
         resp.error_for_status().unwrap_err()
+    }
+
+    // ---- validate_wildcard ----
+
+    #[tokio::test]
+    async fn test_validate_wildcard_follows_the_dns_opt_in() {
+        for (records, expected) in [
+            (Some(vec!["true"]), true),
+            (Some(vec![" TRUE "]), true),
+            (Some(vec!["false", "true"]), true),
+            (Some(vec!["false"]), false),
+            (Some(vec!["yes"]), false),
+            (None, false),
+        ] {
+            let resolver = MockResolver::new(move |record_type, name| {
+                assert_eq!(
+                    (record_type, name),
+                    (RecordType::TXT, "_wildcard.example.org.")
+                );
+                records.as_ref().map_or_else(
+                    || Err(negative_lookup_error(name, record_type)),
+                    |v| Ok(v.iter().map(|x| txt_record(name, x)).collect()),
+                )
+            });
+            let v = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+            assert_eq!(
+                v.validate_wildcard(&fqdn!("example.org")).await.unwrap(),
+                expected
+            );
+        }
+
+        // Other lookup errors fail closed
+        let resolver = MockResolver::new(|_, _| Err(NetError::Timeout));
+        let v = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+        assert!(matches!(
+            v.validate_wildcard(&fqdn!("example.org")).await,
+            Err(ValidationError::UnexpectedError(_))
+        ));
     }
 
     // ---- validate_cname_delegation ----
