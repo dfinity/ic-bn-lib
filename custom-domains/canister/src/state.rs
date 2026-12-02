@@ -318,6 +318,21 @@ impl CanisterState {
                     domains_to_update.push((domain.clone(), domain_entry.clone()));
                 }
 
+                // A task still taken here had its lease expire without a result (e.g. the
+                // worker failed before running it), and is scheduled as if it failed then: the
+                // attempt counts toward the renewal priority budget (even before a renewal is
+                // due) and the task is requeued in FIFO order. This is only stored when the
+                // task is dispatched, starting a new lease, so each attempt is counted once.
+                if let Some(taken_at) = domain_entry.taken_at {
+                    if domain_entry.task == Some(TaskKind::Renew)
+                        || renewal_critical(&domain_entry, now)
+                    {
+                        domain_entry.failures_count = domain_entry.failures_count.saturating_add(1);
+                    }
+                    domain_entry.task_created_at =
+                        Some(taken_at.saturating_add(TASK_TIMEOUT.as_secs()));
+                }
+
                 // Keep track of the oldest task
                 if let Some(task_created_at) = domain_entry.task_created_at
                     && let task_key = (!renewal_critical(&domain_entry, now), task_created_at)
@@ -337,17 +352,6 @@ impl CanisterState {
         // Schedule the oldest task if exists
         match oldest_candidate_task {
             Some((domain, mut domain_entry)) => {
-                // A task still taken here is re-dispatched after its lease expired without
-                // a result (e.g. the worker failed before running it). Like a failure, this
-                // counts toward the renewal priority budget and requeues the task in FIFO
-                // order, so tasks whose results never arrive can't keep their place.
-                if domain_entry.taken_at.is_some() {
-                    if renewal_critical(&domain_entry, now) {
-                        domain_entry.failures_count = domain_entry.failures_count.saturating_add(1);
-                    }
-                    domain_entry.task_created_at = Some(now);
-                }
-
                 // Mark task as taken with a unique ID (several tasks of a domain may be
                 // dispatched within the same second, see `last_task_id`) and update the value
                 let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
@@ -2008,12 +2012,13 @@ mod tests {
             .try_add_task(input_task("new.com", TaskKind::Issue), renewal_at)
             .unwrap();
 
-        // No result of the renewal ever arrives, so each of its leases expires
+        // No result of the renewal ever arrives, so each of its leases expires. It gets no
+        // more priority dispatches than one whose failures are all reported.
         let mut now = renewal_at;
         let mut dispatches = 0;
         loop {
             assert!(
-                dispatches <= MAX_TASK_FAILURES + 1,
+                dispatches <= MAX_TASK_FAILURES,
                 "the new registration was starved"
             );
             let task = state.fetch_next_task(now).unwrap().unwrap();
@@ -2034,6 +2039,72 @@ mod tests {
             (task.domain.as_str(), task.kind),
             ("stuck.com", TaskKind::Renew)
         );
+    }
+
+    #[test]
+    fn test_expired_lease_requeues_renewal_behind_tasks_queued_during_it() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        let timeout = TASK_TIMEOUT.as_secs();
+
+        // A due renewal that already used up its priority budget
+        insert_registered(&mut state, "stuck.com", renewal_at);
+        let mut entry = state.domains.get(&"stuck.com".to_string()).unwrap();
+        entry.task = Some(TaskKind::Renew);
+        entry.task_created_at = Some(renewal_at);
+        entry.failures_count = MAX_TASK_FAILURES;
+        state.domains.insert("stuck.com".to_string(), entry);
+        let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
+        assert_eq!(task.domain, "stuck.com");
+
+        // A task queued while the renewal's lease runs goes first once the lease expires
+        state
+            .try_add_task(input_task("new.com", TaskKind::Issue), renewal_at + 1)
+            .unwrap();
+        let task = state
+            .fetch_next_task(renewal_at + timeout)
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.domain, "new.com");
+        let task = state
+            .fetch_next_task(renewal_at + timeout)
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.domain, "stuck.com");
+    }
+
+    #[test]
+    fn test_expired_leases_of_early_renewal_count_toward_priority_budget() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 1_000_000;
+        let timeout = TASK_TIMEOUT.as_secs();
+
+        // A registration whose renewal becomes due at `renewal_at`
+        let mut entry = DomainEntry::new(None, 0);
+        entry.not_before = Some(renewal_at - 660_000);
+        entry.not_after = Some(renewal_at + 340_000);
+        state.domains.insert("early.com".to_string(), entry);
+        state
+            .certificates
+            .insert("early.com".to_string(), CertificateEntry::default());
+
+        // A renewal submitted before it is due, all of whose leases expire
+        let mut now = renewal_at - (MAX_TASK_FAILURES as u64 + 1) * timeout;
+        state
+            .try_add_task(input_task("early.com", TaskKind::Renew), now)
+            .unwrap();
+        for _ in 0..=MAX_TASK_FAILURES {
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            assert_eq!(task.domain, "early.com");
+            now += timeout;
+        }
+
+        // Once due, it gets no fresh priority budget over an older task of another domain
+        state
+            .try_add_task(input_task("new.com", TaskKind::Issue), now - 1)
+            .unwrap();
+        let task = state.fetch_next_task(now + 1000).unwrap().unwrap();
+        assert_eq!(task.domain, "new.com");
     }
 
     #[test]
