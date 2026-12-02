@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     fmt,
+    iter::once,
     net::IpAddr,
     num::NonZeroU32,
     path::PathBuf,
@@ -28,11 +29,13 @@ use governor::{
     state::{InMemoryState, NotKeyed},
 };
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header::RETRY_AFTER,
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
+    header::{HOST, RETRY_AFTER},
 };
 use humantime::parse_duration;
 use itertools::Itertools;
 use regex::Regex;
+use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::Deserialize;
 use serde_with::{DeserializeFromStr, DisplayFromStr, serde_as};
 use tokio::{fs, select, time::interval};
@@ -46,7 +49,8 @@ use crate::{
     http::{
         Error,
         client::Client,
-        extract_authority,
+        extract_authority, extract_host,
+        headers::X_FORWARDED_HOST,
         middleware::{
             RemoteAddr,
             rate_limiter::{
@@ -306,23 +310,113 @@ pub fn normalize_path(path: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Returns `true` if the regex contains a literal for which the predicate returns `true`.
-/// Literals that only match with case-insensitive matching (`(?i)`) are not literals here.
-fn regex_has_literal(re: &Regex, f: impl Fn(&[u8]) -> bool + Copy) -> bool {
-    use regex_syntax::hir::{Hir, HirKind};
+/// Returns `true` if the class matches the given ASCII character
+fn class_has(class: &Class, b: u8) -> bool {
+    match class {
+        Class::Unicode(v) => v
+            .ranges()
+            .iter()
+            .any(|r| (r.start()..=r.end()).contains(&char::from(b))),
+        Class::Bytes(v) => v
+            .ranges()
+            .iter()
+            .any(|r| (r.start()..=r.end()).contains(&b)),
+    }
+}
 
-    fn walk(h: &Hir, f: impl Fn(&[u8]) -> bool + Copy) -> bool {
+/// Returns `true` if the class matches less than a half of the printable ASCII characters.
+///
+/// Such a class lists the characters that the rule is meant for (like `[?&]`),
+/// unlike the broad ones (like `.` or `[^/]`), which match whatever is there.
+fn class_is_narrow(class: &Class) -> bool {
+    (0x20..=0x7e).filter(|&b| class_has(class, b)).count() < 48
+}
+
+/// Returns `true` if a mandatory part of the regex is dead, i.e. it's a literal or a class
+/// for which the respective predicate returns `true`.
+///
+/// Optional parts are skipped: they can be dead without breaking the rest of the regex,
+/// e.g. `^/admin(\?.*)?$` still matches `/admin`.
+fn regex_has_dead_part(
+    re: &Regex,
+    literal: impl Fn(&[u8]) -> bool + Copy,
+    class: impl Fn(&Class) -> bool + Copy,
+) -> bool {
+    fn walk(
+        h: &Hir,
+        literal: impl Fn(&[u8]) -> bool + Copy,
+        class: impl Fn(&Class) -> bool + Copy,
+    ) -> bool {
         match h.kind() {
-            HirKind::Literal(v) => f(&v.0),
-            HirKind::Empty | HirKind::Class(_) | HirKind::Look(_) => false,
-            HirKind::Repetition(v) => walk(&v.sub, f),
-            HirKind::Capture(v) => walk(&v.sub, f),
-            HirKind::Concat(v) | HirKind::Alternation(v) => v.iter().any(|x| walk(x, f)),
+            HirKind::Literal(v) => literal(&v.0),
+            HirKind::Class(v) => class(v),
+            HirKind::Empty | HirKind::Look(_) => false,
+            HirKind::Repetition(v) => v.min > 0 && walk(&v.sub, literal, class),
+            HirKind::Capture(v) => walk(&v.sub, literal, class),
+            HirKind::Concat(v) | HirKind::Alternation(v) => {
+                v.iter().any(|x| walk(x, literal, class))
+            }
         }
     }
 
     // The regex is already compiled, so it parses
-    regex_syntax::parse(re.as_str()).is_ok_and(|x| walk(&x, f))
+    regex_syntax::parse(re.as_str()).is_ok_and(|x| walk(&x, literal, class))
+}
+
+/// Returns `true` if the literal can never be a part of a normalized path (see `normalize_path`)
+fn is_dead_path_literal(v: &[u8]) -> bool {
+    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
+
+    // The query & the fragment aren't a part of the path
+    v.iter().any(|x| matches!(x, b'?' | b'#'))
+        // Repeated slashes are merged
+        || v.windows(2).any(|x| x == b"//")
+        // Dot-segments are resolved
+        || v.windows(3).any(|x| x == b"/./")
+        || v.windows(4).any(|x| x == b"/../")
+        // Percent-encoded unreserved characters are decoded, the hex digits are uppercased
+        || v.windows(3).any(|x| {
+            x[0] == b'%'
+                && match (hex(x[1]), hex(x[2])) {
+                    (Some(hi), Some(lo)) => {
+                        is_unreserved((hi << 4) | lo)
+                            || x[1].is_ascii_lowercase()
+                            || x[2].is_ascii_lowercase()
+                    }
+                    _ => false,
+                }
+        })
+}
+
+/// Returns `true` if the class can only match the characters that a normalized path
+/// never contains (see `is_dead_path_literal`)
+fn is_dead_path_class(v: &Class) -> bool {
+    class_is_narrow(v) && (class_has(v, b'?') || class_has(v, b'#'))
+}
+
+/// Returns `true` if the literal can never be a part of a canonical host (see `canonical_host`)
+fn is_dead_host_literal(v: &[u8]) -> bool {
+    // The host is lowercased, the IPv6 brackets are removed
+    if v.iter()
+        .any(|x| x.is_ascii_uppercase() || matches!(x, b'[' | b']'))
+    {
+        return true;
+    }
+
+    // The port is removed, so only IPv6 addresses have colons. These consist of hex digits,
+    // with an optional IPv4 address at the end. Anything else with a colon was a port.
+    v.iter().rposition(|x| *x == b':').is_some_and(|i| {
+        v[..i].contains(&b'.')
+            || v.iter()
+                .any(|x| !(x.is_ascii_hexdigit() || matches!(x, b':' | b'.')))
+    })
+}
+
+/// Returns `true` if the class can only match the uppercase letters, which a canonical host
+/// never contains. Classes that match the lowercase letters too (`[A-Za-z]`) are fine.
+fn is_dead_host_class(v: &Class) -> bool {
+    class_is_narrow(v)
+        && (b'A'..=b'Z').any(|x| class_has(v, x) && !class_has(v, x.to_ascii_lowercase()))
 }
 
 /// Returns `true` if the path has dot-segments (`.` or `..`) in any spelling.
@@ -332,8 +426,12 @@ fn regex_has_literal(re: &Regex, f: impl Fn(&[u8]) -> bool + Copy) -> bool {
 /// Such paths can't be matched unambiguously, since the different consumers resolve them
 /// differently, or not at all.
 pub fn has_dot_segments(path: &str) -> bool {
-    if !path.contains('.') && !path.contains('%') {
-        return false;
+    let is_dot_segment = |x: &[u8]| x == b"." || x == b"..";
+    let is_separator = |x: &u8| *x == b'/' || *x == b'\\';
+
+    if !path.contains('%') {
+        // Nothing to decode
+        return path.contains('.') && path.as_bytes().split(is_separator).any(is_dot_segment);
     }
 
     let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
@@ -355,18 +453,12 @@ pub fn has_dot_segments(path: &str) -> bool {
         i += 1;
     }
 
-    decoded
-        .split(|x| *x == b'/' || *x == b'\\')
-        .any(|x| x == b"." || x == b"..")
+    decoded.split(is_separator).any(is_dot_segment)
 }
 
-/// Extracts the host from the request and canonicalizes it.
-///
-/// The host is extracted exactly like the routing does it (see `extract_authority`)
-/// and canonicalized like the domain resolution does it: lowercase, no port, no trailing dot.
-/// Returns an empty string if no host can be extracted.
-pub fn canonical_host<T>(req: &Request<T>) -> Cow<'_, str> {
-    let host = extract_authority(req).unwrap_or_default();
+/// Canonicalizes the host (without the port) like the domain resolution does it:
+/// lowercase, no trailing dot.
+fn canonicalize_host(host: &str) -> Cow<'_, str> {
     let host = host.strip_suffix('.').unwrap_or(host);
 
     if host.bytes().any(|x| x.is_ascii_uppercase()) {
@@ -376,12 +468,57 @@ pub fn canonical_host<T>(req: &Request<T>) -> Cow<'_, str> {
     }
 }
 
+/// Extracts the host from the request and canonicalizes it.
+///
+/// The host is extracted exactly like the routing does it (see `extract_authority`)
+/// and canonicalized like the domain resolution does it: lowercase, no port, no trailing dot.
+/// Returns an empty string if no host can be extracted.
+pub fn canonical_host<T>(req: &Request<T>) -> Cow<'_, str> {
+    canonicalize_host(extract_authority(req).unwrap_or_default())
+}
+
+/// Returns the textual values of all the headers with the given name
+fn header_values<'a>(
+    map: &'a HeaderMap,
+    name: &HeaderName,
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    map.get_all(name)
+        .into_iter()
+        .filter_map(|x| x.to_str().ok())
+}
+
+/// Returns all the hosts that the request names, canonicalized like `canonical_host` does it:
+/// the one it's routed by first, then each of the `X-Forwarded-Host` values,
+/// the URI authority and each of the `Host` values.
+///
+/// The router uses only the first one, but the requests are proxied with all of them,
+/// and the backends can pick another one: e.g. route by the `Host` header.
+fn request_hosts<T>(req: &Request<T>) -> impl Iterator<Item = Cow<'_, str>> {
+    let forwarded = header_values(req.headers(), &X_FORWARDED_HOST)
+        // Could be a list, the proxies pick either the first or the last element
+        .flat_map(|x| x.split(','))
+        .map(str::trim);
+
+    once(extract_authority(req).unwrap_or_default())
+        .chain(
+            forwarded
+                .chain(req.uri().authority().map(|x| x.host()))
+                .chain(header_values(req.headers(), &HOST))
+                .filter_map(extract_host),
+        )
+        .map(canonicalize_host)
+}
+
 /// Matches against HTTP requests
 #[serde_as]
 #[derive(Debug, Clone, Deserialize)]
 pub struct RequestMatcher {
     /// Matched against the host that the request is routed by (see `extract_authority`),
     /// lowercased and without the port and the trailing dot.
+    ///
+    /// For the rules that block or rate-limit it's enough that any of the hosts that the
+    /// request names matches (see `request_hosts`), since a backend behind a proxy could use
+    /// a different one than the router, e.g. the `Host` header instead of `X-Forwarded-Host`.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub host: Option<Regex>,
     /// Matched against the normalized path (see `normalize_path`), without the query.
@@ -419,15 +556,32 @@ impl PartialEq for RequestMatcher {
 impl Eq for RequestMatcher {}
 
 impl RequestMatcher {
-    /// Check if the request matches
+    /// Check if the request matches.
+    /// The host is matched against the one that the request is routed by.
     pub fn evaluate<T>(&self, req: &Request<T>) -> bool {
+        self.evaluate_hosts(req, false)
+    }
+
+    /// Check if the request matches.
+    /// The host matches if any of the hosts that the request names matches (see `request_hosts`).
+    pub fn evaluate_any_host<T>(&self, req: &Request<T>) -> bool {
+        self.evaluate_hosts(req, true)
+    }
+
+    fn evaluate_hosts<T>(&self, req: &Request<T>, any_host: bool) -> bool {
         // Check if host matches.
-        // Use the same host that the request is routed by, otherwise the WAF could
-        // evaluate a different host than the one the request is served for.
-        if let Some(v) = &self.host
-            && !v.is_match(&canonical_host(req))
-        {
-            return false;
+        // Use the same host that the request is routed by (or any host that it names),
+        // otherwise the WAF could evaluate a different host than the one it's served for.
+        if let Some(v) = &self.host {
+            let matched = if any_host {
+                request_hosts(req).any(|x| v.is_match(&x))
+            } else {
+                v.is_match(&canonical_host(req))
+            };
+
+            if !matched {
+                return false;
+            }
         }
 
         // Check if path matches
@@ -769,7 +923,16 @@ pub struct RequestRule {
 
 impl RequestRule {
     pub fn evaluate<B>(&self, req: &Request<B>) -> Option<Decision> {
-        if !self.matcher.evaluate(req) {
+        // Restrictive rules apply if any of the hosts matches, see `RequestMatcher::host`.
+        // Passing rules only for the host that the request is routed by,
+        // otherwise e.g. a `Host` header could exempt a request routed to another host.
+        let matched = if matches!(self.action, RequestAction::Pass) {
+            self.matcher.evaluate(req)
+        } else {
+            self.matcher.evaluate_any_host(req)
+        };
+
+        if !matched {
             return None;
         }
 
@@ -798,8 +961,13 @@ pub struct ResponseRule {
 
 impl ResponseRule {
     pub fn evaluate<B1, B2>(&self, req: &Request<B1>, resp: &Response<B2>) -> Option<Decision> {
+        // Same as for the request rules
         if let Some(v) = &self.matcher_req
-            && !v.evaluate(req)
+            && !(if matches!(self.action, ResponseAction::Pass) {
+                v.evaluate(req)
+            } else {
+                v.evaluate_any_host(req)
+            })
         {
             return None;
         }
@@ -844,24 +1012,29 @@ impl Ruleset {
         self.request_matchers().any(|x| x.path.is_some())
     }
 
-    /// Checks for the patterns that can never match the normalized values,
-    /// so that such rules aren't disabled silently
-    fn validate(&self) -> Result<(), Error> {
+    /// Checks for the patterns with parts that can never match the canonicalized path & host,
+    /// so that the rules using them aren't disabled silently, fully or partially.
+    /// `WafLayer::set_ruleset` refuses the rulesets that fail this check.
+    pub fn validate(&self) -> Result<(), Error> {
         for m in self.request_matchers() {
             if let Some(v) = &m.path
-                && regex_has_literal(v, |x| x.contains(&b'?'))
+                && regex_has_dead_part(v, is_dead_path_literal, is_dead_path_class)
             {
                 return Err(anyhow!(
-                    "path regex '{v}' contains a literal '?': the path is matched without the query, use the 'query' matcher for it"
+                    "path regex '{v}' has a part that the path never contains: \
+                    the path is matched normalized (no repeated slashes or dot-segments, \
+                    only the reserved characters percent-encoded, with uppercase hex digits) \
+                    and without the query, use the 'query' matcher for it"
                 )
                 .into());
             }
 
             if let Some(v) = &m.host
-                && regex_has_literal(v, |x| x.iter().any(u8::is_ascii_uppercase))
+                && regex_has_dead_part(v, is_dead_host_literal, is_dead_host_class)
             {
                 return Err(anyhow!(
-                    "host regex '{v}' contains uppercase letters: the host is matched in lowercase"
+                    "host regex '{v}' has a part that the host never contains: \
+                    the host is matched lowercased, without the port and the IPv6 brackets"
                 )
                 .into());
             }
@@ -875,7 +1048,7 @@ impl Ruleset {
         // Paths with dot-segments can't be matched unambiguously: the router and the backends
         // get the original path and may resolve them differently, or not at all.
         // So reject them if any rule depends on the path.
-        if self.has_path_rules() && has_dot_segments(req.uri().path()) {
+        if has_dot_segments(req.uri().path()) && self.has_path_rules() {
             return Decision::Block(StatusCode::BAD_REQUEST);
         }
 
@@ -979,7 +1152,6 @@ fn parse_ruleset(data: &[u8]) -> Result<Ruleset, Error> {
         .or_else(|_| serde_yaml_ng::from_slice(data))
         .context("unable to parse ruleset as YAML")?;
 
-    ruleset.validate().context("invalid ruleset")?;
     Ok(ruleset)
 }
 
@@ -1069,13 +1241,14 @@ async fn api_handler(State(state): State<WafLayer>, body: Bytes) -> AxumResponse
         }
     };
 
-    warn!("WAF: Ruleset updated over API");
-    if state.set_ruleset(ruleset) {
-        "Ruleset updated\n"
-    } else {
-        "Ruleset is the same, not updated\n"
+    match state.set_ruleset(ruleset) {
+        Ok(true) => {
+            warn!("WAF: Ruleset updated over API");
+            "Ruleset updated\n".into_response()
+        }
+        Ok(false) => "Ruleset is the same, not updated\n".into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
     }
-    .into_response()
 }
 
 /// Create an API router for nesting
@@ -1111,14 +1284,17 @@ impl WafLayer {
     }
 
     /// Updates the ruleset, but only if the new ruleset is different.
-    pub fn set_ruleset(&self, new: Ruleset) -> bool {
+    /// Returns `true` if the ruleset was changed, or an error if it's invalid
+    /// (see `Ruleset::validate`), in which case the current one is kept.
+    pub fn set_ruleset(&self, new: Ruleset) -> Result<bool, Error> {
         // Check if the new ruleset is different
         if self.ruleset.load().as_deref() == Some(&new) {
-            return false;
+            return Ok(false);
         }
 
+        new.validate().context("invalid ruleset")?;
         self.ruleset.store(Some(Arc::new(new)));
-        true
+        Ok(true)
     }
 
     /// Returns `true` if a ruleset was loaded.
@@ -1139,7 +1315,7 @@ impl WafLayer {
         };
 
         let ruleset = fetcher.fetch_rules().await?;
-        Ok(self.set_ruleset(ruleset))
+        self.set_ruleset(ruleset)
     }
 
     async fn update_ruleset(&self) {
@@ -1484,6 +1660,131 @@ mod test {
     }
 
     #[test]
+    fn test_rule_host_sources() {
+        let rule = |action| RequestRule {
+            matcher: RequestMatcher {
+                host: Some(regex!(r"^admin\.example\.com$")),
+                path: None,
+                query: None,
+                methods: None,
+                headers: None,
+                country_code: None,
+            },
+            action,
+        };
+        let block = rule(RequestAction::Block(StatusCode::FORBIDDEN));
+        let limit = rule(RequestAction::RateLimit(
+            RateLimitType::from_str("per_ip:1/1h").unwrap(),
+        ));
+        let pass = rule(RequestAction::Pass);
+
+        // (URI, headers, whether admin is named, whether it's routed to admin)
+        for (uri, headers, named, routed) in [
+            ("/", vec![("host", "admin.example.com")], true, true),
+            // Host header passed on by the proxy, X-Forwarded-Host used by the router
+            (
+                "/",
+                vec![
+                    ("host", "admin.example.com"),
+                    ("x-forwarded-host", "public.example.com"),
+                ],
+                true,
+                false,
+            ),
+            (
+                "/",
+                vec![
+                    ("host", "public.example.com"),
+                    ("x-forwarded-host", "admin.example.com"),
+                ],
+                true,
+                true,
+            ),
+            // Second Host header, not canonical
+            (
+                "/",
+                vec![
+                    ("host", "public.example.com"),
+                    ("host", "Admin.Example.com.:443"),
+                ],
+                true,
+                false,
+            ),
+            // X-Forwarded-Host list or second header
+            (
+                "/",
+                vec![("x-forwarded-host", "public.example.com, admin.example.com")],
+                true,
+                false,
+            ),
+            (
+                "/",
+                vec![
+                    ("x-forwarded-host", "public.example.com"),
+                    ("x-forwarded-host", "admin.example.com"),
+                ],
+                true,
+                false,
+            ),
+            // URI authority is preferred over the Host header
+            (
+                "http://admin.example.com/",
+                vec![("host", "public.example.com")],
+                true,
+                true,
+            ),
+            (
+                "http://public.example.com/",
+                vec![("host", "admin.example.com")],
+                true,
+                false,
+            ),
+            // Proxied by a load balancer: Host is the backend's
+            (
+                "/",
+                vec![
+                    ("host", "10.0.0.1:8443"),
+                    ("x-forwarded-host", "admin.example.com"),
+                ],
+                true,
+                true,
+            ),
+            (
+                "/",
+                vec![
+                    ("host", "10.0.0.1:8443"),
+                    ("x-forwarded-host", "public.example.com"),
+                ],
+                false,
+                false,
+            ),
+            ("/", vec![("host", "public.example.com")], false, false),
+            ("/", vec![], false, false),
+        ] {
+            let mut req = Request::builder().uri(uri);
+            for (k, v) in &headers {
+                req = req.header(*k, *v);
+            }
+            let req = req.body("").unwrap();
+
+            // Restrictive rules apply if any of the hosts matches
+            assert_eq!(
+                block.evaluate(&req),
+                named.then_some(Decision::Block(StatusCode::FORBIDDEN)),
+                "{uri} {headers:?}"
+            );
+            assert_eq!(limit.evaluate(&req).is_some(), named, "{uri} {headers:?}");
+
+            // Passing rules only for the host the request is routed by
+            assert_eq!(
+                pass.evaluate(&req),
+                routed.then_some(Decision::Pass),
+                "{uri} {headers:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_request_matcher_path() {
         let rule = RequestMatcher {
             host: None,
@@ -1772,30 +2073,96 @@ mod test {
 
     #[test]
     fn test_ruleset_validate() {
-        // Patterns that can't match the normalized values are refused
+        let validate = |yaml: &str| parse_ruleset(yaml.as_bytes()).unwrap().validate();
+        let path = |v: &str| format!("requests:\n- match:\n    path: '{v}'\n  action: block\n");
+        let host = |v: &str| format!("requests:\n- match:\n    host: '{v}'\n  action: block\n");
+
+        // Patterns with mandatory parts that can't match the canonicalized values are refused
         for yaml in [
-            // Query in the path
-            "requests:\n- match:\n    path: ^/login\\?admin=1$\n  action: block\n",
-            "requests:\n- match:\n    path: ^/login[?]admin\n  action: block\n",
-            "requests:\n- match:\n    path: ^/login\\x3Fadmin\n  action: block\n",
-            "responses:\n- match_req:\n    path: ^/login\\?\n  match_resp: {}\n  action: block\n",
+            // Query or fragment in the path
+            path(r"^/login\?admin=1$"),
+            path(r"^/login[?]admin"),
+            path(r"^/login\x3Fadmin"),
+            path(r"^/login[?&]admin=1$"),
+            path(r"^/login(\?admin)+$"),
+            path(r"^/page#top$"),
+            "responses:\n- match_req:\n    path: ^/login\\?\n  match_resp: {}\n  action: block\n"
+                .into(),
+            // Not normalized paths
+            path(r"^/%61dmin$"),
+            path(r"^/a%2fb$"),
+            path(r"^/a%2Eb$"),
+            path(r"^/a//b$"),
+            path(r"^/a/\./b$"),
+            path(r"^/a/\.\./b$"),
             // Uppercase host
-            "requests:\n- match:\n    host: ^Example\\.com$\n  action: block\n",
-            "requests:\n- match:\n    host: ^(foo|BAR)\\.com$\n  action: block\n",
+            host(r"^Example\.com$"),
+            host(r"^(foo|BAR)\.com$"),
+            host(r"^[A-Z]+\.example$"),
+            host(r"^FE80::1$"),
+            // Host with a port or IPv6 brackets
+            host(r"^example\.com:443$"),
+            host(r"^localhost:8080$"),
+            host(r"^1\.2\.3\.4:80$"),
+            host(r"^\[::1\]$"),
         ] {
-            let err = parse_ruleset(yaml.as_bytes()).unwrap_err();
-            assert!(format!("{err:#}").contains("invalid ruleset"), "{yaml}");
+            let err = validate(&yaml).unwrap_err();
+            assert!(format!("{err:#}").contains("has a part that"), "{yaml}");
         }
 
         for yaml in [
-            "requests:\n- match:\n    path: ^/login$\n    query: ^admin=1$\n  action: block\n",
-            "requests:\n- match:\n    path: ^/api/[^/]+/.*\\.js$\n  action: block\n",
-            "requests:\n- match:\n    host: ^example\\.com$\n  action: block\n",
-            "requests:\n- match:\n    host: (?i)^Example\\.com$\n  action: block\n",
-            "requests:\n- match:\n    host: ^[A-Za-z]+\\.com$\n  action: block\n",
+            "requests:\n- match:\n    path: ^/login$\n    query: ^admin=1$\n  action: block\n"
+                .into(),
+            path(r"^/api/[^/]+/.*\.js$"),
+            path(r"^/admin(?:\?.*)?$"),
+            path(r"^/admin\??$"),
+            path(r"^/a%2Fb$"),
+            path(r"^/a%20b$"),
+            path(r"^/a/%25/b$"),
+            path(r"^/a/\.well-known/b\.\.c$"),
+            path(r"^/a[^/]*\.js$"),
+            path(r"^/a\S+$"),
+            host(r"^example\.com$"),
+            host(r"(?i)^Example\.com$"),
+            host(r"^[A-Za-z]+\.com$"),
+            host(r"^[^a-z]+$"),
+            host(r"^example\.com(:443)?$"),
+            host(r"^::1$"),
+            host(r"^fe80::1$"),
+            host(r"^::ffff:1\.2\.3\.4$"),
         ] {
-            assert!(parse_ruleset(yaml.as_bytes()).is_ok(), "{yaml}");
+            assert!(validate(&yaml).is_ok(), "{yaml}");
         }
+    }
+
+    #[test]
+    fn test_set_ruleset_validates() {
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::empty()),
+            None,
+            Duration::ZERO,
+            false,
+        );
+
+        // Rulesets constructed in code are validated too
+        let ruleset = Ruleset {
+            requests: Some(vec![RequestRule {
+                matcher: RequestMatcher {
+                    host: None,
+                    path: Some(regex!(r"^/login\?admin=1$")),
+                    query: None,
+                    methods: None,
+                    headers: None,
+                    country_code: None,
+                },
+                action: RequestAction::Block(StatusCode::FORBIDDEN),
+            }]),
+            responses: None,
+        };
+
+        let err = layer.set_ruleset(ruleset).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid ruleset"));
+        assert!(!layer.is_loaded());
     }
 
     #[test]
@@ -2852,8 +3219,16 @@ mod test {
               regex: ^bar.*$
         "#;
 
-        assert!(layer.set_ruleset(parse_ruleset(ruleset.as_bytes()).unwrap()));
-        assert!(!layer.set_ruleset(parse_ruleset(ruleset.as_bytes()).unwrap()));
+        assert!(
+            layer
+                .set_ruleset(parse_ruleset(ruleset.as_bytes()).unwrap())
+                .unwrap()
+        );
+        assert!(
+            !layer
+                .set_ruleset(parse_ruleset(ruleset.as_bytes()).unwrap())
+                .unwrap()
+        );
 
         let mut router = Router::new()
             .route("/", get(|| async { "foo" }).options(|| async { "bar" }))
@@ -3157,11 +3532,15 @@ mod test {
             );
 
             // Once a ruleset is loaded, the requests are evaluated against it
-            assert!(layer.set_ruleset(Ruleset::default()));
+            assert!(layer.set_ruleset(Ruleset::default()).unwrap());
             assert_eq!(call_waf(layer.clone()).await, StatusCode::IM_A_TEAPOT);
-            assert!(layer.set_ruleset(
-                parse_ruleset(b"requests:\n- action: block:451\n  match: {}\n").unwrap()
-            ));
+            assert!(
+                layer
+                    .set_ruleset(
+                        parse_ruleset(b"requests:\n- action: block:451\n  match: {}\n").unwrap()
+                    )
+                    .unwrap()
+            );
             assert_eq!(
                 call_waf(layer.clone()).await,
                 StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
@@ -3201,9 +3580,11 @@ mod test {
 
         // Rules apply once loaded
         assert!(
-            layer.set_ruleset(
-                parse_ruleset(b"requests:\n- action: block:451\n  match: {}\n").unwrap()
-            )
+            layer
+                .set_ruleset(
+                    parse_ruleset(b"requests:\n- action: block:451\n  match: {}\n").unwrap()
+                )
+                .unwrap()
         );
         assert_eq!(
             call_waf(layer).await,
@@ -3345,6 +3726,19 @@ mod test {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Ruleset with a rule that can't match -> 400, the current one is kept
+        let resp = api_handler(
+            State(layer.clone()),
+            Bytes::from_static(b"requests:\n- action: block\n  match:\n    path: ^/a\\?b\n"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.starts_with(b"invalid ruleset: path regex '^/a\\?b'"));
+        assert_eq!(layer.ruleset.load().as_deref(), Some(&Ruleset::default()));
 
         // Valid body -> ruleset updated
         let yaml = b"requests:\n- action: block:403\n  match: {}\n";
