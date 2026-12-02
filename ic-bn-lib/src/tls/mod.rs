@@ -18,6 +18,10 @@ use rustls::{
     client::{ClientSessionMemoryCache, Resumption},
     compress::CompressionCache,
     crypto::aws_lc_rs,
+    pki_types::{
+        CertificateDer, PrivateKeyDer,
+        pem::{Error as PemError, PemObject},
+    },
     server::{ClientHello, ResolvesServerCert as ResolvesServerCertRustls},
     sign::CertifiedKey,
     version::{TLS12, TLS13},
@@ -155,8 +159,8 @@ pub fn extract_sans_der(cert: &[u8]) -> Result<Vec<String>, Error> {
 }
 
 /// Parses the given PEM-encoded certificate (1st if there are more than one) & extracts its validity period.
-pub fn extract_validity(mut pem: &[u8]) -> Result<(i64, i64), Error> {
-    let certs = rustls_pemfile::certs(&mut pem)
+pub fn extract_validity(pem: &[u8]) -> Result<(i64, i64), Error> {
+    let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
         .context("unable to read certificate")?;
 
@@ -213,14 +217,13 @@ pub fn pem_convert_to_rustls(key: &[u8], certs: &[u8]) -> Result<CertifiedKey, E
 /// Converts raw concatenated PEM certificate chain & private key to a CertifiedKey ready to be consumed by Rustls.
 /// This reads the first private key and ignores any others.
 pub fn pem_convert_to_rustls_single(pem: &[u8]) -> Result<CertifiedKey, Error> {
-    let pem = pem.to_vec();
-
-    let key = rustls_pemfile::private_key(&mut pem.as_ref())
-        .context("unable to read private key")?
-        .ok_or_else(|| anyhow!("no private key found"))?;
+    let key = match PrivateKeyDer::from_pem_slice(pem) {
+        Err(PemError::NoItemsFound) => Err(anyhow!("no private key found")),
+        r => r.context("unable to read private key"),
+    }?;
 
     // Load the cert chain
-    let certs = rustls_pemfile::certs(&mut pem.as_ref())
+    let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
         .context("unable to read certificate chain")?;
 
@@ -356,6 +359,27 @@ mod test {
         let pem = [TEST_KEY_1, TEST_CERT_1].concat();
         let res = pem_convert_to_rustls_single(pem.as_bytes()).unwrap();
         assert!(res.cert.len() == 1);
+
+        // Section order and CRLF line endings should not matter
+        let pem = [TEST_CERT_1, TEST_KEY_1].concat().replace('\n', "\r\n");
+        let res = pem_convert_to_rustls_single(pem.as_bytes()).unwrap();
+        assert!(res.cert.len() == 1);
+
+        // No trailing newline after the last section
+        let pem = [TEST_KEY_1, TEST_CERT_1.trim_end()].concat();
+        let res = pem_convert_to_rustls_single(pem.as_bytes()).unwrap();
+        assert!(res.cert.len() == 1);
+
+        let err = pem_convert_to_rustls_single(TEST_CERT_1.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "no private key found");
+
+        let err = pem_convert_to_rustls_single(TEST_KEY_1.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "no certificates found");
+
+        // Unterminated private key section
+        let pem = TEST_KEY_1.replace("-----END PRIVATE KEY-----", "");
+        let err = pem_convert_to_rustls_single(pem.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "unable to read private key");
     }
 
     #[test]
@@ -376,5 +400,16 @@ mod test {
         let (from, to) = extract_validity(TEST_CERT_1.as_bytes()).unwrap();
         assert_eq!(from, 1673300396);
         assert_eq!(to, 1988660396);
+
+        // No trailing newline
+        assert!(extract_validity(TEST_CERT_1.trim_end().as_bytes()).is_ok());
+
+        let err = extract_validity(TEST_KEY_1.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "no certificates found");
+
+        // Unterminated certificate section
+        let pem = TEST_CERT_1.replace("-----END CERTIFICATE-----", "");
+        let err = extract_validity(pem.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "unable to read certificate");
     }
 }
