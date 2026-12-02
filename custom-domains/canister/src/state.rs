@@ -32,6 +32,9 @@ use crate::{
 /// Timestamp representing seconds in UTC since the UNIX epoch (January 1, 1970).
 pub type UtcTimestamp = u64;
 
+/// Maximum number of domain names returned by `/expired_domains` (~256 KiB at most).
+pub const MAX_EXPIRING_DOMAINS_LISTED: usize = 1_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEntry {
     /// Current task being processed for the domain, if any
@@ -407,13 +410,15 @@ impl CanisterState {
     }
 
     /// Returns the names of all domains whose certificate is close to expire
-    /// (remaining validity < CERT_EXPIRATION_ALERT_THRESHOLD of total validity).
+    /// (remaining validity < CERT_EXPIRATION_ALERT_THRESHOLD of total validity),
+    /// capped at `MAX_EXPIRING_DOMAINS_LISTED` names to keep the response size bounded.
     pub fn domains_nearing_expiration(&self, now: UtcTimestamp) -> Vec<String> {
         let mut result: Vec<String> = self
             .domains
             .iter()
             .filter(|entry| entry.value().is_nearing_expiration(now))
             .map(|entry| entry.key().clone())
+            .take(MAX_EXPIRING_DOMAINS_LISTED)
             .collect();
 
         result.sort();
@@ -1297,6 +1302,22 @@ mod tests {
             empty_state.domains_nearing_expiration(2000).is_empty(),
             "Empty state should return empty vec"
         );
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_is_capped() {
+        let mut state = create_test_empty_state();
+        for i in 0..MAX_EXPIRING_DOMAINS_LISTED + 10 {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state.domains.insert(format!("d{i:05}.com"), entry);
+        }
+
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result.len(), MAX_EXPIRING_DOMAINS_LISTED);
+        assert_eq!(result.first().map(String::as_str), Some("d00000.com"));
+        assert_eq!(result.last().map(String::as_str), Some("d00999.com"));
     }
 
     #[test]

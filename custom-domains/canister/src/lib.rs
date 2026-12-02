@@ -1,6 +1,6 @@
 use candid::Principal;
 use ic_cdk::{
-    api::{accept_message, msg_caller, time},
+    api::{accept_message, in_replicated_execution, msg_caller, time},
     init, inspect_message, post_upgrade, query, trap, update,
 };
 use ic_cdk_timers::set_timer_interval;
@@ -153,6 +153,12 @@ async fn list_domains_page(input: ListDomainsPageInput) -> ListDomainsPageResult
 
 #[query]
 fn http_request(request: HttpRequest) -> HttpResponse {
+    // In replicated mode (inter-canister call or ingress update) this canister pays for the
+    // registry-wide scans below, so only the authorized principal may run them that way.
+    if in_replicated_execution() && !is_authorized_caller() {
+        trap("unauthorized replicated http_request call");
+    }
+
     let now = get_time_secs();
     match request.path() {
         "/metrics" => export_metrics_as_http_response(now),
