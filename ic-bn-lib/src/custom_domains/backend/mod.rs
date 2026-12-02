@@ -12,7 +12,12 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use axum::Router;
+use axum::{
+    Router,
+    extract::Request,
+    middleware::{Next, from_fn},
+    response::Response,
+};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chacha20poly1305::Key;
 use prometheus::Registry;
@@ -33,6 +38,7 @@ use crate::{
         client::CanisterClient,
     },
     dns::Options as DnsOptions,
+    http::middleware::RemoteAddr,
     ic_agent::{Agent, identity::Secp256k1Identity},
     reqwest,
     tls::acme::instant_acme::AccountCredentials,
@@ -147,16 +153,37 @@ pub async fn setup(
         workers.push(worker);
     }
 
+    // Throttle registrations per client IP, so that a single client can't fill the
+    // registry with entries that are only cleaned up after UNREGISTERED_DOMAIN_EXPIRATION_TIME.
+    // The rate limiter keys on the `RemoteAddr` request extension (set by the request-meta
+    // middleware); requests without it share a single bucket, see `default_remote_addr`.
     let router = create_router(
         repository.clone(),
         validator,
         metrics_registry,
-        RateLimitConfig::default(),
+        RateLimitConfig {
+            limit_create: Some(1),
+            ..Default::default()
+        },
         false,
         rate_limiter_bypass_token,
-    );
+    )
+    .layer(from_fn(default_remote_addr));
 
     Ok((workers, router, repository))
+}
+
+/// Gives requests without a client address (e.g. when the router isn't served behind the
+/// request-meta middleware) a common one, so that they are rate limited together instead
+/// of being refused for lack of a rate-limiting key.
+async fn default_remote_addr(mut request: Request, next: Next) -> Response {
+    if request.extensions().get::<RemoteAddr>().is_none() {
+        request
+            .extensions_mut()
+            .insert(RemoteAddr(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    }
+
+    next.run(request).await
 }
 
 #[cfg(test)]
@@ -192,6 +219,39 @@ mod test {
             custom_domains_acme_account: PathBuf::from("/nonexistent/ic-bn-lib-test/acme.json"),
             custom_domains_workers_count: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn test_requests_without_remote_addr_are_rate_limited_together() {
+        use axum::{body::Body, http::StatusCode, routing::post};
+        use tower::ServiceExt;
+
+        use crate::http::middleware::rate_limiter::{NeverBypasser, layer_by_ip};
+
+        let limiter = layer_by_ip(1, 2, StatusCode::TOO_MANY_REQUESTS, NeverBypasser).unwrap();
+        let router = Router::new()
+            .route("/", post(async || StatusCode::ACCEPTED).layer(limiter))
+            .layer(from_fn(default_remote_addr));
+
+        let send = |remote_addr: Option<IpAddr>| {
+            let router = router.clone();
+            async move {
+                let mut request = Request::post("/").body(Body::empty()).unwrap();
+                if let Some(ip) = remote_addr {
+                    request.extensions_mut().insert(RemoteAddr(ip));
+                }
+                router.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        // Requests without a client address share one bucket instead of failing
+        assert_eq!(send(None).await, StatusCode::ACCEPTED);
+        assert_eq!(send(None).await, StatusCode::ACCEPTED);
+        assert_eq!(send(None).await, StatusCode::TOO_MANY_REQUESTS);
+
+        // A known client address keeps its own bucket
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(send(Some(ip)).await, StatusCode::ACCEPTED);
     }
 
     async fn setup_err(encryption_key: &str) -> String {
