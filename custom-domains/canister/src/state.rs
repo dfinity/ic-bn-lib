@@ -337,6 +337,17 @@ impl CanisterState {
         // Schedule the oldest task if exists
         match oldest_candidate_task {
             Some((domain, mut domain_entry)) => {
+                // A task still taken here is re-dispatched after its lease expired without
+                // a result (e.g. the worker failed before running it). Like a failure, this
+                // counts toward the renewal priority budget and requeues the task in FIFO
+                // order, so tasks whose results never arrive can't keep their place.
+                if domain_entry.taken_at.is_some() {
+                    if renewal_critical(&domain_entry, now) {
+                        domain_entry.failures_count = domain_entry.failures_count.saturating_add(1);
+                    }
+                    domain_entry.task_created_at = Some(now);
+                }
+
                 // Mark task as taken with a unique ID (several tasks of a domain may be
                 // dispatched within the same second, see `last_task_id`) and update the value
                 let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
@@ -1889,6 +1900,140 @@ mod tests {
             }
             now += 60;
         }
+    }
+
+    #[test]
+    fn test_renewal_priority_budget_counts_rate_limited_attempts() {
+        let renewal_at = 100_000;
+        let now = renewal_at + 10 * MAX_TASK_RETRY_DELAY.as_secs();
+        let half = MAX_TASK_FAILURES / 2;
+
+        // (failures, rate-limited failures, whether the renewal is still prioritized)
+        for (failures, rate_limited, prioritized) in [
+            (0, MAX_TASK_FAILURES - 1, true),
+            (0, MAX_TASK_FAILURES, false),
+            (half, MAX_TASK_FAILURES - half - 1, true),
+            (half, MAX_TASK_FAILURES - half, false),
+        ] {
+            let mut state = create_test_empty_state();
+            // An older task of another domain
+            state
+                .try_add_task(input_task("new.com", TaskKind::Issue), renewal_at)
+                .unwrap();
+            // A due renewal that failed afterwards and may now be retried
+            insert_registered(&mut state, "renewed.com", renewal_at);
+            let mut entry = state.domains.get(&"renewed.com".to_string()).unwrap();
+            entry.task = Some(TaskKind::Renew);
+            entry.task_created_at = Some(renewal_at + 1);
+            entry.last_fail_time = Some(renewal_at + 1);
+            entry.failures_count = failures;
+            entry.rate_limit_failures_count = rate_limited;
+            state.domains.insert("renewed.com".to_string(), entry);
+
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            let expected = if prioritized {
+                "renewed.com"
+            } else {
+                "new.com"
+            };
+            assert_eq!(
+                task.domain, expected,
+                "failures: {failures}, rate-limited: {rate_limited}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_delete_replacing_renewal_is_not_prioritized() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        insert_registered(&mut state, "owner.com", renewal_at);
+        state
+            .try_add_task(input_task("new.com", TaskKind::Issue), renewal_at)
+            .unwrap();
+
+        // The renewal is prioritized, fails and backs off
+        let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("owner.com", TaskKind::Renew)
+        );
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::ValidationFailed("no".into()),
+            renewal_at,
+        );
+
+        // A `Delete` replacing it waits for the older task of another domain
+        state
+            .try_add_task(input_task("owner.com", TaskKind::Delete), renewal_at + 1)
+            .unwrap();
+        let task = state.fetch_next_task(renewal_at + 2).unwrap().unwrap();
+        assert_eq!(task.domain, "new.com");
+        let task = state.fetch_next_task(renewal_at + 2).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("owner.com", TaskKind::Delete)
+        );
+
+        // The same holds for a `Delete` resubmitted after the previous one failed
+        state
+            .try_add_task(input_task("late.com", TaskKind::Issue), renewal_at + 3)
+            .unwrap();
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::ValidationFailed("no".into()),
+            renewal_at + 4,
+        );
+        state
+            .try_add_task(input_task("owner.com", TaskKind::Delete), renewal_at + 5)
+            .unwrap();
+        let task = state.fetch_next_task(renewal_at + 6).unwrap().unwrap();
+        assert_eq!(task.domain, "late.com");
+        let task = state.fetch_next_task(renewal_at + 6).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("owner.com", TaskKind::Delete)
+        );
+    }
+
+    #[test]
+    fn test_expired_renewal_leases_do_not_starve_other_tasks() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        insert_registered(&mut state, "stuck.com", renewal_at);
+        state
+            .try_add_task(input_task("new.com", TaskKind::Issue), renewal_at)
+            .unwrap();
+
+        // No result of the renewal ever arrives, so each of its leases expires
+        let mut now = renewal_at;
+        let mut dispatches = 0;
+        loop {
+            assert!(
+                dispatches <= MAX_TASK_FAILURES + 1,
+                "the new registration was starved"
+            );
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            dispatches += 1;
+            if task.domain == "new.com" {
+                break;
+            }
+            assert_eq!(
+                (task.domain.as_str(), task.kind),
+                ("stuck.com", TaskKind::Renew)
+            );
+            now += TASK_TIMEOUT.as_secs();
+        }
+
+        // The renewal is still dispatched afterwards
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("stuck.com", TaskKind::Renew)
+        );
     }
 
     #[test]
