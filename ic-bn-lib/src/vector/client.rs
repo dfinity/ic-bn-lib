@@ -280,26 +280,39 @@ fn event_size(event: &Value) -> usize {
     size
 }
 
-/// Truncates the longest strings in the event so that its estimated size fits into `max`.
+/// Releases the unused capacity in the event and then, if it's still needed,
+/// truncates the longest strings so that its estimated size fits into `max`.
 /// Returns the new estimated size, or `None` if the event can't fit even with all strings emptied.
 fn truncate_event(event: &mut Value, max: usize) -> Option<usize> {
     let size = event_size(event);
     if size <= max {
         return Some(size);
     }
-    let excess = size - max;
 
-    // Collect the memory taken by each string
+    // Release the unused capacity first since it doesn't lose any content,
+    // and collect the memory taken by each string
     let mut strings = vec![];
-    let mut stack = vec![&*event];
+    let mut stack = vec![&mut *event];
     while let Some(v) = stack.pop() {
         match v {
-            Value::String(s) => strings.push(s.capacity()),
-            Value::Array(a) => stack.extend(a),
-            Value::Object(o) => stack.extend(o.values()),
+            Value::String(s) => {
+                s.shrink_to_fit();
+                strings.push(s.capacity());
+            }
+            Value::Array(a) => {
+                a.shrink_to_fit();
+                stack.extend(a);
+            }
+            Value::Object(o) => stack.extend(o.values_mut()),
             _ => {}
         }
     }
+
+    let size = event_size(event);
+    if size <= max {
+        return Some(size);
+    }
+    let excess = size - max;
 
     // How much is freed when all strings are cut down to the given limit
     let freed = |limit: usize| {
@@ -1266,6 +1279,23 @@ mod test {
         let size = truncate_event(&mut e, 1001).unwrap();
         assert!(size <= 1001);
         assert!(e["a"].as_str().unwrap().chars().all(|c| c == '🌍'));
+
+        // Unused string capacity is released before any content is cut
+        let mut s = String::with_capacity(1_000_000);
+        s.push('x');
+        let long = "y".repeat(60_000);
+        let mut e = Value::Array(vec![Value::String(s), Value::String(long.clone())]);
+        let size = truncate_event(&mut e, 64 * 1024).unwrap();
+        assert!(size <= 64 * 1024);
+        assert_eq!(e, json!(["x", long]));
+
+        // Same for unused array capacity
+        let mut a = Vec::with_capacity(100_000);
+        a.push(json!(long));
+        let mut e = Value::Array(a);
+        let size = truncate_event(&mut e, 64 * 1024).unwrap();
+        assert!(size <= 64 * 1024);
+        assert_eq!(e, json!([long]));
 
         // Can't fit if there's too much besides the strings
         let mut e = Value::Object(
