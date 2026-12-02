@@ -872,12 +872,18 @@ mod test {
         let n = client.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], GREETING);
 
+        tokio::time::pause();
         client.write_all(b"STARTTLS\r\n").await.unwrap();
         let n = client.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"220 2.0.0 Ready to start TLS.\r\n");
 
-        // Send nothing & keep the connection open: the server must give up on its own
-        task.timeout(Duration::from_secs(5))
+        // Send nothing & keep the connection open: the server must give up exactly at the configured timeout
+        tokio::time::sleep(Duration::from_millis(199)).await;
+        assert!(
+            !task.is_finished(),
+            "TLS handshake ended before the timeout"
+        );
+        task.timeout(Duration::from_millis(2))
             .await
             .expect("TLS handshake must time out")
             .unwrap();
