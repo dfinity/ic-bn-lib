@@ -59,7 +59,8 @@ pub struct SmtpServerCli {
     #[clap(env, long, default_value = "2m", value_parser = parse_duration)]
     pub smtp_server_max_session_duration: Duration,
 
-    /// Timeout for SMTP read calls (how long to keep idle session open)
+    /// Timeout for each SMTP client I/O operation: reads (how long to keep idle session open),
+    /// reply writes (how long to wait for a slow-reading client), STARTTLS handshake and shutdown
     #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
     pub smtp_server_timeout: Duration,
 
