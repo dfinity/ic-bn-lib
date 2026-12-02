@@ -32,8 +32,12 @@ use crate::{
 /// Timestamp representing seconds in UTC since the UNIX epoch (January 1, 1970).
 pub type UtcTimestamp = u64;
 
-/// Maximum number of domain names returned by `/expired_domains` (~256 KiB at most).
+/// Maximum number of domain names returned by `/expired_domains`.
 pub const MAX_EXPIRING_DOMAINS_LISTED: usize = 1_000;
+
+/// Maximum size in bytes of the `/expired_domains` body (names plus newline separators).
+/// The canister does not limit stored name lengths, so the count cap alone does not bound it.
+pub const MAX_EXPIRING_DOMAINS_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEntry {
@@ -411,14 +415,21 @@ impl CanisterState {
 
     /// Returns the names of all domains whose certificate is close to expire
     /// (remaining validity < CERT_EXPIRATION_ALERT_THRESHOLD of total validity),
-    /// capped at `MAX_EXPIRING_DOMAINS_LISTED` names to keep the response size bounded.
+    /// capped at `MAX_EXPIRING_DOMAINS_LISTED` names and `MAX_EXPIRING_DOMAINS_BYTES` bytes
+    /// (when joined with newlines) to keep the response size bounded.
     pub fn domains_nearing_expiration(&self, now: UtcTimestamp) -> Vec<String> {
+        let mut bytes = 0;
         let mut result: Vec<String> = self
             .domains
             .iter()
             .filter(|entry| entry.value().is_nearing_expiration(now))
             .map(|entry| entry.key().clone())
             .take(MAX_EXPIRING_DOMAINS_LISTED)
+            .take_while(|name| {
+                // Each name after the first is preceded by a '\n' separator.
+                bytes += name.len() + usize::from(bytes > 0);
+                bytes <= MAX_EXPIRING_DOMAINS_BYTES
+            })
             .collect();
 
         result.sort();
@@ -1318,6 +1329,30 @@ mod tests {
         assert_eq!(result.len(), MAX_EXPIRING_DOMAINS_LISTED);
         assert_eq!(result.first().map(String::as_str), Some("d00000.com"));
         assert_eq!(result.last().map(String::as_str), Some("d00999.com"));
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_is_capped_by_bytes() {
+        let mut state = create_test_empty_state();
+        // 100 names of 4 KiB each would be ~400 KiB, above `MAX_EXPIRING_DOMAINS_BYTES`.
+        for i in 0..100 {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state
+                .domains
+                .insert(format!("d{i:03}.{}", "a".repeat(4096 - 5)), entry);
+        }
+
+        let result = state.domains_nearing_expiration(2400);
+        let body_len = result.join("\n").len();
+        assert!(
+            body_len <= MAX_EXPIRING_DOMAINS_BYTES,
+            "body is {body_len} bytes"
+        );
+        // 63 names (63 * 4096 + 62 separators) fit, the 64th would exceed 256 KiB.
+        assert_eq!(result.len(), 63);
+        assert!(result[0].starts_with("d000."));
     }
 
     #[test]
