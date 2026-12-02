@@ -169,6 +169,13 @@ where
     }
 }
 
+/// Notify also if the body is dropped before reaching its end (e.g. the request was cancelled)
+impl<D, E, S: Clone + Unpin> Drop for NotifyingBody<D, E, S> {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
 /// Body that counts the number of bytes streamed
 pub struct CountingBody<D, E> {
     inner: Pin<Box<dyn HttpBody<Data = D, Error = E> + Send + 'static>>,

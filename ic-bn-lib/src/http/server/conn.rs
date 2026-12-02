@@ -16,7 +16,7 @@ use hyper_util::{
     server::conn::auto::Builder,
 };
 use prometheus::core::{AtomicI64, GenericGauge};
-use scopeguard::defer;
+use scopeguard::{ScopeGuard, defer, guard};
 use tokio::{
     io::AsyncWriteExt,
     pin, select,
@@ -325,6 +325,12 @@ impl Conn {
             // Notify that we have started processing the request
             let _ = state_tx.try_send(RequestState::Start);
 
+            // Make sure that the end is notified even if the request future is dropped
+            // before producing a response (e.g. the HTTP/2 stream was reset)
+            let end_guard = guard(state_tx.clone(), |tx| {
+                let _ = tx.try_send(RequestState::End);
+            });
+
             // Inject connection information
             request.extensions_mut().insert(conn_info.clone());
             if let Some(v) = &tls_info {
@@ -335,7 +341,6 @@ impl Conn {
             let mut router = self.router.clone();
             let token = self.token_graceful.clone();
             let conn_info = conn_info.clone();
-            let state_tx = state_tx.clone();
             let requests_inflight = requests_inflight.clone();
 
             // Return the future
@@ -351,8 +356,9 @@ impl Conn {
 
                 // Execute the request
                 let result = router.call(request).await.map(|x| {
-                    // Wrap the response body into a notifying one
+                    // Wrap the response body into a notifying one, it takes over the end notification
                     let (parts, body) = limit_response_headers(x).into_parts();
+                    let state_tx = ScopeGuard::into_inner(end_guard);
                     let body = NotifyingBody::new(body, state_tx, RequestState::End);
                     Response::from_parts(parts, body)
                 });
@@ -1492,6 +1498,80 @@ mod test {
         assert_eq!(label(&m, "tls_version"), "no");
         assert_eq!(counter(&registry, "conn_requests_total"), 1.0);
         assert!(counter(&registry, "conn_bytes_rcvd_total") > 0.0);
+    }
+
+    /// HTTP/2 streams that are reset before the response is produced or before its body
+    /// is finished must not disable the idle timer, even if the client keeps the
+    /// connection alive with PINGs.
+    #[tokio::test]
+    async fn test_conn_handle_h2c_idle_timer_survives_cancelled_requests() {
+        use bytes::Bytes;
+        use futures::StreamExt;
+        use http_body_util::{BodyExt, Empty};
+
+        let registry = Registry::new();
+        let router = Router::new()
+            .route("/hang", get(std::future::pending::<&'static str>))
+            .route(
+                "/stream",
+                get(|| async {
+                    Body::from_stream(
+                        futures::stream::once(async { Ok::<_, std::io::Error>("x") })
+                            .chain(futures::stream::pending()),
+                    )
+                }),
+            );
+        let opts = ServerOptions {
+            idle_timeout: Some(Duration::from_millis(500)),
+            ..test_opts()
+        };
+        let conn = make_conn(opts, &registry, router, None);
+
+        let (client, server) = tcp_pair().await;
+
+        let (res, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(conn.handle(Box::new(server)), async move {
+                let (mut sender, h2) =
+                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .timer(TokioTimer::new())
+                        .keep_alive_interval(Duration::from_millis(50))
+                        .keep_alive_while_idle(true)
+                        .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
+                        .await
+                        .unwrap();
+                let driver = tokio::spawn(h2);
+
+                let req = |path: &str| {
+                    http::Request::builder()
+                        .uri(format!("http://foo.bar{path}"))
+                        .body(Empty::<Bytes>::new())
+                        .unwrap()
+                };
+
+                // Reset the stream while the handler is still running
+                let fut = sender.send_request(req("/hang"));
+                assert!(timeout(Duration::from_millis(200), fut).await.is_err());
+
+                // Reset the stream while the response body is being streamed
+                let resp = sender.send_request(req("/stream")).await.unwrap();
+                let mut body = resp.into_body();
+                body.frame().await.unwrap().unwrap();
+                drop(body);
+
+                // Only the idle timer can close the connection now
+                let _ = driver.await;
+                drop(sender);
+            })
+        })
+        .await
+        .expect("idle timeout did not fire after the cancelled requests");
+
+        res.unwrap();
+        assert_eq!(conn.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(gauge(&registry, "conn_requests_inflight"), 0.0);
+        let m = single(&registry, "conn_total");
+        assert_eq!(label(&m, "forced_close"), "no");
+        assert_eq!(label(&m, "recycled"), "no");
     }
 
     #[test]
