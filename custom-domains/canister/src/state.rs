@@ -35,20 +35,6 @@ pub type UtcTimestamp = u64;
 /// Maximum length (in bytes) of the message of a stored task failure reason
 const MAX_FAILURE_REASON_LEN: usize = 512;
 
-/// Shortens the message of a task failure reason to keep the size of stored entries bounded
-fn bounded_failure_reason(reason: TaskFailReason) -> TaskFailReason {
-    let bound = |mut msg: String| {
-        msg.truncate(msg.floor_char_boundary(MAX_FAILURE_REASON_LEN));
-        msg
-    };
-
-    match reason {
-        TaskFailReason::ValidationFailed(msg) => TaskFailReason::ValidationFailed(bound(msg)),
-        TaskFailReason::GenericFailure(msg) => TaskFailReason::GenericFailure(bound(msg)),
-        other => other,
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEntry {
     /// Current task being processed for the domain, if any
@@ -191,6 +177,28 @@ impl DomainEntry {
             created_at,
             ..Default::default()
         }
+    }
+
+    /// Shortens the messages of the stored failure reasons to keep the entry size bounded.
+    /// Returns whether any was shortened.
+    fn bound_failure_reasons(&mut self) -> bool {
+        let renewal_reason = self.replaced_renewal.as_mut();
+        let reasons = [
+            Some(&mut self.last_failure_reason),
+            renewal_reason.map(|r| &mut r.last_failure_reason),
+        ];
+
+        let mut bounded = false;
+        for reason in reasons.into_iter().flatten() {
+            if let Some(TaskFailReason::ValidationFailed(msg) | TaskFailReason::GenericFailure(msg)) =
+                reason
+                && msg.len() > MAX_FAILURE_REASON_LEN
+            {
+                msg.truncate(msg.floor_char_boundary(MAX_FAILURE_REASON_LEN));
+                bounded = true;
+            }
+        }
+        bounded
     }
 
     pub fn registration_status(&self, now: UtcTimestamp) -> RegistrationStatus {
@@ -483,6 +491,9 @@ impl CanisterState {
                 domain_entry.task = None;
             }
 
+            // Shorten failure reasons stored before they were bounded
+            let reasons_bounded = domain_entry.bound_failure_reasons();
+
             // Remove domain if it stayed unregistered for more than UNREGISTERED_DOMAIN_EXPIRATION_TIME
             // This covers new registrations that fail to be completed
             // (`not_after` is only ever set alongside the certificate, so its absence
@@ -502,7 +513,7 @@ impl CanisterState {
 
             if unregistered_too_long || cert_expired_too_long_ago {
                 domains_to_remove.push(domain);
-            } else if task_exhausted {
+            } else if task_exhausted || reasons_bounded {
                 domains_to_update.push((domain, domain_entry));
             }
         }
@@ -557,7 +568,7 @@ impl CanisterState {
         }
 
         let domain = task.domain;
-        let domain_entry = match self.domains.get(&domain) {
+        let mut domain_entry = match self.domains.get(&domain) {
             Some(mut entry) => {
                 // The wildcard intent is only (re)set when issuing a certificate.
                 // Update/Delete/Renew must preserve the stored value, otherwise a later
@@ -619,10 +630,7 @@ impl CanisterState {
                     (entry.task == Some(TaskKind::Renew)).then(|| RetryState {
                         task_created_at: entry.task_created_at,
                         last_fail_time: entry.last_fail_time,
-                        last_failure_reason: entry
-                            .last_failure_reason
-                            .clone()
-                            .map(bounded_failure_reason),
+                        last_failure_reason: entry.last_failure_reason.clone(),
                         failures_count: entry.failures_count,
                         rate_limit_failures_count: entry.rate_limit_failures_count,
                     });
@@ -667,6 +675,7 @@ impl CanisterState {
         };
 
         // Upsert the domain entry
+        domain_entry.bound_failure_reasons();
         self.domains.insert(domain, domain_entry);
 
         Ok(())
@@ -786,7 +795,7 @@ impl CanisterState {
                     entry.failures_count += 1;
                 }
 
-                entry.last_failure_reason = Some(bounded_failure_reason(failure));
+                entry.last_failure_reason = Some(failure);
                 entry.taken_at = None;
                 entry.last_fail_time = Some(now);
                 // To keep scheduling fair, update the task creation time on failure
@@ -800,6 +809,7 @@ impl CanisterState {
         }
 
         // Update the domain entry
+        entry.bound_failure_reasons();
         self.domains.insert(domain, entry);
 
         Ok(())
@@ -2958,6 +2968,50 @@ mod tests {
         let entry = state.domains.get(&"c.com".to_string()).unwrap();
         let kept = entry.replaced_renewal.unwrap().last_failure_reason.unwrap();
         assert!(msg(&kept).len() <= MAX_FAILURE_REASON_LEN);
+
+        // Nor restored as is when the `Delete` fails
+        let mut entry = state.domains.get(&"c.com".to_string()).unwrap();
+        let renewal = entry.replaced_renewal.as_mut().unwrap();
+        renewal.last_failure_reason = Some(TaskFailReason::GenericFailure(long.clone()));
+        state.domains.insert("c.com".to_string(), entry);
+        let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
+        assert_eq!(task.kind, TaskKind::Delete);
+        fail_task(&mut state, &task, TaskFailReason::RateLimited, renewal_at);
+        let entry = state.domains.get(&"c.com".to_string()).unwrap();
+        assert_eq!(entry.task, Some(TaskKind::Renew));
+        assert!(msg(entry.last_failure_reason.as_ref().unwrap()).len() <= MAX_FAILURE_REASON_LEN);
+
+        // Oversized reasons stored before the limit applied are shortened by the cleanup
+        let mut entry = state.domains.get(&"c.com".to_string()).unwrap();
+        let legacy = Some(TaskFailReason::ValidationFailed(long.clone()));
+        entry.last_failure_reason = legacy.clone();
+        entry.replaced_renewal = Some(RetryState {
+            task_created_at: None,
+            last_fail_time: None,
+            last_failure_reason: legacy,
+            failures_count: 0,
+            rate_limit_failures_count: 0,
+        });
+        state.domains.insert("c.com".to_string(), entry.clone());
+        state.cleanup_stale_domains(renewal_at);
+        let cleaned = state.domains.get(&"c.com".to_string()).unwrap();
+        let reason = msg(cleaned.last_failure_reason.as_ref().unwrap());
+        assert!(reason.len() <= MAX_FAILURE_REASON_LEN && long.starts_with(&reason));
+        let renewal = cleaned.replaced_renewal.as_ref().unwrap();
+        assert_eq!(renewal.last_failure_reason, cleaned.last_failure_reason);
+        // Nothing else changes
+        assert_eq!(
+            DomainEntry {
+                last_failure_reason: None,
+                replaced_renewal: None,
+                ..cleaned
+            },
+            DomainEntry {
+                last_failure_reason: None,
+                replaced_renewal: None,
+                ..entry
+            }
+        );
     }
 
     #[test]
