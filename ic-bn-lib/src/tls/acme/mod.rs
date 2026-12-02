@@ -4,6 +4,8 @@ pub mod alpn;
 pub mod client;
 #[cfg(feature = "acme-dns")]
 pub mod dns;
+#[cfg(any(feature = "acme-dns", feature = "acme-alpn"))]
+mod private_files;
 #[cfg(feature = "acme")]
 pub use instant_acme;
 

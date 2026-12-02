@@ -36,6 +36,7 @@ use crate::{
         acme::{
             AcmeCertificateClient as _, AcmeUrl, Record, TokenManager,
             client::{Client, ClientBuilder},
+            private_files::{ensure_private_dir, read_private, write_private},
         },
         extract_sans, pem_convert_to_rustls_single, sni_matches,
     },
@@ -201,6 +202,11 @@ impl AcmeDns {
             .with_token_manager(opts.token_manager);
         let account_path = opts.path.join("account.json");
 
+        // Make sure that the directory where we store the private keys exists and is safe to use
+        ensure_private_dir(opts.path.clone())
+            .await
+            .context("unable to prepare the ACME cache directory")?;
+
         // Generate a list of identifiers for a certificate
         let mut names = opts
             .domains
@@ -227,7 +233,7 @@ impl AcmeDns {
             .await
             .context("unable to check account.json existence")?
         {
-            let js = fs::read(&account_path)
+            let js = read_private(account_path)
                 .await
                 .context("unable to read account.json")?;
 
@@ -250,7 +256,7 @@ impl AcmeDns {
             // Save the credentials to file
             let creds = serde_json::to_vec_pretty(&creds)
                 .context("unable to serialize ACME credentials to JSON")?;
-            fs::write(&account_path, creds)
+            write_private(account_path, creds)
                 .await
                 .context("unable to save ACME credentials to file")?;
         }
@@ -275,7 +281,7 @@ impl AcmeDns {
 
     /// Loads the certificates from files into storage
     async fn load(&self) -> Result<(), Error> {
-        let cert_and_key = fs::read(self.path.join(FILE_CERT))
+        let cert_and_key = read_private(self.path.join(FILE_CERT))
             .await
             .context("unable to read cert")?;
 
@@ -339,7 +345,7 @@ impl AcmeDns {
             .context("unable to issue a certificate")?;
 
         let cert_and_key = [cert.cert, cert.key].concat();
-        fs::write(self.path.join(FILE_CERT), &cert_and_key)
+        write_private(self.path.join(FILE_CERT), cert_and_key)
             .await
             .context("unable to store certificate")?;
 
@@ -378,6 +384,8 @@ impl Run for AcmeDns {
 
 #[cfg(test)]
 mod test {
+    use std::os::unix::fs::PermissionsExt;
+
     use fqdn::fqdn;
     use tempfile::tempdir;
 
@@ -476,7 +484,8 @@ mod test {
                     .parse()
                     .unwrap(),
             ),
-            path: dir.path().to_path_buf(),
+            // Directory is created by the library
+            path: dir.path().join("acme"),
             domains: vec![fqdn!("foo")],
             contact: "foo@bar.com".into(),
             wildcard: true,
@@ -494,6 +503,15 @@ mod test {
         let mut sans = extract_sans_der(cert.end_entity_cert().unwrap()).unwrap();
         sans.sort();
         assert_eq!(sans, vec!["*.foo", "foo"]);
+
+        // Directory & files with the private keys must be accessible only by the owner
+        for f in ["", FILE_CERT, "account.json"] {
+            let mode = std::fs::metadata(dir.path().join("acme").join(f))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "{f}: {mode:o}");
+        }
 
         assert_eq!(acme_dns.refresh().await.unwrap(), RefreshResult::StillValid);
         let cert = acme_dns.cert.load_full().unwrap();
