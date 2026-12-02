@@ -9,7 +9,8 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use axum::{Router, body::Body, extract::Request, response::IntoResponse};
-use http::{Response, StatusCode};
+use http::{Method, Response, StatusCode};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
@@ -20,7 +21,7 @@ use scopeguard::{ScopeGuard, defer, guard};
 use tokio::{
     io::AsyncWriteExt,
     pin, select,
-    sync::mpsc::channel,
+    sync::mpsc::unbounded_channel,
     time::{sleep, timeout},
 };
 use tokio_io_timeout::TimeoutStream;
@@ -32,7 +33,6 @@ use uuid::Uuid;
 use crate::{
     http::{
         Error,
-        body::NotifyingBody,
         server::{
             ProxyProtocolMode, ProxyProtocolStream, RequestState, ServerOptions, YEAR,
             metrics::Metrics, proxy_protocol::ProxyHeader,
@@ -308,8 +308,9 @@ impl Conn {
         let mut idle_timer = Box::pin(sleep(self.options.idle_timeout.unwrap_or(10 * YEAR)));
 
         // Create channel to notify about request start/stop.
-        // Use bounded but big enough so that it's larger than our concurrency.
-        let (state_tx, mut state_rx) = channel(65536);
+        // Unbounded so that no notification is ever lost, whatever the concurrency.
+        // The loop below drains it before polling the connection again.
+        let (state_tx, mut state_rx) = unbounded_channel();
 
         // Apply timeouts on read/write calls
         let mut stream = TimeoutStream::new(stream);
@@ -323,13 +324,15 @@ impl Conn {
         let max_requests_per_conn = self.options.max_requests_per_conn;
         let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
             // Notify that we have started processing the request
-            let _ = state_tx.try_send(RequestState::Start);
+            let _ = state_tx.send(RequestState::Start);
 
-            // Make sure that the end is notified even if the request future is dropped
-            // before producing a response (e.g. the HTTP/2 stream was reset)
+            // Notify about the end when the request is dropped in whatever state:
+            // the future before producing a response (e.g. the HTTP/2 stream was reset)
+            // or the response body, finished or not.
             let end_guard = guard(state_tx.clone(), |tx| {
-                let _ = tx.try_send(RequestState::End);
+                let _ = tx.send(RequestState::End);
             });
+            let is_connect = request.method() == Method::CONNECT;
 
             // Inject connection information
             request.extensions_mut().insert(conn_info.clone());
@@ -356,10 +359,24 @@ impl Conn {
 
                 // Execute the request
                 let result = router.call(request).await.map(|x| {
-                    // Wrap the response body into a notifying one, it takes over the end notification
                     let (parts, body) = limit_response_headers(x).into_parts();
-                    let state_tx = ScopeGuard::into_inner(end_guard);
-                    let body = NotifyingBody::new(body, state_tx, RequestState::End);
+
+                    // Hyper drops the body of a successful CONNECT response and turns the stream
+                    // into a tunnel (e.g. HTTP/2 WebSocket) whose end we can't observe.
+                    // Keep such a request in flight for the rest of the connection.
+                    let end_guard = if is_connect && parts.status.is_success() {
+                        ScopeGuard::into_inner(end_guard);
+                        None
+                    } else {
+                        Some(end_guard)
+                    };
+
+                    // Move the guard into the body so that the end is notified when it's dropped
+                    let body = body.map_frame(move |x| {
+                        let _ = &end_guard;
+                        x
+                    });
+
                     Response::from_parts(parts, body)
                 });
 
@@ -1572,6 +1589,82 @@ mod test {
         let m = single(&registry, "conn_total");
         assert_eq!(label(&m, "forced_close"), "no");
         assert_eq!(label(&m, "recycled"), "no");
+    }
+
+    /// A successful HTTP/2 CONNECT turns the stream into a tunnel after hyper drops the
+    /// response body. The idle timer must not close the connection while it's open.
+    #[tokio::test]
+    async fn test_conn_handle_h2c_idle_timer_keeps_connect_tunnel() {
+        use bytes::Bytes;
+        use http_body_util::Empty;
+
+        let registry = Registry::new();
+        let router = Router::new()
+            .route("/foo", get(|| async { "hello" }))
+            .fallback(|mut req: Request| async move {
+                let on_upgrade = hyper::upgrade::on(&mut req);
+                tokio::spawn(async move {
+                    // Echo the data back through the tunnel
+                    let mut io = TokioIo::new(on_upgrade.await.unwrap());
+                    let mut buf = [0u8; 5];
+                    io.read_exact(&mut buf).await.unwrap();
+                    io.write_all(&buf).await.unwrap();
+                });
+                StatusCode::OK
+            });
+        let opts = ServerOptions {
+            idle_timeout: Some(Duration::from_millis(200)),
+            ..test_opts()
+        };
+        let conn = make_conn(opts, &registry, router, None);
+
+        let (client, server) = tcp_pair().await;
+
+        let (res, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(conn.handle(Box::new(server)), async move {
+                let (mut sender, h2) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+                    TokioExecutor::new(),
+                    TokioIo::new(client),
+                )
+                .await
+                .unwrap();
+                let driver = tokio::spawn(h2);
+
+                let req = http::Request::builder()
+                    .method(Method::CONNECT)
+                    .uri("foo.bar:443")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let mut tunnel = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+
+                // Stay well past the idle timeout with the tunnel open
+                sleep(Duration::from_millis(800)).await;
+
+                tunnel.write_all(b"hello").await.unwrap();
+                let mut buf = [0u8; 5];
+                tunnel.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"hello");
+
+                // The connection must still accept new requests, i.e. no GOAWAY was sent
+                let req = http::Request::builder()
+                    .uri("http://foo.bar/foo")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+
+                drop(tunnel);
+                drop(sender);
+                let _ = driver.await;
+            })
+        })
+        .await
+        .expect("h2c connection did not finish");
+
+        res.unwrap();
+        assert_eq!(gauge(&registry, "conn_requests_inflight"), 0.0);
     }
 
     #[test]
