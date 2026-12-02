@@ -1,4 +1,6 @@
 use std::{
+    borrow::Cow,
+    fmt,
     net::IpAddr,
     num::NonZeroU32,
     path::PathBuf,
@@ -8,9 +10,8 @@ use std::{
     time::Duration,
 };
 
-use ahash::RandomState;
 use anyhow::{Context as _, anyhow};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use axum::{
     Router,
@@ -24,11 +25,10 @@ use futures::future::BoxFuture;
 use governor::{
     Quota, RateLimiter,
     clock::{Clock, DefaultClock},
-    state::{InMemoryState, NotKeyed, keyed::DashMapStateStore},
+    state::{InMemoryState, NotKeyed},
 };
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
-    header::{HOST, RETRY_AFTER},
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header::RETRY_AFTER,
 };
 use humantime::parse_duration;
 use itertools::Itertools;
@@ -43,7 +43,17 @@ use url::Url;
 
 use crate::{
     geoip::CountryCode,
-    http::{Error, client::Client, middleware::RemoteAddr},
+    http::{
+        Error,
+        client::Client,
+        extract_authority,
+        middleware::{
+            RemoteAddr,
+            rate_limiter::{
+                BoundedStateStore, GovRateLimiter, MAX_KEYS, ip_rate_limit_key, sweep_if_due,
+            },
+        },
+    },
     tasks::Run,
 };
 
@@ -73,6 +83,13 @@ pub struct WafCli {
     /// Interval at which to fetch the rules from the file or URL.
     #[clap(env, long, value_parser = parse_duration, default_value = "10s")]
     pub waf_interval: Duration,
+
+    /// Pass requests unfiltered while no ruleset has been loaded yet.
+    /// That is the case after start-up until the first ruleset is loaded from the file or URL,
+    /// or posted to the API. By default such requests are rejected with
+    /// `503 Service Unavailable` instead.
+    #[clap(env, long)]
+    pub waf_fail_open: bool,
 }
 
 /// Matches HTTP status codes or ranges
@@ -172,11 +189,12 @@ impl HeaderMatcher {
             return false;
         }
 
-        let Ok(value) = value.to_str() else {
-            return false;
-        };
-
-        self.regex.is_match(value)
+        // Header values can contain any bytes except control characters, so they're not
+        // always valid strings. Decode them lossily (invalid UTF-8 sequences become U+FFFD)
+        // instead of skipping them, otherwise adding a single byte >= 0x80 to the value
+        // would make the rule not match.
+        self.regex
+            .is_match(&String::from_utf8_lossy(value.as_bytes()))
     }
 
     /// Check if the header map matches
@@ -185,14 +203,130 @@ impl HeaderMatcher {
     }
 }
 
+/// Returns `true` if the byte is an RFC 3986 unreserved character
+const fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Decodes percent-encoded unreserved characters, which are equivalent to their encoded
+/// form (RFC 3986 section 6.2.2.2), and uppercases the hex digits of the remaining
+/// percent-encodings (section 6.2.2.1).
+fn decode_unreserved(path: &str) -> Cow<'_, str> {
+    if !path.contains('%') {
+        return Cow::Borrowed(path);
+    }
+
+    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
+    let b = path.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            let v = (hi << 4) | lo;
+            if is_unreserved(v) {
+                out.push(v);
+            } else {
+                out.extend_from_slice(&[
+                    b'%',
+                    b[i + 1].to_ascii_uppercase(),
+                    b[i + 2].to_ascii_uppercase(),
+                ]);
+            }
+
+            i += 3;
+            continue;
+        }
+
+        out.push(b[i]);
+        i += 1;
+    }
+
+    // Only ASCII sequences were replaced with ASCII, so this is still valid UTF-8
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Normalizes the URI path for matching, so that the different spellings of a path that the
+/// routers & backends treat as the same are matched the same way:
+/// - Percent-encoded unreserved characters are decoded (e.g. `%61` -> `a`), the hex digits of
+///   the remaining percent-encodings are uppercased (e.g. `%2f` -> `%2F`)
+/// - Repeated slashes are merged into one
+/// - Dot-segments (`.` and `..`) are resolved
+///
+/// Non-absolute paths (like `*`) are returned as-is.
+pub fn normalize_path(path: &str) -> Cow<'_, str> {
+    if !path.starts_with('/')
+        || !(path.contains('%')
+            || path.contains("//")
+            || path.split('/').any(|x| x == "." || x == ".."))
+    {
+        return Cow::Borrowed(path);
+    }
+
+    // Decode first so that encoded dots (`%2E`) are resolved as dot-segments too
+    let decoded = decode_unreserved(path);
+
+    let mut segments = Vec::new();
+    let mut trailing_slash = false;
+    for seg in decoded[1..].split('/') {
+        trailing_slash = true;
+
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            v => {
+                segments.push(v);
+                trailing_slash = false;
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(decoded.len());
+    out.push('/');
+    out.push_str(&segments.join("/"));
+    if trailing_slash && !segments.is_empty() {
+        out.push('/');
+    }
+
+    Cow::Owned(out)
+}
+
+/// Extracts the host from the request and canonicalizes it.
+///
+/// The host is extracted exactly like the routing does it (see `extract_authority`)
+/// and canonicalized like the domain resolution does it: lowercase, no port, no trailing dot.
+/// Returns an empty string if no host can be extracted.
+pub fn canonical_host<T>(req: &Request<T>) -> Cow<'_, str> {
+    let host = extract_authority(req).unwrap_or_default();
+    let host = host.strip_suffix('.').unwrap_or(host);
+
+    if host.bytes().any(|x| x.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
 /// Matches against HTTP requests
 #[serde_as]
 #[derive(Debug, Clone, Deserialize)]
 pub struct RequestMatcher {
+    /// Matched against the host that the request is routed by (see `extract_authority`),
+    /// lowercased and without the port and the trailing dot.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub host: Option<Regex>,
+    /// Matched against the normalized path (see `normalize_path`), without the query.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub path: Option<Regex>,
+    /// Matched against the raw query string, without the leading `?`.
+    /// Requests without a query are matched as an empty string.
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub query: Option<Regex>,
     #[serde_as(as = "Option<Vec<DisplayFromStr>>")]
     pub methods: Option<Vec<Method>>,
     pub headers: Option<Vec<HeaderMatcher>>,
@@ -214,6 +348,7 @@ impl PartialEq for RequestMatcher {
                     .map(|x| x.clone().into_iter().sorted().collect::<Vec<_>>())
             && self.host.as_ref().map(|x| x.as_str()) == other.host.as_ref().map(|x| x.as_str())
             && self.path.as_ref().map(|x| x.as_str()) == other.path.as_ref().map(|x| x.as_str())
+            && self.query.as_ref().map(|x| x.as_str()) == other.query.as_ref().map(|x| x.as_str())
             && self.country_code.as_ref().map(|x| x.as_str()) == other.country_code.as_ref().map(|x| x.as_str())
     }
 }
@@ -222,34 +357,25 @@ impl Eq for RequestMatcher {}
 impl RequestMatcher {
     /// Check if the request matches
     pub fn evaluate<T>(&self, req: &Request<T>) -> bool {
-        // Check if host matches
-        if let Some(v) = &self.host {
-            let host = match req.version() {
-                // With <HTTP/2 the host portion of the URI is not populated,
-                // so extract the Host header.
-                Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11 => req
-                    .headers()
-                    .get(HOST)
-                    .and_then(|x| x.to_str().ok())
-                    .unwrap_or_default(),
-
-                // With >=HTTP/2 it is the other way around - there's no Host header.
-                _ => req.uri().host().unwrap_or_default(),
-            };
-
-            if !v.is_match(host) {
-                return false;
-            }
+        // Check if host matches.
+        // Use the same host that the request is routed by, otherwise the WAF could
+        // evaluate a different host than the one the request is served for.
+        if let Some(v) = &self.host
+            && !v.is_match(&canonical_host(req))
+        {
+            return false;
         }
 
         // Check if path matches
         if let Some(v) = &self.path
-            && !v.is_match(
-                req.uri()
-                    .path_and_query()
-                    .map(|x| x.as_str())
-                    .unwrap_or_default(),
-            )
+            && !v.is_match(&normalize_path(req.uri().path()))
+        {
+            return false;
+        }
+
+        // Check if query matches
+        if let Some(v) = &self.query
+            && !v.is_match(req.uri().query().unwrap_or_default())
         {
             return false;
         }
@@ -323,14 +449,75 @@ pub enum RateLimitDecision {
     Throttle(Duration),
 }
 
+/// Per-client rate limiter used by the `per_ip` rate limits.
+///
+/// IPv6 clients are keyed by their network prefix (see `ip_rate_limit_key`), so that rotating
+/// the address within it does not give a client a fresh quota. The number of tracked keys is
+/// bounded, and the buckets that have refilled are swept periodically, so that the memory
+/// usage does not grow with the number of distinct addresses seen.
+pub struct PerIpLimiter<C: Clock = DefaultClock> {
+    limiter: Arc<GovRateLimiter<IpAddr, C>>,
+    last_cleanup: ArcSwap<C::Instant>,
+    max_keys: usize,
+}
+
+impl PerIpLimiter {
+    /// Create a new limiter with the given quota
+    pub fn new(quota: Quota) -> Self {
+        Self::with_clock(quota, DefaultClock::default(), MAX_KEYS)
+    }
+}
+
+impl<C: Clock + Send + Sync + 'static> PerIpLimiter<C> {
+    fn with_clock(quota: Quota, clock: C, max_keys: usize) -> Self {
+        let limiter = Arc::new(GovRateLimiter::new(
+            quota,
+            BoundedStateStore::new(max_keys),
+            clock,
+        ));
+        let last_cleanup = ArcSwap::new(limiter.clock().now().into());
+
+        Self {
+            limiter,
+            last_cleanup,
+            max_keys,
+        }
+    }
+
+    /// Checks a request from the given IP against the quota.
+    /// Returns the time to wait if the quota is exceeded.
+    pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
+        sweep_if_due(&self.limiter, &self.last_cleanup, self.max_keys);
+
+        self.limiter
+            .check_key(&ip_rate_limit_key(ip))
+            .map_err(|e| e.wait_time_from(self.limiter.clock().now()))
+    }
+
+    /// Returns the number of currently tracked keys
+    pub fn len(&self) -> usize {
+        self.limiter.len()
+    }
+
+    /// Returns `true` if no keys are tracked
+    pub fn is_empty(&self) -> bool {
+        self.limiter.is_empty()
+    }
+}
+
+impl<C: Clock> fmt::Debug for PerIpLimiter<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PerIpLimiter")
+            .field("max_keys", &self.max_keys)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Type of the rate limiting applied
 #[derive(Debug)]
 pub enum RateLimitType {
     Global(Quota, RateLimiter<NotKeyed, InMemoryState, DefaultClock>),
-    PerIp(
-        Quota,
-        RateLimiter<IpAddr, DashMapStateStore<IpAddr, RandomState>, DefaultClock>,
-    ),
+    PerIp(Quota, PerIpLimiter),
 }
 
 impl FromStr for RateLimitType {
@@ -368,10 +555,7 @@ impl FromStr for RateLimitType {
 
         Ok(match typ {
             "global" => Self::Global(quota, RateLimiter::direct(quota)),
-            "per_ip" => Self::PerIp(
-                quota,
-                RateLimiter::dashmap_with_hasher(quota, RandomState::new()),
-            ),
+            "per_ip" => Self::PerIp(quota, PerIpLimiter::new(quota)),
             _ => return Err(anyhow!("unknown rate limiter type {typ}").into()),
         })
     }
@@ -391,8 +575,8 @@ impl Eq for RateLimitType {}
 impl RateLimitType {
     /// Evaluate the request against the rate limit
     pub fn allowed<B>(&self, req: &Request<B>) -> RateLimitDecision {
-        let (clock, r) = match self {
-            Self::Global(_, v) => (v.clock(), v.check()),
+        let r = match self {
+            Self::Global(_, v) => v.check().map_err(|e| e.wait_time_from(v.clock().now())),
             Self::PerIp(_, v) => {
                 // Allow if we fail to extract IP.
                 // It shouldn't happen ever under normal workload
@@ -401,16 +585,14 @@ impl RateLimitType {
                     return RateLimitDecision::Pass;
                 };
 
-                (v.clock(), v.check_key(ip))
+                v.check(ip.0)
             }
         };
 
-        if let Err(e) = r {
-            let dur = e.wait_time_from(clock.now());
-            return RateLimitDecision::Throttle(dur);
+        match r {
+            Ok(()) => RateLimitDecision::Pass,
+            Err(dur) => RateLimitDecision::Throttle(dur),
         }
-
-        RateLimitDecision::Pass
     }
 }
 
@@ -609,7 +791,9 @@ impl Ruleset {
 /// Web Application Firewall
 #[derive(Debug, Clone)]
 pub struct Waf<S> {
-    ruleset: Arc<ArcSwap<Ruleset>>,
+    /// `None` until the first ruleset is loaded
+    ruleset: Arc<ArcSwapOption<Ruleset>>,
+    fail_open: bool,
     inner: S,
 }
 
@@ -628,7 +812,22 @@ where
     }
 
     fn call(&mut self, request: AxumRequest) -> Self::Future {
-        let ruleset = self.ruleset.load_full();
+        // Until the first ruleset is loaded we can't filter anything,
+        // so fail closed unless explicitly configured otherwise.
+        let Some(ruleset) = self.ruleset.load_full() else {
+            if self.fail_open {
+                return Box::pin(self.inner.call(request));
+            }
+
+            return Box::pin(async {
+                Ok((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "WAF ruleset is not loaded yet",
+                )
+                    .into_response())
+            });
+        };
+
         // Fast-path
         if ruleset.is_empty() {
             let fut = self.inner.call(request);
@@ -717,9 +916,12 @@ impl FetchesRuleset for RulesetFetcherUrl {
 /// Waf layer usable as an Axum middleware
 #[derive(Clone, derive_new::new)]
 pub struct WafLayer {
-    ruleset: Arc<ArcSwap<Ruleset>>,
+    /// `None` until the first ruleset is loaded
+    ruleset: Arc<ArcSwapOption<Ruleset>>,
     fetcher: Option<Arc<dyn FetchesRuleset>>,
     interval: Duration,
+    /// Whether to pass the requests unfiltered while no ruleset is loaded
+    fail_open: bool,
 }
 
 impl<S> Layer<S> for WafLayer {
@@ -728,6 +930,7 @@ impl<S> Layer<S> for WafLayer {
     fn layer(&self, inner: S) -> Self::Service {
         Waf {
             ruleset: self.ruleset.clone(),
+            fail_open: self.fail_open,
             inner,
         }
     }
@@ -780,40 +983,68 @@ impl WafLayer {
         };
 
         Ok(Self {
-            ruleset: Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            // No ruleset until the first one is loaded
+            ruleset: Arc::new(ArcSwapOption::empty()),
             fetcher,
             interval: cli.waf_interval,
+            fail_open: cli.waf_fail_open,
         })
     }
 
     /// Updates the ruleset, but only if the new ruleset is different.
     pub fn set_ruleset(&self, new: Ruleset) -> bool {
-        let new = Arc::new(new);
-
         // Check if the new ruleset is different
-        if new == self.ruleset.load_full() {
+        if self.ruleset.load().as_deref() == Some(&new) {
             return false;
         }
 
-        self.ruleset.store(new);
+        self.ruleset.store(Some(Arc::new(new)));
         true
     }
 
-    async fn update_ruleset(&self) {
+    /// Returns `true` if a ruleset was loaded.
+    /// Until then the requests are rejected, or passed unfiltered if `fail_open` is set.
+    /// Can be used e.g. to report the readiness.
+    pub fn is_loaded(&self) -> bool {
+        self.ruleset.load().is_some()
+    }
+
+    /// Fetches the ruleset from the configured file or URL and applies it.
+    /// Returns `true` if the ruleset was changed.
+    ///
+    /// It can be used to load the ruleset before starting to serve requests,
+    /// and to fail the start-up if that fails.
+    pub async fn load_ruleset(&self) -> Result<bool, Error> {
         let Some(fetcher) = &self.fetcher else {
+            return Err(anyhow!("no file or URL to load the ruleset from").into());
+        };
+
+        let ruleset = fetcher.fetch_rules().await?;
+        Ok(self.set_ruleset(ruleset))
+    }
+
+    async fn update_ruleset(&self) {
+        if self.fetcher.is_none() {
             return;
-        };
+        }
 
-        let ruleset = match fetcher.fetch_rules().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("WAF: unable to fetch ruleset: {e:#}");
-                return;
+        match self.load_ruleset().await {
+            Ok(true) => warn!("WAF: Ruleset was updated"),
+            Ok(false) => {}
+            Err(e) if self.is_loaded() => {
+                warn!("WAF: unable to fetch ruleset, keeping the current one: {e:#}");
             }
-        };
+            Err(e) => {
+                let action = if self.fail_open {
+                    "passed unfiltered"
+                } else {
+                    "rejected"
+                };
 
-        if self.set_ruleset(ruleset) {
-            warn!("WAF: Ruleset was updated");
+                warn!(
+                    "WAF: unable to fetch ruleset, no ruleset is loaded yet so requests are {action}: {e:#}"
+                );
+            }
         }
     }
 }
@@ -840,6 +1071,8 @@ mod test {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::{Router, body::Body};
+    use governor::clock::FakeRelativeClock;
+    use http::Version;
     use serde_json::json;
 
     use crate::{
@@ -947,6 +1180,7 @@ mod test {
                 ]),
                 host: Some(regex!("^lala")),
                 path: Some(regex!("^/foo")),
+                query: None,
                 country_code: Some(regex!("^(CH|DE)$")),
             }
         );
@@ -958,6 +1192,7 @@ mod test {
         let rule = RequestMatcher {
             host: None,
             path: None,
+            query: None,
             methods: None,
             headers: None,
             country_code: None,
@@ -976,6 +1211,7 @@ mod test {
         let rule = RequestMatcher {
             host: Some(regex!("^lala")),
             path: None,
+            query: None,
             methods: None,
             headers: None,
             country_code: None,
@@ -996,23 +1232,135 @@ mod test {
             .unwrap();
         assert!(!rule.evaluate(&req));
 
-        // HTTP/1.x: host comes from the `Host` header, not the URI
-        for http_ver in [Version::HTTP_09, Version::HTTP_10, Version::HTTP_11] {
+        for http_ver in [
+            Version::HTTP_09,
+            Version::HTTP_10,
+            Version::HTTP_11,
+            Version::HTTP_2,
+            Version::HTTP_3,
+        ] {
+            // Origin-form: host comes from the `Host` header
+            let req = Request::builder()
+                .version(http_ver)
+                .header("host", "lala")
+                .uri("/foo")
+                .body("")
+                .unwrap();
+            assert!(rule.evaluate(&req));
+
+            // The URI authority (absolute-form or `:authority`) takes precedence
+            // over the `Host` header, like in routing
             let req = Request::builder()
                 .version(http_ver)
                 .header("host", "lala")
                 .uri("https://other/foo")
                 .body("")
                 .unwrap();
-            assert!(rule.evaluate(&req));
+            assert!(!rule.evaluate(&req));
 
-            // No Host header -> resolves to an empty string, fails to match
             let req = Request::builder()
                 .version(http_ver)
+                .header("host", "other")
                 .uri("https://lala/foo")
                 .body("")
                 .unwrap();
+            assert!(rule.evaluate(&req));
+
+            // `X-Forwarded-Host` takes precedence over both, like in routing
+            let req = Request::builder()
+                .version(http_ver)
+                .header("host", "other")
+                .header("x-forwarded-host", "lala")
+                .uri("https://other/foo")
+                .body("")
+                .unwrap();
+            assert!(rule.evaluate(&req));
+
+            // No host at all -> resolves to an empty string, fails to match
+            let req = Request::builder()
+                .version(http_ver)
+                .uri("/foo")
+                .body("")
+                .unwrap();
             assert!(!rule.evaluate(&req));
+        }
+    }
+
+    #[test]
+    fn test_request_matcher_host_canonicalized() {
+        let rule = RequestMatcher {
+            host: Some(regex!(r"^foo\.example\.com$")),
+            path: None,
+            query: None,
+            methods: None,
+            headers: None,
+            country_code: None,
+        };
+
+        let hosts = [
+            "foo.example.com",
+            "FOO.Example.COM",
+            "foo.example.com.",
+            "foo.example.com:443",
+            "Foo.Example.Com.:8443",
+        ];
+
+        for host in hosts {
+            for http_ver in [Version::HTTP_10, Version::HTTP_11] {
+                let req = Request::builder()
+                    .version(http_ver)
+                    .header("host", host)
+                    .uri("/foo")
+                    .body("")
+                    .unwrap();
+                assert!(rule.evaluate(&req), "{http_ver:?} Host: {host}");
+
+                let req = Request::builder()
+                    .version(http_ver)
+                    .uri(format!("http://{host}/foo"))
+                    .body("")
+                    .unwrap();
+                assert!(rule.evaluate(&req), "{http_ver:?} absolute-form: {host}");
+            }
+
+            for http_ver in [Version::HTTP_2, Version::HTTP_3] {
+                let req = Request::builder()
+                    .version(http_ver)
+                    .uri(format!("https://{host}/foo"))
+                    .body("")
+                    .unwrap();
+                assert!(rule.evaluate(&req), "{http_ver:?} :authority: {host}");
+
+                // No `:authority`, only the `Host` header
+                let req = Request::builder()
+                    .version(http_ver)
+                    .header("host", host)
+                    .uri("/foo")
+                    .body("")
+                    .unwrap();
+                assert!(rule.evaluate(&req), "{http_ver:?} Host: {host}");
+            }
+
+            let req = Request::builder()
+                .header("x-forwarded-host", host)
+                .uri("/foo")
+                .body("")
+                .unwrap();
+            assert!(rule.evaluate(&req), "X-Forwarded-Host: {host}");
+        }
+
+        // Other hosts still don't match
+        for host in [
+            "bar.example.com",
+            "foo.example.com.evil",
+            "xfoo.example.com",
+        ] {
+            let req = Request::builder()
+                .header("host", host)
+                .uri("/foo")
+                .body("")
+                .unwrap();
+            assert!(!rule.evaluate(&req), "{host}");
         }
     }
 
@@ -1021,6 +1369,7 @@ mod test {
         let rule = RequestMatcher {
             host: None,
             path: Some(regex!("^/foo")),
+            query: None,
             methods: None,
             headers: None,
             country_code: None,
@@ -1040,10 +1389,163 @@ mod test {
     }
 
     #[test]
+    fn test_request_matcher_path_ignores_query() {
+        // End-anchored rule still matches when a query is appended
+        let rule = RequestMatcher {
+            host: None,
+            path: Some(regex!("^/api/v2/canister/[^/]+/call$")),
+            query: None,
+            methods: None,
+            headers: None,
+            country_code: None,
+        };
+
+        for uri in [
+            "/api/v2/canister/aaaaa-aa/call",
+            "/api/v2/canister/aaaaa-aa/call?",
+            "/api/v2/canister/aaaaa-aa/call?foo=bar",
+            "/api/v2/canister/aaaaa-aa/call?/call",
+        ] {
+            let req = Request::builder().uri(uri).body("").unwrap();
+            assert!(rule.evaluate(&req), "{uri}");
+        }
+
+        // Text placed only in the query can't satisfy a path rule
+        let rule = RequestMatcher {
+            host: None,
+            path: Some(regex!(r"\.js$")),
+            query: None,
+            methods: None,
+            headers: None,
+            country_code: None,
+        };
+
+        let req = Request::builder().uri("/static/app.js").body("").unwrap();
+        assert!(rule.evaluate(&req));
+
+        for uri in ["/admin?x=.js", "/admin?.js"] {
+            let req = Request::builder().uri(uri).body("").unwrap();
+            assert!(!rule.evaluate(&req), "{uri}");
+        }
+    }
+
+    #[test]
+    fn test_request_matcher_path_normalized() {
+        let rule = RequestMatcher {
+            host: None,
+            path: Some(regex!("^/api/v2/canister/[^/]+/call$")),
+            query: None,
+            methods: None,
+            headers: None,
+            country_code: None,
+        };
+
+        // Every spelling of the same path matches
+        for uri in [
+            "/api/v2/canister/aaaaa-aa/call",
+            "/%61pi/v2/canister/aaaaa-aa/call",
+            "/api/v2/%63%61%6E%69%73%74%65%72/aaaaa-aa/call",
+            "/api/v2/canister/aaaaa-aa/c%61ll",
+            "/api/v2/canister/aaaaa-aa/c%61ll?foo",
+            "/api/v2/canister/%61%61%61%61%61%2D%61%61/call",
+            "//api/v2/canister/aaaaa-aa/call",
+            "/api//v2///canister/aaaaa-aa/call",
+            "/api/./v2/canister/aaaaa-aa/call",
+            "/api/v2/foo/../canister/aaaaa-aa/call",
+            "/api/v2/foo/%2E%2E/canister/aaaaa-aa/call",
+            "/api/v2/foo/%2e./canister/aaaaa-aa/call",
+            "/../api/v2/canister/aaaaa-aa/call",
+        ] {
+            let req = Request::builder().uri(uri).body("").unwrap();
+            assert!(rule.evaluate(&req), "{uri}");
+        }
+
+        // Different paths don't
+        for uri in [
+            "/api/v2/canister/aaaaa-aa/call/",
+            "/api/v2/canister/aaaaa-aa/call/..",
+            "/api/v2/canister/aaaaa-aa/query",
+            "/api/v2/canister/aaaaa-aa%2Fcall",
+            "/api/v3/canister/aaaaa-aa/call",
+        ] {
+            let req = Request::builder().uri(uri).body("").unwrap();
+            assert!(!rule.evaluate(&req), "{uri}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_path() {
+        for (input, expected) in [
+            ("/", "/"),
+            ("*", "*"),
+            ("", ""),
+            ("/foo", "/foo"),
+            ("/foo/", "/foo/"),
+            ("/foo/bar", "/foo/bar"),
+            // Repeated slashes
+            ("//", "/"),
+            ("//foo", "/foo"),
+            ("/foo//bar", "/foo/bar"),
+            ("/foo/bar//", "/foo/bar/"),
+            // Dot-segments
+            ("/.", "/"),
+            ("/..", "/"),
+            ("/./foo", "/foo"),
+            ("/../foo", "/foo"),
+            ("/foo/.", "/foo/"),
+            ("/foo/..", "/"),
+            ("/foo/bar/..", "/foo/"),
+            ("/foo/bar/../baz", "/foo/baz"),
+            ("/foo/./bar/../../baz", "/baz"),
+            ("/foo/..bar/.baz", "/foo/..bar/.baz"),
+            // Percent-encodings
+            ("/%66%6f%6F", "/foo"),
+            ("/%41%5A%61%7A%30%39%2D%2E%5F%7E", "/AZaz09-._~"),
+            ("/foo%2fbar", "/foo%2Fbar"),
+            ("/foo%2Fbar", "/foo%2Fbar"),
+            ("/foo%20bar", "/foo%20bar"),
+            ("/foo%252Fbar", "/foo%252Fbar"),
+            ("/foo%e2%82%acbar", "/foo%E2%82%ACbar"),
+            ("/%2e%2E/foo", "/foo"),
+            ("/foo/%2e", "/foo/"),
+            // Malformed percent-encodings are kept as-is
+            ("/foo%", "/foo%"),
+            ("/foo%2", "/foo%2"),
+            ("/foo%zz", "/foo%zz"),
+            ("/foo%%41", "/foo%A"),
+        ] {
+            assert_eq!(normalize_path(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_request_matcher_query() {
+        let rule = RequestMatcher {
+            host: None,
+            path: Some(regex!("^/foo$")),
+            query: Some(regex!("(^|&)debug=1(&|$)")),
+            methods: None,
+            headers: None,
+            country_code: None,
+        };
+
+        for uri in ["/foo?debug=1", "/foo?a=b&debug=1", "/foo?debug=1&a=b"] {
+            let req = Request::builder().uri(uri).body("").unwrap();
+            assert!(rule.evaluate(&req), "{uri}");
+        }
+
+        for uri in ["/foo", "/foo?", "/foo?debug=0", "/bar?debug=1"] {
+            let req = Request::builder().uri(uri).body("").unwrap();
+            assert!(!rule.evaluate(&req), "{uri}");
+        }
+    }
+
+    #[test]
     fn test_request_matcher_methods() {
         let rule = RequestMatcher {
             host: None,
             path: None,
+            query: None,
             methods: Some(vec![Method::GET, Method::OPTIONS]),
             headers: None,
             country_code: None,
@@ -1065,6 +1567,7 @@ mod test {
         let rule = RequestMatcher {
             host: None,
             path: None,
+            query: None,
             methods: None,
             headers: Some(vec![
                 HeaderMatcher {
@@ -1108,6 +1611,7 @@ mod test {
         let rule = RequestMatcher {
             host: None,
             path: None,
+            query: None,
             methods: Some(vec![Method::GET]),
             headers: Some(vec![HeaderMatcher {
                 name: hname!("foo"),
@@ -1149,6 +1653,7 @@ mod test {
         let rule = RequestMatcher {
             host: Some(regex!("^lala")),
             path: Some(regex!("^/foo")),
+            query: None,
             methods: Some(vec![Method::GET, Method::OPTIONS]),
             headers: Some(vec![
                 HeaderMatcher {
@@ -1213,13 +1718,19 @@ mod test {
         // Name mismatch -- the value alone would satisfy the regex
         assert!(!m.evaluate(&hname!("baz"), &hval!("bar")));
 
-        // Value fails to_str() (invalid UTF-8), even with a permissive regex
+        // Value that isn't valid UTF-8 is still evaluated
         let permissive = HeaderMatcher {
             name: hname!("foo"),
             regex: regex!(".*"),
         };
         let bad_value = HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap();
-        assert!(!permissive.evaluate(&hname!("foo"), &bad_value));
+        assert!(permissive.evaluate(&hname!("foo"), &bad_value));
+
+        let presence = HeaderMatcher {
+            name: hname!("foo"),
+            regex: regex!(".+"),
+        };
+        assert!(presence.evaluate(&hname!("foo"), &bad_value));
 
         // evaluate_headermap finds a match anywhere in the map
         let mut map = HeaderMap::new();
@@ -1229,6 +1740,71 @@ mod test {
 
         map.remove(hname!("foo"));
         assert!(!m.evaluate_headermap(&map));
+    }
+
+    #[test]
+    fn test_header_matcher_non_ascii() {
+        let req_rule = RequestMatcher {
+            host: None,
+            path: None,
+            query: None,
+            methods: None,
+            headers: Some(vec![HeaderMatcher {
+                name: hname!("cookie"),
+                regex: regex!("session=evil"),
+            }]),
+            country_code: None,
+        };
+
+        let resp_rule = ResponseMatcher {
+            status: None,
+            headers: Some(vec![HeaderMatcher {
+                name: hname!("x-foo"),
+                regex: regex!("^bar"),
+            }]),
+        };
+
+        // Bytes 0x80-0xFF are allowed in header values (`obs-text`), so adding any of them
+        // anywhere outside of the matched part must not make the rules stop matching
+        for b in 0x80..=0xFF_u8 {
+            for (pfx, sfx) in [
+                (vec![], vec![b]),
+                (vec![b], vec![]),
+                (vec![b, b' '], vec![b' ', b]),
+            ] {
+                let value = [pfx.as_slice(), b"a=b; session=evil", sfx.as_slice()].concat();
+                let req = Request::builder()
+                    .header("cookie", HeaderValue::from_bytes(&value).unwrap())
+                    .body("")
+                    .unwrap();
+                assert!(req_rule.evaluate(&req), "request, byte {b:#x}");
+
+                let value = [b"bar".as_slice(), sfx.as_slice()].concat();
+                let resp = Response::builder()
+                    .header("x-foo", HeaderValue::from_bytes(&value).unwrap())
+                    .body("")
+                    .unwrap();
+                assert!(resp_rule.evaluate(&resp), "response, byte {b:#x}");
+            }
+        }
+
+        // Valid UTF-8 is matched as such
+        let m = HeaderMatcher {
+            name: hname!("foo"),
+            regex: regex!("^caf.$"),
+        };
+        let value = HeaderValue::from_bytes("café".as_bytes()).unwrap();
+        assert!(m.evaluate(&hname!("foo"), &value));
+
+        // Values still need to match
+        let req = Request::builder()
+            .header(
+                "cookie",
+                HeaderValue::from_bytes(b"session=good\xff").unwrap(),
+            )
+            .body("")
+            .unwrap();
+        assert!(!req_rule.evaluate(&req));
     }
 
     #[test]
@@ -1256,6 +1832,7 @@ mod test {
         let a = RequestMatcher {
             host: None,
             path: None,
+            query: None,
             methods: None,
             headers: Some(vec![
                 HeaderMatcher {
@@ -1272,6 +1849,7 @@ mod test {
         let b = RequestMatcher {
             host: None,
             path: None,
+            query: None,
             methods: None,
             headers: Some(vec![
                 HeaderMatcher {
@@ -1462,10 +2040,7 @@ mod test {
                 Quota::with_period(Duration::from_secs(6))
                     .unwrap()
                     .allow_burst(NonZeroU32::new(10).unwrap()),
-                RateLimiter::dashmap_with_hasher(
-                    Quota::with_period(Duration::from_secs(6)).unwrap(),
-                    RandomState::new()
-                )
+                PerIpLimiter::new(Quota::with_period(Duration::from_secs(6)).unwrap())
             ))
         );
 
@@ -1582,6 +2157,104 @@ mod test {
             .extensions_mut()
             .insert(RemoteAddr(IpAddr::from_str("5.6.7.8").unwrap()));
         assert_eq!(rl.allowed(&req_b), RateLimitDecision::Pass);
+    }
+
+    #[test]
+    fn test_rate_limit_type_allowed_per_ip_ipv6_prefix() {
+        let rl = RateLimitType::from_str("per_ip:2/1h").unwrap();
+        let req = |ip: &str| {
+            let mut req = Request::builder().body(()).unwrap();
+            req.extensions_mut()
+                .insert(RemoteAddr(IpAddr::from_str(ip).unwrap()));
+            req
+        };
+
+        // Different addresses inside the same /64 share one bucket
+        assert_eq!(rl.allowed(&req("2001:db8::1")), RateLimitDecision::Pass);
+        assert_eq!(
+            rl.allowed(&req("2001:db8::ffff:ffff:ffff:ffff")),
+            RateLimitDecision::Pass
+        );
+        for ip in ["2001:db8::2", "2001:db8::1:2:3:4", "2001:db8::1"] {
+            assert!(
+                matches!(rl.allowed(&req(ip)), RateLimitDecision::Throttle(_)),
+                "{ip}"
+            );
+        }
+
+        // Another /64 has its own bucket
+        assert_eq!(rl.allowed(&req("2001:db8:0:1::1")), RateLimitDecision::Pass);
+
+        // IPv4 is still keyed per address, and IPv4-mapped IPv6 is treated as IPv4
+        assert_eq!(rl.allowed(&req("1.2.3.4")), RateLimitDecision::Pass);
+        assert_eq!(rl.allowed(&req("::ffff:1.2.3.4")), RateLimitDecision::Pass);
+        assert!(matches!(
+            rl.allowed(&req("1.2.3.4")),
+            RateLimitDecision::Throttle(_)
+        ));
+        assert_eq!(rl.allowed(&req("1.2.3.5")), RateLimitDecision::Pass);
+
+        let RateLimitType::PerIp(_, l) = &rl else {
+            unreachable!()
+        };
+        assert_eq!(l.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_per_ip_limiter_sweeps_stale_keys() {
+        let clock = FakeRelativeClock::default();
+        let quota = Quota::with_period(Duration::from_secs(1))
+            .unwrap()
+            .allow_burst(NonZeroU32::new(1).unwrap());
+        let l = PerIpLimiter::with_clock(quota, clock.clone(), MAX_KEYS);
+
+        for i in 0..100_u8 {
+            assert!(l.check(IpAddr::from([10, 0, 0, i])).is_ok());
+        }
+        assert_eq!(l.len(), 100);
+
+        // Not swept before the cleanup interval passes, even though the buckets have refilled
+        clock.advance(Duration::from_secs(10));
+        assert!(l.check(IpAddr::from([10, 0, 1, 0])).is_ok());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(l.len(), 101);
+
+        // Once it passes, the refilled buckets are dropped without any ruleset change
+        clock.advance(Duration::from_secs(300));
+        assert!(l.check(IpAddr::from([10, 0, 2, 0])).is_ok());
+
+        // The sweep runs in the background
+        let mut swept = false;
+        for _ in 0..200 {
+            if l.len() == 1 {
+                swept = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(swept, "stale keys were not swept: {} left", l.len());
+    }
+
+    #[test]
+    fn test_per_ip_limiter_bounded() {
+        let quota = Quota::with_period(Duration::from_secs(3600))
+            .unwrap()
+            .allow_burst(NonZeroU32::new(1).unwrap());
+        let l = PerIpLimiter::with_clock(quota, FakeRelativeClock::default(), 10);
+
+        // Addresses beyond the limit aren't tracked, but share a single bucket
+        let mut passed = 0;
+        for i in 0..1000_u32 {
+            if l.check(IpAddr::from((0x0a00_0000 + i).to_be_bytes()))
+                .is_ok()
+            {
+                passed += 1;
+            }
+        }
+
+        assert_eq!(l.len(), 10);
+        // 10 tracked addresses and one request on the shared overflow bucket
+        assert_eq!(passed, 11);
     }
 
     #[test]
@@ -1881,9 +2554,10 @@ mod test {
 
         let ruleset = Ruleset::default();
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(ruleset))),
+            Arc::new(ArcSwapOption::from_pointee(ruleset)),
             None,
             Duration::ZERO,
+            false,
         );
 
         let ruleset = r#"
@@ -1938,9 +2612,10 @@ mod test {
         // With an empty ruleset, the Waf service should take its fast path
         // and call straight through to the inner handler.
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            Arc::new(ArcSwapOption::from_pointee(Ruleset::default())),
             None,
             Duration::ZERO,
+            false,
         );
         let mut router = Router::new()
             .route("/", get(|| async { (StatusCode::IM_A_TEAPOT, "hi") }))
@@ -1966,9 +2641,10 @@ mod test {
         )
         .unwrap();
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(ruleset))),
+            Arc::new(ArcSwapOption::from_pointee(ruleset)),
             None,
             Duration::ZERO,
+            false,
         );
 
         let mut router = Router::new()
@@ -1993,9 +2669,13 @@ mod test {
             waf_url: None,
             waf_file: None,
             waf_interval: Duration::from_secs(1),
+            waf_fail_open: false,
         };
         let layer = WafLayer::new_from_cli(&cli, None).unwrap();
         assert!(layer.fetcher.is_none());
+        // Nothing is loaded at start
+        assert!(!layer.is_loaded());
+        assert!(!layer.fail_open);
 
         // File source -> file fetcher, no HTTP client needed
         let cli = WafCli {
@@ -2004,9 +2684,12 @@ mod test {
             waf_url: None,
             waf_file: Some(PathBuf::from("/tmp/does-not-need-to-exist.yaml")),
             waf_interval: Duration::from_secs(1),
+            waf_fail_open: true,
         };
         let layer = WafLayer::new_from_cli(&cli, None).unwrap();
         assert!(layer.fetcher.is_some());
+        assert!(!layer.is_loaded());
+        assert!(layer.fail_open);
 
         // URL source without an HTTP client -> error
         let cli = WafCli {
@@ -2015,6 +2698,7 @@ mod test {
             waf_url: Some(Url::parse("http://example.com/waf").unwrap()),
             waf_file: None,
             waf_interval: Duration::from_secs(1),
+            waf_fail_open: false,
         };
         assert!(WafLayer::new_from_cli(&cli, None).is_err());
 
@@ -2056,40 +2740,205 @@ mod test {
     async fn test_waflayer_update_ruleset() {
         // No fetcher configured -> no-op
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            Arc::new(ArcSwapOption::empty()),
             None,
             Duration::ZERO,
+            false,
         );
         layer.update_ruleset().await;
-        assert_eq!(layer.ruleset.load_full(), Arc::new(Ruleset::default()));
+        assert!(!layer.is_loaded());
 
-        // Fetch error -> no-op, ruleset unchanged
+        // Fetch error -> no-op, still nothing loaded
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            Arc::new(ArcSwapOption::empty()),
             Some(Arc::new(ErrFetcher) as Arc<dyn FetchesRuleset>),
             Duration::ZERO,
+            false,
         );
         layer.update_ruleset().await;
-        assert_eq!(layer.ruleset.load_full(), Arc::new(Ruleset::default()));
+        assert!(!layer.is_loaded());
+
+        // Fetch error -> no-op, the current ruleset is kept
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::from_pointee(Ruleset::default())),
+            Some(Arc::new(ErrFetcher) as Arc<dyn FetchesRuleset>),
+            Duration::ZERO,
+            false,
+        );
+        layer.update_ruleset().await;
+        assert_eq!(
+            layer.ruleset.load_full(),
+            Some(Arc::new(Ruleset::default()))
+        );
 
         // Fetch success -> ruleset applied
         let yaml: &'static [u8] = b"requests:\n- action: block:403\n  match: {}\n";
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            Arc::new(ArcSwapOption::from_pointee(Ruleset::default())),
             Some(Arc::new(OkFetcher(yaml)) as Arc<dyn FetchesRuleset>),
             Duration::ZERO,
+            false,
         );
         layer.update_ruleset().await;
-        assert_ne!(layer.ruleset.load_full(), Arc::new(Ruleset::default()));
+        assert!(layer.is_loaded());
+        assert_ne!(
+            layer.ruleset.load_full(),
+            Some(Arc::new(Ruleset::default()))
+        );
+
+        // An empty ruleset counts as loaded too
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::empty()),
+            Some(Arc::new(OkFetcher(b"{}")) as Arc<dyn FetchesRuleset>),
+            Duration::ZERO,
+            false,
+        );
+        layer.update_ruleset().await;
+        assert!(layer.is_loaded());
+    }
+
+    #[tokio::test]
+    async fn test_waflayer_load_ruleset() {
+        // No source to load from
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::empty()),
+            None,
+            Duration::ZERO,
+            false,
+        );
+        assert!(layer.load_ruleset().await.is_err());
+        assert!(!layer.is_loaded());
+
+        // Load failure is reported
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::empty()),
+            Some(Arc::new(ErrFetcher) as Arc<dyn FetchesRuleset>),
+            Duration::ZERO,
+            false,
+        );
+        assert!(layer.load_ruleset().await.is_err());
+        assert!(!layer.is_loaded());
+
+        // Success, then no change
+        let yaml: &'static [u8] = b"requests:\n- action: block:403\n  match: {}\n";
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::empty()),
+            Some(Arc::new(OkFetcher(yaml)) as Arc<dyn FetchesRuleset>),
+            Duration::ZERO,
+            false,
+        );
+        assert!(layer.load_ruleset().await.unwrap());
+        assert!(layer.is_loaded());
+        assert!(!layer.load_ruleset().await.unwrap());
+    }
+
+    async fn call_waf(layer: WafLayer) -> StatusCode {
+        use axum::routing::get;
+
+        let mut router = Router::new()
+            .route("/", get(|| async { StatusCode::IM_A_TEAPOT }))
+            .layer(layer);
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        router.call(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn test_waf_fails_closed_until_loaded() {
+        for (api, file) in [
+            // API source: nothing until the rules are posted
+            (true, None),
+            // Missing file
+            (
+                false,
+                Some(PathBuf::from("/nonexistent/path/does-not-exist.yaml")),
+            ),
+        ] {
+            let cli = WafCli {
+                waf_enable: true,
+                waf_api: api,
+                waf_url: None,
+                waf_file: file,
+                waf_interval: Duration::from_secs(1),
+                waf_fail_open: false,
+            };
+            let layer = WafLayer::new_from_cli(&cli, None).unwrap();
+            layer.update_ruleset().await;
+            assert!(!layer.is_loaded());
+
+            // No request is passed unfiltered
+            assert_eq!(
+                call_waf(layer.clone()).await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+
+            // Once a ruleset is loaded, the requests are evaluated against it
+            assert!(layer.set_ruleset(Ruleset::default()));
+            assert_eq!(call_waf(layer.clone()).await, StatusCode::IM_A_TEAPOT);
+            assert!(layer.set_ruleset(
+                parse_ruleset(b"requests:\n- action: block:451\n  match: {}\n").unwrap()
+            ));
+            assert_eq!(
+                call_waf(layer.clone()).await,
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+            );
+        }
+
+        // Unparsable file
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"requests:\n- action: foo\n  match: {}\n").unwrap();
+        let cli = WafCli {
+            waf_enable: true,
+            waf_api: false,
+            waf_url: None,
+            waf_file: Some(file.path().to_path_buf()),
+            waf_interval: Duration::from_secs(1),
+            waf_fail_open: false,
+        };
+        let layer = WafLayer::new_from_cli(&cli, None).unwrap();
+        layer.update_ruleset().await;
+        assert!(!layer.is_loaded());
+        assert_eq!(call_waf(layer).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn test_waf_fail_open_until_loaded() {
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::empty()),
+            Some(Arc::new(ErrFetcher) as Arc<dyn FetchesRuleset>),
+            Duration::ZERO,
+            true,
+        );
+        layer.update_ruleset().await;
+        assert!(!layer.is_loaded());
+
+        // Explicitly configured to pass requests unfiltered
+        assert_eq!(call_waf(layer.clone()).await, StatusCode::IM_A_TEAPOT);
+
+        // Rules apply once loaded
+        assert!(
+            layer.set_ruleset(
+                parse_ruleset(b"requests:\n- action: block:451\n  match: {}\n").unwrap()
+            )
+        );
+        assert_eq!(
+            call_waf(layer).await,
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+        );
     }
 
     #[tokio::test]
     async fn test_waflayer_run_ticks_and_cancels() {
         let counter = Arc::new(AtomicUsize::new(0));
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            Arc::new(ArcSwapOption::from_pointee(Ruleset::default())),
             Some(Arc::new(CountingFetcher(counter.clone())) as Arc<dyn FetchesRuleset>),
             Duration::from_millis(5),
+            false,
         );
 
         let token = CancellationToken::new();
@@ -2157,9 +3006,10 @@ mod test {
     #[tokio::test]
     async fn test_api_handler() {
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            Arc::new(ArcSwapOption::from_pointee(Ruleset::default())),
             None,
             Duration::ZERO,
+            false,
         );
 
         // Invalid body -> 400
@@ -2190,9 +3040,10 @@ mod test {
     #[tokio::test]
     async fn test_create_router() {
         let layer = WafLayer::new(
-            Arc::new(ArcSwap::new(Arc::new(Ruleset::default()))),
+            Arc::new(ArcSwapOption::from_pointee(Ruleset::default())),
             None,
             Duration::ZERO,
+            false,
         );
         let mut router: Router = create_router(layer);
 

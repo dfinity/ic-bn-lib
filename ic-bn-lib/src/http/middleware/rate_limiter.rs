@@ -43,13 +43,24 @@ pub const MAX_KEYS: usize = 1_000_000;
 
 /// `DashMap`-backed keyed state store that tracks at most `max_keys` keys. When it is full,
 /// untracked keys are all metered against one shared `overflow` bucket.
-struct BoundedStateStore<K: Hash + Eq + Clone> {
+pub(crate) struct BoundedStateStore<K: Hash + Eq + Clone> {
     map: DashMapStateStore<K>,
     /// Number of keys in `map`, so that the capacity check doesn't lock every shard.
     /// It is only changed under the lock of the shard being inserted into or swept.
     count: AtomicUsize,
     overflow: InMemoryState,
     max_keys: usize,
+}
+
+impl<K: Hash + Eq + Clone> BoundedStateStore<K> {
+    pub(crate) fn new(max_keys: usize) -> Self {
+        Self {
+            map: DashMapStateStore::default(),
+            count: AtomicUsize::new(0),
+            overflow: InMemoryState::default(),
+            max_keys,
+        }
+    }
 }
 
 /// Reads a bucket's theoretical arrival time without changing it, `None` meaning a fresh bucket
@@ -117,6 +128,10 @@ impl<K: Hash + Eq + Clone> ShrinkableKeyedStateStore<K> for BoundedStateStore<K>
         });
     }
 
+    fn shrink_to_fit(&self) {
+        self.map.shrink_to_fit();
+    }
+
     fn len(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }
@@ -129,8 +144,62 @@ impl<K: Hash + Eq + Clone> ShrinkableKeyedStateStore<K> for BoundedStateStore<K>
 /// The `governor` rate limiter type that backs this middleware, generic over the clock so
 /// that tests can inject `governor::clock::FakeRelativeClock` instead of the real-time
 /// default clock.
-type GovRateLimiter<K, C> =
+pub(crate) type GovRateLimiter<K, C> =
     governor::RateLimiter<K, BoundedStateStore<K>, C, NoOpMiddleware<<C as Clock>::Instant>>;
+
+/// Removes refilled buckets from the limiter from time to time, and sooner when it is full so
+/// that new keys don't stay on the overflow bucket. The sweep walks the whole map, so it runs
+/// off the request path, and only from the caller that wins the `last_cleanup` timestamp swap.
+pub(crate) fn sweep_if_due<K, C>(
+    limiter: &Arc<GovRateLimiter<K, C>>,
+    last_cleanup: &ArcSwap<C::Instant>,
+    max_keys: usize,
+) where
+    K: Hash + Eq + Clone + Send + Sync + 'static,
+    C: Clock + Send + Sync + 'static,
+{
+    /// Stale entries cleanup interval - 5 minutes
+    const CLEANUP_INTERVAL: Nanos = Nanos::new(300_000_000_000);
+    /// Cleanup interval while the store is full - 5 seconds
+    const CLEANUP_INTERVAL_FULL: Nanos = Nanos::new(5_000_000_000);
+
+    let now = limiter.clock().now();
+    let last = last_cleanup.load();
+    let since = now.duration_since(**last);
+    if !(since > CLEANUP_INTERVAL || (since > CLEANUP_INTERVAL_FULL && limiter.len() >= max_keys)) {
+        return;
+    }
+
+    if !Arc::ptr_eq(&last_cleanup.compare_and_swap(&last, Arc::new(now)), &last) {
+        return;
+    }
+
+    let limiter = limiter.clone();
+    let sweep = move || {
+        limiter.retain_recent();
+        limiter.shrink_to_fit();
+    };
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(sweep);
+    } else {
+        // No Tokio runtime: use a plain thread. If it fails, a later sweep catches up.
+        let _ = std::thread::Builder::new().spawn(sweep);
+    }
+}
+
+/// Converts an IP address into a per-client rate-limiting key.
+///
+/// IPv4 addresses are used as is (IPv4-mapped IPv6 ones are converted to IPv4),
+/// IPv6 addresses are truncated to their `IPV6_PREFIX_LEN` prefix since a single
+/// client usually controls the whole prefix.
+pub const fn ip_rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v) => IpAddr::V6(Ipv6Addr::from_bits(
+            v.to_bits() & (u128::MAX << (128 - IPV6_PREFIX_LEN)),
+        )),
+        v4 => v4,
+    }
+}
 
 /// Converts a `governor` wait-time into a whole-second `Retry-After` value. Rounds down, but
 /// never advertises less than 1 second.
@@ -163,12 +232,7 @@ impl KeyExtractor for IpKeyExtractor {
     fn extract<B>(&self, req: &Request<B>) -> Option<Self::Key> {
         req.extensions()
             .get::<RemoteAddr>()
-            .map(|x| match x.0.to_canonical() {
-                IpAddr::V6(v) => IpAddr::V6(Ipv6Addr::from_bits(
-                    v.to_bits() & (u128::MAX << (128 - IPV6_PREFIX_LEN)),
-                )),
-                v4 => v4,
-            })
+            .map(|x| ip_rate_limit_key(x.0))
     }
 }
 
@@ -215,7 +279,7 @@ impl Bypasser for NeverBypasser {
 
 struct RateLimiterState<K: KeyExtractor, R, BP: Bypasser = NeverBypasser, C: Clock = DefaultClock> {
     key_extractor: K,
-    limiter: GovRateLimiter<K::Key, C>,
+    limiter: Arc<GovRateLimiter<K::Key, C>>,
     rate_limited_response: R,
     bypasser: BP,
     last_cleanup: ArcSwap<C::Instant>,
@@ -250,39 +314,15 @@ where
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
-        /// Stale entries cleanup interval - 5 minutes
-        const CLEANUP_INTERVAL: Nanos = Nanos::new(300_000_000_000);
-        /// Cleanup interval while the store is full - 5 seconds
-        const CLEANUP_INTERVAL_FULL: Nanos = Nanos::new(5_000_000_000);
-
         // Check that bypasser is configured and tells us to bypass
         let bypass = self.state.bypasser.should_bypass(&request);
 
-        // Clean up stale entries from time to time, and sooner when the store is full so that
-        // new keys don't stay on the overflow bucket. The sweep walks the whole map, so run it
-        // off the request path, and only from the request that wins the timestamp swap.
-        let now = self.state.limiter.clock().now();
-        let last_cleanup = self.state.last_cleanup.load();
-        let since = now.duration_since(**last_cleanup);
-        if (since > CLEANUP_INTERVAL
-            || (since > CLEANUP_INTERVAL_FULL && self.state.limiter.len() >= self.state.max_keys))
-            && Arc::ptr_eq(
-                &self
-                    .state
-                    .last_cleanup
-                    .compare_and_swap(&last_cleanup, Arc::new(now)),
-                &last_cleanup,
-            )
-        {
-            let state = self.state.clone();
-            let sweep = move || state.limiter.retain_recent();
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn_blocking(sweep);
-            } else {
-                // No Tokio runtime: use a plain thread. If it fails, a later sweep catches up.
-                let _ = std::thread::Builder::new().spawn(sweep);
-            }
-        }
+        // Clean up stale entries from time to time
+        sweep_if_due(
+            &self.state.limiter,
+            &self.state.last_cleanup,
+            self.state.max_keys,
+        );
 
         // If bypassing - call the wrapped service directly
         if bypass {
@@ -426,13 +466,8 @@ fn layer_with_clock<
         .ok_or_else(|| anyhow!("period is zero"))?
         .allow_burst(burst);
 
-    let store = BoundedStateStore {
-        map: DashMapStateStore::default(),
-        count: AtomicUsize::new(0),
-        overflow: InMemoryState::default(),
-        max_keys,
-    };
-    let limiter = GovRateLimiter::<K::Key, C>::new(quota, store, clock);
+    let store = BoundedStateStore::new(max_keys);
+    let limiter = Arc::new(GovRateLimiter::<K::Key, C>::new(quota, store, clock));
     let last_cleanup = ArcSwap::new(limiter.clock().now().into());
 
     Ok(RateLimiterLayer {
