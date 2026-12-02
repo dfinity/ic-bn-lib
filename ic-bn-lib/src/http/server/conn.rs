@@ -9,19 +9,16 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use axum::{Router, body::Body, extract::Request, response::IntoResponse};
-use http::{Method, Response, StatusCode};
+use http::{Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
-    server::conn::auto::Builder,
-};
+use hyper_util::{rt::TokioIo, server::conn::auto::Builder};
 use prometheus::core::{AtomicI64, GenericGauge};
-use scopeguard::{ScopeGuard, defer, guard};
+use scopeguard::{defer, guard};
 use tokio::{
     io::AsyncWriteExt,
     pin, select,
-    sync::mpsc::unbounded_channel,
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     time::{sleep, timeout},
 };
 use tokio_io_timeout::TimeoutStream;
@@ -65,6 +62,43 @@ fn limit_response_headers(response: Response<Body>) -> Response<Body> {
     StatusCode::BAD_GATEWAY.into_response()
 }
 
+tokio::task_local! {
+    /// Request state channel of the connection that the current task serves
+    static REQUEST_STATE: UnboundedSender<RequestState>;
+}
+
+/// Hyper executor that counts the tasks it spawns for a connection as requests in flight.
+///
+/// Hyper serves HTTP/2 streams and tunnels (successful CONNECT, e.g. WebSockets) in such
+/// tasks. A tunnel outlives its request and response, so its task is the only thing that
+/// tracks its lifetime.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ConnExecutor;
+
+impl<F> hyper::rt::Executor<F> for ConnExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        let Ok(state_tx) = REQUEST_STATE.try_with(Clone::clone) else {
+            tokio::spawn(fut);
+            return;
+        };
+
+        let _ = state_tx.send(RequestState::Start);
+        let end_guard = guard(state_tx.clone(), |tx| {
+            let _ = tx.send(RequestState::End);
+        });
+
+        // Tasks spawned from this one (e.g. a tunnel from its stream) report to the same connection
+        tokio::spawn(REQUEST_STATE.scope(state_tx, async move {
+            let _end_guard = end_guard;
+            fut.await
+        }));
+    }
+}
+
 /// Connection information
 #[derive(Debug)]
 pub struct ConnInfo {
@@ -105,7 +139,7 @@ pub(crate) struct Conn {
     pub(crate) addr: Addr,
     pub(crate) remote_addr: Addr,
     pub(crate) router: Router,
-    pub(crate) builder: Builder<TokioExecutor>,
+    pub(crate) builder: Builder<ConnExecutor>,
     pub(crate) token_graceful: CancellationToken,
     pub(crate) token_forceful: CancellationToken,
     pub(crate) options: ServerOptions,
@@ -245,9 +279,24 @@ impl Conn {
             .requests_inflight
             .with_label_values(&labels[0..4]);
 
-        // Handle the connection
-        let result = self
-            .handle_inner(stream, conn_info.clone(), tls_info, requests_inflight)
+        // Create channel to notify about request start/stop.
+        // Unbounded so that no notification is ever lost, whatever the concurrency.
+        // The loop in `handle_inner()` drains it before polling the connection again.
+        let (state_tx, state_rx) = unbounded_channel();
+
+        // Handle the connection, the executor reports the tasks it spawns for it to the channel
+        let result = REQUEST_STATE
+            .scope(
+                state_tx.clone(),
+                self.handle_inner(
+                    stream,
+                    conn_info.clone(),
+                    tls_info,
+                    requests_inflight,
+                    state_tx,
+                    state_rx,
+                ),
+            )
             .await;
 
         // Record connection metrics
@@ -302,15 +351,12 @@ impl Conn {
         conn_info: Arc<ConnInfo>,
         tls_info: Option<Arc<TlsInfo>>,
         requests_inflight: GenericGauge<AtomicI64>,
+        state_tx: UnboundedSender<RequestState>,
+        mut state_rx: UnboundedReceiver<RequestState>,
     ) -> Result<(), Error> {
         // Create a timer for idle connection tracking.
         // Falls back to 10 years if idle timer is not set (for simplicity)
         let mut idle_timer = Box::pin(sleep(self.options.idle_timeout.unwrap_or(10 * YEAR)));
-
-        // Create channel to notify about request start/stop.
-        // Unbounded so that no notification is ever lost, whatever the concurrency.
-        // The loop below drains it before polling the connection again.
-        let (state_tx, mut state_rx) = unbounded_channel();
 
         // Apply timeouts on read/write calls
         let mut stream = TimeoutStream::new(stream);
@@ -332,7 +378,6 @@ impl Conn {
             let end_guard = guard(state_tx.clone(), |tx| {
                 let _ = tx.send(RequestState::End);
             });
-            let is_connect = request.method() == Method::CONNECT;
 
             // Inject connection information
             request.extensions_mut().insert(conn_info.clone());
@@ -359,24 +404,12 @@ impl Conn {
 
                 // Execute the request
                 let result = router.call(request).await.map(|x| {
-                    let (parts, body) = limit_response_headers(x).into_parts();
-
-                    // Hyper drops the body of a successful CONNECT response and turns the stream
-                    // into a tunnel (e.g. HTTP/2 WebSocket) whose end we can't observe.
-                    // Keep such a request in flight for the rest of the connection.
-                    let end_guard = if is_connect && parts.status.is_success() {
-                        ScopeGuard::into_inner(end_guard);
-                        None
-                    } else {
-                        Some(end_guard)
-                    };
-
                     // Move the guard into the body so that the end is notified when it's dropped
+                    let (parts, body) = limit_response_headers(x).into_parts();
                     let body = body.map_frame(move |x| {
                         let _ = &end_guard;
                         x
                     });
-
                     Response::from_parts(parts, body)
                 });
 
@@ -414,6 +447,8 @@ impl Conn {
                     // For H2: sends GOAWAY frames to the client
                     // For H1: disables keepalives
                     conn.as_mut().graceful_shutdown();
+                    // Nothing reads the notifications anymore, don't let them pile up
+                    state_rx.close();
 
                     // Wait for the grace period to finish or connection to complete.
                     // Connection must still be polled for the shutdown to proceed.
@@ -457,6 +492,8 @@ impl Conn {
 
                     // Signal that we're closing
                     conn.as_mut().graceful_shutdown();
+                    // Nothing reads the notifications anymore, don't let them pile up
+                    state_rx.close();
                     // Give the client some time to shut down
                     let _ = timeout(Duration::from_secs(5), conn.as_mut()).await;
                     break;
@@ -480,7 +517,7 @@ impl Conn {
 #[cfg(test)]
 mod test {
     use axum::{Extension, routing::get};
-    use hyper_util::rt::TokioTimer;
+    use hyper_util::rt::{TokioExecutor, TokioTimer};
     use ppp::v2;
     use prometheus::{
         Registry,
@@ -510,8 +547,8 @@ mod test {
     }
 
     /// Mirrors what `Server::new` does, but only the bits that matter here
-    fn hyper_builder(opts: &ServerOptions) -> Builder<TokioExecutor> {
-        let mut builder = Builder::new(TokioExecutor::new());
+    fn hyper_builder(opts: &ServerOptions) -> Builder<ConnExecutor> {
+        let mut builder = Builder::new(ConnExecutor);
         builder
             .http1()
             .timer(TokioTimer::new())
@@ -1592,9 +1629,10 @@ mod test {
     }
 
     /// A successful HTTP/2 CONNECT turns the stream into a tunnel after hyper drops the
-    /// response body. The idle timer must not close the connection while it's open.
+    /// response body. The idle timer must not close the connection while the tunnel is open,
+    /// but must do it once the tunnel is closed, even if the client keeps sending PINGs.
     #[tokio::test]
-    async fn test_conn_handle_h2c_idle_timer_keeps_connect_tunnel() {
+    async fn test_conn_handle_h2c_idle_timer_follows_connect_tunnel() {
         use bytes::Bytes;
         use http_body_util::Empty;
 
@@ -1604,11 +1642,12 @@ mod test {
             .fallback(|mut req: Request| async move {
                 let on_upgrade = hyper::upgrade::on(&mut req);
                 tokio::spawn(async move {
-                    // Echo the data back through the tunnel
+                    // Echo the data back through the tunnel, then wait for the client to close it
                     let mut io = TokioIo::new(on_upgrade.await.unwrap());
                     let mut buf = [0u8; 5];
                     io.read_exact(&mut buf).await.unwrap();
                     io.write_all(&buf).await.unwrap();
+                    assert_eq!(io.read(&mut buf).await.unwrap(), 0);
                 });
                 StatusCode::OK
             });
@@ -1622,16 +1661,18 @@ mod test {
 
         let (res, ()) = timeout(Duration::from_secs(10), async {
             tokio::join!(conn.handle(Box::new(server)), async move {
-                let (mut sender, h2) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
-                    TokioExecutor::new(),
-                    TokioIo::new(client),
-                )
-                .await
-                .unwrap();
+                let (mut sender, h2) =
+                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .timer(TokioTimer::new())
+                        .keep_alive_interval(Duration::from_millis(50))
+                        .keep_alive_while_idle(true)
+                        .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
+                        .await
+                        .unwrap();
                 let driver = tokio::spawn(h2);
 
                 let req = http::Request::builder()
-                    .method(Method::CONNECT)
+                    .method(http::Method::CONNECT)
                     .uri("foo.bar:443")
                     .body(Empty::<Bytes>::new())
                     .unwrap();
@@ -1655,16 +1696,21 @@ mod test {
                 let resp = sender.send_request(req).await.unwrap();
                 assert_eq!(resp.status(), StatusCode::OK);
 
+                // Close the tunnel, now only the idle timer can close the connection
                 drop(tunnel);
-                drop(sender);
                 let _ = driver.await;
+                drop(sender);
             })
         })
         .await
-        .expect("h2c connection did not finish");
+        .expect("idle timeout did not fire after the tunnel was closed");
 
         res.unwrap();
+        assert_eq!(conn.requests.load(Ordering::SeqCst), 0);
         assert_eq!(gauge(&registry, "conn_requests_inflight"), 0.0);
+        let m = single(&registry, "conn_total");
+        assert_eq!(label(&m, "forced_close"), "no");
+        assert_eq!(label(&m, "recycled"), "no");
     }
 
     #[test]
