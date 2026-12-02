@@ -1,6 +1,5 @@
 use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
-use tokio::io::AsyncWriteExt;
 use tokio_rustls::server::TlsStream;
 use tokio_util::{sync::CancellationToken, time::FutureExt};
 use tracing::{debug, info};
@@ -45,7 +44,7 @@ impl SessionManager {
             Ok(v) => match v {
                 SessionUpgrade::No => {
                     Self::notify(&session, None).await;
-                    session.stream.shutdown().await.ok();
+                    session.shutdown().await.ok();
                 }
                 SessionUpgrade::StartTls => {
                     Self::handle_connection_tls(session, shutdown_token.child_token()).await
@@ -229,7 +228,7 @@ mod test {
     use prometheus::Registry;
     use rustls::{ClientConfig, ProtocolVersion, pki_types::ServerName};
     use tokio::{
-        io::{AsyncReadExt, duplex},
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
         sync::mpsc,
     };
     use tokio_rustls::TlsConnector;

@@ -135,8 +135,11 @@ impl<S: AsyncReadWrite> Session<S> {
         // If something comes in - then the client isn't respecting the protocol,
         // we consider him malicious and drop the connection.
         if let Some(v) = self.cfg.greeting_delay {
+            // Don't wait past the session TTL: if it's over, the banner write is
+            // tried once & the read loop then closes the session with the TTL reply.
+            let delay = v.min(self.ttl_left());
             let mut buf = [0; 256];
-            match self.stream.read(&mut buf).timeout(v).await {
+            match self.stream.read(&mut buf).timeout(delay).await {
                 // Zero-length read means that the client has closed the connection
                 Ok(Ok(0)) => {
                     return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());

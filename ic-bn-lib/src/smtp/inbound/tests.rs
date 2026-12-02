@@ -283,6 +283,32 @@ async fn test_idle_session_ttl() {
     );
 }
 
+/// The greeting delay must not keep a silent client connected past the session TTL
+#[tokio::test]
+async fn test_greeting_delay_ttl() {
+    let (server, mut client) = duplex(4096);
+    let mut session = create_session(server, Some(Duration::from_secs(600)));
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.timeout = Duration::from_secs(600);
+    cfg.max_session_duration = Duration::from_millis(300);
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.handle(CancellationToken::new()),
+    )
+    .await
+    .expect("greeting delay must not outlive the session TTL");
+    assert!(matches!(res, Err(SessionError::TtlExceeded(_))), "{res:?}");
+
+    drop(session);
+    let mut buf = vec![];
+    client.read_to_end(&mut buf).await.unwrap();
+    assert_eq!(
+        buf,
+        b"220 test ESMTP IC SMTP Gateway\r\n452 4.3.2 Session open for too long.\r\n"
+    );
+}
+
 #[tokio::test]
 async fn test_client_closes_connection() {
     // If the EOF handling regresses the session spins without yielding, so the

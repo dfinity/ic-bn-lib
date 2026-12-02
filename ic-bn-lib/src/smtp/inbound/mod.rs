@@ -325,12 +325,14 @@ impl<S: AsyncReadWrite> Session<S> {
     /// the idle timeout, but never past the end of the session TTL.
     /// Applies to writes too, so a client that stops reading can't stall the session.
     fn io_timeout(&self) -> Duration {
-        let ttl_left = self
-            .cfg
-            .max_session_duration
-            .saturating_sub(self.counters.started.elapsed());
+        self.cfg.timeout.min(self.ttl_left())
+    }
 
-        self.cfg.timeout.min(ttl_left)
+    /// Time left until the session TTL is over
+    fn ttl_left(&self) -> Duration {
+        self.cfg
+            .max_session_duration
+            .saturating_sub(self.counters.started.elapsed())
     }
 
     /// Closes the connection
