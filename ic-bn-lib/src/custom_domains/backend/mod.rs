@@ -23,6 +23,7 @@ use crate::{
     custom_domains::{
         base::{
             cli::CustomDomainsCli,
+            traits::{repository::Repository, validation::ValidatesDomains},
             types::{
                 acme::AcmeClientConfig,
                 cipher::CertificateCipher,
@@ -152,16 +153,33 @@ pub async fn setup(
         workers.push(worker);
     }
 
-    let router = create_router(
+    let router = build_router(
+        cli,
         repository.clone(),
+        validator,
+        metrics_registry,
+        rate_limiter_bypass_token,
+    );
+
+    Ok((workers, router, repository))
+}
+
+/// Builds the API router of `setup()`, with every route rate limited as configured on the CLI
+fn build_router(
+    cli: &CustomDomainsCli,
+    repository: Arc<dyn Repository>,
+    validator: Arc<dyn ValidatesDomains>,
+    metrics_registry: Registry,
+    rate_limiter_bypass_token: Option<String>,
+) -> Router {
+    create_router(
+        repository,
         validator,
         metrics_registry,
         rate_limits(cli),
         false,
         rate_limiter_bypass_token,
-    );
-
-    Ok((workers, router, repository))
+    )
 }
 
 /// Per-client-IP rate limits for every API route, as configured on the CLI
@@ -337,12 +355,11 @@ mod test {
             .returning(|_| Box::pin(async { Ok(None) }));
         repository.expect_try_add_task().never();
 
-        let mut router = create_router(
+        let mut router = build_router(
+            &cli,
             Arc::new(repository),
             Arc::new(validator),
             Registry::new(),
-            rate_limits(&cli),
-            false,
             None,
         )
         .into_service();
@@ -378,5 +395,23 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rate_limits_map_every_option_to_its_route() {
+        let mut cli = cli("");
+        cli.custom_domains_rate_limit_get = 11;
+        cli.custom_domains_rate_limit_create = 12;
+        cli.custom_domains_rate_limit_update = 13;
+        cli.custom_domains_rate_limit_delete = 14;
+        cli.custom_domains_rate_limit_validate = 15;
+
+        let limits = rate_limits(&cli);
+
+        assert_eq!(limits.limit_get, Some(11));
+        assert_eq!(limits.limit_create, Some(12));
+        assert_eq!(limits.limit_patch, Some(13));
+        assert_eq!(limits.limit_delete, Some(14));
+        assert_eq!(limits.limit_validate, Some(15));
     }
 }
