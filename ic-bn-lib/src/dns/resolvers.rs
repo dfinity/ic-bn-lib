@@ -6,9 +6,14 @@ use std::{
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use hickory_proto::rr::{Record, RecordType};
+use hickory_proto::rr::{
+    Record, RecordType,
+    domain::usage::{IN_ADDR_ARPA_127, IP6_ARPA_1, LOCALHOST},
+};
 use hickory_resolver::{
     TokioResolver,
+    lookup::Lookup,
+    lookup_ip::LookupIp,
     net::{NetError, runtime::TokioRuntimeProvider},
 };
 use hyper_util::client::legacy::connect::dns::Name as HyperName;
@@ -50,9 +55,10 @@ pub trait CloneableHyperDnsResolver:
 {
 }
 
-/// DNS-resolver based on Hickory
+/// DNS-resolver based on Hickory.
+/// The second field tells whether DNSSEC validation is enabled.
 #[derive(Debug, Clone)]
-pub struct Resolver(Arc<TokioResolver>);
+pub struct Resolver(Arc<TokioResolver>, bool);
 impl CloneableDnsResolver for Resolver {}
 impl HyperDnsResolver for Resolver {}
 impl CloneableHyperDnsResolver for Resolver {}
@@ -61,11 +67,56 @@ impl Resolver {
     /// Creates a new resolver with given options.
     /// It must be called in Tokio context.
     pub fn new(o: Options) -> Result<Self, NetError> {
+        let validate = o.opts.validate;
         let resolver = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
             .with_options(o.opts)
             .build()?;
 
-        Ok(Self(Arc::new(resolver)))
+        Ok(Self(Arc::new(resolver), validate))
+    }
+
+    /// With DNSSEC validation enabled, makes sure that every answer record (including CNAMEs)
+    /// is proven either `Secure` or `Insecure` (provably unsigned zone).
+    /// `Bogus` or `Indeterminate` answers are rejected as resolution errors.
+    ///
+    /// Names that Hickory answers by itself without querying DNS (localhost, RFC 6761)
+    /// carry no proof and are let through.
+    fn check_dnssec(&self, lookup: &Lookup) -> Result<(), NetError> {
+        let name = lookup.query().name();
+        if !self.1
+            || LOCALHOST.zone_of(name)
+            || IN_ADDR_ARPA_127.zone_of(name)
+            || IP6_ARPA_1.zone_of(name)
+        {
+            return Ok(());
+        }
+
+        // Only the RRSIG used for validation carries a proof, the RRset it covers is checked instead
+        if let Some(r) = lookup.answers().iter().find(|r| {
+            r.record_type() != RecordType::RRSIG && !r.proof.is_secure() && !r.proof.is_insecure()
+        }) {
+            return Err(NetError::Msg(format!(
+                "DNSSEC validation failed for {} {}: {}",
+                r.name,
+                r.record_type(),
+                r.proof
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Looks up IP addresses for the given name, enforcing the DNSSEC proofs
+    async fn lookup_ip(&self, name: &str) -> Result<LookupIp, NetError> {
+        let lookup = self.0.lookup_ip(name).await?;
+
+        // IP addresses are returned by Hickory as-is, without querying DNS
+        let ip = IpAddr::from_str(name).ok();
+        if ip.is_none() || lookup.iter().any(|x| Some(x) != ip) {
+            self.check_dnssec(lookup.as_lookup())?;
+        }
+
+        Ok(lookup)
     }
 }
 
@@ -84,7 +135,7 @@ impl Resolve for Resolver {
         let resolver = self.clone();
 
         Box::pin(async move {
-            let lookup = resolver.0.lookup_ip(name.as_str()).await?;
+            let lookup = resolver.lookup_ip(name.as_str()).await?;
             let addresses: Vec<IpAddr> = lookup.iter().collect();
 
             Ok(Box::new(SocketAddrs {
@@ -98,6 +149,7 @@ impl Resolve for Resolver {
 impl Resolves for Resolver {
     async fn resolve(&self, record_type: RecordType, name: &str) -> Result<Vec<Record>, NetError> {
         let lookup = self.0.lookup(name, record_type).await?;
+        self.check_dnssec(&lookup)?;
         Ok(lookup.answers().to_vec())
     }
 
@@ -120,7 +172,7 @@ impl Service<HyperName> for Resolver {
     }
 
     fn call(&mut self, name: HyperName) -> Self::Future {
-        let resolver = self.0.clone();
+        let resolver = self.clone();
 
         Box::pin(async move {
             let lookup = resolver.lookup_ip(name.as_str()).await?;
@@ -292,7 +344,6 @@ impl Resolve for ApiBnResolver {
                 None => {
                     // Look up using a fallback resolver if nothing was found in the static one
                     resolver_fallback
-                        .0
                         .lookup_ip(name.as_str())
                         .await?
                         .iter()
@@ -328,7 +379,6 @@ impl Service<HyperName> for ApiBnResolver {
                 None => {
                     // Look up using a fallback resolver if nothing was found in the static one
                     resolver_fallback
-                        .0
                         .lookup_ip(name.as_str())
                         .await?
                         .iter()
@@ -382,9 +432,139 @@ impl Resolve for SingleResolver {
 mod test {
     use std::net::{Ipv4Addr, SocketAddr};
 
-    use crate::dns::Protocol;
+    use hickory_proto::{
+        dnssec::{
+            Algorithm, Proof,
+            rdata::{DNSSECRData, RRSIG, SigInput},
+        },
+        op::Query,
+        rr::{Name as DnsName, RData, rdata::TXT},
+    };
+
+    use crate::dns::{Protocol, is_error_negative_lookup, test::forged_dnssec_resolver};
 
     use super::*;
+
+    fn txt(proof: Proof) -> Record {
+        let mut r = Record::from_rdata(
+            DnsName::from_ascii("_canister-id.example.com.").unwrap(),
+            300,
+            RData::TXT(TXT::try_from("foo".to_string()).unwrap()),
+        );
+        r.proof = proof;
+        r
+    }
+
+    fn rrsig() -> Record {
+        let input = SigInput {
+            type_covered: RecordType::TXT,
+            algorithm: Algorithm::ED25519,
+            num_labels: 3,
+            original_ttl: 300,
+            sig_expiration: 0.into(),
+            sig_inception: 0.into(),
+            key_tag: 0,
+            signer_name: DnsName::from_ascii("example.com.").unwrap(),
+        };
+
+        Record::from_rdata(
+            DnsName::from_ascii("_canister-id.example.com.").unwrap(),
+            300,
+            RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![]))),
+        )
+    }
+
+    fn lookup(name: &str, answers: Vec<Record>) -> Lookup {
+        let query = Query::query(DnsName::from_ascii(name).unwrap(), RecordType::TXT);
+        Lookup::new_with_max_ttl(query, answers)
+    }
+
+    #[tokio::test]
+    async fn test_check_dnssec() {
+        let mut resolver = forged_dnssec_resolver(true).await;
+        let name = "_canister-id.example.com.";
+
+        for (proof, ok) in [
+            (Proof::Secure, true),
+            (Proof::Insecure, true),
+            (Proof::Bogus, false),
+            (Proof::Indeterminate, false),
+        ] {
+            // RRSIGs not used for validation carry no proof and must be ignored
+            let l = lookup(name, vec![txt(proof), rrsig()]);
+            assert_eq!(resolver.check_dnssec(&l).is_ok(), ok, "proof: {proof:?}");
+
+            // Any unproven record must fail the whole lookup
+            let l = lookup(name, vec![txt(Proof::Secure), txt(proof)]);
+            assert_eq!(resolver.check_dnssec(&l).is_ok(), ok, "proof: {proof:?}");
+        }
+
+        // Names answered by Hickory itself have no proof
+        let l = lookup("localhost.", vec![txt(Proof::Indeterminate)]);
+        assert!(resolver.check_dnssec(&l).is_ok());
+
+        // Without validation the proofs are meaningless
+        resolver.1 = false;
+        let l = lookup(name, vec![txt(Proof::Indeterminate)]);
+        assert!(resolver.check_dnssec(&l).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_forged_dnssec_positive_answer() {
+        let agent = Agent::builder()
+            .with_url("http://127.0.0.1:1")
+            .build()
+            .unwrap();
+
+        for validate in [true, false] {
+            let mut resolver = forged_dnssec_resolver(validate).await;
+            let mut api_bn = ApiBnResolver::new(resolver.clone(), agent.clone());
+
+            let res =
+                Resolves::resolve(&resolver, RecordType::TXT, "_canister-id.example.com.").await;
+            let res_cname =
+                Resolves::resolve(&resolver, RecordType::CNAME, "_acme-challenge.example.com.")
+                    .await;
+            let res_reqwest =
+                Resolve::resolve(&resolver, Name::from_str("example.com.").unwrap()).await;
+            let res_hyper = resolver
+                .call(HyperName::from_str("example.com.").unwrap())
+                .await;
+            let res_api_bn_reqwest =
+                Resolve::resolve(&api_bn, Name::from_str("example.com.").unwrap()).await;
+            let res_api_bn_hyper = api_bn
+                .call(HyperName::from_str("example.com.").unwrap())
+                .await;
+
+            if validate {
+                let err = res.unwrap_err();
+                assert!(!is_error_negative_lookup(&err), "{err:?}");
+                let err = res_cname.unwrap_err();
+                assert!(!is_error_negative_lookup(&err), "{err:?}");
+                assert!(res_reqwest.is_err());
+                assert!(res_hyper.is_err());
+                assert!(res_api_bn_reqwest.is_err());
+                assert!(res_api_bn_hyper.is_err());
+            } else {
+                assert_eq!(res.unwrap().len(), 1);
+                assert_eq!(res_cname.unwrap().len(), 1);
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                assert_eq!(res_reqwest.unwrap().collect::<Vec<_>>(), vec![addr]);
+                assert_eq!(res_hyper.unwrap().collect::<Vec<_>>(), vec![addr]);
+                assert_eq!(res_api_bn_reqwest.unwrap().collect::<Vec<_>>(), vec![addr]);
+                assert_eq!(res_api_bn_hyper.unwrap().collect::<Vec<_>>(), vec![addr]);
+            }
+
+            // Names not sent to DNS keep working
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            let res = Resolve::resolve(&resolver, Name::from_str("localhost").unwrap())
+                .await
+                .unwrap();
+            assert!(res.into_iter().any(|x| x == addr));
+            let res = resolver.lookup_ip("127.0.0.1").await.unwrap();
+            assert_eq!(res.iter().collect::<Vec<_>>(), vec![addr.ip()]);
+        }
+    }
 
     #[test]
     fn test_dns_protocol() {

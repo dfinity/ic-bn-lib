@@ -293,6 +293,84 @@ pub(crate) mod test {
             .unwrap_err()
     }
 
+    /// Spawns a local upstream that answers with unsigned (no RRSIG) positive records,
+    /// i.e. what forged answers for names under a signed zone look like, and returns a
+    /// `Resolver` that uses it.
+    ///
+    /// - CNAME `N` -> `N.icp2.io.`
+    /// - TXT `_acme-challenge.*` -> CNAME `N.icp2.io.` + TXT there
+    /// - TXT `N` -> canister ID
+    /// - A `N` -> 127.0.0.1
+    /// - anything else (NS, DS, DNSKEY...) -> empty NOERROR
+    pub async fn forged_dnssec_resolver(validate: bool) -> resolvers::Resolver {
+        use hickory_resolver::proto::rr::rdata::{A, CNAME, TXT};
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let mut buf = vec![0; 4096];
+
+            loop {
+                let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                let Ok(request) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let Some(query) = request.queries.first().cloned() else {
+                    continue;
+                };
+
+                let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+                response.metadata.recursion_desired = request.metadata.recursion_desired;
+                response.metadata.recursion_available = true;
+                response.queries = request.queries.clone();
+
+                let name = query.name().clone();
+                let target = Name::from_ascii(format!("{name}icp2.io.")).unwrap();
+                let txt = |n: Name, v: &str| {
+                    Record::from_rdata(n, 300, RData::TXT(TXT::try_from(v.to_string()).unwrap()))
+                };
+
+                match query.query_type() {
+                    RecordType::CNAME => response.answers.push(Record::from_rdata(
+                        name,
+                        300,
+                        RData::CNAME(CNAME(target)),
+                    )),
+                    RecordType::TXT
+                        if name.to_ascii().starts_with("_acme-challenge.")
+                            && !name.to_ascii().ends_with("icp2.io.") =>
+                    {
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target.clone())),
+                        ));
+                        response.answers.push(txt(target, "token"));
+                    }
+                    RecordType::TXT => response
+                        .answers
+                        .push(txt(name, "qoctq-giaaa-aaaaa-aaaea-cai")),
+                    RecordType::A => response.answers.push(Record::from_rdata(
+                        name,
+                        300,
+                        RData::A(A::new(127, 0, 0, 1)),
+                    )),
+                    _ => {}
+                }
+
+                socket.send_to(&response.to_vec().unwrap(), peer).await.ok();
+            }
+        });
+
+        let mut opts = Options::simple(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
+        opts.opts.validate = validate;
+        opts.opts.ip_strategy = LookupIpStrategy::Ipv4Only;
+        resolvers::Resolver::new(opts).unwrap()
+    }
+
     #[tokio::test]
     async fn test_forged_dnssec_denial_is_not_negative_lookup() {
         let err = forged_dnssec_denial("_canister-id.example.com.", RecordType::TXT).await;
