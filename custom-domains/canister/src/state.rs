@@ -620,10 +620,13 @@ impl CanisterState {
             self.certificates.remove(&domain);
         }
 
-        METRICS.with(|cell| {
-            let metrics = cell.borrow();
-            metrics.last_stale_domains_cleanup_time.set(now as i64);
-        });
+        // Only a sweep that reached the end of the registry counts as a completed cleanup
+        if next_key.is_none() {
+            METRICS.with(|cell| {
+                let metrics = cell.borrow();
+                metrics.last_stale_domains_cleanup_time.set(now as i64);
+            });
+        }
 
         next_key
     }

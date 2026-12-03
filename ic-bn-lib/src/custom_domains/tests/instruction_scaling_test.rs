@@ -142,49 +142,53 @@ async fn test_instruction_scaling_with_domain_count() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Number of expired never-issued entries (e.g. abandoned registrations) seeded to measure the
-/// worst case of `cleanup_stale_domains`, where it has to remove entries.
-const EXPIRED_DOMAINS: u64 = 100_000;
-
-/// Each `cleanup_stale_domains` run must stay within the budget however many entries expired,
-/// and repeated runs must eventually remove all of them.
-#[ignore]
-#[tokio::test]
-async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result<()> {
-    init_logging();
-
-    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
-    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
-
+/// Seeds `count` entries that `cleanup_stale_domains` has to remove (see `bench_seed_expired_domains`)
+async fn seed_expired(env: &TestEnv, count: u64, issued: bool) -> anyhow::Result<()> {
     let mut current = 0;
-    while current < EXPIRED_DOMAINS {
-        let chunk = (EXPIRED_DOMAINS - current).min(SEED_CHUNK);
+    while current < count {
+        let chunk = (count - current).min(SEED_CHUNK);
         env.pic
             .update_call(
                 env.canister_id,
                 env.sender,
                 "bench_seed_expired_domains",
-                Encode!(&chunk, &current)?,
+                Encode!(&chunk, &current, &issued)?,
             )
             .await
             .map_err(|e| anyhow!("bench_seed_expired_domains failed: {e}"))?;
         current += chunk;
     }
 
-    let mut remaining = EXPIRED_DOMAINS;
+    Ok(())
+}
+
+/// Each `cleanup_stale_domains` run must stay within the budget however many entries expired,
+/// and repeated runs must eventually remove all of them. Live entries are ordered before the
+/// expired ones, so that runs reach both their scan and removal limits, and the expired entries
+/// include issued ones, whose removal also deletes a stored certificate.
+#[ignore]
+#[tokio::test]
+async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result<()> {
+    const LIVE_DOMAINS: u64 = 90_000;
+    const NEVER_ISSUED_DOMAINS: u64 = 50_000;
+    const ISSUED_DOMAINS: u64 = 50_000;
+
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    // Live entries (`bench-{i}.test`) are ordered before the never-issued expired ones
+    // (`bench-expired-{i}.test`), which are ordered before the issued ones
+    // (`bench-expired-issued-{i}.test`)
+    seed_up_to(&env, LIVE_DOMAINS, 0).await?;
+    seed_expired(&env, NEVER_ISSUED_DOMAINS, false).await?;
+    seed_expired(&env, ISSUED_DOMAINS, true).await?;
+
+    let mut remaining = NEVER_ISSUED_DOMAINS + ISSUED_DOMAINS;
     while remaining > 0 {
         let used = measure(&env, BenchMethod::CleanupStaleDomains).await?;
-        let result = env
-            .pic
-            .update_call(
-                env.canister_id,
-                env.sender,
-                "bench_domain_count",
-                Encode!()?,
-            )
-            .await
-            .map_err(|e| anyhow!("bench_domain_count failed: {e}"))?;
-        let left = Decode!(&result, u64)?;
+        let left = domain_count(&env).await?.saturating_sub(LIVE_DOMAINS);
         info!("cleanup_stale_domains: instructions={used} expired domains left={left}");
 
         assert!(
@@ -195,6 +199,7 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
         assert!(left < remaining, "cleanup_stale_domains made no progress");
         remaining = left;
     }
+    assert_eq!(domain_count(&env).await?, LIVE_DOMAINS);
 
     Ok(())
 }
@@ -231,20 +236,7 @@ async fn test_cleanup_timer_continues_until_expired_domains_are_gone() -> anyhow
 
     // Live entries (`bench-{i}.test`) are ordered before the expired ones (`bench-expired-{i}.test`)
     seed_up_to(&env, LIVE_DOMAINS, 0).await?;
-    let mut current = 0;
-    while current < STALE_DOMAINS {
-        let chunk = (STALE_DOMAINS - current).min(SEED_CHUNK);
-        env.pic
-            .update_call(
-                env.canister_id,
-                env.sender,
-                "bench_seed_expired_domains",
-                Encode!(&chunk, &current)?,
-            )
-            .await
-            .map_err(|e| anyhow!("bench_seed_expired_domains failed: {e}"))?;
-        current += chunk;
-    }
+    seed_expired(&env, STALE_DOMAINS, false).await?;
     assert_eq!(domain_count(&env).await?, LIVE_DOMAINS + STALE_DOMAINS);
 
     env.pic.advance_time(STALE_DOMAINS_CLEANUP_INTERVAL).await;

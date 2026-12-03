@@ -8,13 +8,15 @@
 
 use candid::{CandidType, Principal};
 use ic_cdk::{api::instruction_counter, call::Call, update};
-use ic_custom_domains_canister_api::{TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME};
+use ic_custom_domains_canister_api::{
+    EXPIRED_DOMAIN_EXPIRATION_TIME, TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+};
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
 
 use crate::{
     get_time_secs,
-    state::{DomainEntry, with_state, with_state_mut},
+    state::{CertificateEntry, DomainEntry, with_state, with_state_mut},
 };
 
 #[derive(CandidType, Deserialize, Clone, Copy, Debug)]
@@ -46,19 +48,38 @@ fn bench_seed_domains(count: u64, start_index: u64) {
     });
 }
 
-/// Inserts `count` never-issued domain entries (keyed
-/// `bench-expired-{start_index..start_index+count}.test`) whose registration has expired, like
-/// abandoned registrations: `cleanup_stale_domains` has to remove all of them.
+/// Inserts `count` domain entries that `cleanup_stale_domains` has to remove. They are either
+/// never-issued entries whose registration has expired, like abandoned registrations (keyed
+/// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, entries whose
+/// certificate expired `EXPIRED_DOMAIN_EXPIRATION_TIME` ago, whose removal also deletes their
+/// stored certificate (keyed `bench-expired-issued-{start_index..start_index+count}.test`).
 #[update]
-fn bench_seed_expired_domains(count: u64, start_index: u64) {
-    let created_at = get_time_secs().saturating_sub(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
+fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
+    let now = get_time_secs();
+    let created_at = now.saturating_sub(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
+    let not_after = now.saturating_sub(EXPIRED_DOMAIN_EXPIRATION_TIME.as_secs());
 
     with_state_mut(|state| {
         for i in 0..count {
-            let entry = DomainEntry::new(Some(TaskKind::Issue), created_at);
-            state
-                .domains
-                .insert(format!("bench-expired-{}.test", start_index + i), entry);
+            if !issued {
+                let entry = DomainEntry::new(Some(TaskKind::Issue), created_at);
+                state
+                    .domains
+                    .insert(format!("bench-expired-{}.test", start_index + i), entry);
+                continue;
+            }
+
+            let domain = format!("bench-expired-issued-{}.test", start_index + i);
+            let mut entry = DomainEntry::new(None, created_at);
+            entry.not_before = Some(not_after.saturating_sub(1_000_000));
+            entry.not_after = Some(not_after);
+            state.domains.insert(domain.clone(), entry);
+            // Sized like an encrypted certificate chain and private key
+            let cert = CertificateEntry {
+                enc_cert: vec![0; 8192],
+                enc_priv_key: vec![0; 512],
+            };
+            state.certificates.insert(domain, cert);
         }
     });
 }
