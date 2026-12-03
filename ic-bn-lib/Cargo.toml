@@ -99,8 +99,6 @@ prost-types = { workspace = true, optional = true }
 rand = { workspace = true }
 rcgen = { workspace = true, optional = true }
 regex = { workspace = true }
-regex-automata = { workspace = true }
-regex-syntax = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-acme = { workspace = true, optional = true }
