@@ -22,45 +22,45 @@ readme = "README.md"
 keywords = ["internet-computer", "icp", "dfinity", "boundary-nodes"]
 
 [workspace.dependencies]
-ahash = "0.8.11"
-anyhow = "1.0.93"
-arc-swap = "1.7.1"
-arrayvec = { version = "0.7", features = ["serde"] }
-async-channel = "2.3.1"
-async-trait = "0.1.83"
-axum = "0.8.1"
+ahash = "0.8.15"
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+arrayvec = { version = "0.7.9", features = ["serde"] }
+async-channel = "2.5.0"
+async-trait = "0.1.92"
+axum = "0.8.9"
 axum-extra = { version = "0.12.6", features = ["middleware", "typed-header"] }
-axum-server = "0.9.0"
+axum-server = "0.9.2"
 base64 = "0.23.1"
-bytes = "1.10.0"
-candid = "0.10.10"
-candid_parser = "0.4"
+bytes = "1.12.2"
+candid = "0.10.41"
+candid_parser = "0.4.2"
 # 0.11 breaks ZeroizeOnDrop it seems
 chacha20poly1305 = "0.10"
-chrono = "0.4"
-clap = { version = "4.5.20", features = ["derive", "string", "env"] }
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive", "string", "env"] }
 criterion = { version = "0.6", features = ["html_reports"] }
 derive-new = "0.7.0"
-flate2 = { version = "1.0" }
+flate2 = { version = "1.1.11" }
 fqdn = { version = "0.5.2", features = ["punycode"] }
-futures = "0.3.31"
-futures-util = "0.3.31"
-governor = "0.10.0" # must match tower-governor deps
+futures = "0.3.34"
+futures-util = "0.3.34"
+governor = "0.10.4"
 hex = { version = "0.4.3" }
-hickory-proto = "0.26.1"
-hickory-resolver = { version = "0.26.1", default-features = false, features = [
+hickory-proto = "0.26.4"
+hickory-resolver = { version = "0.26.4", default-features = false, features = [
     "tokio",
     "tls-aws-lc-rs",
     "https-aws-lc-rs",
     "dnssec-aws-lc-rs",
     "webpki-roots",
 ] }
-http = "1.3.1"
-http-body = "1.0.1"
-http-body-util = "0.1.2"
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
 humantime = "2.2.0"
-hyper = "1.7.0"
-hyper-rustls = { version = "0.27.5", default-features = false, features = [
+hyper = "1.13.0"
+hyper-rustls = { version = "0.27.10", default-features = false, features = [
     "http1",
     "http2",
     "tls12",
@@ -69,47 +69,47 @@ hyper-rustls = { version = "0.27.5", default-features = false, features = [
     "logging",
     "webpki-roots",
 ] }
-hyper-util = { version = "0.1.10", features = ["full"] }
-indoc = "2.0.6"
-ic-agent = { version = "0.50" }
-ic-cdk = "0.20"
-ic-cdk-timers = "1.0"
+hyper-util = { version = "0.1.21", features = ["full"] }
+indoc = "2.0.8"
+ic-agent = { version = "0.50.0" }
+ic-cdk = "0.20.3"
+ic-cdk-timers = "1.0.1"
 ic-custom-domains-canister-api = { version = "0.3", path = "./custom-domains/api" }
 ic-http-types = "0.1.0"
-ic-smtp-gateway-protocol = "0.1"
-ic-stable-structures = "0.7.0"
-ic-transport-types = "0.50"
-ic-verify-bls-signature = "0.6"
-ipnet = { version = "2", features = ["serde"] }
+ic-smtp-gateway-protocol = "0.1.0"
+ic-stable-structures = "0.7.2"
+ic-transport-types = "0.50.0"
+ic-verify-bls-signature = "0.6.0"
+ipnet = { version = "2.12.3", features = ["serde"] }
 instant-acme = { version = "0.8.5", default-features = false, features = [
     "aws-lc-rs",
     "hyper-rustls",
 ] }
 itertools = "0.15.0"
 mail-auth = "0.15.1"
-mail-parser = { version = "1.0.1", features = ["full_encoding"] }
+mail-parser = { version = "1.0.3", features = ["full_encoding"] }
 mail-send = { version = "0.7.0", default-features = false, features = [
     "builder",
 ] }
 maxminddb = { version = "0.32", features = ["mmap"] }
-mockall = "0.15"
+mockall = "0.15.0"
 mock-io = { version = "0.3.2", features = ["full"] }
-moka = { version = "0.12.15", features = ["sync"] }
+moka = { version = "0.12.16", features = ["sync"] }
 nix = { version = "0.31.0", features = ["signal"] }
 ppp = "2.3.0"
 parse-size = { version = "1.1.0", features = ["std"] }
-pem = "4"
+pem = "4.0.0"
 # Keep in lockstep with POCKETIC_VERSION in run_tests.sh: pocket-ic 16.x only works with a 16.x
 # PocketIC server. It also pins thiserror to =2.0.18 for the whole workspace.
 pocket-ic = "=16.1.0"
 prometheus = "0.14.0"
-prost = { version = "0.14.1" }
-prost-types = { version = "0.14.1" }
+prost = { version = "0.14.6" }
+prost-types = { version = "0.14.6" }
 rand = { version = "0.8.5", features = ["small_rng"] }
 # Do not upgrade unless you want to upgrade `rand` too
 rand_regex = "=0.17.0"
-regex = "1.11.2"
-reqwest = { version = "0.13.2", default-features = false, features = [
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = [
     "blocking",
     "http2",
     "rustls",
@@ -119,64 +119,63 @@ reqwest = { version = "0.13.2", default-features = false, features = [
     "gzip",
     "query",
 ] }
-rcgen = { version = "0.14.3", default-features = false, features = [
+rcgen = { version = "0.14.10", default-features = false, features = [
     "crypto",
     "pem",
     "aws_lc_rs",
 ] }
-# 0.23.27+ pulls in rustls-pki-types 1.11+: its PEM parser (used via
-# rustls::pki_types::pem) rejected input without a trailing newline before 1.10.1
-rustls = { version = "0.23.27", default-features = false, features = [
+rustls = { version = "0.23.47", default-features = false, features = [
     "aws_lc_rs",
     "std",
     "brotli",
 ] }
-rustls-acme = { version = "0.15.1", default-features = false, features = [
+rustls-acme = { version = "0.15.4", default-features = false, features = [
     "webpki-roots",
     "tls12",
     "aws-lc-rs",
 ] }
-rustls-platform-verifier = "0.7.0"
+rustls-platform-verifier = "0.7.1"
 scopeguard = "1.2.0"
-serde = { version = "1.0.214", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_cbor = "0.11.2"
-serde_json = "1.0.132"
-serde_with = "3.14.0"
-serde_yaml_ng = "0.10"
+serde_json = "1.0.154"
+serde_with = "3.25.0"
+serde_yaml_ng = "0.10.0"
 # Only the SNP guest API (`Firmware::get_report`) is used. "crypto_nossl" would pull in rsa 0.9
 # (RUSTSEC-2023-0071), and "openssl" clashes with the "crypto_nossl" that dfinity/ic enables.
 sev = { version = "9.0.0", default-features = false, features = ["snp"] }
 sha1 = "0.11.0"
-sha2 = { version = "0.11.0" }
-show-option = "0.2"
-smtp-proto = "0.2.1"
-socket2 = "0.6.0"
-strum = { version = "0.28", features = ["derive"] }
-strum_macros = "0.28"
-systemstat = "0.2.3"
-tar = { version = "0.4.44" }
-tempfile = "3.23"
-thiserror = "2.0.3"
-tracing-subscriber = "0.3"
-tokio = { version = "1.47.0", features = ["full"] }
-tokio-rustls = { version = "0.26.0", default-features = false, features = [
+sha2 = { version = "0.11.3" }
+show-option = "0.2.0"
+smtp-proto = "0.2.5"
+socket2 = "0.6.5"
+strum = { version = "0.28.0", features = ["derive"] }
+strum_macros = "0.28.0"
+systemstat = "0.2.8"
+tar = { version = "0.4.46" }
+tempfile = "3.27.0"
+# pocket-ic 16.x pins thiserror to =2.0.18, so this can't go higher until pocket-ic does
+thiserror = "2.0.18"
+tracing-subscriber = "0.3.23"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = [
     "tls12",
     "logging",
     "aws-lc-rs",
 ] }
-tokio-io-timeout = "1.2.0"
-tokio-test = "0.4"
-tokio-util = { version = "0.7.12", features = ["full"] }
-tower = { version = "0.5.1", features = ["util"] }
+tokio-io-timeout = "1.2.1"
+tokio-test = "0.4.6"
+tokio-util = { version = "0.7.20", features = ["full"] }
+tower = { version = "0.5.3", features = ["util"] }
 tower-service = "0.3.3"
-tower-http = { version = "0.7", features = ["trace"] }
-tracing = { version = "0.1.40", features = ["attributes"] }
-url = "2.5.3"
-utoipa = { version = "6", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
+tower-http = { version = "0.7.1", features = ["trace"] }
+tracing = { version = "0.1.44", features = ["attributes"] }
+url = "2.5.9"
+utoipa = { version = "6.0.0", features = ["axum_extras"] }
+utoipa-swagger-ui = { version = "10.0.2", features = ["axum", "vendored"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vrl = { version = "0.38.0", default-features = false, features = ["value"] }
-webpki-root-certs = "1.0.1"
+webpki-root-certs = "1.0.12"
 x509-parser = "0.18.1"
-zeroize = { version = "1.8.1", features = ["derive"] }
-zstd = "0.14"
+zeroize = { version = "1.9.2", features = ["derive"] }
+zstd = "0.14.5"
