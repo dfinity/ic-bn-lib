@@ -145,6 +145,9 @@ impl<R: CustomBypassReason> CacheBypassReason<R> {
 }
 
 #[derive(Debug, Clone, Display, PartialEq, Eq, IntoStaticStr)]
+// Uninhabited on purpose: it's the default when there are no custom reasons. The never type `!`
+// that clippy suggests needs Rust 1.100, and downstream crates still build us with older versions.
+#[allow(clippy::empty_enums)]
 pub enum CustomBypassReasonDummy {}
 impl CustomBypassReason for CustomBypassReasonDummy {}
 

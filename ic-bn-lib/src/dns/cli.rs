@@ -1,9 +1,11 @@
 use std::{net::IpAddr, time::Duration};
 
 use clap::Args;
-use humantime::parse_duration;
 
-use crate::dns::{DEFAULT_RESOLVERS, LookupStrategy, Protocol};
+use crate::{
+    dns::{DEFAULT_RESOLVERS, LookupStrategy, Protocol},
+    parse_duration,
+};
 
 /// DNS CLI parameters
 #[derive(Args)]
@@ -231,7 +233,7 @@ mod test {
     }
 
     #[test]
-    fn dns_timeout_is_a_humantime_duration() {
+    fn dns_timeout_is_a_human_friendly_duration() {
         assert_eq!(parse(&["--dns-timeout=0s"]).dns_timeout, Duration::ZERO);
         assert_eq!(
             parse(&["--dns-timeout=250ms"]).dns_timeout,

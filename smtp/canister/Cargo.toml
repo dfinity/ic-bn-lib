@@ -3,7 +3,6 @@ name = "ic-smtp-poc-canister"
 version.workspace = true
 edition.workspace = true
 description = "Proof-of-concept canister implementing the IC SMTP protocol, for integration testing"
-homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 

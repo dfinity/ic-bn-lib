@@ -1,7 +1,7 @@
 use bytes::BytesMut;
 use criterion::{Criterion, criterion_group, criterion_main};
 use ic_bn_lib::vector::encode_event;
-use rand::{Rng, prelude::Distribution, rngs::ThreadRng, seq::SliceRandom, thread_rng};
+use rand::{RngExt, distr::Distribution, rngs::ThreadRng, seq::IndexedRandom};
 use serde_json::json;
 
 use uuid::Uuid;
@@ -24,12 +24,12 @@ fn create_event(
     json!({
         "env": "prod",
         "hostname": &["da11-bnp00", "da11-bnp01", "da11-bnp02", "da11-bnp03", "da11-bnp04", "da11-bnp05", "da11-bnp06", "da11-bnp07"].choose(&mut *rng).unwrap(),
-        "msec": rng.gen_range(100000000..200000000),
+        "msec": rng.random_range(100000000..200000000),
         "request_id": Uuid::now_v7().to_string(),
         "request_method": &["PUT", "GET", "POST", "DELETE", "UPDATE", "OPTIONS"].choose(&mut *rng).unwrap(),
         "server_protocol": &["HTTP/1.0", "HTTP/1.1", "HTTP/2.0"].choose(&mut *rng).unwrap(),
-        "status": rng.gen_range(100..599),
-        "status_upstream": rng.gen_range(100..599),
+        "status": rng.random_range(100..599),
+        "status_upstream": rng.random_range(100..599),
         "http_host": "foobar.com",
         "http_origin": "foobar2.com",
         "http_referer": "foobar3.com/foo/bar",
@@ -50,9 +50,9 @@ fn create_event(
         "error_cause": "no_error",
         "ssl_protocol": &["TLSv1_3", "TLSv1_2"].choose(&mut *rng).unwrap(),
         "ssl_cipher": "TLS13_AES_256_GCM_SHA384",
-        "request_length": rng.gen_range(100..10000),
-        "body_bytes_sent": rng.gen_range(100..10000),
-        "bytes_sent": rng.gen_range(100..1000),
+        "request_length": rng.random_range(100..10000),
+        "body_bytes_sent": rng.random_range(100..10000),
+        "bytes_sent": rng.random_range(100..1000),
         "remote_addr": "5fcfafd1a139fc995662feea66e52ae7",
         "request_time": 1.5,
         "request_time_headers": 0,
@@ -81,7 +81,7 @@ fn create_batch(
 fn criterion_benchmark(c: &mut Criterion) {
     let mut buf = BytesMut::with_capacity(1024 * 1024 * 512);
 
-    let mut rng = thread_rng();
+    let mut rng = rand::rng();
     // upg5h-ggk5u-6qxp7-ksz3r-osynn-z2wou-65klx-cuala-sd6y3-3lorr-dae
     let rgx_principal =
         rand_regex::Regex::compile(r"[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{5}-[a-z]{3}", 5).unwrap();

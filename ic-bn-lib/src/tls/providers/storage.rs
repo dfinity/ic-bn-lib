@@ -95,7 +95,7 @@ impl<T: Clone + Send + Sync> StoresCertificates<T> for Storage<T> {
         let mut certs_wildcard: BTreeMap<FQDN, Arc<Cert<T>>> = BTreeMap::new();
 
         for cert in certs_in {
-            let cert = Arc::new(cert.clone());
+            let cert = Arc::new(cert);
 
             for san in &cert.san {
                 // Insert wildcards into a separate tree while stripping the prefix.

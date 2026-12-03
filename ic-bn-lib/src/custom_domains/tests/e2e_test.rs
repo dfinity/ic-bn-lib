@@ -4,7 +4,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use candid::Principal;
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::OsRng};
+use chacha20poly1305::{Key, aead::Generate};
 use fqdn::FQDN;
 use pem::parse_many;
 use prometheus::{Registry, core::Collector};
@@ -218,7 +218,7 @@ async fn setup_test_environment() -> anyhow::Result<(TestContext, Arc<WorkerMetr
     agent.set_root_key(root_key);
 
     let cipher = {
-        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let key = Key::generate();
         let cipher = CertificateCipher::new(&key, EncryptionMode::Strict);
         Arc::new(cipher)
     };

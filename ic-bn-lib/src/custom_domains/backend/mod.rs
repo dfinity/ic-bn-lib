@@ -60,11 +60,8 @@ pub async fn setup(
             .decode(&cli.custom_domains_encryption_key)
             .context("unable to decode base64 encryption key")?;
 
-        if key.len() != 32 {
-            return Err(anyhow!("encryption key must be exactly 32 bytes long"));
-        }
-
-        let key = Key::from_slice(&key);
+        let key = <&Key>::try_from(key.as_slice())
+            .map_err(|_| anyhow!("encryption key must be exactly 32 bytes long"))?;
         let cipher = CertificateCipher::new(key, cli.custom_domains_encryption_mode);
         Arc::new(cipher)
     };

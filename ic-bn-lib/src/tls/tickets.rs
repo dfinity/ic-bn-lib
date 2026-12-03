@@ -4,8 +4,8 @@ use std::{
 };
 
 use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    Key, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Generate, KeyInit},
 };
 use prometheus::{IntCounterVec, Registry, register_int_counter_vec_with_registry};
 use rustls::server::ProducesTickets;
@@ -63,7 +63,7 @@ impl Default for Ticketer {
 impl Ticketer {
     pub fn new() -> Self {
         // Generate a random key that is valid for the lifetime of this ticketer
-        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let key = Key::generate();
 
         Self {
             cipher: XChaCha20Poly1305::new(&key),
@@ -73,9 +73,9 @@ impl Ticketer {
 
     /// Generates a random nonce and then replaces first 4 bytes of it with a counter.
     /// Purely random nonces seem to be less secure, though 192-bit `XNonce` that we're using might be Ok.
-    /// See <https://docs.rs/aead/latest/aead/trait.AeadCore.html#security-warning>
+    /// See <https://docs.rs/aead/latest/aead/type.Nonce.html#generating-random-nonces>
     fn nonce(&self) -> XNonce {
-        let mut nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let mut nonce = XNonce::generate();
         let count = self.counter.fetch_add(1, Ordering::SeqCst);
         nonce[0..4].copy_from_slice(&count.to_le_bytes());
         nonce
@@ -93,9 +93,8 @@ impl ProducesTickets for Ticketer {
             return None;
         }
 
-        // Extract nonce
-        #[allow(deprecated)]
-        let nonce = XNonce::from_slice(&cipher[0..NONCE_LEN]);
+        // Extract nonce, the length check above makes sure it's there
+        let nonce = <&XNonce>::try_from(&cipher[0..NONCE_LEN]).ok()?;
 
         // Try to decrypt
         self.cipher.decrypt(nonce, &cipher[NONCE_LEN..]).ok()
@@ -108,7 +107,6 @@ impl ProducesTickets for Ticketer {
 
         // Concatenate nonce & ciphertext
         let mut result = Vec::with_capacity(nonce.len() + ciphertext.len());
-        #[allow(deprecated)]
         result.extend_from_slice(nonce.as_slice());
         result.extend_from_slice(&ciphertext);
 
@@ -166,7 +164,6 @@ mod test {
 
         // Make sure that nonce is using a counter
         for i in 0..10 {
-            #[allow(deprecated)]
             let counter = u32::from_le_bytes(t.nonce().as_slice()[0..4].try_into().unwrap());
             assert_eq!(counter, i);
         }
@@ -179,5 +176,13 @@ mod test {
 
         // Check that bad ciphertext fails to decrypt
         assert!(t.decrypt(msg).is_none());
+    }
+
+    /// The key is only wiped on drop with chacha20poly1305's (opt-in) "zeroize" feature
+    #[test]
+    fn test_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<XChaCha20Poly1305>();
+        assert_zeroize_on_drop::<Ticketer>();
     }
 }

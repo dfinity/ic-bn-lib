@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords.workspace = true
 
 description = "Internet Computer Boundary Nodes shared modules"
 # Version is set by a Github workflow from the git tag
@@ -73,7 +74,6 @@ hickory-resolver = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
-humantime = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true, optional = true }
 hyper-util = { workspace = true }

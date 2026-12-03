@@ -1,6 +1,6 @@
 use std::{
     fmt::Debug,
-    sync::{Arc, RwLock, RwLockWriteGuard},
+    sync::{Arc, Mutex, RwLock, RwLockWriteGuard},
     task::{Context, Poll},
     time::Duration,
 };
@@ -17,12 +17,14 @@ use crate::http::{
     shed::{GetsSystemInfo, ShedReason, ShedResponse, SystemOptions},
 };
 
+/// Since systemstat 0.2.8 `System` isn't `Sync` on Linux (it caches a file in a `RefCell`), so it's
+/// shared behind a mutex. The lock is only held for the synchronous measurement calls.
 #[derive(Clone)]
-pub struct SystemInfo(Arc<System>);
+pub struct SystemInfo(Arc<Mutex<System>>);
 
 impl SystemInfo {
     pub fn new() -> Self {
-        Self(Arc::new(System::new()))
+        Self(Arc::new(Mutex::new(System::new())))
     }
 }
 
@@ -35,8 +37,11 @@ impl Default for SystemInfo {
 #[async_trait]
 impl GetsSystemInfo for SystemInfo {
     async fn cpu_usage(&self) -> Result<f64, Error> {
+        // The guard is dropped at the end of the statement, so it's not held across the sleep below
         let cpu = self
             .0
+            .lock()
+            .unwrap()
             .cpu_load_aggregate()
             .context("unable to measure CPU load")?;
         tokio::time::sleep(Duration::from_millis(900)).await;
@@ -46,7 +51,12 @@ impl GetsSystemInfo for SystemInfo {
     }
 
     fn memory_usage(&self) -> Result<f64, Error> {
-        let mem = self.0.memory().context("unable to measure memory usage")?;
+        let mem = self
+            .0
+            .lock()
+            .unwrap()
+            .memory()
+            .context("unable to measure memory usage")?;
         if mem.total.as_u64() == 0 {
             return Err(anyhow!("total memory is zero").into());
         }
@@ -57,6 +67,8 @@ impl GetsSystemInfo for SystemInfo {
     fn load_avg(&self) -> Result<(f64, f64, f64), Error> {
         let la = self
             .0
+            .lock()
+            .unwrap()
             .load_average()
             .context("unable to measure load average")?;
 

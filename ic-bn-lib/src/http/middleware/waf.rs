@@ -32,7 +32,6 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
     header::{HOST, RETRY_AFTER},
 };
-use humantime::parse_duration;
 use itertools::Itertools;
 use regex::Regex;
 use serde::Deserialize;
@@ -57,6 +56,7 @@ use crate::{
             },
         },
     },
+    parse_duration,
     tasks::Run,
 };
 
@@ -3390,6 +3390,9 @@ mod test {
         // duration).
         assert!(RateLimitType::from_str("global:2000000000/1s").is_err());
         assert!(RateLimitType::from_str("per_ip:2000000000/1s").is_err());
+
+        // A duration that carries into u64::MAX seconds used to panic in humantime 2.4.0
+        assert!(RateLimitType::from_str(&format!("global:10/{}s1000ms", u64::MAX)).is_err());
     }
 
     #[test]
