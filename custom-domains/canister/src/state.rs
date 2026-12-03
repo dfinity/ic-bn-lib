@@ -534,8 +534,8 @@ impl CanisterState {
     /// Also drops pending tasks that ran out of retries without being dropped by
     /// `submit_task_result` (e.g. rate-limited more than `MAX_TASK_FAILURES` times before
     /// that cap applied to them), so the domain can be resubmitted or removed.
-    /// At most `MAX_REMOVED_ENTRIES_PER_CLEANUP` entries are removed per run; returns whether
-    /// stale entries were left for a further run.
+    /// At most `MAX_REMOVED_ENTRIES_PER_CLEANUP` entries are removed per run (the scan stops at
+    /// the next stale entry); returns whether stale entries were left for a further run.
     pub fn cleanup_stale_domains(&mut self, now: UtcTimestamp) -> bool {
         let mut domains_to_remove = Vec::new();
         let mut stale_domains_left = false;
@@ -569,11 +569,13 @@ impl CanisterState {
             });
 
             if unregistered_too_long || cert_expired_too_long_ago {
-                if domains_to_remove.len() < MAX_REMOVED_ENTRIES_PER_CLEANUP {
-                    domains_to_remove.push(domain);
-                } else {
+                // Once the cap is reached, the rest of the scan is left to the next run, which
+                // can remove what it finds
+                if domains_to_remove.len() >= MAX_REMOVED_ENTRIES_PER_CLEANUP {
                     stale_domains_left = true;
+                    break;
                 }
+                domains_to_remove.push(domain);
                 continue;
             }
 
