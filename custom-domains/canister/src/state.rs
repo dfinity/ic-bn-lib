@@ -45,6 +45,10 @@ const MAX_FAILURE_REASON_LEN: usize = 512;
 /// Maximum number of entries whose oversized failure reasons are shortened per cleanup run
 const MAX_BOUNDED_ENTRIES_PER_CLEANUP: usize = 1000;
 
+/// Maximum number of stale entries removed per cleanup run, so that a run's cost does not
+/// depend on how many entries expired at once (the rest is removed by the next runs)
+const MAX_REMOVED_ENTRIES_PER_CLEANUP: usize = 10_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEntry {
     /// Current task being processed for the domain, if any
@@ -530,8 +534,11 @@ impl CanisterState {
     /// Also drops pending tasks that ran out of retries without being dropped by
     /// `submit_task_result` (e.g. rate-limited more than `MAX_TASK_FAILURES` times before
     /// that cap applied to them), so the domain can be resubmitted or removed.
-    pub fn cleanup_stale_domains(&mut self, now: UtcTimestamp) {
+    /// At most `MAX_REMOVED_ENTRIES_PER_CLEANUP` entries are removed per run; returns whether
+    /// stale entries were left for a further run.
+    pub fn cleanup_stale_domains(&mut self, now: UtcTimestamp) -> bool {
         let mut domains_to_remove = Vec::new();
+        let mut stale_domains_left = false;
         let mut domains_to_update = Vec::new();
         let mut bounded_entries = 0;
 
@@ -562,7 +569,11 @@ impl CanisterState {
             });
 
             if unregistered_too_long || cert_expired_too_long_ago {
-                domains_to_remove.push(domain);
+                if domains_to_remove.len() < MAX_REMOVED_ENTRIES_PER_CLEANUP {
+                    domains_to_remove.push(domain);
+                } else {
+                    stale_domains_left = true;
+                }
                 continue;
             }
 
@@ -593,6 +604,8 @@ impl CanisterState {
             let metrics = cell.borrow();
             metrics.last_stale_domains_cleanup_time.set(now as i64);
         });
+
+        stale_domains_left
     }
 
     pub fn try_add_task_with_metrics(
@@ -4656,6 +4669,26 @@ mod tests {
         state
             .try_add_task(input_task("new.com", TaskKind::Issue), expiry)
             .unwrap();
+    }
+
+    #[test]
+    fn test_cleanup_removes_a_limited_number_of_stale_domains_per_run() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let total = MAX_REMOVED_ENTRIES_PER_CLEANUP + 5;
+
+        for i in 0..total {
+            state.domains.insert(
+                format!("pending-{i}.com"),
+                DomainEntry::new(Some(TaskKind::Issue), start),
+            );
+        }
+
+        let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        assert!(state.cleanup_stale_domains(expiry));
+        assert_eq!(state.domains.len(), 5);
+        assert!(!state.cleanup_stale_domains(expiry));
+        assert_eq!(state.domains.len(), 0);
     }
 
     #[test]

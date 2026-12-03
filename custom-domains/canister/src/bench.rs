@@ -8,6 +8,7 @@
 
 use candid::{CandidType, Principal};
 use ic_cdk::{api::instruction_counter, call::Call, update};
+use ic_custom_domains_canister_api::{TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME};
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
 
@@ -45,6 +46,23 @@ fn bench_seed_domains(count: u64, start_index: u64) {
     });
 }
 
+/// Inserts `count` never-issued domain entries (keyed
+/// `bench-expired-{start_index..start_index+count}.test`) whose registration has expired, like
+/// abandoned registrations: `cleanup_stale_domains` has to remove all of them.
+#[update]
+fn bench_seed_expired_domains(count: u64, start_index: u64) {
+    let created_at = get_time_secs().saturating_sub(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
+
+    with_state_mut(|state| {
+        for i in 0..count {
+            let entry = DomainEntry::new(Some(TaskKind::Issue), created_at);
+            state
+                .domains
+                .insert(format!("bench-expired-{}.test", start_index + i), entry);
+        }
+    });
+}
+
 #[update]
 fn bench_domain_count() -> u64 {
     with_state(|state| state.domains.len())
@@ -70,7 +88,9 @@ fn bench_measure(method: BenchMethod) -> u64 {
         BenchMethod::DomainsNearingExpiration => {
             let _ = state.domains_nearing_expiration(now);
         }
-        BenchMethod::CleanupStaleDomains => state.cleanup_stale_domains(now),
+        BenchMethod::CleanupStaleDomains => {
+            let _ = state.cleanup_stale_domains(now);
+        }
     });
 
     instruction_counter() - start

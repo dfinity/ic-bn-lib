@@ -140,3 +140,60 @@ async fn test_instruction_scaling_with_domain_count() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Number of expired never-issued entries (e.g. abandoned registrations) seeded to measure the
+/// worst case of `cleanup_stale_domains`, where it has to remove entries.
+const EXPIRED_DOMAINS: u64 = 100_000;
+
+/// Each `cleanup_stale_domains` run must stay within the budget however many entries expired,
+/// and repeated runs must eventually remove all of them.
+#[ignore]
+#[tokio::test]
+async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    let mut current = 0;
+    while current < EXPIRED_DOMAINS {
+        let chunk = (EXPIRED_DOMAINS - current).min(SEED_CHUNK);
+        env.pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_seed_expired_domains",
+                Encode!(&chunk, &current)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_seed_expired_domains failed: {e}"))?;
+        current += chunk;
+    }
+
+    let mut remaining = EXPIRED_DOMAINS;
+    while remaining > 0 {
+        let used = measure(&env, BenchMethod::CleanupStaleDomains).await?;
+        let result = env
+            .pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_domain_count",
+                Encode!()?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_domain_count failed: {e}"))?;
+        let left = Decode!(&result, u64)?;
+        info!("cleanup_stale_domains: instructions={used} expired domains left={left}");
+
+        assert!(
+            used < INSTRUCTION_LIMIT,
+            "cleanup_stale_domains used {used} instructions with {remaining} expired domains, \
+             exceeding the {INSTRUCTION_LIMIT} budget"
+        );
+        assert!(left < remaining, "cleanup_stale_domains made no progress");
+        remaining = left;
+    }
+
+    Ok(())
+}
