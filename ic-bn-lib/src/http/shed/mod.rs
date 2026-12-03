@@ -6,10 +6,9 @@ pub mod system;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use clap::Args;
-use humantime::parse_duration;
 use std::{fmt::Debug, future::Future, pin::Pin, str::FromStr, time::Duration};
 
-use crate::http::Error;
+use crate::{http::Error, parse_duration};
 
 /// Boxed future, akin to futures::BoxFuture, but w/o lifetimes
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -186,6 +185,11 @@ mod test {
         assert_eq!(
             TypeLatency::<RequestType>::from_str("call_v3:1s").unwrap(),
             TypeLatency::<RequestType>(RequestType::CallV3, Duration::from_millis(1000))
+        );
+
+        // A latency that carries into u64::MAX seconds used to panic in humantime 2.4.0
+        assert!(
+            TypeLatency::<RequestType>::from_str(&format!("query_v2:{}s1000ms", u64::MAX)).is_err()
         );
     }
 

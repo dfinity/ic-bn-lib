@@ -11,6 +11,7 @@
 #[cfg(feature = "custom-domains")]
 pub mod custom_domains;
 pub mod dns;
+mod duration;
 pub mod geoip;
 pub mod health;
 pub mod http;
@@ -40,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 use tokio::io::AsyncWriteExt;
 
+pub use duration::{ParseDurationError, parse_duration};
 pub use hickory_proto;
 pub use hickory_resolver;
 pub use hyper;

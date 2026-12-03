@@ -1,10 +1,8 @@
 use std::time::Duration;
 
-use humantime::parse_duration;
-
 use crate::{
     http::server::{ProxyProtocolMode, ServerOptions},
-    parse_size,
+    parse_duration, parse_size,
     tls::TlsOptions,
 };
 
@@ -284,7 +282,7 @@ mod test {
     }
 
     #[test]
-    fn test_cli_humantime_compound_duration() {
+    fn test_cli_compound_duration() {
         let c = parse(&["--http-server-read-timeout=1h30m10s"]);
         assert_eq!(c.http_server_read_timeout, Duration::from_secs(5410));
 
@@ -317,7 +315,7 @@ mod test {
     #[test]
     fn test_cli_invalid_durations() {
         assert!(try_parse(&["--http-server-read-timeout=abc"]).is_err());
-        // No unit -> humantime refuses it
+        // No unit -> refused
         assert!(try_parse(&["--http-server-write-timeout=30"]).is_err());
         assert!(try_parse(&["--http-server-idle-timeout=-5s"]).is_err());
         assert!(try_parse(&["--http-server-grace-period="]).is_err());
@@ -393,7 +391,7 @@ mod test {
         assert!(try_parse(&["--http-server-max-requests-per-conn=18446744073709551616"]).is_err());
     }
 
-    /// Zero durations are accepted by humantime and must be carried over verbatim
+    /// Zero durations are accepted by the parser and must be carried over verbatim
     /// rather than being turned into `None`.
     #[test]
     fn test_cli_zero_durations() {
