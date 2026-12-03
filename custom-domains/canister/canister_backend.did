@@ -408,6 +408,8 @@ service: (InitArg) -> {
   // - A certificate for a domain was renewed
   // - A domain registraion was removed
   // - The domain-to-canister mapping for any domain was updated
+  // The value is strictly increasing, so it may run ahead of the actual time when several
+  // changes occur within the same second.
   get_last_change_time: () -> (GetLastChangeTimeResult) query;
 
   // Retrieves a paginated list of domains with successfully issued certificates.

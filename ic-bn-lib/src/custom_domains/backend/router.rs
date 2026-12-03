@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(
             response_json["errors"].as_str().unwrap(),
             format!(
-                "conflict: Another task for {domain} is already in progress. Please retry after it completes."
+                "conflict: Another task for {domain} is already in progress, or its canister was changed recently. Please retry later."
             )
         );
     }
