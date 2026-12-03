@@ -1801,4 +1801,20 @@ mod tests {
             "bad_request: missing DNS CNAME record from _acme-challenge.example.org. to _acme-challenge.example.org.icp2.io."
         );
     }
+
+    #[test]
+    fn test_empty_bypass_token_never_bypasses_rate_limiting() {
+        use super::{AuthTokenBypasser, Bypasser};
+        use crate::http::middleware::rate_limiter::BYPASS_TOKEN_HEADER;
+
+        let bypasser = AuthTokenBypasser(bytes::Bytes::new());
+
+        for (name, value) in [
+            (http::header::AUTHORIZATION, "Bearer "),
+            (BYPASS_TOKEN_HEADER, ""),
+        ] {
+            let req = Request::builder().header(name, value).body(()).unwrap();
+            assert!(!bypasser.should_bypass(&req), "{value:?}");
+        }
+    }
 }

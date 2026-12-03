@@ -248,7 +248,8 @@ impl KeyExtractor for GlobalKeyExtractor {
     }
 }
 
-/// Bypasser implementation that checks for a token in the request header `x-ratelimit-bypass-token`
+/// Bypasser implementation that checks for a token in the request header `x-ratelimit-bypass-token`.
+/// An empty token never matches, so it never bypasses.
 #[derive(Clone)]
 pub struct TokenBypasser(Bytes);
 
@@ -802,6 +803,39 @@ mod test {
                 .unwrap();
             let res = app.call(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_empty_bypass_token_never_bypasses() {
+        // The fake clock never advances, so the bucket can't refill mid-test
+        let rate_limiter_mw = layer_with_clock(
+            1,
+            1,
+            GlobalKeyExtractor,
+            (StatusCode::TOO_MANY_REQUESTS, "foo"),
+            TokenBypasser::new(""),
+            FakeRelativeClock::default(),
+            MAX_KEYS,
+        )
+        .expect("failed to build middleware");
+
+        let mut app = Router::new()
+            .route("/", post(handler))
+            .layer(rate_limiter_mw);
+
+        // Use up the burst
+        let req = Request::post("/").body(Body::empty()).unwrap();
+        assert_eq!(app.call(req).await.unwrap().status(), StatusCode::OK);
+
+        // An empty, an arbitrary or no header at all: all rate-limited
+        for token in [Some(""), Some("foo"), None] {
+            let mut req = Request::post("/");
+            if let Some(v) = token {
+                req = req.header(BYPASS_TOKEN_HEADER, v);
+            }
+            let res = app.call(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS, "{token:?}");
         }
     }
 
