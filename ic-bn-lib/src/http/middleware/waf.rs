@@ -31,6 +31,7 @@ use governor::{
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
     header::{HOST, RETRY_AFTER},
+    uri::Authority,
 };
 use humantime::parse_duration;
 use itertools::Itertools;
@@ -48,7 +49,8 @@ use crate::{
     http::{
         Error,
         client::Client,
-        extract_authority,
+        extract_authority, extract_host,
+        headers::X_FORWARDED_HOST,
         middleware::{
             RemoteAddr,
             rate_limiter::{
@@ -323,6 +325,11 @@ pub fn has_dot_segments(path: &str) -> bool {
         return path.contains('.') && path.as_bytes().split(is_separator).any(is_dot_segment);
     }
 
+    percent_decode(path).split(is_separator).any(is_dot_segment)
+}
+
+/// Decodes all the percent-encoded bytes, leaves the malformed escapes as they are
+fn percent_decode(path: &str) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
     let b = path.as_bytes();
     let mut decoded = Vec::with_capacity(b.len());
@@ -342,7 +349,7 @@ pub fn has_dot_segments(path: &str) -> bool {
         i += 1;
     }
 
-    decoded.split(is_separator).any(is_dot_segment)
+    decoded
 }
 
 /// Canonicalizes the host (without the port) like the domain resolution does it:
@@ -386,38 +393,66 @@ fn legacy_host<T>(req: &Request<T>) -> &str {
 /// The legacy ones are what the WAF matched before these: the `Host` header or the URI host,
 /// and the path with the query. Both are needed since the router and the backends get the
 /// request as received, and the existing rulesets were written for the legacy spellings.
+/// Also the other hosts that the request names, and the fully decoded path, since a proxy
+/// forwards them as received, and the backends behind it could use or decode them.
 ///
 /// The rules that block or rate-limit apply if any spelling matches, the rules that exempt
 /// from the later rules only if all of them do. So compared to matching only the legacy
-/// spellings, no rule restricts less or exempts more, and the canonical spellings close
+/// spellings, no rule restricts less or exempts more, and the other spellings close
 /// the bypasses through the different spellings of the same host or path.
 ///
-/// Computed lazily and once per request, so that the rules share the normalization.
+/// Computed lazily and once per request, so that the rules share them.
 struct Target<'a, T> {
     req: &'a Request<T>,
-    host: OnceCell<Cow<'a, str>>,
+    hosts: OnceCell<Vec<Cow<'a, str>>>,
     path: OnceCell<Cow<'a, str>>,
+    decoded_path: OnceCell<Cow<'a, str>>,
 }
 
 impl<'a, T> Target<'a, T> {
     const fn new(req: &'a Request<T>) -> Self {
         Self {
             req,
-            host: OnceCell::new(),
+            hosts: OnceCell::new(),
             path: OnceCell::new(),
+            decoded_path: OnceCell::new(),
         }
     }
 
-    /// Canonical & legacy host
-    fn hosts(&self) -> [&str; 2] {
-        [
-            self.host.get_or_init(|| canonical_host(self.req)),
-            legacy_host(self.req),
-        ]
+    /// The host the request is routed by (canonical), the legacy host,
+    /// and each host that the request names (canonical): the elements of each
+    /// `X-Forwarded-Host` value, the URI authority and each `Host` value.
+    fn hosts(&self) -> &[Cow<'a, str>] {
+        self.hosts.get_or_init(|| {
+            let req = self.req;
+            let values = |name| {
+                req.headers()
+                    .get_all(name)
+                    .into_iter()
+                    .map(HeaderValue::as_bytes)
+            };
+
+            // Split the lists before decoding, so that an undecodable element doesn't
+            // hide the others
+            let named = values(X_FORWARDED_HOST)
+                .flat_map(|x| x.split(|b| *b == b','))
+                .chain(values(HOST))
+                .filter_map(|x| str::from_utf8(x).ok())
+                .map(str::trim)
+                .chain(req.uri().authority().map(Authority::host))
+                .filter_map(extract_host)
+                .map(canonicalize_host);
+
+            [canonical_host(req), Cow::Borrowed(legacy_host(req))]
+                .into_iter()
+                .chain(named)
+                .collect()
+        })
     }
 
-    /// Normalized path, path as received, and the path with the query as received if requested
-    fn paths(&self, with_query: bool) -> [&str; 3] {
+    /// Normalized path, path as received, path with the query as received if requested,
+    /// and the normalized fully decoded path
+    fn paths(&self, with_query: bool) -> [&str; 4] {
         let uri = self.req.uri();
         let path = uri.path();
         let path_and_query = if with_query {
@@ -430,6 +465,14 @@ impl<'a, T> Target<'a, T> {
             self.path.get_or_init(|| normalize_path(path)),
             path,
             path_and_query,
+            self.decoded_path.get_or_init(|| {
+                if path.contains('%') {
+                    let decoded = String::from_utf8_lossy(&percent_decode(path)).into_owned();
+                    Cow::Owned(normalize_path(&decoded).into_owned())
+                } else {
+                    Cow::Borrowed(path)
+                }
+            }),
         ]
     }
 }
@@ -447,15 +490,15 @@ enum Match {
 
 impl Match {
     /// Matches the regex against the spellings
-    fn spellings(re: &Regex, spellings: &[&str]) -> Self {
+    fn spellings<S: AsRef<str>>(re: &Regex, spellings: &[S]) -> Self {
         let (mut any, mut all) = (false, true);
         for (i, v) in spellings.iter().enumerate() {
             // Skip the duplicates, usually they're all the same
-            if spellings[..i].contains(v) {
+            if spellings[..i].iter().any(|x| x.as_ref() == v.as_ref()) {
                 continue;
             }
 
-            let matched = re.is_match(v);
+            let matched = re.is_match(v.as_ref());
             any |= matched;
             all &= matched;
         }
@@ -475,12 +518,13 @@ impl Match {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RequestMatcher {
     /// Matched against the host that the request is routed by (see `extract_authority`),
-    /// lowercased and without the port and the trailing dot.
-    /// And against the `Host` header (with the port) with HTTP/1, or the URI host with HTTP/2,
-    /// see `Target` for how these combine.
+    /// lowercased and without the port and the trailing dot, and the other hosts that the
+    /// request names in the same way. And against the `Host` header (with the port) with
+    /// HTTP/1, or the URI host with HTTP/2, see `Target` for how these combine.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub host: Option<Regex>,
-    /// Matched against the normalized path (see `normalize_path`) and the path as received.
+    /// Matched against the normalized path (see `normalize_path`), the path as received
+    /// and the normalized fully decoded path (e.g. with `%2F` decoded to `/`).
     /// Unless there's a `query` matcher, also against the path with the query as received,
     /// see `Target` for how these combine. E.g. `^/health$` doesn't exempt `/health?x`:
     /// add a `query` matcher to match the path alone, like `^$` (no query) or `.*` (any).
@@ -539,7 +583,7 @@ impl RequestMatcher {
 
         // Check if host matches
         if let Some(v) = &self.host {
-            result = result.min(Match::spellings(v, &target.hosts()));
+            result = result.min(Match::spellings(v, target.hosts()));
             if result == Match::No {
                 return result;
             }
@@ -1506,21 +1550,16 @@ mod test {
             assert!(rule.evaluate(&req));
 
             // The URI authority (absolute-form or `:authority`) takes precedence
-            // over the `Host` header, like in routing. But with HTTP/1 the `Host` header
-            // is what was matched before, so the blocking rules still apply to it,
-            // while the exempting ones need both to match.
-            let http1 = matches!(
-                http_ver,
-                Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
-            );
-
+            // over the `Host` header in routing. But a proxy forwards the `Host` header too,
+            // so the blocking rules apply to it as well, while the exempting ones need both
+            // to match.
             let req = Request::builder()
                 .version(http_ver)
                 .header("host", "lala")
                 .uri("https://other/foo")
                 .body("")
                 .unwrap();
-            assert_eq!(rule.evaluate(&req), http1, "{http_ver:?}");
+            assert!(rule.evaluate(&req), "{http_ver:?}");
             assert!(!rule.evaluate_strict(&req), "{http_ver:?}");
 
             let req = Request::builder()
@@ -1530,7 +1569,7 @@ mod test {
                 .body("")
                 .unwrap();
             assert!(rule.evaluate(&req), "{http_ver:?}");
-            assert_eq!(rule.evaluate_strict(&req), !http1, "{http_ver:?}");
+            assert!(!rule.evaluate_strict(&req), "{http_ver:?}");
 
             // `X-Forwarded-Host` takes precedence over both, like in routing
             let req = Request::builder()
@@ -1735,12 +1774,20 @@ mod test {
             "/api/v2/canister/aaaaa-aa/call/",
             "/api/v2/canister/aaaaa-aa/call/..",
             "/api/v2/canister/aaaaa-aa/query",
-            "/api/v2/canister/aaaaa-aa%2Fcall",
             "/api/v3/canister/aaaaa-aa/call",
         ] {
             let req = Request::builder().uri(uri).body("").unwrap();
             assert!(!rule.evaluate(&req), "{uri}");
         }
+
+        // Different for the router, but the same for a backend that decodes the separators:
+        // matches for blocking, but not for exempting
+        let req = Request::builder()
+            .uri("/api/v2/canister/aaaaa-aa%2Fcall")
+            .body("")
+            .unwrap();
+        assert!(rule.evaluate(&req));
+        assert!(!rule.evaluate_strict(&req));
     }
 
     #[test]
@@ -2142,6 +2189,63 @@ mod test {
                 Version::HTTP_11,
                 false,
             ),
+            // Other hosts the request names, canonicalized: a proxy forwards them as received
+            (
+                "host: ^admin\\.example\\.com$",
+                "/",
+                vec![
+                    ("host", "ADMIN.example.com:443"),
+                    ("x-forwarded-host", "public.example.com"),
+                ],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "host: ^admin\\.example\\.com$",
+                "http://admin.example.com/",
+                vec![("x-forwarded-host", "public.example.com")],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "host: ^admin\\.example\\.com$",
+                "/",
+                vec![("x-forwarded-host", "public.example.com, Admin.example.com")],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "host: ^admin\\.example\\.com$",
+                "/",
+                vec![
+                    ("x-forwarded-host", "public.example.com"),
+                    ("x-forwarded-host", "admin.example.com"),
+                ],
+                Version::HTTP_11,
+                true,
+            ),
+            // Encoded separators, which a backend could decode
+            (
+                "path: ^/admin(/|$)",
+                "/admin%2Fsecret",
+                vec![],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "path: ^/admin/secret$",
+                "/admin%2F%2Fsecret",
+                vec![],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "path: ^/admin(/|$)",
+                "/public%2Fadmin",
+                vec![],
+                Version::HTTP_11,
+                false,
+            ),
         ];
 
         for (matcher, uri, headers, version, applies) in &cases {
@@ -2286,6 +2390,33 @@ mod test {
                 Version::HTTP_11,
                 false,
             ),
+            // Every host the request names has to match
+            (
+                "host: ^public\\.example\\.com$",
+                "/",
+                vec![
+                    ("host", "public.example.com"),
+                    ("x-forwarded-host", "public.example.com"),
+                    ("x-forwarded-host", "admin.example.com"),
+                ],
+                Version::HTTP_11,
+                false,
+            ),
+            // Decoded too
+            (
+                "path: ^/public/[^/]+$",
+                "/public/a%2Fb",
+                vec![],
+                Version::HTTP_11,
+                false,
+            ),
+            (
+                "path: ^/public/",
+                "/public/a%2Fb",
+                vec![],
+                Version::HTTP_11,
+                true,
+            ),
         ];
 
         for (matcher, uri, headers, version, applies) in &cases {
@@ -2310,6 +2441,32 @@ mod test {
                 "{matcher} {uri} {headers:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_forwarded_host_undecodable_element() {
+        let rule = RequestMatcher {
+            host: Some(regex!(r"^admin\.example\.com$")),
+            path: None,
+            query: None,
+            methods: None,
+            headers: None,
+            country_code: None,
+        };
+
+        // The router can't decode the value and uses the Host header,
+        // while a backend could pick the first element
+        let req = Request::builder()
+            .uri("/")
+            .header("host", "public.example.com")
+            .header(
+                "x-forwarded-host",
+                HeaderValue::from_bytes(b"admin.example.com, \xff").unwrap(),
+            )
+            .body(())
+            .unwrap();
+        assert!(rule.evaluate(&req));
+        assert!(!rule.evaluate_strict(&req));
     }
 
     #[test]
@@ -3838,13 +3995,22 @@ mod test {
         assert!(parse_ruleset(b"{}").unwrap().is_empty());
         assert!(parse_ruleset(b"requests: []\n").unwrap().is_empty());
 
-        // An error response, with an error or a success status
-        for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK] {
+        // Error responses: with an error body and an error or a success status,
+        // and with an error status and a body that parses as an empty ruleset
+        for (status, body) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":"unavailable"}"#,
+            ),
+            (StatusCode::OK, r#"{"error":"unavailable"}"#),
+            (StatusCode::SERVICE_UNAVAILABLE, "{}"),
+            (StatusCode::NOT_FOUND, "requests: []\n"),
+        ] {
             let mut mock = MockClient::new();
             mock.expect_execute().returning(move |_req| {
                 let resp: reqwest::Response = Response::builder()
                     .status(status)
-                    .body(r#"{"error":"unavailable"}"#.to_string())
+                    .body(body.to_string())
                     .unwrap()
                     .into();
                 Ok(resp)
