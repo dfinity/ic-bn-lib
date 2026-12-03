@@ -141,11 +141,9 @@ serde_cbor = "0.11.2"
 serde_json = "1.0.132"
 serde_with = "3.14.0"
 serde_yaml_ng = "0.10"
-# Sev 8.0+ requires uuid 1.18+, which would raise the uuid floor below when sev-snp is enabled
-sev = { version = "7.1.0", default-features = false, features = [
-    "snp",
-    "crypto_nossl",
-] }
+# Only the SNP guest API (`Firmware::get_report`) is used. "crypto_nossl" would pull in rsa 0.9
+# (RUSTSEC-2023-0071), and "openssl" clashes with the "crypto_nossl" that dfinity/ic enables.
+sev = { version = "9.0.0", default-features = false, features = ["snp"] }
 sha1 = "0.11.0"
 sha2 = { version = "0.11.0" }
 show-option = "0.2"
@@ -174,9 +172,7 @@ tracing = { version = "0.1.40", features = ["attributes"] }
 url = "2.5.3"
 utoipa = { version = "6", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
-# Keep 1.12.1 as the floor: the dfinity/ic monorepo pins uuid to =1.12.1 for its
-# wasm32-unknown-unknown builds (https://github.com/uuid-rs/uuid/releases/tag/1.13.0)
-uuid = { version = "1.12.1", features = ["v7", "serde"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vrl = { version = "0.38.0", default-features = false, features = ["value"] }
 webpki-root-certs = "1.0.1"
 x509-parser = "0.18.1"
