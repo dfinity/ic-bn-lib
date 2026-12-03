@@ -77,6 +77,27 @@ async fn measure(env: &TestEnv, method: BenchMethod) -> anyhow::Result<u64> {
     Decode!(&result, u64).map_err(|e| anyhow!("failed to decode bench_measure result: {e}"))
 }
 
+/// Runs one cleanup pass from `start_key`, returning the instructions it consumed and the key
+/// the next pass of the sweep starts from.
+async fn measure_cleanup(
+    env: &TestEnv,
+    start_key: Option<String>,
+) -> anyhow::Result<(u64, Option<String>)> {
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_measure_cleanup",
+            Encode!(&start_key)?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_measure_cleanup failed: {e}"))?;
+
+    Decode!(&result, u64, Option<String>)
+        .map_err(|e| anyhow!("failed to decode bench_measure_cleanup result: {e}"))
+}
+
 /// Ordinary least-squares fit of `instructions ~= intercept + slope * domains`.
 fn linear_fit(points: &[(f64, f64)]) -> (f64, f64) {
     let n = points.len() as f64;
@@ -144,9 +165,11 @@ async fn test_instruction_scaling_with_domain_count() -> anyhow::Result<()> {
 
 /// Seeds `count` entries that `cleanup_stale_domains` has to remove (see `bench_seed_expired_domains`)
 async fn seed_expired(env: &TestEnv, count: u64, issued: bool) -> anyhow::Result<()> {
+    // Issued entries also store a certificate, which makes seeding them costlier
+    let max_chunk = if issued { SEED_CHUNK / 10 } else { SEED_CHUNK };
     let mut current = 0;
     while current < count {
-        let chunk = (count - current).min(SEED_CHUNK);
+        let chunk = (count - current).min(max_chunk);
         env.pic
             .update_call(
                 env.canister_id,
@@ -162,14 +185,16 @@ async fn seed_expired(env: &TestEnv, count: u64, issued: bool) -> anyhow::Result
     Ok(())
 }
 
-/// Each `cleanup_stale_domains` run must stay within the budget however many entries expired,
-/// and repeated runs must eventually remove all of them. Live entries are ordered before the
-/// expired ones, so that runs reach both their scan and removal limits, and the expired entries
-/// include issued ones, whose removal also deletes a stored certificate.
+/// Each pass of a `cleanup_stale_domains` sweep must stay within the budget however many entries
+/// expired, and one sweep must remove all of them. Live entries are ordered before the expired
+/// ones, so that the first pass reaches both its scan and removal limits and the passes resuming
+/// from it reach the removal limit. The first expired entries are issued ones, whose removal also
+/// deletes a stored certificate, so that the first pass is the costliest one possible.
 #[ignore]
 #[tokio::test]
 async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result<()> {
-    const LIVE_DOMAINS: u64 = 90_000;
+    // The scan limit (100,000) minus the removal limit (5,000) of a pass
+    const LIVE_DOMAINS: u64 = 95_000;
     const NEVER_ISSUED_DOMAINS: u64 = 50_000;
     const ISSUED_DOMAINS: u64 = 50_000;
 
@@ -178,16 +203,17 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
     let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
     let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
 
-    // Live entries (`bench-{i}.test`) are ordered before the never-issued expired ones
-    // (`bench-expired-{i}.test`), which are ordered before the issued ones
-    // (`bench-expired-issued-{i}.test`)
+    // Live entries (`bench-{i}.test`) are ordered before the issued expired ones
+    // (`bench-cert-expired-{i}.test`), which are ordered before the never-issued ones
+    // (`bench-expired-{i}.test`)
     seed_up_to(&env, LIVE_DOMAINS, 0).await?;
     seed_expired(&env, NEVER_ISSUED_DOMAINS, false).await?;
     seed_expired(&env, ISSUED_DOMAINS, true).await?;
 
     let mut remaining = NEVER_ISSUED_DOMAINS + ISSUED_DOMAINS;
-    while remaining > 0 {
-        let used = measure(&env, BenchMethod::CleanupStaleDomains).await?;
+    let mut start_key = None;
+    loop {
+        let (used, next_key) = measure_cleanup(&env, start_key.clone()).await?;
         let left = domain_count(&env).await?.saturating_sub(LIVE_DOMAINS);
         info!("cleanup_stale_domains: instructions={used} expired domains left={left}");
 
@@ -196,9 +222,19 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
             "cleanup_stale_domains used {used} instructions with {remaining} expired domains, \
              exceeding the {INSTRUCTION_LIMIT} budget"
         );
-        assert!(left < remaining, "cleanup_stale_domains made no progress");
+        // A pass either removes entries or moves the sweep forward
+        assert!(
+            left < remaining || next_key > start_key,
+            "cleanup_stale_domains made no progress"
+        );
         remaining = left;
+
+        if next_key.is_none() {
+            break;
+        }
+        start_key = next_key;
     }
+    assert_eq!(remaining, 0, "a sweep left expired domains");
     assert_eq!(domain_count(&env).await?, LIVE_DOMAINS);
 
     Ok(())

@@ -47,7 +47,7 @@ const MAX_BOUNDED_ENTRIES_PER_CLEANUP: usize = 1000;
 
 /// Maximum number of stale entries removed per cleanup run, so that a run's cost does not
 /// depend on how many entries expired at once (the next run of the sweep resumes)
-const MAX_REMOVED_ENTRIES_PER_CLEANUP: usize = 10_000;
+const MAX_REMOVED_ENTRIES_PER_CLEANUP: usize = 5_000;
 
 /// Maximum number of entries scanned per cleanup run (the next run of the sweep resumes)
 const MAX_SCANNED_ENTRIES_PER_CLEANUP: usize = 100_000;

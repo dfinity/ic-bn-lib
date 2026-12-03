@@ -52,7 +52,7 @@ fn bench_seed_domains(count: u64, start_index: u64) {
 /// never-issued entries whose registration has expired, like abandoned registrations (keyed
 /// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, entries whose
 /// certificate expired `EXPIRED_DOMAIN_EXPIRATION_TIME` ago, whose removal also deletes their
-/// stored certificate (keyed `bench-expired-issued-{start_index..start_index+count}.test`).
+/// stored certificate (keyed `bench-cert-expired-{start_index..start_index+count}.test`).
 #[update]
 fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
     let now = get_time_secs();
@@ -69,19 +69,31 @@ fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
                 continue;
             }
 
-            let domain = format!("bench-expired-issued-{}.test", start_index + i);
+            let domain = format!("bench-cert-expired-{}.test", start_index + i);
             let mut entry = DomainEntry::new(None, created_at);
             entry.not_before = Some(not_after.saturating_sub(1_000_000));
             entry.not_after = Some(not_after);
             state.domains.insert(domain.clone(), entry);
-            // Sized like an encrypted certificate chain and private key
+            // Sized like an encrypted certificate chain and private key, with high-valued bytes,
+            // which CBOR encodes in two bytes each like most bytes of a ciphertext
             let cert = CertificateEntry {
-                enc_cert: vec![0; 8192],
-                enc_priv_key: vec![0; 512],
+                enc_cert: vec![0xff; 8192],
+                enc_priv_key: vec![0xff; 512],
             };
             state.certificates.insert(domain, cert);
         }
     });
+}
+
+/// Runs one `cleanup_stale_domains` pass from `start_key` and returns the number of WASM
+/// instructions it consumed, along with the key the next pass of the sweep starts from.
+#[update]
+fn bench_measure_cleanup(start_key: Option<String>) -> (u64, Option<String>) {
+    let now = get_time_secs();
+    let start = instruction_counter();
+    let next_key = with_state_mut(|state| state.cleanup_stale_domains(now, start_key));
+
+    (instruction_counter() - start, next_key)
 }
 
 #[update]
