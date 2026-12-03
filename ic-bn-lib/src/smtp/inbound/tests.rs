@@ -279,7 +279,7 @@ async fn test_idle_session_ttl() {
     client.read_to_end(&mut buf).await.unwrap();
     assert_eq!(
         buf,
-        b"220 test ESMTP IC SMTP Gateway\r\n452 4.3.2 Session open for too long.\r\n"
+        b"220 test ESMTP IC SMTP Gateway\r\n421 4.3.2 Session open for too long.\r\n"
     );
 }
 
@@ -305,7 +305,7 @@ async fn test_greeting_delay_ttl() {
     client.read_to_end(&mut buf).await.unwrap();
     assert_eq!(
         buf,
-        b"220 test ESMTP IC SMTP Gateway\r\n452 4.3.2 Session open for too long.\r\n"
+        b"220 test ESMTP IC SMTP Gateway\r\n421 4.3.2 Session open for too long.\r\n"
     );
 }
 

@@ -267,7 +267,7 @@ impl<S: AsyncReadWrite> Session<S> {
 
         // Check if we are over session time quota
         if Instant::now() > self.counters.started + self.cfg.max_session_duration {
-            self.reply("452", "4.3.2", "Session open for too long.")
+            self.reply("421", "4.3.2", "Session open for too long.")
                 .await?;
             return Err(SessionError::TtlExceeded(
                 self.cfg.max_session_duration.as_secs(),
@@ -477,7 +477,7 @@ impl<S: AsyncReadWrite> Session<S> {
                         }
                         Err(_) => {
                             if self.counters.started.elapsed() >= self.cfg.max_session_duration {
-                                self.reply("452", "4.3.2", "Session open for too long.").await?;
+                                self.reply("421", "4.3.2", "Session open for too long.").await?;
                                 return Err(SessionError::TtlExceeded(
                                     self.cfg.max_session_duration.as_secs(),
                                 ));
