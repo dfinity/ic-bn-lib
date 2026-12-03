@@ -321,11 +321,27 @@ impl<S: AsyncReadWrite> Session<S> {
         }
     }
 
+    /// How long a single I/O operation with the client may take:
+    /// the idle timeout, but never past the end of the session TTL.
+    /// Applies to writes too, so a client that stops reading can't stall the session.
+    fn io_timeout(&self) -> Duration {
+        self.cfg.timeout.min(self.ttl_left())
+    }
+
+    /// Time left until the session TTL is over
+    fn ttl_left(&self) -> Duration {
+        self.cfg
+            .max_session_duration
+            .saturating_sub(self.counters.started.elapsed())
+    }
+
     /// Closes the connection
     pub async fn shutdown(&mut self) -> SessionResult<()> {
+        // Shutting down TLS writes close_notify, so it's bounded like any other write
+        let timeout = self.io_timeout().min(Duration::from_secs(10));
         self.stream
             .shutdown()
-            .timeout(Duration::from_secs(10))
+            .timeout(timeout)
             .await
             .context("shutdown timed out")?
             .context("shutdown failed")?;
