@@ -1,6 +1,6 @@
 use chacha20poly1305::{
     Key, KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{Aead, OsRng, Payload, rand_core::RngCore},
+    aead::{Aead, Generate, Payload},
 };
 
 use crate::custom_domains::base::traits::cipher::{CipherError, CiphersCertificates};
@@ -71,7 +71,8 @@ impl CertificateCipher {
 
         // Check above ensures this split won't panic
         let (nonce_bytes, ciphertext) = encrypted_data.split_at(NONCE_LEN);
-        let nonce = XNonce::from_slice(nonce_bytes);
+        let nonce = <&XNonce>::try_from(nonce_bytes)
+            .map_err(|_| CipherError::InvalidInput("Invalid nonce length".into()))?;
 
         self.cipher
             .decrypt(
@@ -96,9 +97,8 @@ impl CiphersCertificates for CertificateCipher {
             ));
         }
 
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = XNonce::from_slice(&nonce_bytes);
+        let nonce = XNonce::try_generate()
+            .map_err(|e| CipherError::EncryptionFailed(format!("Unable to generate nonce: {e}")))?;
 
         // The legacy format has no marker & no associated data
         let (magic, aad) = if self.mode == EncryptionMode::Legacy {
@@ -111,7 +111,7 @@ impl CiphersCertificates for CertificateCipher {
         let encrypted_data = self
             .cipher
             .encrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: data,
                     aad: &aad,
@@ -121,7 +121,7 @@ impl CiphersCertificates for CertificateCipher {
 
         let mut result = Vec::with_capacity(magic.len() + NONCE_LEN + encrypted_data.len());
         result.extend_from_slice(magic);
-        result.extend_from_slice(&nonce_bytes);
+        result.extend_from_slice(&nonce);
         result.extend_from_slice(&encrypted_data);
 
         Ok(result)
@@ -164,7 +164,7 @@ mod tests {
     impl CertificateCipher {
         /// Creates a new CertificateCipher with a randomly generated key.
         pub fn new_with_random_key() -> Self {
-            let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+            let key = Key::generate();
             Self::new(&key, EncryptionMode::Strict)
         }
     }
@@ -265,11 +265,8 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
 
     /// Produces a blob in the legacy format: `nonce || ciphertext`, without associated data.
     fn encrypt_legacy(key: &Key, data: &[u8]) -> Vec<u8> {
-        let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
-        let ct = XChaCha20Poly1305::new(key)
-            .encrypt(XNonce::from_slice(&nonce), data)
-            .unwrap();
+        let nonce = XNonce::generate();
+        let ct = XChaCha20Poly1305::new(key).encrypt(&nonce, data).unwrap();
         [nonce.as_slice(), &ct].concat()
     }
 
@@ -283,7 +280,7 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
         }
 
         // Even when legacy blobs are accepted, a bound blob can't be decrypted with another context
-        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let key = Key::generate();
         let cipher = CertificateCipher::new(&key, EncryptionMode::Bound);
         let encrypted = cipher.encrypt(b"secret", AAD).unwrap();
         assert!(cipher.decrypt(&encrypted, b"cert\0other.com").is_err());
@@ -292,7 +289,7 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
 
     #[test]
     fn test_legacy_blobs_only_decrypt_when_allowed() {
-        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let key = Key::generate();
         let legacy = encrypt_legacy(&key, b"secret");
 
         assert!(
@@ -311,7 +308,7 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
         let mut nonce = [0u8; NONCE_LEN];
         nonce[..MAGIC.len()].copy_from_slice(MAGIC);
         let ct = XChaCha20Poly1305::new(&key)
-            .encrypt(XNonce::from_slice(&nonce), b"secret".as_slice())
+            .encrypt(&XNonce::from(nonce), b"secret".as_slice())
             .unwrap();
         let legacy = [nonce.as_slice(), &ct].concat();
         assert_eq!(
@@ -324,7 +321,7 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
 
     #[test]
     fn test_legacy_mode_writes_the_legacy_format() {
-        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let key = Key::generate();
         let cipher = CertificateCipher::new(&key, EncryptionMode::Legacy);
         let encrypted = cipher.encrypt(b"secret", AAD).unwrap();
         assert!(cipher.is_legacy(&encrypted));
@@ -333,7 +330,7 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
         let (nonce, ct) = encrypted.split_at(NONCE_LEN);
         assert_eq!(
             XChaCha20Poly1305::new(&key)
-                .decrypt(XNonce::from_slice(nonce), ct)
+                .decrypt(<&XNonce>::try_from(nonce).unwrap(), ct)
                 .unwrap(),
             b"secret"
         );

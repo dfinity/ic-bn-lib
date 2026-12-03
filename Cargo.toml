@@ -35,8 +35,9 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 candid = "0.10.41"
 candid_parser = "0.4.2"
-# 0.11 breaks ZeroizeOnDrop it seems
-chacha20poly1305 = "0.10"
+# "zeroize" is opt-in since 0.11 and `Ticketer`'s ZeroizeOnDrop needs it. "rand_core" provides
+# `aead::Generate` for key and nonce generation even with aead 0.6.0.
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize", "rand_core"] }
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive", "string", "env"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
