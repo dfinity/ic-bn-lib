@@ -70,7 +70,7 @@ fn init(init_arg: InitArg) {
     }
 
     set_timer_interval(STALE_DOMAINS_CLEANUP_INTERVAL, async move || {
-        cleanup_stale_domains();
+        cleanup_stale_domains(None);
     });
 
     METRICS.with(|cell| {
@@ -79,11 +79,14 @@ fn init(init_arg: InitArg) {
     });
 }
 
-/// Runs one bounded cleanup pass and, if stale entries were left, continues in a new message
-fn cleanup_stale_domains() {
+/// Runs one bounded cleanup pass from `start_key` and continues the sweep in a new message
+/// until it reaches the end of the registry
+fn cleanup_stale_domains(start_key: Option<String>) {
     let now = get_time_secs();
-    if with_state_mut(|state| state.cleanup_stale_domains(now)) {
-        set_timer(Duration::ZERO, async { cleanup_stale_domains() });
+    if let Some(next_key) = with_state_mut(|state| state.cleanup_stale_domains(now, start_key)) {
+        set_timer(Duration::ZERO, async move {
+            cleanup_stale_domains(Some(next_key))
+        });
     }
 }
 

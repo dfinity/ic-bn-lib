@@ -46,8 +46,11 @@ const MAX_FAILURE_REASON_LEN: usize = 512;
 const MAX_BOUNDED_ENTRIES_PER_CLEANUP: usize = 1000;
 
 /// Maximum number of stale entries removed per cleanup run, so that a run's cost does not
-/// depend on how many entries expired at once (the rest is removed by the next runs)
+/// depend on how many entries expired at once (the next run of the sweep resumes)
 const MAX_REMOVED_ENTRIES_PER_CLEANUP: usize = 10_000;
+
+/// Maximum number of entries scanned per cleanup run (the next run of the sweep resumes)
+const MAX_SCANNED_ENTRIES_PER_CLEANUP: usize = 100_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEntry {
@@ -534,16 +537,33 @@ impl CanisterState {
     /// Also drops pending tasks that ran out of retries without being dropped by
     /// `submit_task_result` (e.g. rate-limited more than `MAX_TASK_FAILURES` times before
     /// that cap applied to them), so the domain can be resubmitted or removed.
-    /// At most `MAX_REMOVED_ENTRIES_PER_CLEANUP` entries are removed per run (the scan stops at
-    /// the next stale entry); returns whether stale entries were left for a further run.
-    pub fn cleanup_stale_domains(&mut self, now: UtcTimestamp) -> bool {
+    /// A run scans from `start_key` (or the first entry) at most
+    /// `MAX_SCANNED_ENTRIES_PER_CLEANUP` entries and removes at most
+    /// `MAX_REMOVED_ENTRIES_PER_CLEANUP` of them. Returns the key the next run of the sweep
+    /// has to start from, or `None` once the sweep reached the end of the registry.
+    pub fn cleanup_stale_domains(
+        &mut self,
+        now: UtcTimestamp,
+        start_key: Option<String>,
+    ) -> Option<String> {
         let mut domains_to_remove = Vec::new();
-        let mut stale_domains_left = false;
+        let mut next_key = None;
         let mut domains_to_update = Vec::new();
         let mut bounded_entries = 0;
 
-        for entry in self.domains.iter() {
+        let domains_iter = match &start_key {
+            Some(start_key) => self
+                .domains
+                .range((RangeBound::Included(start_key), RangeBound::Unbounded)),
+            None => self.domains.range(..),
+        };
+
+        for (scanned, entry) in domains_iter.enumerate() {
             let domain = entry.key().clone();
+            if scanned >= MAX_SCANNED_ENTRIES_PER_CLEANUP {
+                next_key = Some(domain);
+                break;
+            }
             let mut domain_entry = entry.value();
 
             let task_exhausted = domain_entry.task.is_some()
@@ -569,10 +589,8 @@ impl CanisterState {
             });
 
             if unregistered_too_long || cert_expired_too_long_ago {
-                // Once the cap is reached, the rest of the scan is left to the next run, which
-                // can remove what it finds
                 if domains_to_remove.len() >= MAX_REMOVED_ENTRIES_PER_CLEANUP {
-                    stale_domains_left = true;
+                    next_key = Some(domain);
                     break;
                 }
                 domains_to_remove.push(domain);
@@ -607,7 +625,7 @@ impl CanisterState {
             metrics.last_stale_domains_cleanup_time.set(now as i64);
         });
 
-        stale_domains_left
+        next_key
     }
 
     pub fn try_add_task_with_metrics(
@@ -2451,7 +2469,7 @@ mod tests {
                 Err(TryAddTaskError::AnotherTaskInProgress(_))
             ));
 
-            state.cleanup_stale_domains(now);
+            state.cleanup_stale_domains(now, None);
             assert_eq!(state.domains.get(&domain).unwrap().task, None);
 
             state
@@ -2466,7 +2484,7 @@ mod tests {
             state.domains.insert(domain.clone(), stuck.clone());
             let now = created_at + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
 
-            state.cleanup_stale_domains(now);
+            state.cleanup_stale_domains(now, None);
             assert!(state.domains.get(&domain).is_none());
         }
 
@@ -2477,7 +2495,7 @@ mod tests {
             taken.taken_at = Some(created_at + 200);
             state.domains.insert(domain.clone(), taken.clone());
 
-            state.cleanup_stale_domains(created_at + 1000);
+            state.cleanup_stale_domains(created_at + 1000, None);
             assert_eq!(state.domains.get(&domain).unwrap(), taken);
         }
     }
@@ -3514,7 +3532,7 @@ mod tests {
             rate_limit_failures_count: 0,
         });
         state.domains.insert("c.com".to_string(), entry.clone());
-        state.cleanup_stale_domains(renewal_at);
+        state.cleanup_stale_domains(renewal_at, None);
         let cleaned = state.domains.get(&"c.com".to_string()).unwrap();
         let reason = msg(cleaned.last_failure_reason.as_ref().unwrap());
         assert!(reason.len() <= MAX_FAILURE_REASON_LEN && long.starts_with(&reason));
@@ -3600,9 +3618,9 @@ mod tests {
                 .count()
         };
 
-        state.cleanup_stale_domains(renewal_at);
+        state.cleanup_stale_domains(renewal_at, None);
         assert_eq!(oversized(&state), total - MAX_BOUNDED_ENTRIES_PER_CLEANUP);
-        state.cleanup_stale_domains(renewal_at);
+        state.cleanup_stale_domains(renewal_at, None);
         assert_eq!(oversized(&state), 0);
         assert_eq!(state.domains.len(), total as u64);
     }
@@ -3670,7 +3688,7 @@ mod tests {
                 duration_secs: 1,
             };
             state.submit_task_result(task_result, fail_time).unwrap();
-            state.cleanup_stale_domains(fail_time);
+            state.cleanup_stale_domains(fail_time, None);
 
             let domain_entry = state.domains.get(&"flaky.com".to_string()).unwrap();
             assert_eq!(domain_entry.task, Some(TaskKind::Renew));
@@ -4204,7 +4222,7 @@ mod tests {
         assert_eq!(state.domains.len(), 9);
 
         // Run cleanup
-        state.cleanup_stale_domains(now);
+        state.cleanup_stale_domains(now, None);
 
         // Verify results - 4 domains remain (has-cert, in-flight, fresh, recently-expired-cert)
         assert_eq!(state.domains.len(), 4);
@@ -4659,14 +4677,14 @@ mod tests {
 
         // No task is ever executed: entries are kept within the expiration window...
         let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
-        state.cleanup_stale_domains(expiry - 1);
+        state.cleanup_stale_domains(expiry - 1, None);
         assert_eq!(state.domains.len(), state.max_domains);
 
         // ... and neither dispatched nor reclaimed later than that, although their tasks are
         // still queued (so re-leasing can't keep them alive)
         assert!(!state.has_next_task(expiry).unwrap());
         assert!(state.fetch_next_task(expiry).unwrap().is_none());
-        state.cleanup_stale_domains(expiry);
+        state.cleanup_stale_domains(expiry, None);
         assert_eq!(state.domains.len(), 0);
         state
             .try_add_task(input_task("new.com", TaskKind::Issue), expiry)
@@ -4687,10 +4705,37 @@ mod tests {
         }
 
         let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
-        assert!(state.cleanup_stale_domains(expiry));
+        let next_key = state.cleanup_stale_domains(expiry, None);
+        assert!(next_key.is_some());
         assert_eq!(state.domains.len(), 5);
-        assert!(!state.cleanup_stale_domains(expiry));
+        assert!(state.cleanup_stale_domains(expiry, next_key).is_none());
         assert_eq!(state.domains.len(), 0);
+    }
+
+    #[test]
+    fn test_cleanup_scans_a_limited_number_of_domains_per_run() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+
+        // Registered entries ordered before a stale one
+        for i in 0..MAX_SCANNED_ENTRIES_PER_CLEANUP {
+            let mut entry = DomainEntry::new(None, start);
+            entry.not_after = Some(expiry * 2);
+            state.domains.insert(format!("a-{i:06}.com"), entry);
+        }
+        state.domains.insert(
+            "b-stale.com".to_string(),
+            DomainEntry::new(Some(TaskKind::Issue), start),
+        );
+
+        // The first run stops before the stale entry, the next one resumes there
+        let next_key = state.cleanup_stale_domains(expiry, None);
+        assert_eq!(next_key.as_deref(), Some("b-stale.com"));
+        assert!(state.domains.contains_key(&"b-stale.com".to_string()));
+        assert!(state.cleanup_stale_domains(expiry, next_key).is_none());
+        assert!(!state.domains.contains_key(&"b-stale.com".to_string()));
+        assert_eq!(state.domains.len(), MAX_SCANNED_ENTRIES_PER_CLEANUP as u64);
     }
 
     #[test]

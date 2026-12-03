@@ -10,6 +10,7 @@
 
 use anyhow::anyhow;
 use candid::{CandidType, Decode, Encode, Principal};
+use ic_custom_domains_canister_api::STALE_DOMAINS_CLEANUP_INTERVAL;
 use serde::Deserialize;
 use tracing::info;
 
@@ -194,6 +195,67 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
         assert!(left < remaining, "cleanup_stale_domains made no progress");
         remaining = left;
     }
+
+    Ok(())
+}
+
+async fn domain_count(env: &TestEnv) -> anyhow::Result<u64> {
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_domain_count",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_domain_count failed: {e}"))?;
+
+    Decode!(&result, u64).map_err(|e| anyhow!("failed to decode bench_domain_count result: {e}"))
+}
+
+/// The cleanup timer alone removes more expired entries than one run may, even when they are
+/// ordered after more live entries than one run may scan: its runs continue the sweep in new
+/// messages, well before the next cleanup interval.
+#[ignore]
+#[tokio::test]
+async fn test_cleanup_timer_continues_until_expired_domains_are_gone() -> anyhow::Result<()> {
+    const LIVE_DOMAINS: u64 = 100_000;
+    const STALE_DOMAINS: u64 = 25_000;
+    const MAX_TICKS: usize = 50;
+
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    // Live entries (`bench-{i}.test`) are ordered before the expired ones (`bench-expired-{i}.test`)
+    seed_up_to(&env, LIVE_DOMAINS, 0).await?;
+    let mut current = 0;
+    while current < STALE_DOMAINS {
+        let chunk = (STALE_DOMAINS - current).min(SEED_CHUNK);
+        env.pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_seed_expired_domains",
+                Encode!(&chunk, &current)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_seed_expired_domains failed: {e}"))?;
+        current += chunk;
+    }
+    assert_eq!(domain_count(&env).await?, LIVE_DOMAINS + STALE_DOMAINS);
+
+    env.pic.advance_time(STALE_DOMAINS_CLEANUP_INTERVAL).await;
+    let mut ticks = 0;
+    while domain_count(&env).await? > LIVE_DOMAINS && ticks < MAX_TICKS {
+        env.pic.tick().await;
+        ticks += 1;
+    }
+    info!("cleanup timer ran for {ticks} ticks");
+
+    assert_eq!(domain_count(&env).await?, LIVE_DOMAINS);
 
     Ok(())
 }

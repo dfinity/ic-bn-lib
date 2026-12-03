@@ -89,7 +89,7 @@ fn bench_measure(method: BenchMethod) -> u64 {
             let _ = state.domains_nearing_expiration(now);
         }
         BenchMethod::CleanupStaleDomains => {
-            let _ = state.cleanup_stale_domains(now);
+            let _ = state.cleanup_stale_domains(now, None);
         }
     });
 
