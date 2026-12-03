@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use candid::Principal;
 use ic_cdk::{
     api::{accept_message, in_replicated_execution, msg_caller, time},
     init, inspect_message, post_upgrade, query, trap, update,
 };
-use ic_cdk_timers::set_timer_interval;
+use ic_cdk_timers::{set_timer, set_timer_interval};
 use ic_custom_domains_canister_api::{
     FetchTaskError, FetchTaskResult, GetDomainEntryError, GetDomainEntryResult,
     GetDomainStatusError, GetDomainStatusResult, GetLastChangeTimeError, GetLastChangeTimeResult,
@@ -15,10 +17,17 @@ use ic_custom_domains_canister_api::{
 use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 
 use crate::{
-    metrics::{METRICS, export_metrics_as_http_response},
-    state::{UtcTimestamp, export_expiring_domains_as_http_response, with_state, with_state_mut},
+    metrics::{METRICS, export_metrics_as_http_response, refresh_domain_stats},
+    state::{
+        UtcTimestamp, export_expiring_domains_as_http_response, refresh_expiring_domains,
+        with_state, with_state_mut,
+    },
     storage::AUTHORIZED_PRINCIPAL,
 };
+
+/// Interval of the refresh of the stats served by `http_request` for a registry too large for
+/// a query to scan
+const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
 
 #[cfg(feature = "bench")]
 mod bench;
@@ -71,6 +80,19 @@ fn init(init_arg: InitArg) {
         let now = get_time_secs();
         with_state_mut(|state| state.cleanup_stale_domains(now));
     });
+
+    // Refresh what `http_request` returns for a registry too large for a query to scan, right
+    // away and then periodically. Each timer runs in its own message, as a full scan may take a
+    // large part of the instruction limit of one.
+    for refresh in [
+        refresh_domain_stats as fn(UtcTimestamp),
+        refresh_expiring_domains,
+    ] {
+        set_timer(Duration::ZERO, async move { refresh(get_time_secs()) });
+        set_timer_interval(DOMAIN_STATS_REFRESH_INTERVAL, move || async move {
+            refresh(get_time_secs())
+        });
+    }
 
     METRICS.with(|cell| {
         let metrics = cell.borrow();

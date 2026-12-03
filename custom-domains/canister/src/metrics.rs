@@ -11,7 +11,7 @@ use prometheus::{
     register_gauge_with_registry, register_int_gauge_with_registry,
 };
 
-use crate::state::{UtcTimestamp, with_state};
+use crate::state::{MAX_QUERY_SCANNED_ENTRIES, UtcTimestamp, with_state};
 
 pub const TRY_ADD_TASK_FUNC: &str = "try_add_task";
 pub const FETCH_NEXT_TASK_FUNC: &str = "fetch_next_task";
@@ -143,25 +143,44 @@ pub fn recompute_metrics(now: UtcTimestamp) {
         cell.stable_memory_size.borrow_mut().set(memory);
         cell.cycle_balance.set(canister_cycle_balance() as f64);
 
-        let stats = with_state(|state| state.compute_stats(now));
-
-        cell.domains_nearing_expiration
-            .set(stats.domains_nearing_expiration as i64);
-
-        for (status, count) in stats.registrations.iter() {
-            let status: &'static str = status.into();
-            cell.domains_total
-                .with_label_values(&[status])
-                .set(*count as f64);
-        }
-
-        for (task_status, count) in stats.tasks.iter() {
-            let (status, task_kind) = task_status.as_str_pair();
-            cell.tasks_total
-                .with_label_values(&[task_kind, status])
-                .set(*count as f64);
+        // If the registry is too large for a query to scan (see `MAX_QUERY_SCANNED_ENTRIES`),
+        // the stats last stored by `refresh_domain_stats` are exported instead
+        if with_state(|state| state.domains.len()) <= MAX_QUERY_SCANNED_ENTRIES {
+            set_domain_stats(&cell, now);
         }
     });
+}
+
+/// Recomputes and stores the registry-wide stats. Run periodically in replicated mode, whose
+/// instruction limit a full scan fits into.
+pub fn refresh_domain_stats(now: UtcTimestamp) {
+    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now));
+}
+
+fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp) {
+    let stats = with_state(|state| state.compute_stats(now));
+
+    metrics
+        .domains_nearing_expiration
+        .set(stats.domains_nearing_expiration as i64);
+
+    for (status, count) in stats.registrations.iter() {
+        let status: &'static str = status.into();
+        metrics
+            .domains_total
+            .with_label_values(&[status])
+            .set(*count as f64);
+    }
+
+    // Drop the counts of task statuses that no longer occur, which stored stats would keep
+    metrics.tasks_total.reset();
+    for (task_status, count) in stats.tasks.iter() {
+        let (status, task_kind) = task_status.as_str_pair();
+        metrics
+            .tasks_total
+            .with_label_values(&[task_kind, status])
+            .set(*count as f64);
+    }
 }
 
 #[cfg(test)]

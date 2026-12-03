@@ -1,5 +1,6 @@
 use std::{
-    borrow::Cow, collections::HashMap, hash::Hash, ops::Bound as RangeBound, time::Duration,
+    borrow::Cow, cell::RefCell, collections::HashMap, hash::Hash, ops::Bound as RangeBound,
+    time::Duration,
 };
 
 use candid::Principal;
@@ -40,6 +41,12 @@ pub const MAX_EXPIRING_DOMAINS_LISTED: usize = 1_000;
 /// Maximum size in bytes of the `/expired_domains` body (names plus newline separators).
 /// The canister does not limit stored name lengths, so the count cap alone does not bound it.
 pub const MAX_EXPIRING_DOMAINS_BYTES: usize = 256 * 1024;
+
+/// Maximum number of domain entries read by one query call. A query execution is limited to
+/// 5B instructions, while reading an entry costs up to ~30k of them (measured for long names
+/// and failure reasons), so a query could not scan a registry of `MAX_STORED_DOMAINS` entries.
+/// This keeps the scans of queries below ~1.5B instructions.
+pub const MAX_QUERY_SCANNED_ENTRIES: u64 = 50_000;
 
 /// Maximum length (in bytes) of the message of a stored task failure reason
 const MAX_FAILURE_REASON_LEN: usize = 512;
@@ -319,12 +326,15 @@ pub struct CanisterState {
 }
 
 impl CanisterState {
-    /// Processes all domains and returns true if next task exists.
+    /// Processes all domains and returns true if next task exists. A registry too large for a
+    /// query to scan (see `MAX_QUERY_SCANNED_ENTRIES`) always returns true, so that the caller
+    /// falls back to `fetch_next_task`, which scans it all and returns `None` if there is none.
     pub fn has_next_task(&self, now: UtcTimestamp) -> HasNextTaskResult {
-        let has_task = self
-            .domains
-            .values()
-            .any(|entry| next_pending_task(&entry, now).is_some());
+        let has_task = self.domains.len() > MAX_QUERY_SCANNED_ENTRIES
+            || self
+                .domains
+                .values()
+                .any(|entry| next_pending_task(&entry, now).is_some());
 
         Ok(has_task)
     }
@@ -985,8 +995,17 @@ impl CanisterState {
 
         let mut count = 0;
 
-        for entry in domains_iter {
+        for (scanned, entry) in (0..).zip(domains_iter) {
             let domain = entry.key();
+
+            // Bound the entries read per call (see `MAX_QUERY_SCANNED_ENTRIES`), however many
+            // of them have no certificate: the page then ends early, with fewer than `limit`
+            // (possibly no) items, and the next one resumes from this entry.
+            if scanned >= MAX_QUERY_SCANNED_ENTRIES {
+                next_key = Some(domain.clone());
+                break;
+            }
+
             let domain_entry = entry.value();
 
             // Only include domains with an issued certificate and existing canister_id.
@@ -1223,10 +1242,29 @@ pub fn with_state_mut<R>(f: impl FnOnce(&mut CanisterState) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
+thread_local! {
+    /// Domains nearing expiration as last listed by `refresh_expiring_domains`
+    static EXPIRING_DOMAINS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lists the domains nearing expiration for `export_expiring_domains_as_http_response` to
+/// return when the registry is too large for a query to scan. Run periodically in replicated
+/// mode, whose instruction limit a full scan fits into.
+pub fn refresh_expiring_domains(now: UtcTimestamp) {
+    let domains = with_state(|state| state.domains_nearing_expiration(now));
+    EXPIRING_DOMAINS.set(domains);
+}
+
 /// Returns an HTTP response listing all domain names whose certificate is close to expire,
-/// one domain per line (text/plain).
+/// one domain per line (text/plain). If the registry is too large for a query to scan (see
+/// `MAX_QUERY_SCANNED_ENTRIES`), the list last made by `refresh_expiring_domains` is returned.
 pub fn export_expiring_domains_as_http_response(now: UtcTimestamp) -> HttpResponse {
-    let body = with_state(|state| state.domains_nearing_expiration(now).join("\n")); // This returns a String
+    let body = with_state(|state| {
+        (state.domains.len() <= MAX_QUERY_SCANNED_ENTRIES)
+            .then(|| state.domains_nearing_expiration(now))
+    })
+    .unwrap_or_else(|| EXPIRING_DOMAINS.with_borrow(Clone::clone))
+    .join("\n"); // This returns a String
 
     HttpResponseBuilder::ok()
         .header("Content-Type", "text/plain; charset=utf-8")
@@ -1758,6 +1796,84 @@ mod tests {
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.next_key, None);
         assert_eq!(result.items[0].domain, "website.io");
+    }
+
+    /// Inserts `count` entries without a certificate and without a dispatchable task
+    fn insert_unissued(state: &mut CanisterState, prefix: &str, count: u64, now: u64) {
+        for i in 0..count {
+            state
+                .domains
+                .insert(format!("{prefix}{i:06}.com"), DomainEntry::new(None, now));
+        }
+    }
+
+    #[test]
+    fn test_queries_scan_a_bounded_number_of_entries() {
+        let mut state = create_test_empty_state();
+        let now = 10_000;
+
+        // Runs of entries without a certificate before, between and after certified ones
+        insert_unissued(&mut state, "a", MAX_QUERY_SCANNED_ENTRIES + 1, now);
+        insert_registered(&mut state, "b.com", now + 100_000);
+        insert_unissued(&mut state, "c", MAX_QUERY_SCANNED_ENTRIES + 1, now);
+        insert_registered(&mut state, "d.com", now + 100_000);
+        insert_unissued(&mut state, "e", MAX_QUERY_SCANNED_ENTRIES + 1, now);
+
+        // Every certified domain is listed exactly once, and no page reads more entries
+        let mut listed = Vec::new();
+        let mut start_key = None;
+        let mut pages = 0;
+        loop {
+            let page = state
+                .list_certificates_page(ListCertificatesPageInput {
+                    start_key: start_key.clone(),
+                    limit: None,
+                })
+                .unwrap();
+            pages += 1;
+
+            let start = start_key.clone().unwrap_or_default();
+            let scanned = match &page.next_key {
+                Some(next_key) => state.domains.keys_range(start..next_key.clone()).count(),
+                None => state.domains.keys_range(start..).count(),
+            };
+            assert!(scanned as u64 <= MAX_QUERY_SCANNED_ENTRIES);
+
+            listed.extend(page.items.into_iter().map(|item| item.domain));
+            start_key = page.next_key;
+            if start_key.is_none() {
+                break;
+            }
+        }
+        assert_eq!(listed, vec!["b.com", "d.com"]);
+        assert_eq!(pages, 4);
+
+        // Too many entries for a query to check them all: the caller has to fetch the task
+        assert_eq!(state.has_next_task(now), Ok(true));
+        let excess = state.domains.len() - MAX_QUERY_SCANNED_ENTRIES;
+        let keys: Vec<String> = state.domains.keys().take(excess as usize).collect();
+        for key in keys {
+            state.domains.remove(&key);
+        }
+        assert_eq!(state.has_next_task(now), Ok(false));
+    }
+
+    #[test]
+    fn test_expiring_domains_of_registry_too_large_to_scan_are_refreshed() {
+        let body = |now| {
+            String::from_utf8(export_expiring_domains_as_http_response(now).body.to_vec()).unwrap()
+        };
+
+        // Nearing expiration from 11400
+        let now = 12_000;
+        with_state_mut(|state| insert_registered(state, "expiring.com", 10_000));
+        assert_eq!(body(now), "expiring.com");
+
+        with_state_mut(|state| insert_unissued(state, "a", MAX_QUERY_SCANNED_ENTRIES, now));
+        assert_eq!(body(now), "");
+
+        refresh_expiring_domains(now);
+        assert_eq!(body(now), "expiring.com");
     }
 
     #[test]
