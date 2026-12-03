@@ -62,8 +62,8 @@ impl SessionManager {
         match session.handle(shutdown_token.child_token()).await {
             Ok(v) => match v {
                 SessionUpgrade::No => {
-                    Self::notify(&session, None).await;
                     session.shutdown().await.ok();
+                    Self::notify(&session, None).await;
                 }
                 SessionUpgrade::StartTls => {
                     Self::handle_connection_tls(session, shutdown_token.child_token()).await
@@ -97,11 +97,11 @@ impl SessionManager {
                 debug!("{session}: TLS handshake succeeded");
 
                 match session.handle(shutdown_token.child_token()).await {
-                    // Clean exit (shutdown token): send close_notify & account for the session.
+                    // Clean exit (shutdown token): send close_notify, then account for the session.
                     // A TLS session never asks for another upgrade.
                     Ok(_) => {
-                        Self::notify(&session, None).await;
                         session.shutdown().await.ok();
+                        Self::notify(&session, None).await;
                     }
 
                     Err(e) => {
