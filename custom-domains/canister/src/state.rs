@@ -1,4 +1,6 @@
-use std::{borrow::Cow, collections::HashMap, hash::Hash, ops::Bound as RangeBound};
+use std::{
+    borrow::Cow, collections::HashMap, hash::Hash, ops::Bound as RangeBound, time::Duration,
+};
 
 use candid::Principal;
 use ic_custom_domains_canister_api::{
@@ -44,6 +46,11 @@ const MAX_FAILURE_REASON_LEN: usize = 512;
 
 /// Maximum number of entries whose oversized failure reasons are shortened per cleanup run
 const MAX_BOUNDED_ENTRIES_PER_CLEANUP: usize = 1000;
+
+/// Minimum time after a change of a domain's canister mapping before another `Update` task is
+/// accepted for it. Each change advances `last_change`, which makes every consumer re-download
+/// the whole registry, so the rate at which a single domain can cause that is bounded.
+const MIN_CANISTER_UPDATE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEntry {
@@ -96,6 +103,10 @@ pub struct DomainEntry {
     /// (timestamp-based ones included) can never be taken for a later one's.
     #[serde(default)]
     pub last_task_id: u64,
+    /// Timestamp of the last change of `canister_id` of the registered domain, if any
+    /// (see `MIN_CANISTER_UPDATE_INTERVAL`)
+    #[serde(default)]
+    pub canister_changed_at: Option<UtcTimestamp>,
 }
 
 /// Failure history and scheduling priority of a task
@@ -706,6 +717,15 @@ impl CanisterState {
                     return Err(TryAddTaskError::MissingCertificateForUpdate(domain));
                 }
 
+                // Bound how often a domain's canister mapping can change
+                if task.kind == TaskKind::Update
+                    && entry.canister_changed_at.is_some_and(|changed_at| {
+                        now < changed_at.saturating_add(MIN_CANISTER_UPDATE_INTERVAL.as_secs())
+                    })
+                {
+                    return Err(TryAddTaskError::AnotherTaskInProgress(domain));
+                }
+
                 // Keep aside the retry state of a renewal replaced by a `Delete`
                 entry.replaced_renewal =
                     (entry.task == Some(TaskKind::Renew)).then(|| RetryState {
@@ -735,6 +755,12 @@ impl CanisterState {
                     (task.kind, task.canister_id)
                 {
                     entry.bypass_validation = true;
+                    // Retargeting a registered domain changes what `list_certificates_page`
+                    // returns right away
+                    if entry.not_after.is_some() && entry.canister_id != Some(canister_id) {
+                        entry.canister_changed_at = Some(now);
+                        self.last_change.set(now);
+                    }
                     entry.canister_id = Some(canister_id);
                 }
 
@@ -837,9 +863,10 @@ impl CanisterState {
                 entry.failures_count = 0;
                 entry.last_fail_time = None;
                 entry.rate_limit_failures_count = 0;
-                self.last_change.set(now);
                 entry.task_created_at = None;
 
+                // `last_change` is only advanced when what `list_certificates_page` returns
+                // changes, as each advance makes every consumer re-download the whole registry
                 match output {
                     TaskOutput::Issue(output) => {
                         entry.canister_id = Some(output.canister_id);
@@ -852,14 +879,24 @@ impl CanisterState {
                                 enc_priv_key: output.enc_priv_key,
                             },
                         );
+                        self.last_change.set(now);
                     }
                     TaskOutput::Delete => {
                         self.domains.remove(&domain);
-                        self.certificates.remove(&domain);
+                        if self.certificates.remove(&domain).is_some()
+                            && entry.canister_id.is_some()
+                            && entry.not_after.is_some()
+                        {
+                            self.last_change.set(now);
+                        }
                         return Ok(());
                     }
                     TaskOutput::Update(canister_id) => {
-                        entry.canister_id = Some(canister_id);
+                        if entry.canister_id != Some(canister_id) {
+                            entry.canister_id = Some(canister_id);
+                            entry.canister_changed_at = Some(now);
+                            self.last_change.set(now);
+                        }
                     }
                 }
             }
@@ -4398,10 +4435,11 @@ mod tests {
         let task_id = 2u64;
         let canister_id = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
 
-        // Create a domain with a Delete task
+        // Create a registered domain with a Delete task
         let mut domain = DomainEntry::new(Some(TaskKind::Delete), now);
         domain.taken_at = Some(task_id);
         domain.canister_id = Some(canister_id);
+        domain.not_after = Some(now + 1000);
         state.domains.insert("test.com".to_string(), domain);
         state.certificates.insert(
             "test.com".to_string(),
@@ -4493,6 +4531,91 @@ mod tests {
 
         // Verify last_change timestamp updated
         assert_eq!(*state.last_change.get(), now);
+    }
+
+    #[test]
+    fn test_last_change_only_advances_when_listed_data_changes() {
+        let mut state = create_test_empty_state();
+        let now = 50_000;
+        insert_registered(&mut state, "d.com", now + 100_000);
+        let stored = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+        let other = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let run_update = |state: &mut CanisterState, canister_id, now| {
+            state.try_add_task(input_task("d.com", TaskKind::Update), now)?;
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            let result = TaskResult {
+                domain: "d.com".to_string(),
+                task_id: task.id,
+                task_kind: TaskKind::Update,
+                outcome: TaskOutcome::Success(TaskOutput::Update(canister_id)),
+                duration_secs: 1,
+            };
+            state.submit_task_result(result, now).unwrap();
+            Ok::<_, TryAddTaskError>(())
+        };
+
+        // Repeated updates reporting the stored canister change nothing, nor delay a real one
+        for t in now..now + 5 {
+            run_update(&mut state, stored, t).unwrap();
+            assert_eq!(*state.last_change.get(), 0);
+        }
+
+        // A changed mapping advances it, and further updates are refused for a while
+        run_update(&mut state, other, now + 10).unwrap();
+        assert_eq!(*state.last_change.get(), now + 10);
+        let entry = state.domains.get(&"d.com".to_string()).unwrap();
+        assert_eq!(entry.canister_id, Some(other));
+        let next_allowed = now + 10 + MIN_CANISTER_UPDATE_INTERVAL.as_secs();
+        assert!(matches!(
+            run_update(&mut state, stored, next_allowed - 1),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        run_update(&mut state, stored, next_allowed).unwrap();
+        assert_eq!(*state.last_change.get(), next_allowed);
+
+        // Deleting a domain that was never listed changes nothing either
+        let mut entry = DomainEntry::new(Some(TaskKind::Delete), now);
+        entry.taken_at = Some(now);
+        state.domains.insert("pending.com".to_string(), entry);
+        let result = TaskResult {
+            domain: "pending.com".to_string(),
+            task_id: now,
+            task_kind: TaskKind::Delete,
+            outcome: TaskOutcome::Success(TaskOutput::Delete),
+            duration_secs: 1,
+        };
+        state.submit_task_result(result, next_allowed + 1).unwrap();
+        assert_eq!(*state.last_change.get(), next_allowed);
+    }
+
+    #[test]
+    fn test_bypass_retarget_advances_last_change_when_submitted() {
+        let mut state = create_test_empty_state();
+        let now = 50_000;
+        insert_registered(&mut state, "d.com", now + 100_000);
+        let other = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let mut task = input_task("d.com", TaskKind::Update);
+        task.canister_id = Some(other);
+
+        // The mapping changes on submission, so that is when consumers are signalled
+        state.try_add_task(task.clone(), now).unwrap();
+        assert_eq!(*state.last_change.get(), now);
+        let scheduled = state.fetch_next_task(now).unwrap().unwrap();
+        let result = TaskResult {
+            domain: "d.com".to_string(),
+            task_id: scheduled.id,
+            task_kind: TaskKind::Update,
+            outcome: TaskOutcome::Success(TaskOutput::Update(other)),
+            duration_secs: 1,
+        };
+        state.submit_task_result(result, now + 1).unwrap();
+        assert_eq!(*state.last_change.get(), now);
+
+        // Retargeting is bound by the same interval
+        assert!(matches!(
+            state.try_add_task(task, now + 2),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
     }
 
     #[test]
