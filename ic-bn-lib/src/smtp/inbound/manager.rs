@@ -96,16 +96,25 @@ impl SessionManager {
             Ok(mut session) => {
                 debug!("{session}: TLS handshake succeeded");
 
-                if let Err(e) = session.handle(shutdown_token.child_token()).await {
-                    if !matches!(e, SessionError::Quit) {
-                        info!("{session}: error: {e:#}");
+                match session.handle(shutdown_token.child_token()).await {
+                    // Clean exit (shutdown token): send close_notify & account for the session.
+                    // A TLS session never asks for another upgrade.
+                    Ok(_) => {
+                        Self::notify(&session, None).await;
+                        session.shutdown().await.ok();
                     }
 
-                    if let Err(e) = session.shutdown().await {
-                        debug!("{session}: error closing connection: {e:#}");
-                    };
+                    Err(e) => {
+                        if !matches!(e, SessionError::Quit) {
+                            info!("{session}: error: {e:#}");
+                        }
 
-                    Self::notify(&session, Some(e)).await;
+                        if let Err(e) = session.shutdown().await {
+                            debug!("{session}: error closing connection: {e:#}");
+                        };
+
+                        Self::notify(&session, Some(e)).await;
+                    }
                 }
             }
 
@@ -741,6 +750,79 @@ mod test {
                 .with_label_values(&["v4", "", "quit"])
                 .get(),
             0
+        );
+        assert_eq!(
+            metrics
+                .session_duration
+                .with_label_values(&["v4", "TLSv1_3"])
+                .get_sample_count(),
+            1
+        );
+    }
+
+    /// A TLS session ended by the shutdown token must send close_notify & still be accounted for
+    #[tokio::test]
+    async fn test_handle_connection_starttls_shutdown_token() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut cfg = test_config();
+        cfg.tls_mode = SessionTlsMode::Allowed(tls_server_config());
+        cfg.notifications_handler = Some(Arc::new(Notifications(tx)));
+
+        let metrics = Metrics::new(&Registry::new());
+        let (server, mut client) = duplex(64 * 1024);
+        let token = CancellationToken::new();
+
+        let task = tokio::spawn({
+            let (metrics, token) = (metrics.clone(), token.clone());
+            async move {
+                SessionManager::handle_connection(
+                    server,
+                    SocketAddr::from_str("1.2.3.4:25").unwrap(),
+                    Arc::new(cfg),
+                    metrics,
+                    token,
+                )
+                .await;
+            }
+        });
+
+        let mut buf = vec![0; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], GREETING);
+
+        client.write_all(b"STARTTLS\r\n").await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"220 2.0.0 Ready to start TLS.\r\n");
+
+        let tls_cfg = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoopServerCertVerifier::default()))
+            .with_no_client_auth();
+        let mut client = TlsConnector::from(Arc::new(tls_cfg))
+            .connect(ServerName::try_from("foo").unwrap(), client)
+            .await
+            .unwrap();
+
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("session must finish promptly on shutdown")
+            .unwrap();
+
+        // close_notify is a clean TLS EOF
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+
+        let (meta, error) = rx.recv().await.unwrap();
+        assert!(error.is_none(), "{error:?}");
+        assert!(meta.tls_info.is_some());
+
+        assert_eq!(metrics.sessions_open.with_label_values(&["v4"]).get(), 0);
+        assert_eq!(
+            metrics
+                .sessions_processed
+                .with_label_values(&["v4", "TLSv1_3", ""])
+                .get(),
+            1
         );
         assert_eq!(
             metrics
