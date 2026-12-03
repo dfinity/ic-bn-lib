@@ -923,6 +923,8 @@ mod test {
             (Some(BYPASS_TOKEN), Some(WRONG_TOKEN), false),
             (Some(BYPASS_TOKEN), None, false),
             (None, Some(BYPASS_TOKEN), false),
+            // An empty configured token must not match an empty presented one
+            (Some(""), Some(""), false),
         ];
 
         for (configured, presented, expected) in cases {
@@ -1040,6 +1042,39 @@ mod test {
         assert_eq!(status, StatusCode::ACCEPTED);
         // The derived canister id wins, not the one from the query.
         assert_eq!(body["data"]["canister_id"], CANISTER_ID);
+    }
+
+    #[tokio::test]
+    async fn create_and_update_handlers_ignore_canister_id_when_the_configured_token_is_empty() {
+        for kind in [TaskKind::Issue, TaskKind::Update] {
+            let mut validator = MockValidatesDomains::new();
+            validator
+                .expect_validate()
+                .times(1)
+                .returning(|_| Box::pin(async { Ok(principal!(CANISTER_ID)) }));
+            // `validate_limited()` is intentionally not mocked: it must not be called.
+
+            let mut repository = MockRepository::new();
+            repository
+                .expect_try_add_task()
+                .withf(|t| t.canister_id.is_none())
+                .times(1)
+                .returning(|_| Box::pin(async { Ok(()) }));
+
+            // An empty Bearer token against an empty configured one
+            let state = service(repository, validator, Some(""));
+            let path = Path("example.org".to_string());
+            let q = query(false, Some(OTHER_CANISTER_ID));
+            let resp = if kind == TaskKind::Issue {
+                create_handler(state, path, q, bearer("")).await
+            } else {
+                update_handler(state, path, q, bearer("")).await
+            };
+
+            let (status, body) = into_json(resp).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(body["data"]["canister_id"], CANISTER_ID);
+        }
     }
 
     #[tokio::test]

@@ -390,9 +390,13 @@ pub fn truncate(s: &str, n: usize) -> &str {
     &s[..m]
 }
 
-/// Best-effort (w/o assembly) constant-time comparison for byte slices
+/// Best-effort (w/o assembly) constant-time comparison for byte slices.
+///
+/// Meant for checking a presented secret against the expected one, so empty slices never
+/// match: a secret that is configured but empty (e.g. a blank env var) must not authorize
+/// a request that presents an empty value.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    if a.is_empty() || a.len() != b.len() {
         return false;
     }
 
@@ -528,6 +532,11 @@ mod test {
         assert!(constant_time_eq(b"foo", b"foo"));
         assert!(!constant_time_eq(b"foo", b"bar"));
         assert!(!constant_time_eq(b"foobar", b"bar"));
+
+        // Empty values never match, not even each other
+        assert!(!constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"foo"));
+        assert!(!constant_time_eq(b"foo", b""));
     }
 
     #[test]
