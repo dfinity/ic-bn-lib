@@ -312,9 +312,14 @@ impl<S: AsyncReadWrite> Session<S> {
                                     is_last,
                                 } => {
                                     debug!("{self}: <- BDAT");
-                                    // Check if we will be past max message limit with this chunk
-                                    state = if self.data.message.len() + chunk_size
-                                        > self.cfg.max_message_size
+                                    // Check if we will be past max message limit with this chunk.
+                                    // `chunk_size` is client-controlled, so the sum must not overflow.
+                                    state = if self
+                                        .data
+                                        .message
+                                        .len()
+                                        .checked_add(chunk_size)
+                                        .is_none_or(|v| v > self.cfg.max_message_size)
                                     {
                                         SessionState::DataTooLarge(DummyDataReceiver::new_bdat(
                                             chunk_size,

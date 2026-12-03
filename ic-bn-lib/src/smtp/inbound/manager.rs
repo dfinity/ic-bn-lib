@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
+use prometheus::IntGauge;
 use tokio::io::AsyncWriteExt;
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +17,22 @@ use crate::{
         },
     },
 };
+
+/// Keeps the `sessions_open` gauge incremented while alive
+struct OpenSessionGuard(IntGauge);
+
+impl OpenSessionGuard {
+    fn new(gauge: IntGauge) -> Self {
+        gauge.inc();
+        Self(gauge)
+    }
+}
+
+impl Drop for OpenSessionGuard {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
 
 /// Manages the lifetime of a single SMTP session.
 ///
@@ -35,11 +52,13 @@ impl SessionManager {
         let remote_ip = remote_addr.ip().to_canonical();
         let mut session = Session::new(remote_ip, stream, params, metrics);
 
-        session
-            .metrics
-            .sessions_open
-            .with_label_values(&[remote_ip.family()])
-            .inc();
+        // Decrements the gauge on drop, so that it stays balanced even if the session panics
+        let _open_guard = OpenSessionGuard::new(
+            session
+                .metrics
+                .sessions_open
+                .with_label_values(&[remote_ip.family()]),
+        );
 
         match session.handle(shutdown_token.child_token()).await {
             Ok(v) => match v {
@@ -112,11 +131,6 @@ impl SessionManager {
             .inc();
         session
             .metrics
-            .sessions_open
-            .with_label_values(&[ip_family])
-            .dec();
-        session
-            .metrics
             .session_duration
             .with_label_values(&[ip_family, tls_proto])
             .observe(
@@ -161,10 +175,6 @@ impl<S: AsyncReadWrite> Session<S> {
                     .sessions_processed
                     .with_label_values(&[ip_family, "", error_lbl])
                     .inc();
-                self.metrics
-                    .sessions_open
-                    .with_label_values(&[ip_family])
-                    .dec();
                 self.metrics
                     .session_duration
                     .with_label_values(&[ip_family, ""])
@@ -436,10 +446,6 @@ mod test {
         let remote_ip = IpAddr::from_str("1.2.3.4").unwrap();
         let session = Session::new(remote_ip, server, Arc::new(cfg), metrics.clone());
 
-        // `handle_connection` is the one that increments this, so do it by hand
-        // to show that the failure path still balances it out
-        metrics.sessions_open.with_label_values(&["v4"]).inc();
-
         let client_task = tokio::spawn(async move {
             client
                 .write_all(b"definitely not a TLS ClientHello\r\n")
@@ -542,6 +548,36 @@ mod test {
                 .get(),
             1
         );
+    }
+
+    /// The open sessions gauge must be balanced even if the session task is torn down mid-flight
+    #[tokio::test]
+    async fn test_handle_connection_balances_gauge_when_aborted() {
+        let metrics = Metrics::new(&Registry::new());
+        let (server, mut client) = duplex(4096);
+
+        let task = tokio::spawn({
+            let metrics = metrics.clone();
+            async move {
+                SessionManager::handle_connection(
+                    server,
+                    SocketAddr::from_str("1.2.3.4:25").unwrap(),
+                    Arc::new(test_config()),
+                    metrics,
+                    CancellationToken::new(),
+                )
+                .await;
+            }
+        });
+
+        let mut buf = vec![0; 256];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], GREETING);
+        assert_eq!(metrics.sessions_open.with_label_values(&["v4"]).get(), 1);
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(metrics.sessions_open.with_label_values(&["v4"]).get(), 0);
     }
 
     /// An error other than QUIT goes down the same path: reply, close, notify
