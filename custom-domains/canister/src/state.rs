@@ -62,7 +62,8 @@ pub struct DomainEntry {
     /// at submission time, since `fetch_next_task` needs it *before* the task runs
     /// in order to tell the worker to trust it.
     pub canister_id: Option<Principal>,
-    /// Timestamp when the domain entry was created (set once and never updated)
+    /// Timestamp when the domain entry was created (only reset when `Issue` is
+    /// resubmitted for an entry that never got a certificate)
     pub created_at: UtcTimestamp,
     /// Timestamp when the current task was taken by a worker
     pub taken_at: Option<UtcTimestamp>,
@@ -548,13 +549,11 @@ impl CanisterState {
             // Remove domain if it stayed unregistered for more than UNREGISTERED_DOMAIN_EXPIRATION_TIME
             // This covers new registrations that fail to be completed
             // (`not_after` is only ever set alongside the certificate, so its absence
-            // reliably means no certificate has been issued yet)
-            let unregistered_too_long = domain_entry.not_after.is_none()
-                && domain_entry.task.is_none()
-                && now
-                    >= domain_entry
-                        .created_at
-                        .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
+            // reliably means no certificate has been issued yet).
+            // A pending task does not keep the entry alive (a backlog must not hold registry
+            // slots indefinitely), only one that a worker is currently executing.
+            let unregistered_too_long =
+                registration_expired(&domain_entry, now) && !task_leased(&domain_entry, now);
 
             // Remove domain if certificate expired more than EXPIRED_DOMAIN_EXPIRATION_TIME ago
             // This covers renewal failures of the certificate
@@ -622,12 +621,6 @@ impl CanisterState {
     }
 
     fn try_add_task(&mut self, task: InputTask, now: UtcTimestamp) -> TryAddTaskResult {
-        if self.domains.len() >= self.max_domains {
-            return Err(TryAddTaskError::InternalError(
-                "Maximum domains count reached".to_string(),
-            ));
-        }
-
         let domain = task.domain;
         let mut domain_entry = match self.domains.get(&domain) {
             Some(mut entry) => {
@@ -636,6 +629,22 @@ impl CanisterState {
                 // canister-generated Renew would drop the wildcard SAN.
                 if task.kind == TaskKind::Issue {
                     entry.wildcard = task.wildcard.unwrap_or(false);
+                }
+
+                // The task of an expired registration is no longer dispatched (see
+                // `next_pending_task`), so unless a worker is executing it, it is dropped
+                // rather than blocking a resubmission until `cleanup_stale_domains` runs
+                // (along with its expired lease, whose late result must not be taken for the
+                // new task's)
+                if registration_expired(&entry, now) && !task_leased(&entry, now) {
+                    entry.task = None;
+                    entry.taken_at = None;
+                }
+
+                // A registration retried after its `Issue` task ended gets a fresh
+                // UNREGISTERED_DOMAIN_EXPIRATION_TIME window (see `cleanup_stale_domains`)
+                if task.kind == TaskKind::Issue && entry.not_after.is_none() {
+                    entry.created_at = now;
                 }
 
                 // Deletion validation only checks that the `_canister-id` TXT record is
@@ -647,6 +656,17 @@ impl CanisterState {
                     && task.canister_id.is_none()
                 {
                     return Err(TryAddTaskError::Unauthorized);
+                }
+
+                // A `Delete` of an expired registration would never be dispatched, so the
+                // entry (which `cleanup_stale_domains` removes anyway) is removed right away
+                if task.kind == TaskKind::Delete
+                    && registration_expired(&entry, now)
+                    && !task_leased(&entry, now)
+                {
+                    self.domains.remove(&domain);
+                    self.certificates.remove(&domain);
+                    return Ok(());
                 }
 
                 // Prevent scheduling concurrent tasks for domain if:
@@ -724,6 +744,14 @@ impl CanisterState {
                 // Only `Issue` task can create new domain entry
                 if task.kind != TaskKind::Issue {
                     return Err(TryAddTaskError::DomainNotFound(domain));
+                }
+
+                // The capacity limit only applies to new entries, so that existing domains
+                // can still be updated or deleted when the registry is full
+                if self.domains.len() >= self.max_domains {
+                    return Err(TryAddTaskError::InternalError(
+                        "Maximum domains count reached".to_string(),
+                    ));
                 }
 
                 let mut entry = DomainEntry::new(Some(task.kind), now);
@@ -985,7 +1013,31 @@ impl CanisterState {
 }
 
 /// Determines the next pending task for a domain entry based on current state and time.
+/// Whether the entry never got a certificate and is older than
+/// UNREGISTERED_DOMAIN_EXPIRATION_TIME (`not_after` is only ever set alongside the certificate)
+fn registration_expired(entry: &DomainEntry, now: UtcTimestamp) -> bool {
+    entry.not_after.is_none()
+        && now
+            >= entry
+                .created_at
+                .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs())
+}
+
+/// Whether the entry's task is currently being executed by a worker (its lease hasn't expired)
+fn task_leased(entry: &DomainEntry, now: UtcTimestamp) -> bool {
+    entry
+        .taken_at
+        .is_some_and(|taken_at| now < taken_at.saturating_add(TASK_TIMEOUT.as_secs()))
+}
+
 fn next_pending_task(entry: &DomainEntry, now: UtcTimestamp) -> Option<TaskKind> {
+    // Never dispatch tasks of never-issued entries due for removal by `cleanup_stale_domains`,
+    // so that re-leasing them can't keep them alive (an attempt already leased can still
+    // submit its result)
+    if registration_expired(entry, now) {
+        return None;
+    }
+
     // A due renewal is scheduled unless a renewal or a not yet failed task is pending.
     // Failures of other tasks (which any API caller can submit) are deliberately ignored:
     // they must neither defer nor suppress the renewal. A failing `Renew` itself is
@@ -1940,7 +1992,8 @@ mod tests {
     fn test_renewal_scheduled_ahead_of_failing_backlog() {
         let mut state = create_test_empty_state();
         let start = 1000;
-        let renewal_at = 100_000;
+        // Within UNREGISTERED_DOMAIN_EXPIRATION_TIME of `start`, so the backlog is still served
+        let renewal_at = 50_000;
 
         // A large backlog of `Issue` tasks, all queued and failing before the renewal is due
         let backlog = 200;
@@ -1976,9 +2029,11 @@ mod tests {
         // A single worker, each attempt taking the worker's whole task timeout
         let attempt = 6 * 60;
 
-        // Enough always-failing renewals to keep the worker busy, as their attempts take far
-        // longer than the maximum back-off
-        let failing = 30;
+        // Enough always-failing renewals to keep the worker busy, as their attempts take
+        // longer than the maximum back-off (but few enough for their prioritized attempts to
+        // end within UNREGISTERED_DOMAIN_EXPIRATION_TIME, after which a never-issued entry is
+        // no longer dispatched)
+        let failing = 11;
         for i in 0..failing {
             insert_registered(&mut state, &format!("failing-{i}.com"), renewal_at);
         }
@@ -1986,7 +2041,7 @@ mod tests {
         state
             .try_add_task(input_task("new.com", TaskKind::Issue), renewal_at)
             .unwrap();
-        insert_registered(&mut state, "healthy.com", renewal_at + 24 * 3600);
+        insert_registered(&mut state, "healthy.com", renewal_at + 12 * 3600);
 
         let mut now = renewal_at;
         let mut dispatches = 0;
@@ -4051,13 +4106,29 @@ mod tests {
                 .insert("has-cert.com".to_string(), domain_with_cert);
         }
 
-        // Scenario 2: Domain with pending task should NOT be removed (even if old)
+        // Scenario 2: Old unregistered domain with a pending (queued or backing off) task
+        // should be removed, a pending task must not hold a registry slot indefinitely
         {
             let domain_with_task =
                 DomainEntry::new(Some(TaskKind::Issue), now - expiration_time - 3600);
             state
                 .domains
                 .insert("has-task.com".to_string(), domain_with_task);
+
+            let mut backing_off =
+                DomainEntry::new(Some(TaskKind::Issue), now - expiration_time - 3600);
+            backing_off.failures_count = 5;
+            backing_off.last_fail_time = Some(now - 10);
+            backing_off.taken_at = Some(now - TASK_TIMEOUT.as_secs()); // Lease timed out
+            state
+                .domains
+                .insert("backing-off.com".to_string(), backing_off);
+
+            // ... unless its task is being executed by a worker right now
+            let mut in_flight =
+                DomainEntry::new(Some(TaskKind::Issue), now - expiration_time - 3600);
+            in_flight.taken_at = Some(now - 10);
+            state.domains.insert("in-flight.com".to_string(), in_flight);
         }
 
         // Scenario 3: Fresh unregistered domain should NOT be removed
@@ -4115,17 +4186,17 @@ mod tests {
         }
 
         // Verify state
-        assert_eq!(state.domains.len(), 7);
+        assert_eq!(state.domains.len(), 9);
 
         // Run cleanup
         state.cleanup_stale_domains(now);
 
-        // Verify results - 4 domains remain (has-cert, has-task, fresh, recently-expired-cert)
+        // Verify results - 4 domains remain (has-cert, in-flight, fresh, recently-expired-cert)
         assert_eq!(state.domains.len(), 4);
 
         // Remaining domains
         assert!(state.domains.get(&"has-cert.com".to_string()).is_some());
-        assert!(state.domains.get(&"has-task.com".to_string()).is_some());
+        assert!(state.domains.get(&"in-flight.com".to_string()).is_some());
         assert!(state.domains.get(&"fresh.com".to_string()).is_some());
         assert!(
             state
@@ -4135,6 +4206,8 @@ mod tests {
         );
 
         // Removed domains
+        assert!(state.domains.get(&"has-task.com".to_string()).is_none());
+        assert!(state.domains.get(&"backing-off.com".to_string()).is_none());
         assert!(state.domains.get(&"old.com".to_string()).is_none());
         assert!(state.domains.get(&"just-expired.com".to_string()).is_none());
         assert!(state.domains.get(&"expired-cert.com".to_string()).is_none());
@@ -4501,5 +4574,197 @@ mod tests {
         assert!(
             matches!(result, Err(TryAddTaskError::InternalError(err) ) if err == "Maximum domains count reached")
         );
+    }
+
+    #[test]
+    fn test_full_registry_accepts_tasks_for_existing_domains() {
+        let mut state = create_test_empty_state();
+        state.max_domains = 3;
+        let now = 1000;
+
+        insert_registered(&mut state, "update.com", now + 100_000);
+        insert_registered(&mut state, "delete.com", now + 100_000);
+        // A never-issued entry whose `Issue` task ran out of retries
+        state
+            .domains
+            .insert("retry.com".to_string(), DomainEntry::new(None, now - 100));
+        assert_eq!(state.domains.len(), state.max_domains);
+
+        // New entries are refused
+        assert!(matches!(
+            state.try_add_task(input_task("new.com", TaskKind::Issue), now),
+            Err(TryAddTaskError::InternalError(err)) if err == "Maximum domains count reached"
+        ));
+
+        // Tasks for existing entries are subject to the normal checks only
+        state
+            .try_add_task(input_task("update.com", TaskKind::Update), now)
+            .unwrap();
+        state
+            .try_add_task(input_task("delete.com", TaskKind::Delete), now)
+            .unwrap();
+        state
+            .try_add_task(input_task("retry.com", TaskKind::Issue), now)
+            .unwrap();
+        assert!(matches!(
+            state.try_add_task(input_task("update.com", TaskKind::Delete), now),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+
+        // The resubmitted registration gets a fresh expiration window
+        assert_eq!(
+            state
+                .domains
+                .get(&"retry.com".to_string())
+                .unwrap()
+                .created_at,
+            now
+        );
+    }
+
+    #[test]
+    fn test_full_registry_of_pending_registrations_expires() {
+        let mut state = create_test_empty_state();
+        state.max_domains = 5;
+        let start = 1000;
+
+        for i in 0..state.max_domains {
+            state
+                .try_add_task(
+                    input_task(&format!("pending-{i}.com"), TaskKind::Issue),
+                    start,
+                )
+                .unwrap();
+        }
+        assert!(
+            state
+                .try_add_task(input_task("new.com", TaskKind::Issue), start)
+                .is_err()
+        );
+
+        // No task is ever executed: entries are kept within the expiration window...
+        let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        state.cleanup_stale_domains(expiry - 1);
+        assert_eq!(state.domains.len(), state.max_domains);
+
+        // ... and neither dispatched nor reclaimed later than that, although their tasks are
+        // still queued (so re-leasing can't keep them alive)
+        assert!(!state.has_next_task(expiry).unwrap());
+        assert!(state.fetch_next_task(expiry).unwrap().is_none());
+        state.cleanup_stale_domains(expiry);
+        assert_eq!(state.domains.len(), 0);
+        state
+            .try_add_task(input_task("new.com", TaskKind::Issue), expiry)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_expired_registration_can_be_resubmitted_before_cleanup() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+
+        state
+            .try_add_task(input_task("queued.com", TaskKind::Issue), start)
+            .unwrap();
+        state
+            .try_add_task(input_task("leased.com", TaskKind::Issue), start)
+            .unwrap();
+        let lease_start = expiry - 60;
+        let leased = state.fetch_next_task(lease_start).unwrap().unwrap();
+        let lease_timeout = lease_start + TASK_TIMEOUT.as_secs();
+        let queued = if leased.domain == "queued.com" {
+            "leased.com"
+        } else {
+            "queued.com"
+        };
+
+        // A queued task of an expired registration doesn't block its resubmission...
+        state
+            .try_add_task(input_task(queued, TaskKind::Issue), expiry)
+            .unwrap();
+        assert_eq!(
+            state.domains.get(&queued.to_string()).unwrap().created_at,
+            expiry
+        );
+        assert_eq!(
+            state.fetch_next_task(expiry).unwrap().unwrap().domain,
+            queued
+        );
+
+        // ... but one being executed by a worker does, until its lease expires
+        assert!(matches!(
+            state.try_add_task(input_task(&leased.domain, TaskKind::Issue), expiry),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        state
+            .try_add_task(input_task(&leased.domain, TaskKind::Issue), lease_timeout)
+            .unwrap();
+
+        // A late result of the expired lease isn't taken for the resubmitted task's
+        assert!(matches!(
+            state.submit_task_result(
+                TaskResult {
+                    domain: leased.domain.clone(),
+                    outcome: TaskOutcome::Failure(TaskFailReason::RateLimited),
+                    task_id: leased.id,
+                    task_kind: leased.kind,
+                    duration_secs: 1,
+                },
+                lease_timeout,
+            ),
+            Err(SubmitTaskError::NonExistingTaskSubmitted(_))
+        ));
+    }
+
+    #[test]
+    fn test_delete_of_expired_registration_is_completed_immediately() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        let canister_id = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+
+        for domain in ["queued.com", "leased.com"] {
+            state
+                .try_add_task(input_task(domain, TaskKind::Issue), start)
+                .unwrap();
+        }
+        let mut bypass = input_task("bypass.com", TaskKind::Issue);
+        bypass.canister_id = Some(canister_id);
+        state.try_add_task(bypass, start).unwrap();
+        state.domains.insert("leased.com".to_string(), {
+            let mut entry = state.domains.get(&"leased.com".to_string()).unwrap();
+            entry.taken_at = Some(expiry - 60);
+            entry
+        });
+
+        // Within the expiration window a `Delete` doesn't replace the pending `Issue`
+        assert!(matches!(
+            state.try_add_task(input_task("queued.com", TaskKind::Delete), expiry - 1),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+
+        // Afterwards it removes the entry right away, as its task would never be dispatched
+        state
+            .try_add_task(input_task("queued.com", TaskKind::Delete), expiry)
+            .unwrap();
+        assert!(state.domains.get(&"queued.com".to_string()).is_none());
+
+        // ... still requiring the bypass token for a bypass-registered domain
+        assert!(matches!(
+            state.try_add_task(input_task("bypass.com", TaskKind::Delete), expiry),
+            Err(TryAddTaskError::Unauthorized)
+        ));
+        let mut delete = input_task("bypass.com", TaskKind::Delete);
+        delete.canister_id = Some(canister_id);
+        state.try_add_task(delete, expiry).unwrap();
+        assert!(state.domains.get(&"bypass.com".to_string()).is_none());
+
+        // ... and not while a worker is executing its task
+        assert!(matches!(
+            state.try_add_task(input_task("leased.com", TaskKind::Delete), expiry),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        assert!(state.domains.get(&"leased.com".to_string()).is_some());
     }
 }
