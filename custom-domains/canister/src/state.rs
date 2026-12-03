@@ -487,9 +487,10 @@ impl CanisterState {
             .filter(|name| name.len() <= MAX_EXPIRING_DOMAINS_BYTES)
             .take(MAX_EXPIRING_DOMAINS_LISTED)
             .take_while(|name| {
-                // Each name after the first is preceded by a '\n' separator.
-                bytes += name.len() + usize::from(bytes > 0);
-                bytes <= MAX_EXPIRING_DOMAINS_BYTES
+                // Count a '\n' after every name: the joined body has one fewer, so it is
+                // `bytes - 1` long. This stays exact even when a name is empty.
+                bytes += name.len() + 1;
+                bytes <= MAX_EXPIRING_DOMAINS_BYTES + 1
             })
             .collect();
 
@@ -1457,6 +1458,31 @@ mod tests {
         // The oversized name sorts first, but must not hide the names after it.
         let result = state.domains_nearing_expiration(2400);
         assert_eq!(result, vec!["b.com", "c.com"]);
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_byte_cap_counts_separators_after_empty_name() {
+        let insert = |state: &mut CanisterState, name: String| {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state.domains.insert(name, entry);
+        };
+        let full = "a".repeat(MAX_EXPIRING_DOMAINS_BYTES);
+
+        // A name of exactly the budget fits on its own.
+        let mut state = create_test_empty_state();
+        insert(&mut state, full.clone());
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result.join("\n").len(), MAX_EXPIRING_DOMAINS_BYTES);
+
+        // After an empty name, the separator would push it one byte over the budget.
+        let mut state = create_test_empty_state();
+        insert(&mut state, String::new());
+        insert(&mut state, full);
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result, vec![String::new()]);
+        assert!(result.join("\n").len() <= MAX_EXPIRING_DOMAINS_BYTES);
     }
 
     #[test]
