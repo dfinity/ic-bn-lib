@@ -361,4 +361,42 @@ dgRorYITGPPGkpNDgU2XPWTpU1nw8pHoTpWUUZFYE/uTWw3xSPTLom8Jf9czMefjM6oI3nPVzYrZBeAJ
         assert_eq!(cipher.decrypt(&bound, AAD).unwrap(), b"secret");
         assert!(cipher.decrypt(&bound, b"cert\0other.com").is_err());
     }
+
+    /// Test vector from draft-irtf-cfrg-xchacha-03, Appendix A.3.1. Stored blobs must stay readable,
+    /// so this pins the algorithm and the `nonce || ciphertext || tag` layout across upgrades.
+    #[test]
+    fn test_xchacha20poly1305_known_answer() {
+        let key: [u8; 32] = std::array::from_fn(|i| 0x80 + i as u8);
+        let nonce: [u8; NONCE_LEN] = std::array::from_fn(|i| 0x40 + i as u8);
+        let aad = hex::decode("50515253c0c1c2c3c4c5c6c7").unwrap();
+        let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let ct_tag = hex::decode(concat!(
+            "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb",
+            "731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452",
+            "2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9",
+            "21f9664c97637da9768812f615c68b13b52e",
+            "c0875924c1c7987947deafd8780acf49",
+        ))
+        .unwrap();
+
+        // Encryption produces exactly `ciphertext || tag`
+        let ct = XChaCha20Poly1305::new(&Key::from(key))
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(ct, ct_tag);
+
+        // A stored `nonce || ciphertext || tag` blob decrypts through the production code path
+        let cipher = CertificateCipher::new(&Key::from(key), EncryptionMode::Strict);
+        let blob = [nonce.as_slice(), &ct_tag].concat();
+        assert_eq!(
+            cipher.decrypt_raw(&blob, &aad).unwrap(),
+            plaintext.as_slice()
+        );
+    }
 }
