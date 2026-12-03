@@ -1,12 +1,14 @@
 //! Test-only endpoints for measuring how many WASM instructions `CanisterState`'s
-//! full-scan methods consume as a function of the number of domains held.
+//! full-scan methods consume as a function of the number of domains held, plus a proxy that
+//! makes inter-canister `http_request` calls to test replicated-execution access control.
 //!
 //! Gated behind the `bench` feature so none of this ships in a production build: it lets
 //! the caller inject arbitrary synthetic domain entries directly into stable storage,
 //! bypassing every validation `try_add_task` normally applies.
 
-use candid::CandidType;
-use ic_cdk::{api::instruction_counter, update};
+use candid::{CandidType, Principal};
+use ic_cdk::{api::instruction_counter, call::Call, update};
+use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
 
 use crate::{
@@ -72,4 +74,26 @@ fn bench_measure(method: BenchMethod) -> u64 {
     });
 
     instruction_counter() - start
+}
+
+/// Calls `http_request` on `target` as an inter-canister call, which runs in replicated mode
+/// and bypasses `inspect_message`. Returns the HTTP status code, or the reject message.
+#[update]
+async fn bench_call_http_request(target: Principal, path: String) -> Result<u16, String> {
+    let request = HttpRequest {
+        method: "GET".to_string(),
+        url: path,
+        headers: vec![],
+        body: Default::default(),
+    };
+
+    let response = Call::unbounded_wait(target, "http_request")
+        .with_arg(request)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    response
+        .candid::<HttpResponse>()
+        .map(|response| response.status_code)
+        .map_err(|err| err.to_string())
 }

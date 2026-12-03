@@ -32,6 +32,13 @@ use crate::{
 /// Timestamp representing seconds in UTC since the UNIX epoch (January 1, 1970).
 pub type UtcTimestamp = u64;
 
+/// Maximum number of domain names returned by `/expired_domains`.
+pub const MAX_EXPIRING_DOMAINS_LISTED: usize = 1_000;
+
+/// Maximum size in bytes of the `/expired_domains` body (names plus newline separators).
+/// The canister does not limit stored name lengths, so the count cap alone does not bound it.
+pub const MAX_EXPIRING_DOMAINS_BYTES: usize = 256 * 1024;
+
 /// Maximum length (in bytes) of the message of a stored task failure reason
 const MAX_FAILURE_REASON_LEN: usize = 512;
 
@@ -466,13 +473,25 @@ impl CanisterState {
     }
 
     /// Returns the names of all domains whose certificate is close to expire
-    /// (remaining validity < CERT_EXPIRATION_ALERT_THRESHOLD of total validity).
+    /// (remaining validity < CERT_EXPIRATION_ALERT_THRESHOLD of total validity),
+    /// capped at `MAX_EXPIRING_DOMAINS_LISTED` names and `MAX_EXPIRING_DOMAINS_BYTES` bytes
+    /// (when joined with newlines) to keep the response size bounded.
     pub fn domains_nearing_expiration(&self, now: UtcTimestamp) -> Vec<String> {
+        let mut bytes = 0;
         let mut result: Vec<String> = self
             .domains
             .iter()
             .filter(|entry| entry.value().is_nearing_expiration(now))
             .map(|entry| entry.key().clone())
+            // A name that cannot fit even alone would otherwise stop the listing below.
+            .filter(|name| name.len() <= MAX_EXPIRING_DOMAINS_BYTES)
+            .take(MAX_EXPIRING_DOMAINS_LISTED)
+            .take_while(|name| {
+                // Count a '\n' after every name: the joined body has one fewer, so it is
+                // `bytes - 1` long. This stays exact even when a name is empty.
+                bytes += name.len() + 1;
+                bytes <= MAX_EXPIRING_DOMAINS_BYTES + 1
+            })
             .collect();
 
         result.sort();
@@ -1383,6 +1402,87 @@ mod tests {
             empty_state.domains_nearing_expiration(2000).is_empty(),
             "Empty state should return empty vec"
         );
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_is_capped() {
+        let mut state = create_test_empty_state();
+        for i in 0..MAX_EXPIRING_DOMAINS_LISTED + 10 {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state.domains.insert(format!("d{i:05}.com"), entry);
+        }
+
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result.len(), MAX_EXPIRING_DOMAINS_LISTED);
+        assert_eq!(result.first().map(String::as_str), Some("d00000.com"));
+        assert_eq!(result.last().map(String::as_str), Some("d00999.com"));
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_is_capped_by_bytes() {
+        let mut state = create_test_empty_state();
+        // 100 names of 4 KiB each would be ~400 KiB, above `MAX_EXPIRING_DOMAINS_BYTES`.
+        for i in 0..100 {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state
+                .domains
+                .insert(format!("d{i:03}.{}", "a".repeat(4096 - 5)), entry);
+        }
+
+        let result = state.domains_nearing_expiration(2400);
+        let body_len = result.join("\n").len();
+        assert!(
+            body_len <= MAX_EXPIRING_DOMAINS_BYTES,
+            "body is {body_len} bytes"
+        );
+        // 63 names (63 * 4096 + 62 separators) fit, the 64th would exceed 256 KiB.
+        assert_eq!(result.len(), 63);
+        assert!(result[0].starts_with("d000."));
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_skips_names_over_the_byte_budget() {
+        let mut state = create_test_empty_state();
+        let oversized = format!("a.{}", "a".repeat(MAX_EXPIRING_DOMAINS_BYTES));
+        for name in [oversized.as_str(), "b.com", "c.com"] {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state.domains.insert(name.to_string(), entry);
+        }
+
+        // The oversized name sorts first, but must not hide the names after it.
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result, vec!["b.com", "c.com"]);
+    }
+
+    #[test]
+    fn test_domains_nearing_expiration_byte_cap_counts_separators_after_empty_name() {
+        let insert = |state: &mut CanisterState, name: String| {
+            let mut entry = DomainEntry::new(None, 1000);
+            entry.not_before = Some(1500);
+            entry.not_after = Some(2500);
+            state.domains.insert(name, entry);
+        };
+        let full = "a".repeat(MAX_EXPIRING_DOMAINS_BYTES);
+
+        // A name of exactly the budget fits on its own.
+        let mut state = create_test_empty_state();
+        insert(&mut state, full.clone());
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result.join("\n").len(), MAX_EXPIRING_DOMAINS_BYTES);
+
+        // After an empty name, the separator would push it one byte over the budget.
+        let mut state = create_test_empty_state();
+        insert(&mut state, String::new());
+        insert(&mut state, full);
+        let result = state.domains_nearing_expiration(2400);
+        assert_eq!(result, vec![String::new()]);
+        assert!(result.join("\n").len() <= MAX_EXPIRING_DOMAINS_BYTES);
     }
 
     #[test]
