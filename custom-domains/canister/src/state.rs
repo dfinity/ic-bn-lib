@@ -573,7 +573,8 @@ impl CanisterState {
             });
 
             if unregistered_too_long || cert_expired_too_long_ago {
-                domains_to_remove.push(domain);
+                let listed = domain_entry.canister_id.is_some() && domain_entry.not_after.is_some();
+                domains_to_remove.push((domain, listed));
                 continue;
             }
 
@@ -595,9 +596,13 @@ impl CanisterState {
 
         // Remove expired/unregistered domains, along with any associated certificate
         // data so it doesn't linger orphaned in the certificates map.
-        for domain in domains_to_remove {
+        let mut listed_removed = false;
+        for (domain, listed) in domains_to_remove {
             self.domains.remove(&domain);
-            self.certificates.remove(&domain);
+            listed_removed |= self.certificates.remove(&domain).is_some() && listed;
+        }
+        if listed_removed {
+            self.record_change(now);
         }
 
         METRICS.with(|cell| {
@@ -4137,6 +4142,26 @@ mod tests {
         );
         let entry = state.domains.get(&"never-issued.com".to_string()).unwrap();
         assert_eq!(entry.task, None);
+    }
+
+    #[test]
+    fn test_cleanup_advances_last_change_only_when_removing_listed_domains() {
+        let mut state = create_test_empty_state();
+        let now = 1_000_000;
+
+        // Removing a registration that never got a certificate changes nothing listed
+        let stale = DomainEntry::new(None, now - UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
+        state.domains.insert("unregistered.com".to_string(), stale);
+        state.cleanup_stale_domains(now);
+        assert!(state.domains.get(&"unregistered.com".to_string()).is_none());
+        assert_eq!(*state.last_change.get(), 0);
+
+        // Removing a listed domain whose certificate expired long ago does
+        let renewal_at = now - EXPIRED_DOMAIN_EXPIRATION_TIME.as_secs() - 3400;
+        insert_registered(&mut state, "expired.com", renewal_at);
+        state.cleanup_stale_domains(now);
+        assert!(state.domains.get(&"expired.com".to_string()).is_none());
+        assert_eq!(*state.last_change.get(), now);
     }
 
     #[test]
