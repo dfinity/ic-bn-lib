@@ -1,15 +1,20 @@
 use std::{
     fmt::Display,
+    future::poll_fn,
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll, ready},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow};
 use axum::{Router, body::Body, extract::Request, response::IntoResponse};
+use bytes::Bytes;
 use http::{Response, StatusCode};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::{rt::TokioIo, server::conn::auto::Builder};
@@ -67,13 +72,127 @@ tokio::task_local! {
     static REQUEST_STATE: UnboundedSender<RequestState>;
 }
 
+/// Largest data chunk handed to Hyper by an HTTP/2 response body, see [`ResponseBody`]
+const MAX_STREAM_CHUNK: usize = 16384;
+
+/// Since when the response body of the HTTP/2 stream served by a task waits for the client
+/// to accept the data that it has handed to Hyper. `None` if it doesn't wait for that.
+#[derive(Clone, Default)]
+struct SendStall(Arc<Mutex<Option<tokio::time::Instant>>>);
+
+impl SendStall {
+    fn set(&self, v: Option<tokio::time::Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+
+    fn get(&self) -> Option<tokio::time::Instant> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+tokio::task_local! {
+    /// Send stall tracker of the HTTP/2 stream that the current task serves
+    static SEND_STALL: SendStall;
+}
+
+/// Response body that reports to the [`SendStall`] of its HTTP/2 stream, if any.
+///
+/// Hyper polls the body for the next chunk only once the previous one has flow-control
+/// capacity, so a chunk that waits too long means that the client doesn't accept the data.
+/// Chunks are capped at [`MAX_STREAM_CHUNK`] bytes so that a progressing download is polled
+/// regularly, and the last byte of each chunk is handed over separately, so that the body can
+/// only finish once all its data has flow-control capacity and is not left buffered in the
+/// HTTP/2 connection without supervision.
+struct ResponseBody<B> {
+    inner: B,
+    stall: Option<SendStall>,
+    rest: Bytes,
+}
+
+impl<B> ResponseBody<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner,
+            stall: SEND_STALL.try_with(Clone::clone).ok(),
+            rest: Bytes::new(),
+        }
+    }
+}
+
+impl<B> Drop for ResponseBody<B> {
+    fn drop(&mut self) {
+        if let Some(v) = &self.stall {
+            v.set(None);
+        }
+    }
+}
+
+impl<B: HttpBody<Data = Bytes> + Unpin> HttpBody for ResponseBody<B> {
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        let Some(stall) = &this.stall else {
+            return Pin::new(&mut this.inner).poll_frame(cx);
+        };
+
+        // Hyper asks for more, so the previous chunk is accepted
+        stall.set(None);
+
+        if this.rest.is_empty() {
+            let frame = match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Ok(v)) => v,
+                v => return Poll::Ready(v),
+            };
+
+            // Empty data and trailers need no flow-control capacity
+            match frame.into_data() {
+                Ok(v) if !v.is_empty() => this.rest = v,
+                v => return Poll::Ready(Some(Ok(v.map_or_else(|x| x, Frame::data)))),
+            }
+        }
+
+        let len = if this.rest.len() > 1 {
+            (this.rest.len() - 1).min(MAX_STREAM_CHUNK)
+        } else {
+            1
+        };
+
+        stall.set(Some(tokio::time::Instant::now()));
+        Poll::Ready(Some(Ok(Frame::data(this.rest.split_to(len)))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let hint = self.inner.size_hint();
+        let mut v = SizeHint::new();
+        v.set_lower(hint.lower() + self.rest.len() as u64);
+        if let Some(x) = hint.upper() {
+            v.set_upper(x + self.rest.len() as u64);
+        }
+        v
+    }
+}
+
 /// Hyper executor that counts the tasks it spawns for a connection as requests in flight.
 ///
 /// Hyper serves HTTP/2 streams and tunnels (successful CONNECT, e.g. WebSockets) in such
 /// tasks. A tunnel outlives its request and response, so its task is the only thing that
 /// tracks its lifetime.
+///
+/// If the response body of a stream waits longer than `stall_timeout` for the client to accept
+/// its data (see [`ResponseBody`]), the task is dropped, which resets the stream and releases it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ConnExecutor;
+pub(crate) struct ConnExecutor {
+    pub(crate) stall_timeout: Option<Duration>,
+}
 
 impl<F> hyper::rt::Executor<F> for ConnExecutor
 where
@@ -91,11 +210,39 @@ where
             let _ = tx.send(RequestState::End);
         });
 
+        let stall_timeout = self.stall_timeout;
+        let stall = SendStall::default();
+
         // Tasks spawned from this one (e.g. a tunnel from its stream) report to the same connection
-        tokio::spawn(REQUEST_STATE.scope(state_tx, async move {
-            let _end_guard = end_guard;
-            fut.await
-        }));
+        tokio::spawn(REQUEST_STATE.scope(
+            state_tx,
+            SEND_STALL.scope(stall.clone(), async move {
+                let _end_guard = end_guard;
+                let mut fut = std::pin::pin!(fut);
+                let mut timer = std::pin::pin!(sleep(Duration::ZERO));
+
+                poll_fn(|cx| {
+                    if fut.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+
+                    if let (Some(timeout), Some(since)) = (stall_timeout, stall.get()) {
+                        let deadline = since + timeout;
+                        if timer.deadline() != deadline {
+                            timer.as_mut().reset(deadline);
+                        }
+
+                        if timer.as_mut().poll(cx).is_ready() {
+                            debug!("HTTP/2 response stalled for more than {timeout:?}, resetting");
+                            return Poll::Ready(());
+                        }
+                    }
+
+                    Poll::Pending
+                })
+                .await;
+            }),
+        ));
     }
 }
 
@@ -406,10 +553,10 @@ impl Conn {
                 let result = router.call(request).await.map(|x| {
                     // Move the guard into the body so that the end is notified when it's dropped
                     let (parts, body) = limit_response_headers(x).into_parts();
-                    let body = body.map_frame(move |x| {
+                    let body = ResponseBody::new(body.map_frame(move |x| {
                         let _ = &end_guard;
                         x
-                    });
+                    }));
                     Response::from_parts(parts, body)
                 });
 
@@ -548,7 +695,9 @@ mod test {
 
     /// Mirrors what `Server::new` does, but only the bits that matter here
     fn hyper_builder(opts: &ServerOptions) -> Builder<ConnExecutor> {
-        let mut builder = Builder::new(ConnExecutor);
+        let mut builder = Builder::new(ConnExecutor {
+            stall_timeout: opts.write_timeout,
+        });
         builder
             .http1()
             .timer(TokioTimer::new())
@@ -1711,6 +1860,184 @@ mod test {
         let m = single(&registry, "conn_total");
         assert_eq!(label(&m, "forced_close"), "no");
         assert_eq!(label(&m, "recycled"), "no");
+    }
+
+    /// A client that gives no flow-control credit and only sends PINGs must not pin the
+    /// responses: the streams are reset after the write timeout and the responses dropped.
+    #[tokio::test]
+    async fn test_conn_handle_h2c_stalled_responses_are_reset() {
+        use bytes::Bytes;
+        use futures::StreamExt;
+        use http_body_util::{BodyExt, Empty};
+
+        const STREAMS: u32 = 16;
+
+        let dropped = Arc::new(AtomicU32::new(0));
+        let dropped2 = dropped.clone();
+        let registry = Registry::new();
+        let router = Router::new().route(
+            "/big",
+            get(move || {
+                let g = guard(dropped2.clone(), |x| {
+                    x.fetch_add(1, Ordering::SeqCst);
+                });
+                async move {
+                    Body::from_stream(
+                        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![
+                            0u8;
+                            1 << 20
+                        ]))])
+                        .map(move |x| {
+                            let _ = &g;
+                            x
+                        }),
+                    )
+                }
+            }),
+        );
+        let opts = ServerOptions {
+            write_timeout: Some(Duration::from_millis(300)),
+            idle_timeout: Some(Duration::from_millis(500)),
+            http2_max_streams: STREAMS,
+            ..test_opts()
+        };
+        let conn = make_conn(opts, &registry, router, None);
+
+        let (client, server) = tcp_pair().await;
+
+        let (res, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(conn.handle(Box::new(server)), async move {
+                let (sender, h2) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .timer(TokioTimer::new())
+                    .initial_stream_window_size(0)
+                    .keep_alive_interval(Duration::from_millis(50))
+                    .keep_alive_while_idle(true)
+                    .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
+                    .await
+                    .unwrap();
+                let driver = tokio::spawn(h2);
+
+                let resps = futures::future::join_all((0..STREAMS).map(|_| {
+                    let mut sender = sender.clone();
+                    async move {
+                        let req = http::Request::builder()
+                            .uri("http://foo.bar/big")
+                            .body(Empty::<Bytes>::new())
+                            .unwrap();
+                        sender.send_request(req).await.unwrap()
+                    }
+                }))
+                .await;
+
+                // No data can be sent, the streams must get reset
+                for resp in resps {
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert!(resp.into_body().frame().await.unwrap().is_err());
+                }
+
+                // Only the idle timer can close the connection now
+                let _ = driver.await;
+                drop(sender);
+            })
+        })
+        .await
+        .expect("stalled responses were not reset");
+
+        res.unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), STREAMS);
+        assert_eq!(conn.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(gauge(&registry, "conn_requests_inflight"), 0.0);
+    }
+
+    /// A download that makes progress must not be reset, even if it takes longer than the
+    /// write timeout in total.
+    #[tokio::test]
+    async fn test_conn_handle_h2c_slow_download_is_not_reset() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Empty};
+
+        let data: Vec<u8> = (0..(512 * 1024)).map(|x| x as u8).collect();
+        let data2 = data.clone();
+        let registry = Registry::new();
+        let router = Router::new().route("/big", get(move || async move { data2 }));
+        let opts = ServerOptions {
+            write_timeout: Some(Duration::from_millis(300)),
+            ..test_opts()
+        };
+        let conn = make_conn(opts, &registry, router, None);
+
+        let (client, server) = tcp_pair().await;
+
+        let (res, body) = timeout(Duration::from_secs(30), async {
+            tokio::join!(conn.handle(Box::new(server)), async move {
+                let (mut sender, h2) =
+                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .initial_stream_window_size(65535)
+                        .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
+                        .await
+                        .unwrap();
+                let driver = tokio::spawn(h2);
+
+                let req = http::Request::builder()
+                    .uri("http://foo.bar/big")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let mut body = sender.send_request(req).await.unwrap().into_body();
+
+                let start = Instant::now();
+                let mut buf = vec![];
+                while let Some(v) = body.frame().await {
+                    buf.extend_from_slice(&v.unwrap().into_data().unwrap());
+                    sleep(Duration::from_millis(20)).await;
+                }
+                assert!(start.elapsed() > Duration::from_millis(300));
+
+                drop(sender);
+                let _ = driver.await;
+                buf
+            })
+        })
+        .await
+        .expect("download did not finish");
+
+        res.unwrap();
+        assert_eq!(body, data);
+    }
+
+    #[tokio::test]
+    async fn test_response_body_chunks_and_tracks_stall() {
+        let data = Bytes::from(vec![7u8; 40000]);
+
+        // Outside of an HTTP/2 stream the body is passed through
+        let mut body = ResponseBody::new(Body::from(data.clone()));
+        assert!(body.stall.is_none());
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), data);
+
+        let stall = SendStall::default();
+        SEND_STALL
+            .scope(stall.clone(), async {
+                let mut body = ResponseBody::new(Body::from(data.clone()));
+                assert_eq!(body.size_hint().exact(), Some(40000));
+                assert!(stall.get().is_none());
+
+                let mut sizes = vec![];
+                while let Some(v) = body.frame().await {
+                    sizes.push(v.unwrap().into_data().unwrap().len());
+                    assert!(stall.get().is_some());
+                    assert_eq!(body.is_end_stream(), sizes.iter().sum::<usize>() == 40000);
+                }
+                assert_eq!(sizes, vec![16384, 16384, 7231, 1]);
+                assert!(stall.get().is_none());
+
+                body.stall
+                    .as_ref()
+                    .unwrap()
+                    .set(Some(tokio::time::Instant::now()));
+                drop(body);
+                assert!(stall.get().is_none());
+            })
+            .await;
     }
 
     #[test]
