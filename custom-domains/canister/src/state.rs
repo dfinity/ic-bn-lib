@@ -759,7 +759,7 @@ impl CanisterState {
                     // returns right away
                     if entry.not_after.is_some() && entry.canister_id != Some(canister_id) {
                         entry.canister_changed_at = Some(now);
-                        self.last_change.set(now);
+                        self.record_change(now);
                     }
                     entry.canister_id = Some(canister_id);
                 }
@@ -869,6 +869,12 @@ impl CanisterState {
                 // changes, as each advance makes every consumer re-download the whole registry
                 match output {
                     TaskOutput::Issue(output) => {
+                        // A renewal revalidates the mapping, and may change it too
+                        if entry.not_after.is_some()
+                            && entry.canister_id != Some(output.canister_id)
+                        {
+                            entry.canister_changed_at = Some(now);
+                        }
                         entry.canister_id = Some(output.canister_id);
                         entry.not_before = Some(output.not_before);
                         entry.not_after = Some(output.not_after);
@@ -879,7 +885,7 @@ impl CanisterState {
                                 enc_priv_key: output.enc_priv_key,
                             },
                         );
-                        self.last_change.set(now);
+                        self.record_change(now);
                     }
                     TaskOutput::Delete => {
                         self.domains.remove(&domain);
@@ -887,7 +893,7 @@ impl CanisterState {
                             && entry.canister_id.is_some()
                             && entry.not_after.is_some()
                         {
-                            self.last_change.set(now);
+                            self.record_change(now);
                         }
                         return Ok(());
                     }
@@ -895,7 +901,7 @@ impl CanisterState {
                         if entry.canister_id != Some(canister_id) {
                             entry.canister_id = Some(canister_id);
                             entry.canister_changed_at = Some(now);
-                            self.last_change.set(now);
+                            self.record_change(now);
                         }
                     }
                 }
@@ -939,6 +945,13 @@ impl CanisterState {
         self.domains.insert(domain, entry);
 
         Ok(())
+    }
+
+    /// Advances `last_change`, keeping it strictly increasing so that consumers notice every
+    /// change, including several within the same second
+    fn record_change(&mut self, now: UtcTimestamp) {
+        let last_change = now.max(self.last_change.get().saturating_add(1));
+        self.last_change.set(last_change);
     }
 
     pub fn get_last_change_time(&self) -> GetLastChangeTimeResult {
@@ -4597,9 +4610,11 @@ mod tests {
         let mut task = input_task("d.com", TaskKind::Update);
         task.canister_id = Some(other);
 
-        // The mapping changes on submission, so that is when consumers are signalled
+        // The mapping changes on submission, so that is when consumers are signalled, even if
+        // another change was already signalled within the same second
+        state.last_change.set(now);
         state.try_add_task(task.clone(), now).unwrap();
-        assert_eq!(*state.last_change.get(), now);
+        assert_eq!(*state.last_change.get(), now + 1);
         let scheduled = state.fetch_next_task(now).unwrap().unwrap();
         let result = TaskResult {
             domain: "d.com".to_string(),
@@ -4609,11 +4624,45 @@ mod tests {
             duration_secs: 1,
         };
         state.submit_task_result(result, now + 1).unwrap();
-        assert_eq!(*state.last_change.get(), now);
+        assert_eq!(*state.last_change.get(), now + 1);
 
         // Retargeting is bound by the same interval
         assert!(matches!(
             state.try_add_task(task, now + 2),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+    }
+
+    #[test]
+    fn test_renewal_changing_mapping_is_bound_by_update_interval() {
+        let mut state = create_test_empty_state();
+        let now = 50_000;
+        insert_registered(&mut state, "d.com", now + 100_000);
+        let other = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let mut entry = state.domains.get(&"d.com".to_string()).unwrap();
+        entry.task = Some(TaskKind::Renew);
+        entry.taken_at = Some(now);
+        state.domains.insert("d.com".to_string(), entry);
+
+        // A renewal that revalidates to another canister changes the mapping
+        let result = TaskResult {
+            domain: "d.com".to_string(),
+            task_id: now,
+            task_kind: TaskKind::Renew,
+            outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                canister_id: other,
+                enc_cert: b"cert".to_vec(),
+                enc_priv_key: b"key".to_vec(),
+                not_before: now,
+                not_after: now + 200_000,
+            })),
+            duration_secs: 1,
+        };
+        state.submit_task_result(result, now).unwrap();
+        let entry = state.domains.get(&"d.com".to_string()).unwrap();
+        assert_eq!(entry.canister_changed_at, Some(now));
+        assert!(matches!(
+            state.try_add_task(input_task("d.com", TaskKind::Update), now + 1),
             Err(TryAddTaskError::AnotherTaskInProgress(_))
         ));
     }

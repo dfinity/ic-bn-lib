@@ -122,7 +122,7 @@ pub async fn create_handler(
             (status = 202, description = "Update request accepted", body = super::models::ApiResponse<CreateOrUpdateResponse>),
             (status = 400, description = "Invalid request data", body = super::models::ApiResponse<ErrorResponse>),
             (status = 404, description = "Domain not found", body = super::models::ApiResponse<ErrorResponse>),
-            (status = 409, description = "Conflict - another task already in progress", body = super::models::ApiResponse<ErrorResponse>)
+            (status = 409, description = "Conflict - another task already in progress, or the canister was changed recently", body = super::models::ApiResponse<ErrorResponse>)
         ),
         tag = "domains"
     )
@@ -1157,7 +1157,7 @@ mod test {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
             body["errors"],
-            "conflict: Another task for example.org is already in progress. Please retry after it completes."
+            "conflict: Another task for example.org is already in progress, or its canister was changed recently. Please retry later."
         );
         assert_eq!(body["data"]["domain"], "example.org");
         assert_eq!(body["message"], "Delete domain registration request failed");
