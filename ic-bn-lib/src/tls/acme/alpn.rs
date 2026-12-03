@@ -57,11 +57,7 @@ impl PrivateDirCache {
     }
 
     async fn read(&self, file_name: String) -> Result<Option<Vec<u8>>, io::Error> {
-        // A directory where new files can't be stored must not prevent loading the stored ones,
-        // otherwise the certificates & accounts would be needlessly issued & created again
-        if let Err(e) = ensure_private_dir(self.0.clone()).await {
-            warn!("ACME-ALPN: cache directory: {e}");
-        }
+        ensure_private_dir(self.0.clone()).await?;
 
         match read_private(self.0.join(file_name)).await {
             Ok(v) => Ok(Some(v)),

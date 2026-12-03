@@ -16,6 +16,9 @@ use tracing::warn;
 const MODE_GROUP_OTHER: u32 = 0o077;
 /// Mode for the directories that we create
 const MODE_DIR: u32 = 0o700;
+/// Mode for the missing parent directories that we create:
+/// group & others must not be able to write to them, otherwise they could replace our directory
+const MODE_PARENT_DIR: u32 = 0o755;
 /// Mode for the files that we create
 const MODE_FILE: u32 = 0o600;
 
@@ -36,18 +39,43 @@ fn temp_file_in(dir: &Path) -> io::Result<NamedTempFile> {
         .tempfile_in(dir)
 }
 
+/// Creates a temporary file in the directory at `path` to check that files can be created in it
+fn probe_dir(path: &Path) -> io::Result<NamedTempFile> {
+    temp_file_in(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "unable to create files in directory '{}', it must be writable to store new files: {e}",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Checks that new files can be stored in the directory at `path`.
+///
+/// Files are stored by replacing them (see [`write_private_sync`]), so being able to write
+/// to an existing file is not enough: it must be possible to create files in the directory.
+fn check_writable_dir_sync(path: &Path) -> io::Result<()> {
+    probe_dir(non_empty(path)).map(drop)
+}
+
 /// Makes sure that the given directory exists, creating it with owner-only permissions if needed
-/// (missing parents are created with default permissions), and that files can be created in it.
+/// (missing parents are created without write access for group & others).
 /// Warns if an existing directory is accessible by group or others,
-/// or if it's owned by a user other than us or root.
+/// if it's owned by a user other than us or root, or if files can't be created in it.
 ///
 /// Such a directory is not refused: the secrets are protected by the permissions of the files
-/// themselves (see [`write_private_sync`] & [`read_private_sync`]).
+/// themselves (see [`write_private_sync`] & [`read_private_sync`]), and the files that are
+/// already stored can be used even if new ones can't be (see [`check_writable_dir_sync`]).
 fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
     let path = non_empty(path);
 
     if let Some(parent) = path.parent().filter(|x| !x.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(MODE_PARENT_DIR)
+            .create(parent)?;
     }
 
     if let Err(e) = DirBuilder::new().mode(MODE_DIR).create(path)
@@ -73,17 +101,13 @@ fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
         );
     }
 
-    // Files are stored by replacing them (see `write_private_sync`), so being able to write
-    // to an existing file is not enough: it must be possible to create files in the directory.
-    let probe = temp_file_in(path).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "unable to create files in directory '{}', it must be writable: {e}",
-                path.display()
-            ),
-        )
-    })?;
+    let probe = match probe_dir(path) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("ACME: {e}");
+            return Ok(());
+        }
+    };
 
     // The new file is owned by the user that we act as (as the storage sees it,
     // e.g. NFS can map it to another one), so compare the directory owner with it
@@ -188,6 +212,11 @@ pub async fn ensure_private_dir(path: PathBuf) -> io::Result<()> {
     blocking(move || ensure_private_dir_sync(&path)).await
 }
 
+/// Async version of [`check_writable_dir_sync`]
+pub async fn check_writable_dir(path: PathBuf) -> io::Result<()> {
+    blocking(move || check_writable_dir_sync(&path)).await
+}
+
 /// Async version of [`write_private_sync`]
 pub async fn write_private(path: PathBuf, data: Vec<u8>) -> io::Result<()> {
     blocking(move || write_private_sync(&path, &data)).await
@@ -217,11 +246,13 @@ mod test {
         let tmp = tempfile::tempdir().unwrap();
 
         // Missing directory is created owner-only, together with the parents
+        // that group & others can't write to
         let dir = tmp.path().join("foo").join("bar");
         ensure_private_dir_sync(&dir).unwrap();
         assert!(dir.is_dir());
         assert_eq!(mode(&dir) & MODE_GROUP_OTHER, 0);
         assert!(tmp.path().join("foo").is_dir());
+        assert_eq!(mode(&tmp.path().join("foo")) & 0o022, 0);
 
         // Existing directory is accepted
         ensure_private_dir_sync(&dir).unwrap();
@@ -234,15 +265,21 @@ mod test {
         }
         chmod(&dir, 0o700);
 
+        // Directory where files can be created passes the check
+        check_writable_dir_sync(&dir).unwrap();
+
         // No temporary files are left behind
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 
-        // Directory where files can't be created is refused (root can create them anyway)
+        // Directory where files can't be created is accepted with a warning, so that the files
+        // already stored can be used, but it fails the check (root can create files anyway)
         chmod(&dir, 0o500);
-        let res = ensure_private_dir_sync(&dir);
+        let ensured = ensure_private_dir_sync(&dir);
+        let checked = check_writable_dir_sync(&dir);
         chmod(&dir, 0o700);
+        ensured.unwrap();
         if fs::metadata(tmp.path()).unwrap().uid() != 0 {
-            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(checked.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
 
         // Path that is a file is refused
@@ -412,8 +449,10 @@ mod test {
         fs::write(&probe, b"").unwrap();
         assert_eq!(mode(&probe), 0o666);
 
-        let dir = tmp.path().join("cache");
+        let parent = tmp.path().join("parent");
+        let dir = parent.join("cache");
         ensure_private_dir_sync(&dir).unwrap();
+        assert_eq!(mode(&parent), MODE_PARENT_DIR);
         assert_eq!(mode(&dir), 0o700);
 
         let path = dir.join("key.pem");
@@ -432,6 +471,7 @@ mod test {
         let path = dir.join("key.pem");
 
         ensure_private_dir(dir.clone()).await.unwrap();
+        check_writable_dir(dir.clone()).await.unwrap();
         write_private(path.clone(), b"secret".to_vec())
             .await
             .unwrap();
