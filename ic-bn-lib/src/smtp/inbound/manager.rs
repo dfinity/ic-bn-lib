@@ -1,7 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 use prometheus::IntGauge;
-use tokio::io::AsyncWriteExt;
 use tokio_rustls::server::TlsStream;
 use tokio_util::{sync::CancellationToken, time::FutureExt};
 use tracing::{debug, info};
@@ -63,8 +62,8 @@ impl SessionManager {
         match session.handle(shutdown_token.child_token()).await {
             Ok(v) => match v {
                 SessionUpgrade::No => {
+                    session.shutdown().await.ok();
                     Self::notify(&session, None).await;
-                    session.stream.shutdown().await.ok();
                 }
                 SessionUpgrade::StartTls => {
                     Self::handle_connection_tls(session, shutdown_token.child_token()).await
@@ -97,16 +96,25 @@ impl SessionManager {
             Ok(mut session) => {
                 debug!("{session}: TLS handshake succeeded");
 
-                if let Err(e) = session.handle(shutdown_token.child_token()).await {
-                    if !matches!(e, SessionError::Quit) {
-                        info!("{session}: error: {e:#}");
+                match session.handle(shutdown_token.child_token()).await {
+                    // Clean exit (shutdown token): send close_notify, then account for the session.
+                    // A TLS session never asks for another upgrade.
+                    Ok(_) => {
+                        session.shutdown().await.ok();
+                        Self::notify(&session, None).await;
                     }
 
-                    if let Err(e) = session.shutdown().await {
-                        debug!("{session}: error closing connection: {e:#}");
-                    };
+                    Err(e) => {
+                        if !matches!(e, SessionError::Quit) {
+                            info!("{session}: error: {e:#}");
+                        }
 
-                    Self::notify(&session, Some(e)).await;
+                        if let Err(e) = session.shutdown().await {
+                            debug!("{session}: error closing connection: {e:#}");
+                        };
+
+                        Self::notify(&session, Some(e)).await;
+                    }
                 }
             }
 
@@ -163,8 +171,10 @@ impl<S: AsyncReadWrite> Session<S> {
         };
 
         let meta = self.meta();
-        // Bound the handshake by the idle timeout, otherwise a silent client could hold the session forever
-        let handshake = tls_handshake(tls_config, self.stream).timeout(self.cfg.timeout);
+        // Bound the handshake by the idle timeout (capped by the session TTL),
+        // otherwise a silent client could hold the session forever
+        let timeout = self.io_timeout();
+        let handshake = tls_handshake(tls_config, self.stream).timeout(timeout);
         let (stream, tls_info) = match handshake.await.unwrap_or_else(|e| Err(e.into())) {
             Ok(v) => v,
             Err(e) => {
@@ -234,7 +244,7 @@ mod test {
     use prometheus::Registry;
     use rustls::{ClientConfig, ProtocolVersion, pki_types::ServerName};
     use tokio::{
-        io::{AsyncReadExt, duplex},
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
         sync::mpsc,
     };
     use tokio_rustls::TlsConnector;
@@ -748,6 +758,152 @@ mod test {
                 .get_sample_count(),
             1
         );
+    }
+
+    /// A TLS session ended by the shutdown token must send close_notify & still be accounted for
+    #[tokio::test]
+    async fn test_handle_connection_starttls_shutdown_token() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut cfg = test_config();
+        cfg.tls_mode = SessionTlsMode::Allowed(tls_server_config());
+        cfg.notifications_handler = Some(Arc::new(Notifications(tx)));
+
+        let metrics = Metrics::new(&Registry::new());
+        let (server, mut client) = duplex(64 * 1024);
+        let token = CancellationToken::new();
+
+        let task = tokio::spawn({
+            let (metrics, token) = (metrics.clone(), token.clone());
+            async move {
+                SessionManager::handle_connection(
+                    server,
+                    SocketAddr::from_str("1.2.3.4:25").unwrap(),
+                    Arc::new(cfg),
+                    metrics,
+                    token,
+                )
+                .await;
+            }
+        });
+
+        let mut buf = vec![0; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], GREETING);
+
+        client.write_all(b"STARTTLS\r\n").await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"220 2.0.0 Ready to start TLS.\r\n");
+
+        let tls_cfg = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoopServerCertVerifier::default()))
+            .with_no_client_auth();
+        let mut client = TlsConnector::from(Arc::new(tls_cfg))
+            .connect(ServerName::try_from("foo").unwrap(), client)
+            .await
+            .unwrap();
+
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("session must finish promptly on shutdown")
+            .unwrap();
+
+        // close_notify is a clean TLS EOF
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+
+        let (meta, error) = rx.recv().await.unwrap();
+        assert!(error.is_none(), "{error:?}");
+        assert!(meta.tls_info.is_some());
+
+        assert_eq!(metrics.sessions_open.with_label_values(&["v4"]).get(), 0);
+        assert_eq!(
+            metrics
+                .sessions_processed
+                .with_label_values(&["v4", "TLSv1_3", ""])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .session_duration
+                .with_label_values(&["v4", "TLSv1_3"])
+                .get_sample_count(),
+            1
+        );
+    }
+
+    /// A client that stalls the TLS handshake, or never reads the replies after it,
+    /// must be disconnected by the idle timeout & still be accounted for
+    #[tokio::test]
+    async fn test_handle_connection_starttls_client_stalls() {
+        for complete_handshake in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut cfg = test_config();
+            cfg.tls_mode = SessionTlsMode::Allowed(tls_server_config());
+            cfg.notifications_handler = Some(Arc::new(Notifications(tx)));
+            cfg.timeout = Duration::from_millis(300);
+
+            let metrics = Metrics::new(&Registry::new());
+            let (server, mut client) = duplex(4096);
+
+            let task = tokio::spawn({
+                let metrics = metrics.clone();
+                async move {
+                    SessionManager::handle_connection(
+                        server,
+                        SocketAddr::from_str("1.2.3.4:25").unwrap(),
+                        Arc::new(cfg),
+                        metrics,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                }
+            });
+
+            let mut buf = vec![0; 4096];
+            let n = client.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], GREETING);
+
+            client.write_all(b"STARTTLS\r\n").await.unwrap();
+            let n = client.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"220 2.0.0 Ready to start TLS.\r\n");
+
+            // Keep the connection open in both cases
+            let (_plain, _tls) = if complete_handshake {
+                let tls_cfg = ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(NoopServerCertVerifier::default()))
+                    .with_no_client_auth();
+                let mut client = TlsConnector::from(Arc::new(tls_cfg))
+                    .connect(ServerName::try_from("foo").unwrap(), client)
+                    .await
+                    .unwrap();
+
+                // The replies to these don't fit into the buffer
+                client.write_all(&b"NOOP\r\n".repeat(300)).await.unwrap();
+                client.flush().await.unwrap();
+                (None, Some(client))
+            } else {
+                (Some(client), None)
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("session must not outlive its idle timeout")
+                .unwrap();
+
+            let (_, error) = rx.recv().await.unwrap();
+            if complete_handshake {
+                assert!(matches!(error, Some(SessionError::Timeout)), "{error:?}");
+            } else {
+                assert!(
+                    matches!(error, Some(SessionError::TlsHandshakeFailed(_))),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(metrics.sessions_open.with_label_values(&["v4"]).get(), 0);
+        }
     }
 
     /// A client closing the TLS session (close_notify) without QUIT must end the

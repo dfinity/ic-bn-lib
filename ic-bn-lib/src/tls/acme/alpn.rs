@@ -2,20 +2,123 @@ use std::{io, path::PathBuf, sync::Arc};
 
 use anyhow::Error;
 use async_trait::async_trait;
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use futures::StreamExt;
 use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
 use rustls_acme::{
-    AccountCache, AcmeConfig, AcmeState, ResolvesServerCertAcme, caches::DirCache,
+    AccountCache, AcmeConfig, AcmeState, CertCache, ResolvesServerCertAcme,
     futures_rustls::rustls::ClientConfig,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::{tasks::Run, tls::acme::AcmeUrl};
+use crate::{
+    tasks::Run,
+    tls::acme::{
+        AcmeUrl,
+        private_files::{ensure_private_dir, read_private, write_private},
+    },
+};
+
+/// Directory-based certificate & account cache.
+///
+/// It uses the same file names as `rustls_acme::caches::DirCache` (so existing caches
+/// remain usable), but makes sure that the directory & the files that contain the private keys
+/// are accessible only by the owner, regardless of the process umask.
+struct PrivateDirCache(PathBuf);
+
+impl PrivateDirCache {
+    /// Generates the file name in the same way as `DirCache` does
+    fn file_name(prefix: &str, items: &[String], directory_url: &str) -> String {
+        let mut hasher = Sha256::new();
+        for x in items {
+            hasher.update(x.as_bytes());
+            hasher.update([0]);
+        }
+        hasher.update(directory_url.as_bytes());
+
+        format!(
+            "{prefix}{}",
+            BASE64_URL_SAFE_NO_PAD.encode(hasher.finalize())
+        )
+    }
+
+    fn cert_file_name(domains: &[String], directory_url: &str) -> String {
+        Self::file_name("cached_cert_", domains, directory_url)
+    }
+
+    fn account_file_name(contact: &[String], directory_url: &str) -> String {
+        Self::file_name("cached_account_", contact, directory_url)
+    }
+
+    async fn read(&self, file_name: String) -> Result<Option<Vec<u8>>, io::Error> {
+        ensure_private_dir(self.0.clone()).await?;
+
+        match read_private(self.0.join(file_name)).await {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn write(&self, file_name: String, data: &[u8]) -> Result<(), io::Error> {
+        ensure_private_dir(self.0.clone()).await?;
+        write_private(self.0.join(file_name), data.to_vec()).await
+    }
+}
+
+#[async_trait]
+impl CertCache for PrivateDirCache {
+    type EC = io::Error;
+
+    async fn load_cert(
+        &self,
+        domains: &[String],
+        directory_url: &str,
+    ) -> Result<Option<Vec<u8>>, Self::EC> {
+        self.read(Self::cert_file_name(domains, directory_url))
+            .await
+    }
+
+    async fn store_cert(
+        &self,
+        domains: &[String],
+        directory_url: &str,
+        cert: &[u8],
+    ) -> Result<(), Self::EC> {
+        self.write(Self::cert_file_name(domains, directory_url), cert)
+            .await
+    }
+}
+
+#[async_trait]
+impl AccountCache for PrivateDirCache {
+    type EA = io::Error;
+
+    async fn load_account(
+        &self,
+        contact: &[String],
+        directory_url: &str,
+    ) -> Result<Option<Vec<u8>>, Self::EA> {
+        self.read(Self::account_file_name(contact, directory_url))
+            .await
+    }
+
+    async fn store_account(
+        &self,
+        contact: &[String],
+        directory_url: &str,
+        account: &[u8],
+    ) -> Result<(), Self::EA> {
+        self.write(Self::account_file_name(contact, directory_url), account)
+            .await
+    }
+}
 
 /// Simple AccountCache implementation that just gives out a predefined account.
 /// Store is a noop.
@@ -71,7 +174,7 @@ impl AcmeAlpn {
         .contact_push(format!("mailto:{}", opts.contact))
         .directory(opts.acme_url.to_string());
 
-        let cert_cache = DirCache::new(opts.cache_path);
+        let cert_cache = PrivateDirCache(opts.cache_path);
 
         // If the credentials were provided - use a stub account cache
         let state = if let Some(v) = opts.account_credentials {
@@ -141,6 +244,102 @@ mod test {
         );
 
         (dir, opts)
+    }
+
+    #[tokio::test]
+    async fn test_private_dir_cache() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use rustls_acme::caches::DirCache;
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cache");
+        let cache = PrivateDirCache(path.clone());
+        let dir_cache = DirCache::new(path.clone());
+
+        let domains = vec!["foo.bar".to_string(), "baz.bar".to_string()];
+        let contact = vec!["mailto:admin@foo.bar".to_string()];
+        let url = "https://acme.foo/directory";
+
+        // Nothing is cached yet & the directory is created owner-only
+        assert_eq!(cache.load_cert(&domains, url).await.unwrap(), None);
+        assert_eq!(cache.load_account(&contact, url).await.unwrap(), None);
+        assert_eq!(mode(&path) & 0o077, 0);
+
+        // What we store is owner-only & can be loaded by the DirCache, i.e. file names are the same
+        cache.store_cert(&domains, url, b"cert1").await.unwrap();
+        cache.store_account(&contact, url, b"acc1").await.unwrap();
+        assert_eq!(
+            dir_cache.load_cert(&domains, url).await.unwrap(),
+            Some(b"cert1".to_vec())
+        );
+        assert_eq!(
+            dir_cache.load_account(&contact, url).await.unwrap(),
+            Some(b"acc1".to_vec())
+        );
+
+        let mut count = 0;
+        for f in std::fs::read_dir(&path).unwrap() {
+            assert_eq!(mode(&f.unwrap().path()) & 0o077, 0);
+            count += 1;
+        }
+        assert_eq!(count, 2);
+
+        // What was stored by the DirCache (e.g. by the older versions) can be loaded,
+        // and its permissions are restricted to the owner
+        dir_cache.store_cert(&domains, url, b"cert2").await.unwrap();
+        dir_cache
+            .store_account(&contact, url, b"acc2")
+            .await
+            .unwrap();
+        for f in std::fs::read_dir(&path).unwrap() {
+            std::fs::set_permissions(f.unwrap().path(), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+
+        assert_eq!(
+            cache.load_cert(&domains, url).await.unwrap(),
+            Some(b"cert2".to_vec())
+        );
+        assert_eq!(
+            cache.load_account(&contact, url).await.unwrap(),
+            Some(b"acc2".to_vec())
+        );
+        for f in std::fs::read_dir(&path).unwrap() {
+            assert_eq!(mode(&f.unwrap().path()) & 0o077, 0);
+        }
+
+        // Different domains, contacts & directory URLs use different files
+        assert_eq!(cache.load_cert(&domains[..1], url).await.unwrap(), None);
+        assert_eq!(
+            cache.load_cert(&domains, "https://foo").await.unwrap(),
+            None
+        );
+        assert_eq!(cache.load_account(&[], url).await.unwrap(), None);
+
+        // Directory accessible by others still works (with a warning) & the files stay owner-only
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        cache.store_cert(&domains, url, b"cert3").await.unwrap();
+        assert_eq!(
+            cache.load_cert(&domains, url).await.unwrap(),
+            Some(b"cert3".to_vec())
+        );
+        for f in std::fs::read_dir(&path).unwrap() {
+            assert_eq!(mode(&f.unwrap().path()) & 0o077, 0);
+        }
+
+        // Directory where files can't be created: the stored ones can still be loaded (with a warning),
+        // but storing fails (root can create files anyway)
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let loaded = cache.load_cert(&domains, url).await;
+        let stored = cache.store_cert(&domains, url, b"cert4").await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(loaded.unwrap(), Some(b"cert3".to_vec()));
+        if std::fs::metadata(tmp.path()).unwrap().uid() != 0 {
+            assert!(stored.is_err());
+        }
     }
 
     #[tokio::test]

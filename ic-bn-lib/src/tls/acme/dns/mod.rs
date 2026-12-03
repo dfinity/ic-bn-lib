@@ -36,6 +36,7 @@ use crate::{
         acme::{
             AcmeCertificateClient as _, AcmeUrl, Record, TokenManager,
             client::{Client, ClientBuilder},
+            private_files::{check_writable_dir, ensure_private_dir, read_private, write_private},
         },
         extract_sans, pem_convert_to_rustls_single, sni_matches,
     },
@@ -201,6 +202,13 @@ impl AcmeDns {
             .with_token_manager(opts.token_manager);
         let account_path = opts.path.join("account.json");
 
+        // Make sure that the directory where we store the private keys exists.
+        // It might be read-only: the account & certificate stored in it can still be used,
+        // and it's checked whether new ones can be stored before they're created.
+        ensure_private_dir(opts.path.clone())
+            .await
+            .context("unable to prepare the ACME cache directory")?;
+
         // Generate a list of identifiers for a certificate
         let mut names = opts
             .domains
@@ -227,7 +235,7 @@ impl AcmeDns {
             .await
             .context("unable to check account.json existence")?
         {
-            let js = fs::read(&account_path)
+            let js = read_private(account_path)
                 .await
                 .context("unable to read account.json")?;
 
@@ -240,7 +248,11 @@ impl AcmeDns {
                 .await
                 .context("unable to load ACME account")?;
         } else {
-            // Finally just create a new account
+            // Finally just create a new account, if it can be stored
+            check_writable_dir(opts.path.clone())
+                .await
+                .context("unable to store a new ACME account")?;
+
             let (builder2, creds) = builder
                 .create_account(&opts.contact)
                 .await
@@ -250,7 +262,7 @@ impl AcmeDns {
             // Save the credentials to file
             let creds = serde_json::to_vec_pretty(&creds)
                 .context("unable to serialize ACME credentials to JSON")?;
-            fs::write(&account_path, creds)
+            write_private(account_path, creds)
                 .await
                 .context("unable to save ACME credentials to file")?;
         }
@@ -275,7 +287,7 @@ impl AcmeDns {
 
     /// Loads the certificates from files into storage
     async fn load(&self) -> Result<(), Error> {
-        let cert_and_key = fs::read(self.path.join(FILE_CERT))
+        let cert_and_key = read_private(self.path.join(FILE_CERT))
             .await
             .context("unable to read cert")?;
 
@@ -332,6 +344,11 @@ impl AcmeDns {
 
         debug!("ACME-DNS: Certificate validity is '{validity}', renewing");
 
+        // Do not issue a certificate that can't be stored
+        check_writable_dir(self.path.clone())
+            .await
+            .context("unable to store a new certificate")?;
+
         let cert = self
             .client
             .issue(self.names.clone(), None)
@@ -339,7 +356,7 @@ impl AcmeDns {
             .context("unable to issue a certificate")?;
 
         let cert_and_key = [cert.cert, cert.key].concat();
-        fs::write(self.path.join(FILE_CERT), &cert_and_key)
+        write_private(self.path.join(FILE_CERT), cert_and_key)
             .await
             .context("unable to store certificate")?;
 
@@ -378,6 +395,8 @@ impl Run for AcmeDns {
 
 #[cfg(test)]
 mod test {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     use fqdn::fqdn;
     use tempfile::tempdir;
 
@@ -470,23 +489,24 @@ mod test {
         let resolver = pebble_env.resolver();
         let token_manager_dns = Arc::new(TokenManagerDns::new(resolver, token_manager, None));
 
-        let opts = Opts {
+        let opts = || Opts {
             acme_url: AcmeUrl::Custom(
                 format!("https://{}/dir", pebble_env.addr_acme())
                     .parse()
                     .unwrap(),
             ),
-            path: dir.path().to_path_buf(),
+            // Directory is created by the library
+            path: dir.path().join("acme"),
             domains: vec![fqdn!("foo")],
             contact: "foo@bar.com".into(),
             wildcard: true,
             renew_before: Duration::from_secs(30),
             account_credentials: None,
-            token_manager: token_manager_dns,
+            token_manager: token_manager_dns.clone(),
         };
 
         let acme_dns =
-            AcmeDns::new_with_http_client(opts, Box::new(HttpClient::default_insecure()))
+            AcmeDns::new_with_http_client(opts(), Box::new(HttpClient::default_insecure()))
                 .await
                 .unwrap();
         assert_eq!(acme_dns.refresh().await.unwrap(), RefreshResult::Refreshed);
@@ -495,10 +515,46 @@ mod test {
         sans.sort();
         assert_eq!(sans, vec!["*.foo", "foo"]);
 
+        // Directory & files with the private keys must be accessible only by the owner
+        for f in ["", FILE_CERT, "account.json"] {
+            let mode = std::fs::metadata(dir.path().join("acme").join(f))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "{f}: {mode:o}");
+        }
+
         assert_eq!(acme_dns.refresh().await.unwrap(), RefreshResult::StillValid);
         let cert = acme_dns.cert.load_full().unwrap();
         let mut sans = extract_sans_der(cert.end_entity_cert().unwrap()).unwrap();
         sans.sort();
         assert_eq!(sans, vec!["*.foo", "foo"]);
+
+        // With a read-only directory the stored account & certificate are still used,
+        // but a new certificate is not issued since it can't be stored (root can write anyway)
+        if std::fs::metadata(dir.path()).unwrap().uid() != 0 {
+            let path = dir.path().join("acme");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let res = async {
+                let mut acme_dns =
+                    AcmeDns::new_with_http_client(opts(), Box::new(HttpClient::default_insecure()))
+                        .await?;
+                let still_valid = acme_dns.refresh().await?;
+                // Make it time to renew
+                acme_dns.renew_before = Duration::from_secs(u32::MAX.into());
+                Ok::<_, Error>((still_valid, acme_dns.refresh().await))
+            }
+            .await;
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let (still_valid, renewed) = res.unwrap();
+            assert_eq!(still_valid, RefreshResult::StillValid);
+            let err = format!("{:#}", renewed.unwrap_err());
+            assert!(
+                err.contains("unable to store a new certificate") && err.contains("writable"),
+                "{err}"
+            );
+        }
     }
 }

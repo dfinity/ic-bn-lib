@@ -19,6 +19,7 @@ const RATE_LIMIT_MAX_ATTEMPTS: u32 = 3;
 
 mod e2e_test;
 mod helpers;
+mod http_request_test;
 mod instruction_scaling_test;
 
 #[ignore]
