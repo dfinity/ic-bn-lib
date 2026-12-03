@@ -339,24 +339,29 @@ pub fn normalize_path(path: &str) -> Cow<'_, str> {
 ///
 /// That's any spelling a router or a backend could resolve: also when they're percent-encoded,
 /// or when the slashes around them are (`%2F`), or when they're separated by backslashes.
+/// Also when they're percent-encoded twice (`%252E`), since the decoded path is normalized
+/// too when matching, which decodes it once more (see `Target::paths`).
 /// Such paths can't be matched unambiguously, since the different consumers resolve them
 /// differently, or not at all.
 pub fn has_dot_segments(path: &str) -> bool {
-    let is_dot_segment = |x: &[u8]| x == b"." || x == b"..";
-    let is_separator = |x: &u8| *x == b'/' || *x == b'\\';
+    let has = |x: &[u8]| {
+        x.split(|x| *x == b'/' || *x == b'\\')
+            .any(|x| x == b"." || x == b"..")
+    };
 
-    if !path.contains('%') {
+    let path = path.as_bytes();
+    if !path.contains(&b'%') {
         // Nothing to decode
-        return path.contains('.') && path.as_bytes().split(is_separator).any(is_dot_segment);
+        return path.contains(&b'.') && has(path);
     }
 
-    percent_decode(path).split(is_separator).any(is_dot_segment)
+    let decoded = percent_decode(path);
+    has(&decoded) || (decoded.contains(&b'%') && has(&percent_decode(&decoded)))
 }
 
 /// Decodes all the percent-encoded bytes, leaves the malformed escapes as they are
-fn percent_decode(path: &str) -> Vec<u8> {
+fn percent_decode(b: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
-    let b = path.as_bytes();
     let mut decoded = Vec::with_capacity(b.len());
 
     let mut i = 0;
@@ -541,7 +546,8 @@ impl<'a, T> Target<'a, T> {
             let mut required = vec![normalize_path(path), Cow::Borrowed(path)];
 
             if path.contains('%') {
-                let decoded = String::from_utf8_lossy(&percent_decode(path)).into_owned();
+                let decoded =
+                    String::from_utf8_lossy(&percent_decode(path.as_bytes())).into_owned();
                 required.push(Cow::Owned(normalize_path(&decoded).into_owned()));
                 required.push(Cow::Owned(decoded));
             }
@@ -1977,6 +1983,12 @@ mod test {
             // Backslashes
             "/foo\\..\\bar",
             "/foo/%5C..%5Cbar",
+            // Encoded twice
+            "/public/%252e%252e/home",
+            "/foo/%252E/bar",
+            "/foo/.%252e",
+            "/foo%252F..%252Fbar",
+            "/foo/%25%32e/bar",
         ] {
             assert!(has_dot_segments(path), "{path}");
         }
@@ -1993,6 +2005,8 @@ mod test {
             "/foo%2Fbar",
             "/foo%",
             "/foo%2",
+            "/foo/%2525/bar",
+            "/foo/%252e%252e%252e",
         ] {
             assert!(!has_dot_segments(path), "{path}");
         }
@@ -2019,6 +2033,8 @@ mod test {
                 "/admin/%2e%2e/public",
                 "/public/..%2Fadmin",
                 "/./admin",
+                // The decoded path normalizes to `/admin`
+                "/public/%252e%252e/admin",
             ] {
                 let req = Request::builder().uri(uri).body("").unwrap();
                 assert_eq!(
@@ -2031,6 +2047,21 @@ mod test {
             let req = Request::builder().uri("/public/x").body("").unwrap();
             assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
         }
+
+        // Also when the rule doesn't match any of the spellings
+        let ruleset: Ruleset = serde_json::from_value(
+            json!({ "requests": [{ "match": { "path": "^/admin$" }, "action": "block" }] }),
+        )
+        .unwrap();
+
+        let req = Request::builder()
+            .uri("/public/%252e%252e/home")
+            .body("")
+            .unwrap();
+        assert_eq!(
+            ruleset.evaluate_request(&req),
+            Decision::Block(StatusCode::BAD_REQUEST)
+        );
 
         // Without path rules they're evaluated as usual
         let ruleset: Ruleset = serde_json::from_value(
