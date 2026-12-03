@@ -3,7 +3,10 @@ use std::{
     hash::Hash,
     marker::PhantomData,
     mem::size_of,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -12,10 +15,12 @@ use async_trait::async_trait;
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use bytes::Bytes;
 use http::{
-    HeaderMap, HeaderName, Method,
+    HeaderMap, HeaderName, Method, StatusCode,
     header::{
         ACCEPT_ENCODING, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        AUTHORIZATION, CACHE_CONTROL, ORIGIN, RANGE, SET_COOKIE, VARY,
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, IF_MATCH, IF_MODIFIED_SINCE,
+        IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, ORIGIN, PROXY_AUTHORIZATION, RANGE,
+        SET_COOKIE, VARY,
     },
 };
 use http_body::Body as _;
@@ -71,9 +76,13 @@ pub trait KeyExtractor: Clone + Send + Sync + Debug + 'static {
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, CacheError>;
 
     /// Request headers whose values are fully included in the extracted key.
+    /// All the values of each header must be included, and an absent header must give
+    /// a different key than an empty one.
     ///
     /// A response that varies (as per its `Vary` header) only on these headers can be cached,
     /// any other `Vary` value makes the response uncacheable.
+    /// Partial responses can be cached only if `Range` is among these headers,
+    /// and requests with `If-Range` bypass the cache unless it's among them too.
     /// Defaults to none, i.e. any `Vary` prevents caching.
     fn vary_headers(&self) -> &[HeaderName] {
         &[]
@@ -106,12 +115,23 @@ pub enum CacheBypassReason<R: CustomBypassReason> {
     UnableToExtractKey,
     UnableToRunBypasser,
     CacheControl,
-    /// Request carries `Authorization`, so the response is specific to the caller
-    Authorization,
+    /// Request carries credentials (e.g. `Authorization` or `Cookie`),
+    /// so the response is specific to the caller
+    Credentials,
+    /// Request has a body, which the response might depend on but isn't part of the cache key
+    RequestBody,
+    /// Request has `If-Range`, which decides whether the response is partial,
+    /// but isn't part of the cache key
+    IfRange,
+    /// Request is conditional, so its response might be specific to it (e.g. a `304`)
+    /// and isn't stored. It's still served the cached response if there's one.
+    Conditional,
     /// Response sets a cookie, so it's specific to the caller
     SetCookie,
     /// Response varies on request headers that aren't part of the cache key
     Vary,
+    /// Response is partial but the request's range isn't part of the cache key
+    PartialContent,
     Custom(R),
 }
 
@@ -177,6 +197,46 @@ impl Entry {
         let ttl_left = (self.expires - now).as_secs_f64();
 
         xfetch > ttl_left
+    }
+
+    /// Returns the response to serve from the entry along with its TTL left
+    fn to_response(&self, now: Instant) -> (Response, i64) {
+        let (mut parts, body) = self.response.clone().into_parts();
+        let ttl_left = if now < self.expires {
+            (self.expires - now).as_secs() as i64
+        } else {
+            -((now - self.expires).as_secs() as i64)
+        };
+
+        if ttl_left >= 0 {
+            set_header(&mut parts.headers, &X_CACHE_TTL, ttl_left.into());
+        }
+
+        (Response::from_parts(parts, Body::from(body)), ttl_left)
+    }
+}
+
+/// Number of consecutive uncacheable responses to the requests holding the lock,
+/// after which the requests for the key aren't coalesced anymore
+const UNCACHEABLE_THRESHOLD: u8 = 2;
+
+/// Per-key state used to coalesce the concurrent requests for the same key
+#[derive(Default)]
+struct KeyLock {
+    /// Held by the request that fetches the response to populate the cache
+    mutex: Mutex<()>,
+    /// Number of consecutive responses that couldn't be cached, to the requests holding the lock,
+    /// capped at [`UNCACHEABLE_THRESHOLD`]. Once it reaches it, the requests for the key
+    /// aren't coalesced: they'd gain nothing from waiting, and they'd be passed one at a time
+    /// otherwise. A single one isn't enough since it might be specific to its request
+    /// (e.g. a `206` to a range one when the range isn't part of the key), then the next
+    /// waiting request takes over the lock instead. Any cacheable response resets it.
+    uncacheable: AtomicU8,
+}
+
+impl KeyLock {
+    fn is_uncacheable(&self) -> bool {
+        self.uncacheable.load(Ordering::Relaxed) >= UNCACHEABLE_THRESHOLD
     }
 }
 
@@ -266,6 +326,21 @@ impl Metrics {
     }
 }
 
+/// Request headers that carry the caller's credentials.
+/// Responses to the requests that have any of them are specific to the caller,
+/// so such requests always bypass the cache.
+static CREDENTIAL_HEADERS: [HeaderName; 3] = [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE];
+
+/// Request headers that make the request conditional, so that its response might be specific
+/// to it (e.g. `304 Not Modified` or `412 Precondition Failed`) & can't populate the cache.
+/// `If-Range` isn't among them: either it's part of the key, or such requests bypass the cache.
+static CONDITIONAL_HEADERS: [HeaderName; 4] = [
+    IF_NONE_MATCH,
+    IF_MODIFIED_SINCE,
+    IF_MATCH,
+    IF_UNMODIFIED_SINCE,
+];
+
 /// Cache options
 pub struct Opts {
     pub cache_size: u64,
@@ -277,6 +352,9 @@ pub struct Opts {
     pub body_timeout: Duration,
     pub xfetch_beta: f64,
     pub methods: Vec<Method>,
+    /// Request headers that carry credentials, in addition to
+    /// `Authorization`, `Proxy-Authorization` & `Cookie`
+    pub credential_headers: Vec<HeaderName>,
 }
 
 impl Default for Opts {
@@ -291,13 +369,16 @@ impl Default for Opts {
             body_timeout: Duration::from_secs(60),
             xfetch_beta: 0.0,
             methods: vec![Method::GET],
+            credential_headers: vec![],
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum CacheControl {
+    /// A shared cache must not store the response
     NoCache,
+    /// TTL from `s-maxage` or `max-age`, might be zero
     MaxAge(Duration),
 }
 
@@ -380,10 +461,9 @@ fn infer_ttl<T>(resp: &Response<T>) -> Option<CacheControl> {
         }
     }
 
-    match s_maxage.or(max_age)? {
-        0 => Some(CacheControl::NoCache),
-        v => Some(CacheControl::MaxAge(Duration::from_secs(v))),
-    }
+    s_maxage
+        .or(max_age)
+        .map(|v| CacheControl::MaxAge(Duration::from_secs(v)))
 }
 
 /// Checks if the response can be shared between the requests with the same cache key
@@ -412,6 +492,18 @@ impl<K: KeyExtractor> Expiry<K::Key, Arc<Entry>> for Expirer<K> {
         created_at: Instant,
     ) -> Option<Duration> {
         Some(value.expires - created_at)
+    }
+
+    /// The entry might be replaced before it expires (e.g. refreshed early by x-fetch),
+    /// then it expires as per the new value, instead of keeping the old value's deadline
+    fn expire_after_update(
+        &self,
+        _key: &K::Key,
+        value: &Arc<Entry>,
+        updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(value.expires - updated_at)
     }
 }
 
@@ -471,6 +563,10 @@ impl<K: KeyExtractor, B: Bypasser> CacheBuilder<K, B> {
     }
 
     /// Sets the cache lock timeout. Default 5 sec.
+    ///
+    /// The concurrent requests for the same key that miss the cache wait up to this long
+    /// for the first one to populate it. Requests for the keys that keep giving
+    /// uncacheable responses don't wait.
     pub const fn lock_timeout(mut self, v: Duration) -> Self {
         self.opts.lock_timeout = v;
         self
@@ -494,16 +590,29 @@ impl<K: KeyExtractor, B: Bypasser> CacheBuilder<K, B> {
         self
     }
 
-    /// Whether to obey `Cache-Control` headers in the *response*. Defaults to false.
+    /// Whether to obey the TTL from `Cache-Control` headers in the *response*. Defaults to false.
     ///
-    /// When enabled, `no-store`, `no-cache` & `private` prevent caching, while
-    /// `s-maxage` or `max-age` override the default TTL.
+    /// When enabled, `s-maxage` or `max-age` override the default TTL, and a zero one
+    /// prevents caching.
     ///
-    /// Regardless of this setting, requests with `Authorization` bypass the cache, and
-    /// responses that have `Set-Cookie` or `Vary` on any header not covered by the cache key
-    /// (see [`KeyExtractor::vary_headers`]) are never stored.
+    /// Regardless of this setting, responses with `no-store`, `no-cache` or `private`
+    /// (or an unreadable `Cache-Control`) are never stored, and requests with credentials
+    /// (see [`Self::credential_headers`]) bypass the cache. Neither are the responses
+    /// that have `Set-Cookie` or `Vary` on any header not covered by the cache key
+    /// (see [`KeyExtractor::vary_headers`]) stored, nor partial responses
+    /// (`206` or `Content-Range`) unless the request has `Range` and it's covered by the key.
     pub const fn obey_cache_control(mut self, v: bool) -> Self {
         self.opts.obey_cache_control = v;
+        self
+    }
+
+    /// Sets additional request headers that carry the caller's credentials,
+    /// e.g. the API keys or tokens of the application. Default none.
+    ///
+    /// Requests that have any of them bypass the cache (no lookup & no store), the same way
+    /// as the requests with `Authorization`, `Proxy-Authorization` or `Cookie` always do.
+    pub fn credential_headers(mut self, v: &[HeaderName]) -> Self {
+        self.opts.credential_headers = v.into();
         self
     }
 
@@ -522,7 +631,7 @@ impl<K: KeyExtractor, B: Bypasser> CacheBuilder<K, B> {
 /// HTTP Cache
 pub struct Cache<K: KeyExtractor, B: Bypasser = NoopBypasser> {
     store: MokaCache<K::Key, Arc<Entry>, RandomState>,
-    locks: MokaCache<K::Key, Arc<Mutex<()>>, RandomState>,
+    locks: MokaCache<K::Key, Arc<KeyLock>, RandomState>,
     key_extractor: K,
     bypasser: Option<B>,
     metrics: Metrics,
@@ -585,18 +694,7 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             return None;
         }
 
-        let (mut parts, body) = val.response.clone().into_parts();
-        let ttl_left = if now < val.expires {
-            (val.expires - now).as_secs() as i64
-        } else {
-            -((now - val.expires).as_secs() as i64)
-        };
-
-        if ttl_left >= 0 {
-            set_header(&mut parts.headers, &X_CACHE_TTL, ttl_left.into());
-        }
-
-        Some((Response::from_parts(parts, Body::from(body)), ttl_left))
+        Some(val.to_response(now))
     }
 
     /// Insert a new entry into the cache
@@ -682,9 +780,35 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
 
         // Requests with credentials get responses that are specific to the caller,
         // so they're neither served from the cache nor stored there.
-        if request.headers().contains_key(AUTHORIZATION) {
+        if CREDENTIAL_HEADERS
+            .iter()
+            .chain(&self.opts.credential_headers)
+            .any(|x| request.headers().contains_key(x))
+        {
             return Ok((
-                CacheStatus::Bypass(CacheBypassReason::Authorization),
+                CacheStatus::Bypass(CacheBypassReason::Credentials),
+                next.run(request).await,
+            ));
+        }
+
+        // The response might depend on the request body, which isn't part of the key,
+        // so requests with a body are neither served from the cache nor stored there.
+        // This also keeps the clients from holding the lock below while sending a body slowly.
+        if !request.body().is_end_stream() {
+            return Ok((
+                CacheStatus::Bypass(CacheBypassReason::RequestBody),
+                next.run(request).await,
+            ));
+        }
+
+        // Whether the response is partial or full depends on `If-Range`, so unless it's part
+        // of the key, a partial response stored for the same range might be served to a request
+        // that needs the full one (or vice versa).
+        if request.headers().contains_key(IF_RANGE)
+            && !self.key_extractor.vary_headers().contains(&IF_RANGE)
+        {
+            return Ok((
+                CacheStatus::Bypass(CacheBypassReason::IfRange),
                 next.run(request).await,
             ));
         }
@@ -697,45 +821,118 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             ));
         };
 
-        if let Some((v, ttl_left)) = self.get(&key, now, self.opts.xfetch_beta) {
-            return Ok((CacheStatus::Hit(ttl_left), v));
-        }
+        // Conditional requests might get a response specific to them (e.g. `304 Not Modified`),
+        // so they don't fetch it on behalf of the others: they're served the cached response
+        // (also when it's filled while they wait for the lock), but they don't refresh entries,
+        // don't hold the lock while passed to the backend, and their responses aren't stored.
+        let conditional = CONDITIONAL_HEADERS
+            .iter()
+            .any(|x| request.headers().contains_key(x));
+
+        // Serve the entry if there's one, unless x-fetch decides to refresh it early
+        let refresh = match self.store.get(&key) {
+            Some(v) if !conditional && v.need_to_refresh(now, self.opts.xfetch_beta) => Some(v),
+            Some(v) => {
+                let (v, ttl_left) = v.to_response(now);
+                return Ok((CacheStatus::Hit(ttl_left), v));
+            }
+            None => None,
+        };
 
         // Get synchronization lock to handle parallel requests
         let lock = self
             .locks
-            .get_with_by_ref(&key, || Arc::new(Mutex::new(())));
+            .get_with_by_ref(&key, || Arc::new(KeyLock::default()));
 
         // Holds the guard (if we got one) so that it stays locked across the
         // backend call & cache insert below, actually serializing concurrent
         // requests for the same key instead of releasing it immediately.
         let mut guard = None;
-        select! {
-            // Only one parallel request should execute and populate the cache.
-            // Other requests will wait for the lock to be released and get results from the cache.
-            g = lock.lock() => {
-                guard = Some(g);
+
+        if let Some(entry) = refresh {
+            // x-fetch decided to refresh the entry early, while it's still valid, so there's
+            // no need to wait for the lock: if another request holds it (likely refreshing
+            // the entry already), serve the entry. Otherwise hold the lock while refreshing,
+            // so that the other requests that x-fetch picks meanwhile are served the entry too.
+            let Ok(g) = lock.mutex.try_lock() else {
+                let (v, ttl_left) = entry.to_response(now);
+                return Ok((CacheStatus::Hit(ttl_left), v));
+            };
+
+            // Another request might have refreshed the entry & released the lock since we've
+            // looked it up, then serve the new entry instead of refreshing it again.
+            if let Some(v) = self.store.get(&key)
+                && !Arc::ptr_eq(&v, &entry)
+            {
+                let (v, ttl_left) = v.to_response(now);
+                return Ok((CacheStatus::Hit(ttl_left), v));
+            }
+            self.metrics.x_fetch.inc();
+
+            // Hold it even if the responses are uncacheable (e.g. the backend is failing),
+            // so that the entry is refreshed one request at a time while it's still served.
+            guard = Some(g);
+        } else if !lock.is_uncacheable() {
+            // Coalesce the request with the others for the same key,
+            // unless the key is known to give uncacheable responses: there's nothing to wait for.
+            select! {
+                // Only one parallel request should execute and populate the cache.
+                // Other requests will wait for the lock to be released and get results from the cache.
+                g = lock.mutex.lock() => {
+                    guard = Some(g);
+                }
+
+                // We proceed with the request as is if takes too long to get the lock
+                _ = sleep(self.opts.lock_timeout) => {}
             }
 
-            // We proceed with the request as is if takes too long to get the lock
-            _ = sleep(self.opts.lock_timeout) => {}
+            // Record prometheus metrics for the time spent waiting for the lock
+            self.metrics
+                .lock_await
+                .with_label_values(&[if guard.is_some() { "yes" } else { "no" }])
+                .observe(now.elapsed().as_secs_f64());
+
+            // Check again the cache in case some other request filled it
+            // while we were waiting for the lock
+            if let Some((v, ttl_left)) = self.get(&key, now, 0.0) {
+                return Ok((CacheStatus::Hit(ttl_left), v));
+            }
+
+            // The responses we waited for turned out to be uncacheable: release the lock right
+            // away to let the other waiting requests go on in parallel instead of one at a time.
+            // The same goes for a conditional request, since it can't populate the cache.
+            if lock.is_uncacheable() || conditional {
+                guard = None;
+            }
         }
 
-        // Record prometheus metrics for the time spent waiting for the lock
-        self.metrics
-            .lock_await
-            .with_label_values(&[if guard.is_some() { "yes" } else { "no" }])
-            .observe(now.elapsed().as_secs_f64());
-
-        // Check again the cache in case some other request filled it
-        // while we were waiting for the lock
-        if let Some((v, ttl_left)) = self.get(&key, now, 0.0) {
-            return Ok((CacheStatus::Hit(ttl_left), v));
+        // Even a full response to a conditional request isn't stored: it wasn't fetched
+        // under the lock, so it could replace a newer response stored meanwhile.
+        if conditional {
+            return Ok((
+                CacheStatus::Bypass(CacheBypassReason::Conditional),
+                next.run(request).await,
+            ));
         }
 
         // Otherwise pass the request forward
         let now = Instant::now();
-        let result = match self.pass_request(request, next).await? {
+        let result = self.pass_request(request, next).await;
+
+        // Keep track of the uncacheable responses, before the lock is released below.
+        // Only the request holding the lock counts them, the others weren't coalesced anyway.
+        // The count is capped at the threshold, since the early refreshes hold the lock past it.
+        if matches!(result, Ok(ResponseType::Fetched(..))) {
+            lock.uncacheable.store(0, Ordering::Relaxed);
+        } else if guard.is_some() {
+            let _ = lock
+                .uncacheable
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                    (x < UNCACHEABLE_THRESHOLD).then_some(x + 1)
+                });
+        }
+
+        let result = match result? {
             // If the body was fetched - cache it
             ResponseType::Fetched(v, ttl) => {
                 let delta = now.elapsed();
@@ -766,6 +963,11 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         request: Request,
         next: Next,
     ) -> Result<ResponseType<B::BypassReason>, CacheError> {
+        // A partial response can be shared only between the requests for the same range,
+        // i.e. when the request asks for one & `Range` is part of the cache key.
+        let range_in_key = request.headers().contains_key(RANGE)
+            && self.key_extractor.vary_headers().contains(&RANGE);
+
         // Execute the response & get the headers
         let response = next.run(request).await;
 
@@ -774,6 +976,17 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             return Ok(ResponseType::Streamed(
                 response,
                 CacheBypassReason::HTTPError,
+            ));
+        }
+
+        // Do not cache partial responses unless they're stored under the key of their range,
+        // otherwise they'd be served to the requests for the full content (or other ranges).
+        let is_partial = response.status() == StatusCode::PARTIAL_CONTENT
+            || response.headers().contains_key(CONTENT_RANGE);
+        if is_partial && !range_in_key {
+            return Ok(ResponseType::Streamed(
+                response,
+                CacheBypassReason::PartialContent,
             ));
         }
 
@@ -810,27 +1023,26 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             ));
         }
 
-        // Infer the TTL if requested to obey Cache-Control headers
-        let ttl = if self.opts.obey_cache_control {
-            let ttl = infer_ttl(&response);
+        let ttl = match infer_ttl(&response) {
+            // Do not cache if a shared cache must not store the response (e.g. it's `private`).
+            // That's obeyed regardless of `obey_cache_control`, which only governs the TTL.
+            Some(CacheControl::NoCache) => None,
 
-            match ttl {
-                // Do not cache if we're asked not to
-                Some(CacheControl::NoCache) => {
-                    return Ok(ResponseType::Streamed(
-                        response,
-                        CacheBypassReason::CacheControl,
-                    ));
-                }
-
-                // Use TTL from max-age while capping it to max_ttl
-                Some(CacheControl::MaxAge(v)) => v.min(self.opts.max_ttl),
-
-                // Otherwise use default
-                None => self.opts.ttl,
+            // Use TTL from max-age while capping it to max_ttl if requested to obey it,
+            // zero means the response is stale right away so it's not cached
+            Some(CacheControl::MaxAge(v)) if self.opts.obey_cache_control => {
+                (!v.is_zero()).then(|| v.min(self.opts.max_ttl))
             }
-        } else {
-            self.opts.ttl
+
+            // Otherwise use default
+            _ => Some(self.opts.ttl),
+        };
+
+        let Some(ttl) = ttl else {
+            return Ok(ResponseType::Streamed(
+                response,
+                CacheBypassReason::CacheControl,
+            ));
         };
 
         // Read the response body into a buffer
@@ -887,11 +1099,13 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
 ///
 /// Canisters choose the content encoding based on `Accept-Encoding` (often without `Vary`),
 /// and might reflect `Origin` in CORS headers, so the responses differ between their values.
+/// `If-Range` makes the request a range one upstream, even without `Range`.
 /// CORS preflight headers are absent in regular requests, they're included so that
 /// the responses with a common `Vary: Origin, Access-Control-Request-Method,
 /// Access-Control-Request-Headers` can still be cached.
-static KEY_HEADERS: [HeaderName; 5] = [
+static KEY_HEADERS: [HeaderName; 6] = [
     RANGE,
+    IF_RANGE,
     ACCEPT_ENCODING,
     ORIGIN,
     ACCESS_CONTROL_REQUEST_METHOD,
@@ -905,7 +1119,7 @@ fn hash_field(hash: &mut Sha1, field: &[u8]) {
 }
 
 /// Key extractor that is keyed by method, authority, path & query and the values of
-/// `Range`, `Accept-Encoding`, `Origin` and CORS preflight request headers.
+/// `Range`, `If-Range`, `Accept-Encoding`, `Origin` and CORS preflight request headers.
 #[derive(Clone, Debug)]
 pub struct KeyExtractorUriRange;
 
@@ -961,7 +1175,7 @@ mod tests {
         response::IntoResponse,
         routing::{get, post},
     };
-    use std::collections::HashSet;
+    use std::{collections::HashSet, sync::atomic::AtomicUsize};
 
     use http::{
         HeaderValue, Request, Response, StatusCode, Uri,
@@ -986,6 +1200,32 @@ mod tests {
 
             let hash: [u8; 20] = sha1::Sha1::new().chain_update(paq).finalize().into();
             Ok(hash)
+        }
+    }
+
+    /// Includes `Range` in the key, but not `If-Range`
+    #[derive(Clone, Debug)]
+    pub struct KeyExtractorRange;
+
+    impl KeyExtractor for KeyExtractorRange {
+        type Key = [u8; 20];
+
+        fn extract<T>(&self, request: &Request<T>) -> Result<Self::Key, CacheError> {
+            let mut hash = Sha1::new();
+            hash_field(&mut hash, request.uri().path().as_bytes());
+
+            let values = request.headers().get_all(RANGE);
+            hash.update((values.iter().count() as u64).to_le_bytes());
+            for v in values {
+                hash_field(&mut hash, v.as_bytes());
+            }
+
+            Ok(hash.finalize().into())
+        }
+
+        fn vary_headers(&self) -> &[HeaderName] {
+            static HEADERS: [HeaderName; 1] = [RANGE];
+            &HEADERS
         }
     }
 
@@ -1020,6 +1260,103 @@ mod tests {
         "test_body"
     }
 
+    /// Reads the request body first (like the IC handler does), then takes as long as
+    /// "medium_response" above. The response sets a cookie, so it can't be cached,
+    /// if the request asks for a new session.
+    async fn handler_proxy_cache_lock_cookie(request: Request<Body>) -> Response<Body> {
+        let (parts, body) = request.into_parts();
+        let _ = to_bytes(body, usize::MAX).await;
+        sleep(PROXY_LOCK_TIMEOUT / 4).await;
+
+        if parts.headers.contains_key("x-new-session") {
+            ([(SET_COOKIE, "session=foo")], "test_body").into_response()
+        } else {
+            "test_body".into_response()
+        }
+    }
+
+    /// Sends concurrent GET requests with an optional header,
+    /// returns their cache statuses & the time it took for all of them to complete
+    async fn dispatch_concurrent(
+        app: &Router,
+        uri: &'static str,
+        count: usize,
+        header: Option<(HeaderName, &'static str)>,
+    ) -> (Vec<CacheStatus>, Duration) {
+        let start = tokio::time::Instant::now();
+
+        let tasks = (0..count)
+            .map(|_| {
+                let (app, header) = (app.clone(), header.clone());
+                tokio::spawn(async move {
+                    let mut req = Request::get(uri).body(Body::empty()).unwrap();
+                    if let Some((k, v)) = header {
+                        req.headers_mut().insert(k, HeaderValue::from_static(v));
+                    }
+
+                    let result = app.oneshot(req).await.unwrap();
+                    assert_eq!(result.status(), StatusCode::OK);
+                    result.extensions().get::<CacheStatus>().cloned().unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut statuses = vec![];
+        for task in tasks {
+            statuses.push(task.await.unwrap());
+        }
+
+        (statuses, start.elapsed())
+    }
+
+    /// Sends concurrent GET requests with the given headers,
+    /// returns their response statuses, cache statuses & bodies
+    async fn dispatch_concurrent_full(
+        app: &Router,
+        uri: &'static str,
+        count: usize,
+        headers: &[(HeaderName, &'static str)],
+    ) -> Vec<(StatusCode, CacheStatus, Bytes)> {
+        let tasks = (0..count)
+            .map(|_| {
+                let (app, headers) = (app.clone(), headers.to_vec());
+                tokio::spawn(async move {
+                    let mut req = Request::get(uri).body(Body::empty()).unwrap();
+                    for (k, v) in headers {
+                        req.headers_mut().append(k, HeaderValue::from_static(v));
+                    }
+
+                    let result = app.oneshot(req).await.unwrap();
+                    let status = result.status();
+                    let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+                    let body = to_bytes(result.into_body(), usize::MAX).await.unwrap();
+                    (status, cache_status, body)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut results = vec![];
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+
+        results
+    }
+
+    /// Counts the misses & hits among the given cache statuses
+    fn count_misses_hits(statuses: &[CacheStatus]) -> (usize, usize) {
+        (
+            statuses
+                .iter()
+                .filter(|x| matches!(x, CacheStatus::Miss(_)))
+                .count(),
+            statuses
+                .iter()
+                .filter(|x| matches!(x, CacheStatus::Hit(_)))
+                .count(),
+        )
+    }
+
     async fn handler_too_big(_request: Request<Body>) -> impl IntoResponse {
         "a".repeat(MAX_ITEM_SIZE + 1)
     }
@@ -1030,6 +1367,10 @@ mod tests {
 
     async fn handler_cache_control_max_age_7d(_request: Request<Body>) -> impl IntoResponse {
         [(CACHE_CONTROL, "max-age=604800")]
+    }
+
+    async fn handler_cache_control_max_age_0(_request: Request<Body>) -> impl IntoResponse {
+        [(CACHE_CONTROL, "max-age=0")]
     }
 
     async fn handler_cache_control_no_cache(_request: Request<Body>) -> impl IntoResponse {
@@ -1046,16 +1387,56 @@ mod tests {
 
     /// Returns the credentials of the request so that the tests can tell whose response they got
     fn credentials(request: &Request<Body>) -> String {
-        ["cookie", "authorization"]
-            .iter()
-            .filter_map(|x| request.headers().get(*x))
-            .filter_map(|x| x.to_str().ok())
-            .collect::<Vec<_>>()
-            .join(",")
+        [
+            "cookie",
+            "authorization",
+            "proxy-authorization",
+            "x-api-key",
+        ]
+        .iter()
+        .filter_map(|x| request.headers().get(*x))
+        .filter_map(|x| x.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",")
     }
 
     async fn handler_echo(request: Request<Body>) -> impl IntoResponse {
         credentials(&request)
+    }
+
+    async fn handler_echo_body(request: Request<Body>) -> Bytes {
+        to_bytes(request.into_body(), usize::MAX).await.unwrap()
+    }
+
+    /// Counts the requests, takes as long as "medium_response" below
+    async fn handler_count(State(count): State<Arc<AtomicUsize>>) -> String {
+        sleep(PROXY_LOCK_TIMEOUT / 4).await;
+        (count.fetch_add(1, Ordering::SeqCst) + 1).to_string()
+    }
+
+    /// Same as above, but only the first request succeeds
+    async fn handler_count_failing(State(count): State<Arc<AtomicUsize>>) -> Response<Body> {
+        sleep(PROXY_LOCK_TIMEOUT / 4).await;
+        match count.fetch_add(1, Ordering::SeqCst) {
+            0 => "1".into_response(),
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+
+    /// Takes as long as "medium_response" below to fail
+    async fn handler_unavailable(_request: Request<Body>) -> StatusCode {
+        sleep(PROXY_LOCK_TIMEOUT / 4).await;
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+
+    /// Takes as long as "medium_response" below, answers the conditional requests with `304`
+    async fn handler_conditional(request: Request<Body>) -> Response<Body> {
+        sleep(PROXY_LOCK_TIMEOUT / 4).await;
+        if request.headers().contains_key(IF_NONE_MATCH) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            "test_body".into_response()
+        }
     }
 
     /// Per-user response that is marked as such in every way possible
@@ -1144,6 +1525,49 @@ mod tests {
             (X_CACHE_TTL, hval!("31337")),
         ]);
         response
+    }
+
+    /// Serves a chunked asset the way `ic-http-gateway-protocol` does: a request with
+    /// `Range` or `If-Range` gets the first chunk as `206`, the others get the full content.
+    async fn handler_chunked(request: Request<Body>) -> Response<Body> {
+        let headers = request.headers();
+        if !headers.contains_key(RANGE) && !headers.contains_key(IF_RANGE) {
+            return Response::new(Body::from("0123456789"));
+        }
+
+        let mut response = Response::new(Body::from("01234"));
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response
+            .headers_mut()
+            .insert(CONTENT_RANGE, hval!("bytes 0-4/10"));
+        response
+    }
+
+    async fn handler_content_range_200(_request: Request<Body>) -> impl IntoResponse {
+        ([(CONTENT_RANGE, "bytes 0-4/10")], "01234")
+    }
+
+    /// Sends a GET request with given headers, returns the response status, cache status & body
+    async fn dispatch_with_headers(
+        router: &mut Router,
+        uri: &str,
+        headers: &[(HeaderName, &'static str)],
+    ) -> (StatusCode, CacheStatus, String) {
+        let mut req = Request::get(uri).body(Body::from("")).unwrap();
+        for (k, v) in headers {
+            req.headers_mut().append(k, HeaderValue::from_static(v));
+        }
+
+        let result = router.call(req).await.unwrap();
+        let status = result.status();
+        let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+        let body = to_bytes(result.into_body(), usize::MAX).await.unwrap();
+
+        (
+            status,
+            cache_status,
+            String::from_utf8_lossy(&body).to_string(),
+        )
     }
 
     /// Sends a GET request with an optional header, returns the cache status, response headers & body
@@ -1294,6 +1718,9 @@ mod tests {
         // Headers outside of the key don't affect it
         assert_eq!(key(&[(&COOKIE, "foo")]), key1);
 
+        // If-Range w/o Range makes the request a range one upstream, so it changes the key
+        assert_ne!(key(&[(&IF_RANGE, "\"etag\"")]), key1);
+
         let mut keys = HashSet::new();
         for name in &KEY_HEADERS {
             // Different values give different keys, same values give the same key
@@ -1390,7 +1817,7 @@ mod tests {
 
         req.headers_mut()
             .insert(CACHE_CONTROL, hval!("s-maxage=0, max-age=60"));
-        assert_eq!(infer_ttl(&req), Some(CacheControl::NoCache));
+        assert_eq!(infer_ttl(&req), Some(CacheControl::MaxAge(Duration::ZERO)));
 
         req.headers_mut()
             .insert(CACHE_CONTROL, hval!("s-maxage=foo, max-age=60"));
@@ -1402,7 +1829,7 @@ mod tests {
         // Quoted values are accepted
         req.headers_mut()
             .insert(CACHE_CONTROL, hval!("s-maxage=\"0\", max-age=60"));
-        assert_eq!(infer_ttl(&req), Some(CacheControl::NoCache));
+        assert_eq!(infer_ttl(&req), Some(CacheControl::MaxAge(Duration::ZERO)));
 
         req.headers_mut()
             .insert(CACHE_CONTROL, hval!("s-maxage=\"5\", max-age=60"));
@@ -1434,7 +1861,7 @@ mod tests {
         // Commas inside quoted strings don't separate directives
         req.headers_mut()
             .insert(CACHE_CONTROL, hval!("max-age=0, ext=\"x,s-maxage=600,y\""));
-        assert_eq!(infer_ttl(&req), Some(CacheControl::NoCache));
+        assert_eq!(infer_ttl(&req), Some(CacheControl::MaxAge(Duration::ZERO)));
 
         for v in [
             "max-age=60, ext=\"a,s-maxage=5\"",
@@ -1455,7 +1882,7 @@ mod tests {
             CACHE_CONTROL,
             hval!("max-age=0, ext=\"a\\\",s-maxage=600,\\\"b\""),
         );
-        assert_eq!(infer_ttl(&req), Some(CacheControl::NoCache));
+        assert_eq!(infer_ttl(&req), Some(CacheControl::MaxAge(Duration::ZERO)));
 
         // Qualified forms with a list of fields still forbid caching
         req.headers_mut().insert(
@@ -1472,7 +1899,7 @@ mod tests {
             Some(CacheControl::MaxAge(Duration::from_secs(86400)))
         );
         req.headers_mut().insert(CACHE_CONTROL, hval!("max-age=0"));
-        assert_eq!(infer_ttl(&req), Some(CacheControl::NoCache));
+        assert_eq!(infer_ttl(&req), Some(CacheControl::MaxAge(Duration::ZERO)));
 
         req.headers_mut()
             .insert(CACHE_CONTROL, hval!("max-age=foo"));
@@ -1522,7 +1949,49 @@ mod tests {
             .route("/", post(handler))
             .route("/", get(handler))
             .route("/too_big", get(handler_too_big))
+            .route("/echo_body", get(handler_echo_body))
             .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        // Sends a GET request with the given body, returns the cache status & response body
+        async fn get_with_body(app: &mut Router, body: &'static str) -> (CacheStatus, String) {
+            let req = Request::get("/echo_body").body(Body::from(body)).unwrap();
+            let result = app.call(req).await.unwrap();
+            assert_eq!(result.status(), StatusCode::OK);
+
+            let status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+            let body = to_bytes(result.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        // Requests with a body are not stored, since their response might depend on it
+        let (cache_status, body) = get_with_body(&mut app, "token=alice").await;
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::RequestBody)
+        );
+        assert_eq!(body, "token=alice");
+        cache.housekeep();
+        assert_eq!(cache.len(), 0);
+
+        // So the requests w/o a body don't get their response
+        let (cache_status, body) = get_with_body(&mut app, "").await;
+        assert!(matches!(cache_status, CacheStatus::Miss(_)));
+        assert_eq!(body, "");
+        cache.housekeep();
+        assert_eq!(cache.len(), 1);
+
+        // Nor are they served from the cache
+        let (cache_status, body) = get_with_body(&mut app, "token=bob").await;
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::RequestBody)
+        );
+        assert_eq!(body, "token=bob");
+
+        let (cache_status, body) = get_with_body(&mut app, "").await;
+        assert!(matches!(cache_status, CacheStatus::Hit(_)));
+        assert_eq!(body, "");
+        cache.clear();
 
         // Test only GET requests are cached.
         let req = Request::post("/").body(Body::from("")).unwrap();
@@ -1537,7 +2006,7 @@ mod tests {
 
         // Test non-2xx response are not cached
         let req = Request::get("/non_existing_path")
-            .body(Body::from("foobar"))
+            .body(Body::empty())
             .unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
@@ -1549,7 +2018,7 @@ mod tests {
         assert_eq!(cache.len(), 0);
 
         // Test body too big
-        let req = Request::get("/too_big").body(Body::from("foobar")).unwrap();
+        let req = Request::get("/too_big").body(Body::empty()).unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
         assert_eq!(
@@ -1606,6 +2075,32 @@ mod tests {
         let (response, ttl_left) = cache.get(&[0; 20], now, 0.0).unwrap();
         assert_eq!(ttl_left, 10);
         assert!(response.headers().get(X_CACHE_TTL).is_none());
+    }
+
+    #[test]
+    fn test_cache_replace_entry() {
+        let cache = CacheBuilder::new(KeyExtractorTest).build().unwrap();
+        let (short, long) = (Duration::from_millis(200), Duration::from_secs(3600));
+
+        let insert = |ttl, body: &'static str| {
+            let response = Response::new(Bytes::from_static(body.as_bytes()));
+            cache.insert([0; 20], Instant::now(), ttl, Duration::ZERO, response);
+        };
+        let get = || cache.get(&[0; 20], Instant::now(), 0.0);
+
+        // An entry replaced (e.g. refreshed) with one that expires sooner expires as per the new one
+        insert(long, "old");
+        insert(short, "fresh");
+        std::thread::sleep(2 * short);
+        assert!(get().is_none());
+
+        // And the same goes for the one that expires later
+        insert(short, "old");
+        insert(long, "fresh");
+        std::thread::sleep(2 * short);
+        let (response, ttl_left) = get().unwrap();
+        assert_eq!(response.into_body().size_hint().exact(), Some(5));
+        assert!(ttl_left > 3500, "{ttl_left}");
     }
 
     #[tokio::test]
@@ -1751,11 +2246,15 @@ mod tests {
                 get(handler_cache_control_max_age_7d),
             )
             .route("/cache_control_private", get(handler_cache_control_private))
+            .route(
+                "/cache_control_max_age_0",
+                get(handler_cache_control_max_age_0),
+            )
             .layer(from_fn_with_state(Arc::clone(&cache), middleware));
 
         // Cache-Control no-cache
         let req = Request::get("/cache_control_no_cache")
-            .body(Body::from("foobar"))
+            .body(Body::empty())
             .unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
@@ -1767,9 +2266,15 @@ mod tests {
         cache.housekeep();
         assert_eq!(cache.len(), 0);
 
+        // Cache-Control max-age=0
+        let (status, _, _) = dispatch_with_header(&mut app, "/cache_control_max_age_0", None).await;
+        assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::CacheControl));
+        cache.housekeep();
+        assert_eq!(cache.len(), 0);
+
         // Cache-Control private (even with max-age in front of it)
         let req = Request::get("/cache_control_private")
-            .body(Body::from("foobar"))
+            .body(Body::empty())
             .unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
@@ -1783,7 +2288,7 @@ mod tests {
 
         // Cache-Control no-store
         let req = Request::get("/cache_control_no_store")
-            .body(Body::from("foobar"))
+            .body(Body::empty())
             .unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
@@ -1797,7 +2302,7 @@ mod tests {
 
         // Cache-Control max-age 1 day
         let req = Request::get("/cache_control_max_age_1d")
-            .body(Body::from("foobar"))
+            .body(Body::empty())
             .unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
@@ -1817,7 +2322,7 @@ mod tests {
 
         // Cache-Control max-age 7 days should still be capped to 1 day
         let req = Request::get("/cache_control_max_age_7d")
-            .body(Body::from("foobar"))
+            .body(Body::empty())
             .unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
@@ -1836,7 +2341,7 @@ mod tests {
         assert_eq!(cache.len(), 2);
 
         // w/o Cache-Control we should get a default 10s TTL
-        let req = Request::get("/").body(Body::from("foobar")).unwrap();
+        let req = Request::get("/").body(Body::empty()).unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
         let ttl = result
@@ -1879,34 +2384,59 @@ mod tests {
                 "/cache_control_max_age_7d",
                 get(handler_cache_control_max_age_7d),
             )
+            .route("/cache_control_private", get(handler_cache_control_private))
+            .route(
+                "/cache_control_max_age_0",
+                get(handler_cache_control_max_age_0),
+            )
             .layer(from_fn_with_state(Arc::clone(&cache), middleware));
 
-        // Cache-Control no-cache
-        let req = Request::get("/cache_control_no_cache")
-            .body(Body::from("foobar"))
-            .unwrap();
-        let result = app.call(req).await.unwrap();
-        let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
-        assert!(matches!(cache_status, CacheStatus::Miss(_)));
-        assert_eq!(result.status(), StatusCode::OK);
+        // Directives that forbid storing the response are obeyed anyway
+        for uri in [
+            "/cache_control_no_cache",
+            "/cache_control_no_store",
+            "/cache_control_private",
+        ] {
+            let (status, _, _) = dispatch_with_header(&mut app, uri, None).await;
+            assert_eq!(
+                status,
+                CacheStatus::Bypass(CacheBypassReason::CacheControl),
+                "{uri}"
+            );
+        }
+        cache.housekeep();
+        assert_eq!(cache.len(), 0);
+
+        // But the TTL isn't, even a zero one
+        let (status, headers, _) =
+            dispatch_with_header(&mut app, "/cache_control_max_age_0", None).await;
+        assert!(matches!(status, CacheStatus::Miss(_)));
+        assert_eq!(headers.get(X_CACHE_TTL).unwrap(), "10");
         cache.housekeep();
         assert_eq!(cache.len(), 1);
 
-        // Cache-Control no-store
-        let req = Request::get("/cache_control_no_store")
-            .body(Body::from("foobar"))
+        // Cache-Control max-age 1 day
+        let req = Request::get("/cache_control_max_age_1d")
+            .body(Body::empty())
             .unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+        let ttl = result
+            .headers()
+            .get(X_CACHE_TTL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
         assert!(matches!(cache_status, CacheStatus::Miss(_)));
+        assert_eq!(ttl, 10);
         assert_eq!(result.status(), StatusCode::OK);
         cache.housekeep();
         assert_eq!(cache.len(), 2);
 
-        // Cache-Control max-age 1 day
-        let req = Request::get("/cache_control_max_age_1d")
-            .body(Body::from("foobar"))
-            .unwrap();
+        // w/o Cache-Control we should get a default 10s TTL
+        let req = Request::get("/").body(Body::empty()).unwrap();
         let result = app.call(req).await.unwrap();
         let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
         let ttl = result
@@ -1922,24 +2452,6 @@ mod tests {
         assert_eq!(result.status(), StatusCode::OK);
         cache.housekeep();
         assert_eq!(cache.len(), 3);
-
-        // w/o Cache-Control we should get a default 10s TTL
-        let req = Request::get("/").body(Body::from("foobar")).unwrap();
-        let result = app.call(req).await.unwrap();
-        let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
-        let ttl = result
-            .headers()
-            .get(X_CACHE_TTL)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
-        assert!(matches!(cache_status, CacheStatus::Miss(_)));
-        assert_eq!(ttl, 10);
-        assert_eq!(result.status(), StatusCode::OK);
-        cache.housekeep();
-        assert_eq!(cache.len(), 4);
     }
 
     #[test]
@@ -1995,9 +2507,11 @@ mod tests {
     async fn test_cache_per_user_responses() {
         // These protections don't depend on whether we obey Cache-Control or not
         for obey_cache_control in [true, false] {
+            let x_api_key = HeaderName::from_static("x-api-key");
             let cache = Arc::new(
                 CacheBuilder::new(KeyExtractorTest)
                     .obey_cache_control(obey_cache_control)
+                    .credential_headers(std::slice::from_ref(&x_api_key))
                     .build()
                     .unwrap(),
             );
@@ -2016,44 +2530,57 @@ mod tests {
             for user in ["alice", "bob"] {
                 let (status, headers, body) =
                     dispatch_with_header(&mut app, "/per_user", Some((COOKIE, user))).await;
-                assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::SetCookie));
+                assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::Credentials));
                 assert_eq!(body, user);
                 assert_eq!(headers.get(SET_COOKIE).unwrap(), &format!("session={user}"));
             }
 
-            // Response with Set-Cookie is never stored
-            for user in ["alice", "bob"] {
-                let (status, headers, body) =
-                    dispatch_with_header(&mut app, "/set_cookie", Some((COOKIE, user))).await;
-                assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::SetCookie));
-                assert_eq!(body, user);
-                assert_eq!(headers.get(SET_COOKIE).unwrap(), &format!("session={user}"));
+            // Response with Set-Cookie is never stored, even if the request has no credentials
+            for uri in ["/per_user", "/set_cookie"] {
+                let (status, headers, _) = dispatch_with_header(&mut app, uri, None).await;
+                assert_eq!(
+                    status,
+                    CacheStatus::Bypass(CacheBypassReason::SetCookie),
+                    "{uri}"
+                );
+                assert_eq!(headers.get(SET_COOKIE).unwrap(), "session=", "{uri}");
             }
 
             // Response that varies on something that's not in the cache key is never stored
             for uri in ["/vary_cookie", "/vary_star"] {
-                for user in ["alice", "bob"] {
-                    let (status, _, body) =
-                        dispatch_with_header(&mut app, uri, Some((COOKIE, user))).await;
-                    assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::Vary));
-                    assert_eq!(body, user);
-                }
+                let (status, _, _) = dispatch_with_header(&mut app, uri, None).await;
+                assert_eq!(
+                    status,
+                    CacheStatus::Bypass(CacheBypassReason::Vary),
+                    "{uri}"
+                );
             }
 
             cache.housekeep();
             assert_eq!(cache.len(), 0);
 
-            // Request with Authorization is not stored
-            let (status, _, body) =
-                dispatch_with_header(&mut app, "/echo", Some((AUTHORIZATION, "Bearer alice")))
-                    .await;
-            assert_eq!(
-                status,
-                CacheStatus::Bypass(CacheBypassReason::Authorization)
-            );
-            assert_eq!(body, "Bearer alice");
-            cache.housekeep();
-            assert_eq!(cache.len(), 0);
+            // Requests with credentials, the built-in ones & the configured one.
+            // The upstream echoes them w/o marking the response as specific to the caller.
+            let credentials = [
+                (AUTHORIZATION, "Bearer alice"),
+                (PROXY_AUTHORIZATION, "Basic YWxpY2U6"),
+                (COOKIE, "session=alice"),
+                (x_api_key, "alice-key"),
+            ];
+
+            // Their responses are not stored
+            for (name, value) in credentials.clone() {
+                let (status, _, body) =
+                    dispatch_with_header(&mut app, "/echo", Some((name.clone(), value))).await;
+                assert_eq!(
+                    status,
+                    CacheStatus::Bypass(CacheBypassReason::Credentials),
+                    "{name}"
+                );
+                assert_eq!(body, value, "{name}");
+                cache.housekeep();
+                assert_eq!(cache.len(), 0, "{name}");
+            }
 
             // Anonymous request doesn't get the response of an authorized one & gets cached
             let (status, _, body) = dispatch_with_header(&mut app, "/echo", None).await;
@@ -2062,16 +2589,19 @@ mod tests {
             cache.housekeep();
             assert_eq!(cache.len(), 1);
 
-            // Request with Authorization isn't served from the cache either
-            let (status, _, body) =
-                dispatch_with_header(&mut app, "/echo", Some((AUTHORIZATION, "Bearer bob"))).await;
-            assert_eq!(
-                status,
-                CacheStatus::Bypass(CacheBypassReason::Authorization)
-            );
-            assert_eq!(body, "Bearer bob");
+            // Requests with credentials aren't served from the cache either
+            for (name, value) in credentials {
+                let (status, _, body) =
+                    dispatch_with_header(&mut app, "/echo", Some((name.clone(), value))).await;
+                assert_eq!(
+                    status,
+                    CacheStatus::Bypass(CacheBypassReason::Credentials),
+                    "{name}"
+                );
+                assert_eq!(body, value, "{name}");
+            }
 
-            // ... and it doesn't replace the cached anonymous response
+            // ... and they don't replace the cached anonymous response
             let (status, _, body) = dispatch_with_header(&mut app, "/echo", None).await;
             assert!(matches!(status, CacheStatus::Hit(_)));
             assert_eq!(body, "");
@@ -2163,6 +2693,149 @@ mod tests {
         assert_eq!(cache.len(), 8);
     }
 
+    #[tokio::test]
+    async fn test_cache_partial_content() {
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorUriRange).build().unwrap());
+
+        let mut app = Router::new()
+            .route("/chunked", get(handler_chunked))
+            .route("/content_range_200", get(handler_content_range_200))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let uri = "http://example.com/chunked";
+        let common = [
+            (ACCEPT_ENCODING, "gzip, deflate, br"),
+            (ORIGIN, "https://a.example"),
+        ];
+        let with = |extra: &[(HeaderName, &'static str)]| [&common[..], extra].concat();
+
+        // If-Range w/o Range gets the first chunk, which isn't stored
+        let (status, cache_status, body) =
+            dispatch_with_headers(&mut app, uri, &with(&[(IF_RANGE, "\"etag\"")])).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::PartialContent)
+        );
+        assert_eq!(body, "01234");
+        cache.housekeep();
+        assert_eq!(cache.len(), 0);
+
+        // So the plain request with the same headers gets the full content, then from the cache
+        for hit in [false, true] {
+            let (status, cache_status, body) = dispatch_with_headers(&mut app, uri, &common).await;
+            assert_eq!(status, StatusCode::OK, "{hit}");
+            assert!(
+                matches!(
+                    (hit, cache_status),
+                    (false, CacheStatus::Miss(_)) | (true, CacheStatus::Hit(_))
+                ),
+                "{hit}"
+            );
+            assert_eq!(body, "0123456789", "{hit}");
+        }
+
+        // Partial response to the request with Range is stored under the key of that range
+        let range = with(&[(RANGE, "bytes=0-4")]);
+        for hit in [false, true] {
+            let (status, cache_status, body) = dispatch_with_headers(&mut app, uri, &range).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{hit}");
+            assert!(
+                matches!(
+                    (hit, cache_status),
+                    (false, CacheStatus::Miss(_)) | (true, CacheStatus::Hit(_))
+                ),
+                "{hit}"
+            );
+            assert_eq!(body, "01234", "{hit}");
+        }
+
+        // ... & doesn't affect the plain request
+        let (status, cache_status, body) = dispatch_with_headers(&mut app, uri, &common).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(cache_status, CacheStatus::Hit(_)));
+        assert_eq!(body, "0123456789");
+
+        // Range with If-Range doesn't share the entry with the Range alone
+        let (status, cache_status, _) = dispatch_with_headers(
+            &mut app,
+            uri,
+            &with(&[(RANGE, "bytes=0-4"), (IF_RANGE, "\"etag\"")]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert!(matches!(cache_status, CacheStatus::Miss(_)));
+
+        // Content-Range makes the response partial whatever its status
+        let (status, cache_status, _) =
+            dispatch_with_headers(&mut app, "http://example.com/content_range_200", &common).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::PartialContent)
+        );
+
+        cache.housekeep();
+        assert_eq!(cache.len(), 3);
+
+        // Partial responses aren't stored if Range isn't part of the key
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorTest).build().unwrap());
+        let mut app = Router::new()
+            .route("/chunked", get(handler_chunked))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let (status, cache_status, body) =
+            dispatch_with_headers(&mut app, "/chunked", &[(RANGE, "bytes=0-4")]).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::PartialContent)
+        );
+        assert_eq!(body, "01234");
+
+        let (status, cache_status, body) = dispatch_with_headers(&mut app, "/chunked", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(cache_status, CacheStatus::Miss(_)));
+        assert_eq!(body, "0123456789");
+
+        // If the key covers Range but not If-Range, partial responses are stored under
+        // the key of their range...
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorRange).build().unwrap());
+        let mut app = Router::new()
+            .route("/chunked", get(handler_chunked))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let range = [(RANGE, "bytes=0-4")];
+        for hit in [false, true] {
+            let (status, cache_status, body) =
+                dispatch_with_headers(&mut app, "/chunked", &range).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{hit}");
+            assert!(
+                matches!(
+                    (hit, cache_status),
+                    (false, CacheStatus::Miss(_)) | (true, CacheStatus::Hit(_))
+                ),
+                "{hit}"
+            );
+            assert_eq!(body, "01234", "{hit}");
+        }
+
+        // ... but the requests for the same range with If-Range bypass the cache:
+        // they need the full content instead if their validator doesn't match.
+        let (_, cache_status, _) = dispatch_with_headers(
+            &mut app,
+            "/chunked",
+            &[(RANGE, "bytes=0-4"), (IF_RANGE, "\"old\"")],
+        )
+        .await;
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::IfRange)
+        );
+        cache.housekeep();
+        assert_eq!(cache.len(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_proxy_cache_lock() {
         let cache = Arc::new(
@@ -2210,6 +2883,341 @@ mod tests {
             assert_eq!(count_misses, expected_misses[idx]);
             cache.housekeep();
             cache.clear();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_cache_lock_uncacheable() {
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
+
+        let app = Router::new()
+            .route("/{key}", get(handler_proxy_cache_lock_cookie))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+        let new_session = Some((HeaderName::from_static("x-new-session"), "1"));
+        let set_cookie = CacheStatus::Bypass(CacheBypassReason::SetCookie);
+
+        // The requests wait only for the first two: once their responses turn out to be
+        // uncacheable, the rest go on in parallel instead of one at a time until the lock times out.
+        let (statuses, elapsed) =
+            dispatch_concurrent(&app, "/key", req_count, new_session.clone()).await;
+        assert!(statuses.iter().all(|x| *x == set_cookie));
+        assert!(elapsed <= 3 * backend_time, "took {elapsed:?}");
+
+        // The key is known to be uncacheable now, so the requests aren't coalesced at all
+        let (statuses, elapsed) =
+            dispatch_concurrent(&app, "/key", req_count, new_session.clone()).await;
+        assert!(statuses.iter().all(|x| *x == set_cookie));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+
+        // A cacheable response is still stored
+        let (statuses, _) = dispatch_concurrent(&app, "/key", 1, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, 0));
+
+        // And it makes the requests coalesced again once the entry is gone
+        cache.store.invalidate_all();
+        cache.store.run_pending_tasks();
+
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+
+        // A single uncacheable response might be specific to its request, so it doesn't release
+        // the waiting requests to the backend: the next one takes over the lock & populates the cache.
+        let leader = tokio::spawn({
+            let app = app.clone();
+            let new_session = new_session.clone();
+            async move { dispatch_concurrent(&app, "/key2", 1, new_session).await }
+        });
+        sleep(backend_time / 10).await;
+
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key2", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+        assert_eq!(leader.await.unwrap().0, vec![set_cookie]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_cache_lock_request_body() {
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
+
+        let app = Router::new()
+            .route("/{key}", get(handler_proxy_cache_lock_cookie))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+
+        // A request whose body never arrives gets to the handler first
+        let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+        let req = Request::get("/key").body(body).unwrap();
+        let stalled = tokio::spawn(app.clone().oneshot(req));
+        sleep(backend_time / 10).await;
+
+        // It doesn't hold the other requests for the same key, they're still coalesced
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+
+        assert!(!stalled.is_finished());
+        stalled.abort();
+
+        // Requests with a body that complete only after the cache is populated bypass it
+        let late = (0..2)
+            .map(|_| {
+                let body = Body::from_stream(futures::stream::once(async move {
+                    sleep(2 * backend_time).await;
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"foo"))
+                }));
+                let req = Request::get("/key2").body(body).unwrap();
+                tokio::spawn(app.clone().oneshot(req))
+            })
+            .collect::<Vec<_>>();
+        sleep(backend_time / 10).await;
+
+        let (statuses, _) = dispatch_concurrent(&app, "/key2", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+
+        for req in late {
+            let result = req.await.unwrap().unwrap();
+            assert_eq!(
+                result.extensions().get::<CacheStatus>(),
+                Some(&CacheStatus::Bypass(CacheBypassReason::RequestBody))
+            );
+        }
+
+        // They don't stop the coalescing for the key once the entry is gone
+        cache.store.invalidate_all();
+        cache.store.run_pending_tasks();
+
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key2", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_xfetch_refresh() {
+        // Beta is so high that x-fetch decides to refresh the entry on every lookup
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .xfetch_beta(1e300)
+                .build()
+                .unwrap(),
+        );
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/{key}", get(handler_count))
+            .with_state(Arc::clone(&count))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+
+        // Populate the cache
+        let (statuses, _) = dispatch_concurrent(&app, "/key", 1, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, 0));
+
+        // One request refreshes the entry, the others are served the entry meanwhile w/o waiting
+        let (mut misses, mut hits) = (0, 0);
+        for (_, status, body) in dispatch_concurrent_full(&app, "/key", req_count, &[]).await {
+            match (status, body) {
+                (CacheStatus::Miss(_), body) if body == "2" => misses += 1,
+                (CacheStatus::Hit(_), body) if body == "1" => hits += 1,
+                x => panic!("unexpected {x:?}"),
+            }
+        }
+        assert_eq!((misses, hits), (1, req_count - 1));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // The entry is refreshed
+        let entry_key = KeyExtractorTest
+            .extract(&Request::get("/key").body(()).unwrap())
+            .unwrap();
+        let (response, _) = cache.get(&entry_key, Instant::now(), 0.0).unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body, "2");
+
+        // Conditional requests aren't picked to refresh it, since they might not get a full response
+        let results =
+            dispatch_concurrent_full(&app, "/key", 1, &[(IF_NONE_MATCH, "\"etag\"")]).await;
+        assert!(matches!(
+            results[0],
+            (StatusCode::OK, CacheStatus::Hit(_), _)
+        ));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // The next request picked by x-fetch refreshes it again
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key", 1, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, 0));
+        assert!(elapsed >= backend_time, "took {elapsed:?}");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_xfetch_refresh_failing() {
+        // Beta is so high that x-fetch decides to refresh the entry on every lookup
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .xfetch_beta(1e300)
+                .build()
+                .unwrap(),
+        );
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/{key}", get(handler_count_failing))
+            .with_state(Arc::clone(&count))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+
+        // Populate the cache
+        let (statuses, _) = dispatch_concurrent(&app, "/key", 1, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, 0));
+
+        // While the backend is failing, the entry is still refreshed one request at a time,
+        // also once its responses are known to be uncacheable, & the others are served the entry
+        for i in 1..=2 * UNCACHEABLE_THRESHOLD as usize {
+            let mut failed = 0;
+            for (status, cache_status, body) in
+                dispatch_concurrent_full(&app, "/key", req_count, &[]).await
+            {
+                match (status, cache_status) {
+                    (StatusCode::SERVICE_UNAVAILABLE, CacheStatus::Bypass(reason)) => {
+                        assert_eq!(reason, CacheBypassReason::HTTPError);
+                        failed += 1;
+                    }
+                    (StatusCode::OK, CacheStatus::Hit(_)) => assert_eq!(body, "1"),
+                    x => panic!("unexpected {x:?}"),
+                }
+            }
+
+            assert_eq!(failed, 1, "{i}");
+            assert_eq!(count.load(Ordering::SeqCst), i + 1, "{i}");
+        }
+
+        // The count of the uncacheable responses doesn't go past the threshold
+        let entry_key = KeyExtractorTest
+            .extract(&Request::get("/key").body(()).unwrap())
+            .unwrap();
+        let lock = cache.locks.get(&entry_key).unwrap();
+        assert_eq!(
+            lock.uncacheable.load(Ordering::Relaxed),
+            UNCACHEABLE_THRESHOLD
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_cache_lock_conditional() {
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
+
+        let app = Router::new()
+            .route("/{key}", get(handler_conditional))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+        let conditional = [(IF_NONE_MATCH, "\"etag\"")];
+
+        // Conditional requests on a cold cache don't hold the lock, so they aren't passed
+        // to the backend one at a time
+        let start = tokio::time::Instant::now();
+        let results = dispatch_concurrent_full(&app, "/key", req_count, &conditional).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+        for (status, cache_status, _) in results {
+            assert_eq!(status, StatusCode::NOT_MODIFIED);
+            assert_eq!(
+                cache_status,
+                CacheStatus::Bypass(CacheBypassReason::Conditional)
+            );
+        }
+
+        // And their 304s don't stop the coalescing for the key
+        let (statuses, elapsed) = dispatch_concurrent(&app, "/key", req_count, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, req_count - 1));
+        assert!(elapsed < 2 * backend_time, "took {elapsed:?}");
+
+        // They're served the cached response, also when it's filled while they wait for the lock
+        let leader = tokio::spawn({
+            let app = app.clone();
+            async move { dispatch_concurrent(&app, "/key2", 1, None).await }
+        });
+        sleep(backend_time / 10).await;
+
+        for (status, cache_status, _) in
+            dispatch_concurrent_full(&app, "/key2", req_count, &conditional).await
+        {
+            assert_eq!(status, StatusCode::OK);
+            assert!(matches!(cache_status, CacheStatus::Hit(_)));
+        }
+        assert_eq!(count_misses_hits(&leader.await.unwrap().0), (1, 0));
+
+        // Their responses aren't stored even if they're full, since they weren't fetched
+        // under the lock & could replace a newer response stored meanwhile
+        let since = [(IF_MODIFIED_SINCE, "Wed, 21 Oct 2015 07:28:00 GMT")];
+        let results = dispatch_concurrent_full(&app, "/key3", 1, &since).await;
+        assert_eq!(results[0].0, StatusCode::OK);
+        assert_eq!(
+            results[0].1,
+            CacheStatus::Bypass(CacheBypassReason::Conditional)
+        );
+
+        let (statuses, _) = dispatch_concurrent(&app, "/key3", 1, None).await;
+        assert_eq!(count_misses_hits(&statuses), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_proxy_cache_lock_failing() {
+        let cache = Arc::new(
+            CacheBuilder::new(KeyExtractorTest)
+                .lock_timeout(PROXY_LOCK_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
+
+        let app = Router::new()
+            .route("/{key}", get(handler_unavailable))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let req_count = 50;
+        let backend_time = PROXY_LOCK_TIMEOUT / 4;
+
+        // Errors are uncacheable responses too, so while the backend is failing the requests
+        // aren't passed to it one at a time, each waiting for the previous one to fail first.
+        for _ in 0..2 {
+            let start = tokio::time::Instant::now();
+            let results = dispatch_concurrent_full(&app, "/key", req_count, &[]).await;
+            let elapsed = start.elapsed();
+            assert!(elapsed <= 3 * backend_time, "took {elapsed:?}");
+
+            for (status, cache_status, _) in results {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    cache_status,
+                    CacheStatus::Bypass(CacheBypassReason::HTTPError)
+                );
+            }
         }
     }
 
