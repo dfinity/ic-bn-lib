@@ -24,7 +24,7 @@ use tracing::{info, warn};
 
 use crate::{
     custom_domains::flags::{DomainFlag, DomainFlags},
-    http::{Client, client::basic_auth},
+    http::{Client, body::buffer_body, client::basic_auth},
 };
 
 pub mod backend;
@@ -103,6 +103,10 @@ pub trait LooksUpCustomDomain: Sync + Send + std::fmt::Debug {
     fn lookup_custom_domain(&self, hostname: &Fqdn) -> Option<Principal>;
 }
 
+/// Maximum size of a custom domains provider response body, measured after content decoding.
+/// The body comes from an external endpoint, so it must be capped to bound memory usage.
+const MAX_RESPONSE_SIZE: usize = 32 * 1024 * 1024;
+
 /// Gets the body of the given URL
 async fn get_url_body(cli: &Arc<dyn Client>, url: &Url, timeout: Duration) -> Result<Bytes, Error> {
     let mut url = url.clone();
@@ -135,8 +139,15 @@ async fn get_url_body(cli: &Arc<dyn Client>, url: &Url, timeout: Duration) -> Re
         return Err(anyhow!("bad response code: {}", response.status()));
     }
 
-    response
-        .bytes()
+    if response
+        .content_length()
+        .is_some_and(|x| x > MAX_RESPONSE_SIZE as u64)
+    {
+        return Err(anyhow!("response body exceeds {MAX_RESPONSE_SIZE} bytes"));
+    }
+
+    // Read the (already decompressed) body with a size limit
+    buffer_body(reqwest::Body::from(response), MAX_RESPONSE_SIZE, timeout)
         .await
         .context("failed to fetch response body")
 }
@@ -946,5 +957,156 @@ mod test {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("unable to read file"));
+    }
+
+    /// Valid domains JSON padded with whitespace up to `size` bytes
+    fn padded_json(size: usize) -> Vec<u8> {
+        let mut body = br#"{"foo.bar":"aaaaa-aa"}"#.to_vec();
+        body.resize(size, b' ');
+        body
+    }
+
+    const CHUNK: &[u8] = &[b' '; 64 * 1024];
+
+    /// Streams an endless body without `Content-Length`, counting the bytes handed out
+    #[derive(Debug)]
+    struct MockClientEndless(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl Client for MockClientEndless {
+        async fn execute(&self, _: reqwest::Request) -> Result<reqwest::Response, reqwest::Error> {
+            let sent = self.0.clone();
+            let stream = futures::stream::repeat_with(move || {
+                sent.fetch_add(CHUNK.len(), Ordering::SeqCst);
+                Ok::<_, std::io::Error>(Bytes::from_static(CHUNK))
+            });
+
+            Ok(HttpResponse::new(reqwest::Body::wrap_stream(stream)).into())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockClientLarge;
+
+    #[async_trait]
+    impl Client for MockClientLarge {
+        async fn execute(&self, _: reqwest::Request) -> Result<reqwest::Response, reqwest::Error> {
+            Ok(HttpResponse::new(padded_json(MAX_RESPONSE_SIZE + 1)).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_providers_reject_oversized_body() {
+        let url: Url = "http://foo".try_into().unwrap();
+        let timeout = Duration::from_secs(30);
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let endless: Arc<dyn Client> = Arc::new(MockClientEndless(sent.clone()));
+
+        let providers: Vec<Box<dyn ProvidesCustomDomains>> = vec![
+            Box::new(GenericProvider::new(
+                endless.clone(),
+                url.clone(),
+                timeout,
+                0,
+                None,
+            )),
+            Box::new(GenericProviderTimestamped::new(
+                endless.clone(),
+                url.clone(),
+                timeout,
+                0,
+                None,
+            )),
+            Box::new(GenericProviderDiff::new(
+                endless,
+                url.clone(),
+                timeout,
+                0,
+                None,
+                Duration::from_secs(300),
+            )),
+            Box::new(GenericProvider::new(
+                Arc::new(MockClientLarge),
+                url,
+                timeout,
+                0,
+                None,
+            )),
+        ];
+
+        for prov in providers {
+            sent.store(0, Ordering::SeqCst);
+            let err = prov.get_custom_domains().await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("too big") || err.contains("exceeds"),
+                "{prov:?}: {err}"
+            );
+            // Reading must stop at the limit
+            assert!(sent.load(Ordering::SeqCst) <= MAX_RESPONSE_SIZE + CHUNK.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_providers_reject_gzip_bomb() {
+        use std::io::Write;
+
+        let gzip = |data: &[u8]| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let small = gzip(&padded_json(1024));
+        let bomb = gzip(&padded_json(MAX_RESPONSE_SIZE + 1));
+        // The limit must apply to the decoded size, not to what goes over the wire
+        assert!(bomb.len() < MAX_RESPONSE_SIZE);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ts = json!({"timestamp": 1, "url": format!("http://{addr}/bomb")}).to_string();
+
+        let gz = |body: Vec<u8>| {
+            move || async move { ([(::http::header::CONTENT_ENCODING, "gzip")], body) }
+        };
+        let router = axum::Router::new()
+            .route("/small", axum::routing::get(gz(small)))
+            .route("/bomb", axum::routing::get(gz(bomb)))
+            .route("/ts", axum::routing::get(move || async move { ts }));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let cli: Arc<dyn Client> = Arc::new(
+            crate::http::ReqwestClient::new(
+                crate::http::client::ClientOptions::default(),
+                None::<crate::dns::resolvers::SingleResolver>,
+            )
+            .unwrap(),
+        );
+        let timeout = Duration::from_secs(30);
+        let url = |path: &str| Url::parse(&format!("http://{addr}{path}")).unwrap();
+
+        // A small compressed body is still accepted
+        let domains = GenericProvider::new(cli.clone(), url("/small"), timeout, 0, None)
+            .get_custom_domains()
+            .await
+            .unwrap();
+        assert_eq!(
+            domains,
+            vec![CustomDomain::new(fqdn!("foo.bar"), principal!("aaaaa-aa"))]
+        );
+
+        // Directly configured URL
+        let err = GenericProvider::new(cli.clone(), url("/bomb"), timeout, 0, None)
+            .get_custom_domains()
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("too big"), "{err:#}");
+
+        // URL taken from the timestamped response
+        let err = GenericProviderTimestamped::new(cli, url("/ts"), timeout, 0, None)
+            .get_custom_domains()
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("too big"), "{err:#}");
     }
 }
