@@ -10,7 +10,7 @@ use ic_custom_domains_canister_api::{
 };
 use strum::{AsRefStr, Display, IntoStaticStr};
 
-use crate::custom_domains::base::traits::time::UtcTimestamp;
+use crate::{custom_domains::base::traits::time::UtcTimestamp, truncate};
 
 /// Represents different types of domain certificate tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, AsRefStr)]
@@ -246,13 +246,19 @@ impl From<TaskResult> for ApiTaskResult {
     }
 }
 
+/// Maximum length (in bytes) of a failure reason message submitted to the canister.
+/// Messages can embed external data (DNS records, upstream errors), so they are bounded.
+const MAX_FAIL_REASON_LEN: usize = 512;
+
 impl From<TaskFailReason> for ApiTaskFailReason {
     fn from(failure: TaskFailReason) -> Self {
+        let bound = |reason: String| truncate(&reason, MAX_FAIL_REASON_LEN).to_string();
+
         match failure {
-            TaskFailReason::ValidationFailed(reason) => Self::ValidationFailed(reason),
+            TaskFailReason::ValidationFailed(reason) => Self::ValidationFailed(bound(reason)),
             TaskFailReason::Timeout { duration_secs } => Self::Timeout { duration_secs },
             TaskFailReason::RateLimited => Self::RateLimited,
-            TaskFailReason::GenericFailure(reason) => Self::GenericFailure(reason),
+            TaskFailReason::GenericFailure(reason) => Self::GenericFailure(bound(reason)),
         }
     }
 }
@@ -572,6 +578,40 @@ mod test {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn task_fail_reason_into_api_is_bounded() {
+        use crate::custom_domains::base::traits::validation::ValidationError;
+
+        // Oversized multi-record `_canister-id` TXT answer, Debug-escaping expands control bytes
+        let records = vec!["\u{1}".repeat(60_000); 4];
+        let error = ValidationError::MultipleDnsTxtCanisterId {
+            src: "_canister-id.example.com".into(),
+            records,
+        };
+        let msg = error.to_string();
+        assert!(msg.len() > 100_000);
+
+        let reasons = [
+            ApiTaskFailReason::from(TaskFailReason::ValidationFailed(msg.clone())),
+            ApiTaskFailReason::from(TaskFailReason::GenericFailure(msg.clone())),
+        ];
+        for reason in reasons {
+            let (ApiTaskFailReason::ValidationFailed(m) | ApiTaskFailReason::GenericFailure(m)) =
+                reason
+            else {
+                panic!("unexpected reason {reason:?}");
+            };
+            assert!(m.len() <= MAX_FAIL_REASON_LEN && m.len() > 500);
+            assert!(msg.starts_with(&m));
+        }
+
+        // Short reasons are kept as they are
+        assert_eq!(
+            ApiTaskFailReason::from(TaskFailReason::ValidationFailed("x".into())),
+            ApiTaskFailReason::ValidationFailed("x".into())
+        );
     }
 
     // ---- TaskResult -> ApiTaskResult ----
