@@ -12,12 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use axum::{
-    Router,
-    extract::{ConnectInfo, Request},
-    middleware::{Next, from_fn},
-    response::Response,
-};
+use axum::Router;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chacha20poly1305::Key;
 use prometheus::Registry;
@@ -28,6 +23,7 @@ use crate::{
     custom_domains::{
         base::{
             cli::CustomDomainsCli,
+            traits::{repository::Repository, validation::ValidatesDomains},
             types::{
                 acme::AcmeClientConfig,
                 cipher::CertificateCipher,
@@ -38,7 +34,6 @@ use crate::{
         client::CanisterClient,
     },
     dns::Options as DnsOptions,
-    http::{middleware::RemoteAddr, server::conn::ConnInfo},
     ic_agent::{Agent, identity::Secp256k1Identity},
     reqwest,
     tls::acme::instant_acme::AccountCredentials,
@@ -47,6 +42,11 @@ use router::{RateLimitConfig, create_router};
 
 /// Sets up everything required to run Custom Domains.
 /// Returns Worker, Axum Router and a CanisterClient to access data.
+///
+/// Every API route of the Router is rate limited per client IP (see the `custom_domains_rate_limit_*`
+/// options), so requests must carry the `RemoteAddr` extension, e.g. by serving the Router behind
+/// the `request_meta` middleware. Requests without it are rejected with 500, unless they carry
+/// the rate limiter bypass token.
 pub async fn setup(
     cli: &CustomDomainsCli,
     dns_opts: DnsOptions,
@@ -153,46 +153,44 @@ pub async fn setup(
         workers.push(worker);
     }
 
-    // Throttle registrations per client IP, so that a single client can't fill the
-    // registry with entries that are only cleaned up after UNREGISTERED_DOMAIN_EXPIRATION_TIME.
-    // The rate limiter keys on the `RemoteAddr` request extension (set by the request-meta
-    // middleware); without it, the connection's peer address is used, and only requests
-    // without any known address share a single bucket, see `default_remote_addr`.
-    let router = create_router(
+    let router = build_router(
+        cli,
         repository.clone(),
         validator,
         metrics_registry,
-        RateLimitConfig {
-            limit_create: Some(1),
-            ..Default::default()
-        },
-        false,
         rate_limiter_bypass_token,
-    )
-    .layer(from_fn(default_remote_addr));
+    );
 
     Ok((workers, router, repository))
 }
 
-/// Gives requests without a client address (when the router isn't served behind the
-/// request-meta middleware) the connection's peer address if known, or else a common one,
-/// so that they are rate limited instead of being refused for lack of a rate-limiting key.
-async fn default_remote_addr(mut request: Request, next: Next) -> Response {
-    if request.extensions().get::<RemoteAddr>().is_none() {
-        let extensions = request.extensions();
-        let ip = extensions
-            .get::<Arc<ConnInfo>>()
-            .map(|conn| conn.remote_addr.ip())
-            .or_else(|| {
-                extensions
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|conn| conn.0.ip().to_canonical())
-            })
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        request.extensions_mut().insert(RemoteAddr(ip));
-    }
+/// Builds the API router of `setup()`, with every route rate limited as configured on the CLI
+fn build_router(
+    cli: &CustomDomainsCli,
+    repository: Arc<dyn Repository>,
+    validator: Arc<dyn ValidatesDomains>,
+    metrics_registry: Registry,
+    rate_limiter_bypass_token: Option<String>,
+) -> Router {
+    create_router(
+        repository,
+        validator,
+        metrics_registry,
+        rate_limits(cli),
+        false,
+        rate_limiter_bypass_token,
+    )
+}
 
-    next.run(request).await
+/// Per-client-IP rate limits for every API route, as configured on the CLI
+const fn rate_limits(cli: &CustomDomainsCli) -> RateLimitConfig {
+    RateLimitConfig {
+        limit_get: Some(cli.custom_domains_rate_limit_get),
+        limit_create: Some(cli.custom_domains_rate_limit_create),
+        limit_patch: Some(cli.custom_domains_rate_limit_update),
+        limit_delete: Some(cli.custom_domains_rate_limit_delete),
+        limit_validate: Some(cli.custom_domains_rate_limit_validate),
+    }
 }
 
 #[cfg(test)]
@@ -202,9 +200,24 @@ mod test {
     use base64::prelude::BASE64_URL_SAFE;
     use fqdn::FQDN;
 
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::{Service, ServiceExt};
+
     use super::*;
     use crate::{
-        custom_domains::base::types::cipher::EncryptionMode, principal, reqwest::Url,
+        custom_domains::base::{
+            traits::{
+                repository::MockRepository,
+                validation::{MockValidatesDomains, ValidationError},
+            },
+            types::cipher::EncryptionMode,
+        },
+        http::middleware::RemoteAddr,
+        principal,
+        reqwest::Url,
         tls::acme::AcmeUrl,
     };
 
@@ -227,78 +240,12 @@ mod test {
             custom_domains_acme_url: AcmeUrl::LetsEncryptStaging,
             custom_domains_acme_account: PathBuf::from("/nonexistent/ic-bn-lib-test/acme.json"),
             custom_domains_workers_count: 1,
+            custom_domains_rate_limit_get: 5,
+            custom_domains_rate_limit_create: 1,
+            custom_domains_rate_limit_update: 1,
+            custom_domains_rate_limit_delete: 1,
+            custom_domains_rate_limit_validate: 1,
         }
-    }
-
-    #[tokio::test]
-    async fn test_requests_without_remote_addr_are_rate_limited_together() {
-        use axum::{body::Body, http::StatusCode, routing::post};
-        use tower::ServiceExt;
-
-        use crate::http::middleware::rate_limiter::{NeverBypasser, layer_by_ip};
-
-        let limiter = layer_by_ip(1, 2, StatusCode::TOO_MANY_REQUESTS, NeverBypasser).unwrap();
-        let router = Router::new()
-            .route("/", post(async || StatusCode::ACCEPTED).layer(limiter))
-            .layer(from_fn(default_remote_addr));
-
-        let send = |remote_addr: Option<IpAddr>, peer_addr: Option<IpAddr>| {
-            let router = router.clone();
-            async move {
-                let mut request = Request::post("/").body(Body::empty()).unwrap();
-                if let Some(ip) = remote_addr {
-                    request.extensions_mut().insert(RemoteAddr(ip));
-                }
-                if let Some(ip) = peer_addr {
-                    request.extensions_mut().insert(Arc::new(ConnInfo {
-                        remote_addr: crate::network::Addr::Tcp(SocketAddr::new(ip, 4433)),
-                        ..Default::default()
-                    }));
-                }
-                router.oneshot(request).await.unwrap().status()
-            }
-        };
-
-        // Requests without any client address share one bucket instead of failing
-        assert_eq!(send(None, None).await, StatusCode::ACCEPTED);
-        assert_eq!(send(None, None).await, StatusCode::ACCEPTED);
-        assert_eq!(send(None, None).await, StatusCode::TOO_MANY_REQUESTS);
-
-        // A known client address keeps its own bucket
-        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        assert_eq!(send(Some(ip), None).await, StatusCode::ACCEPTED);
-
-        // Without request metadata, the connection's peer address is used as the key
-        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
-        assert_eq!(send(None, Some(peer)).await, StatusCode::ACCEPTED);
-        assert_eq!(send(None, Some(peer)).await, StatusCode::ACCEPTED);
-        assert_eq!(send(None, Some(peer)).await, StatusCode::TOO_MANY_REQUESTS);
-        let other_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
-        assert_eq!(send(None, Some(other_peer)).await, StatusCode::ACCEPTED);
-
-        // ... also when it comes from Axum's `ConnectInfo`
-        let send_connect_info = |ip: IpAddr| {
-            let router = router.clone();
-            async move {
-                let mut request = Request::post("/").body(Body::empty()).unwrap();
-                request
-                    .extensions_mut()
-                    .insert(ConnectInfo(SocketAddr::new(ip, 4433)));
-                router.oneshot(request).await.unwrap().status()
-            }
-        };
-        let axum_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4));
-        assert_eq!(send_connect_info(axum_peer).await, StatusCode::ACCEPTED);
-        assert_eq!(send_connect_info(axum_peer).await, StatusCode::ACCEPTED);
-        assert_eq!(
-            send_connect_info(axum_peer).await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        let other_axum_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
-        assert_eq!(
-            send_connect_info(other_axum_peer).await,
-            StatusCode::ACCEPTED
-        );
     }
 
     async fn setup_err(encryption_key: &str) -> String {
@@ -373,5 +320,98 @@ mod test {
             setup_err(&BASE64_STANDARD.encode(key)).await,
             "unable to read identity from file"
         );
+    }
+
+    #[tokio::test]
+    async fn setup_rate_limits_every_route_per_client_ip() {
+        let mut cli = cli("");
+        // The slowest refill (one token per second) leaves slow runners ample time per burst
+        cli.custom_domains_rate_limit_get = 1;
+        let burst = |limit: u32| 2 * limit as usize;
+        let (get, create, update, delete, validate) = (
+            burst(cli.custom_domains_rate_limit_get),
+            burst(cli.custom_domains_rate_limit_create),
+            burst(cli.custom_domains_rate_limit_update),
+            burst(cli.custom_domains_rate_limit_delete),
+            burst(cli.custom_domains_rate_limit_validate),
+        );
+
+        // Only requests within the burst may reach the handlers. Validation fails, so no task
+        // is ever submitted.
+        let invalid = || ValidationError::ExistingDnsTxtCanisterId { src: String::new() };
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate()
+            .times(create + update + validate)
+            .returning(move |_| Box::pin(async move { Err(invalid()) }));
+        validator
+            .expect_validate_deletion()
+            .times(delete)
+            .returning(move |_| Box::pin(async move { Err(invalid()) }));
+        let mut repository = MockRepository::new();
+        repository
+            .expect_get_domain_status()
+            .times(get)
+            .returning(|_| Box::pin(async { Ok(None) }));
+        repository.expect_try_add_task().never();
+
+        let mut router = build_router(
+            &cli,
+            Arc::new(repository),
+            Arc::new(validator),
+            Registry::new(),
+            None,
+        )
+        .into_service();
+
+        let client = RemoteAddr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        for (method, uri, burst) in [
+            ("GET", "/v1/example.org", get),
+            ("POST", "/v1/example.org", create),
+            ("PATCH", "/v1/example.org", update),
+            ("DELETE", "/v1/example.org", delete),
+            ("GET", "/v1/example.org/validate", validate),
+        ] {
+            for i in 0..=burst {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .extension(client)
+                    .body(Body::empty())
+                    .unwrap();
+                let status = router
+                    .ready()
+                    .await
+                    .unwrap()
+                    .call(request)
+                    .await
+                    .unwrap()
+                    .status();
+
+                assert_eq!(
+                    status == StatusCode::TOO_MANY_REQUESTS,
+                    i == burst,
+                    "{method} {uri} request #{i} got {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limits_map_every_option_to_its_route() {
+        let mut cli = cli("");
+        cli.custom_domains_rate_limit_get = 11;
+        cli.custom_domains_rate_limit_create = 12;
+        cli.custom_domains_rate_limit_update = 13;
+        cli.custom_domains_rate_limit_delete = 14;
+        cli.custom_domains_rate_limit_validate = 15;
+
+        let limits = rate_limits(&cli);
+
+        assert_eq!(limits.limit_get, Some(11));
+        assert_eq!(limits.limit_create, Some(12));
+        assert_eq!(limits.limit_patch, Some(13));
+        assert_eq!(limits.limit_delete, Some(14));
+        assert_eq!(limits.limit_validate, Some(15));
     }
 }

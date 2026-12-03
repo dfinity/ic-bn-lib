@@ -365,6 +365,23 @@ mod test {
         ))
     }
 
+    /// Makes `get_domain_status` report the domain as registered
+    fn expect_registered(repository: &mut MockRepository) {
+        repository
+            .expect_get_domain_status()
+            .times(1)
+            .returning(|d| {
+                let domain = d.clone();
+                Box::pin(async move {
+                    Ok(Some(DomainStatus {
+                        domain,
+                        canister_id: None,
+                        status: RegistrationStatus::Registered,
+                    }))
+                })
+            });
+    }
+
     fn bearer(token: &str) -> Option<TypedHeader<Authorization<Bearer>>> {
         Some(TypedHeader(Authorization::bearer(token).unwrap()))
     }
@@ -871,6 +888,7 @@ mod test {
             .returning(|_| Box::pin(async { Ok(()) }));
 
         let mut repository = MockRepository::new();
+        expect_registered(&mut repository);
         repository
             .expect_try_add_task()
             .withf(|t| t.kind == TaskKind::Delete && !t.wildcard && t.canister_id.is_none())
@@ -915,6 +933,7 @@ mod test {
                 .returning(|_| Box::pin(async { Ok(()) }));
 
             let mut repository = MockRepository::new();
+            expect_registered(&mut repository);
             repository
                 .expect_try_add_task()
                 .withf(move |t| t.kind == TaskKind::Delete && t.canister_id.is_some() == expected)
@@ -1118,6 +1137,7 @@ mod test {
             .returning(|_| Box::pin(async { Ok(()) }));
 
         let mut repository = MockRepository::new();
+        expect_registered(&mut repository);
         repository.expect_try_add_task().times(1).returning(|_| {
             Box::pin(async {
                 Err(RepositoryError::AnotherTaskInProgress(

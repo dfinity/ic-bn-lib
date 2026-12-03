@@ -39,18 +39,26 @@ where
 
     let body = body
         .map_err(|e| {
-            // The body itself could have timed out (e.g. the one returned by the Hyper client)
-            let mut chain =
+            let chain = || {
                 std::iter::successors(Some(&*e as &(dyn std::error::Error + 'static)), |x| {
                     x.source()
-                });
-            if chain.any(|x| matches!(x.downcast_ref::<Error>(), Some(Error::BodyTimedOut))) {
+                })
+            };
+
+            // The body itself could have timed out (e.g. the one returned by the Hyper client)
+            if chain().any(|x| matches!(x.downcast_ref::<Error>(), Some(Error::BodyTimedOut))) {
                 return Error::BodyTimedOut;
             }
 
             // TODO improve the inferring somehow
             e.downcast_ref::<LengthLimitError>().map_or_else(
-                || Error::BodyReadingFailed(e.to_string()),
+                || {
+                    // Keep the nested causes, the top-level message alone often omits them
+                    let mut msg = chain().map(ToString::to_string).collect::<Vec<_>>();
+                    // Transparent wrappers repeat their source's message
+                    msg.dedup();
+                    Error::BodyReadingFailed(msg.join(": "))
+                },
                 |_| Error::BodyTooBig,
             )
         })?
@@ -293,6 +301,31 @@ mod test {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::BodyReadingFailed(_)), "{err:?}");
+
+        // Nested causes are kept in the message even if the outer error doesn't print them
+        #[derive(Debug)]
+        struct Outer(Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "outer")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let body = Body::from_stream(futures::stream::once(async {
+            Err::<Bytes, _>(Outer(Error::BodyReadingFailed("inner cause".into())))
+        }));
+        let err = buffer_body(body, 1024, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "HTTP body reading failed: outer: HTTP body reading failed: inner cause"
+        );
     }
 
     #[tokio::test]
