@@ -639,6 +639,17 @@ impl CanisterState {
                     return Err(TryAddTaskError::Unauthorized);
                 }
 
+                // A `Delete` of an expired registration would never be dispatched, so the
+                // entry (which `cleanup_stale_domains` removes anyway) is removed right away
+                if task.kind == TaskKind::Delete
+                    && registration_expired(&entry, now)
+                    && !task_leased(&entry, now)
+                {
+                    self.domains.remove(&domain);
+                    self.certificates.remove(&domain);
+                    return Ok(());
+                }
+
                 // Prevent scheduling concurrent tasks for domain if:
                 // - there is already a task for the domain that is not a renewal task
                 // - there is a renewal task for the domain, unless it is a `Delete` (which only
@@ -4604,5 +4615,56 @@ mod tests {
             ),
             Err(SubmitTaskError::NonExistingTaskSubmitted(_))
         ));
+    }
+
+    #[test]
+    fn test_delete_of_expired_registration_is_completed_immediately() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let expiry = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        let canister_id = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+
+        for domain in ["queued.com", "leased.com"] {
+            state
+                .try_add_task(input_task(domain, TaskKind::Issue), start)
+                .unwrap();
+        }
+        let mut bypass = input_task("bypass.com", TaskKind::Issue);
+        bypass.canister_id = Some(canister_id);
+        state.try_add_task(bypass, start).unwrap();
+        state.domains.insert("leased.com".to_string(), {
+            let mut entry = state.domains.get(&"leased.com".to_string()).unwrap();
+            entry.taken_at = Some(expiry - 60);
+            entry
+        });
+
+        // Within the expiration window a `Delete` doesn't replace the pending `Issue`
+        assert!(matches!(
+            state.try_add_task(input_task("queued.com", TaskKind::Delete), expiry - 1),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+
+        // Afterwards it removes the entry right away, as its task would never be dispatched
+        state
+            .try_add_task(input_task("queued.com", TaskKind::Delete), expiry)
+            .unwrap();
+        assert!(state.domains.get(&"queued.com".to_string()).is_none());
+
+        // ... still requiring the bypass token for a bypass-registered domain
+        assert!(matches!(
+            state.try_add_task(input_task("bypass.com", TaskKind::Delete), expiry),
+            Err(TryAddTaskError::Unauthorized)
+        ));
+        let mut delete = input_task("bypass.com", TaskKind::Delete);
+        delete.canister_id = Some(canister_id);
+        state.try_add_task(delete, expiry).unwrap();
+        assert!(state.domains.get(&"bypass.com".to_string()).is_none());
+
+        // ... and not while a worker is executing its task
+        assert!(matches!(
+            state.try_add_task(input_task("leased.com", TaskKind::Delete), expiry),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        assert!(state.domains.get(&"leased.com".to_string()).is_some());
     }
 }
