@@ -55,8 +55,26 @@ static CONNECTION_HEADERS: [HeaderName; 5] = [
     UPGRADE,
 ];
 
+/// Headers that a proxy sets to tell the next hop about the client and the request.
+/// They are never removed because a `Connection` header names them: otherwise a client
+/// could remove the values that the proxy (e.g. `request_meta` middleware) has set.
+/// Keeping them gives the client nothing it can't get by not naming them.
+static PROTECTED_HEADERS: [HeaderName; 6] = [
+    hname!("forwarded"),
+    X_FORWARDED_FOR,
+    X_FORWARDED_HOST,
+    hname!("x-forwarded-proto"),
+    X_REAL_IP,
+    X_REQUEST_ID,
+];
+
 /// Strip connection-related headers from an HTTP/1.1
-/// request so that it becomes a valid HTTP/2 request
+/// request so that it becomes a valid HTTP/2 request.
+///
+/// Headers named in the `Connection` header are removed too, except for these
+/// forwarding headers: `X-Real-IP`, `X-Request-Id`, `X-Forwarded-For`,
+/// `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded`.
+/// So it's safe to call this after the proxy has set them.
 pub fn strip_connection_headers(headers: &mut HeaderMap) {
     for header in &CONNECTION_HEADERS {
         headers.remove(header);
@@ -76,12 +94,18 @@ pub fn strip_connection_headers(headers: &mut HeaderMap) {
     // non-visible-ASCII bytes (obs-text), which must not cause a panic.
     // Tokens that are not valid header names are skipped.
     // Look the names up as `&str` so that no allocation is made per token.
+    // `HeaderMap` only lowercases ASCII letters when looking a name up, so comparing with
+    // `eq_ignore_ascii_case` catches every token that would remove a protected header.
     let values: Vec<HeaderValue> = headers.get_all(CONNECTION).iter().cloned().collect();
     headers.remove(CONNECTION);
 
     for value in &values {
         for name in value.as_bytes().split(|&b| b == b',') {
-            if let Ok(name) = std::str::from_utf8(name.trim_ascii()) {
+            if let Ok(name) = std::str::from_utf8(name.trim_ascii())
+                && !PROTECTED_HEADERS
+                    .iter()
+                    .any(|x| x.as_str().eq_ignore_ascii_case(name))
+            {
                 headers.remove(name);
             }
         }
@@ -344,6 +368,42 @@ mod test {
         assert!(headers.get(CONNECTION).is_none());
         assert!(headers.get("x-foo").is_none());
         assert!(headers.get("x-bar").is_none());
+    }
+
+    #[test]
+    fn test_connection_cannot_remove_protected_headers() {
+        // Every casing and whitespace variant, spread over several `Connection` lines
+        let mut headers = HeaderMap::new();
+        headers.append(
+            CONNECTION,
+            hval!("X-Real-IP, x-request-id ,\tX-FORWARDED-HOST"),
+        );
+        headers.append(CONNECTION, hval!("x-forwarded-for,Forwarded"));
+        headers.append(CONNECTION, hval!(" X-Forwarded-Proto , x-foo"));
+
+        // Listed here rather than taken from `PROTECTED_HEADERS`,
+        // so that a name dropped from it fails the test
+        let protected = [
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-real-ip",
+            "x-request-id",
+        ];
+        for h in protected {
+            headers.insert(h, hval!("proxy"));
+        }
+        headers.insert(hname!("x-foo"), hval!("1"));
+
+        strip_connection_headers(&mut headers);
+
+        assert!(headers.get(CONNECTION).is_none());
+        for h in protected {
+            assert_eq!(headers.get(h).unwrap(), "proxy", "{h} was removed");
+        }
+        // Other named headers are still removed
+        assert!(headers.get("x-foo").is_none());
     }
 
     #[test]
