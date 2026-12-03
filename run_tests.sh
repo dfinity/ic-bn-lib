@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eEuo pipefail
 
-readonly POCKETIC_VERSION="12.0.0"
+readonly POCKETIC_VERSION="16.1.0"
 readonly WORKDIR="$(pwd)"
 export POCKET_IC_BIN="${WORKDIR}/pocket-ic"
 export CARGO_TARGET_DIR="${WORKDIR}/target"
@@ -36,16 +36,16 @@ fi
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64)
     POCKETIC_PLATFORM="x86_64-linux"
-    POCKETIC_CHECKSUM="91405ba12fe8a8402cd5903fb43f5927771a5493a970cfcf3ae0dfbd8bdb45ac" ;;
+    POCKETIC_CHECKSUM="131219d90dcf9bf6f3ed8ee02d8f55504ea24a6db382f5680675b7bd6b7ed3bf" ;;
   Linux/aarch64 | Linux/arm64)
     POCKETIC_PLATFORM="arm64-linux"
-    POCKETIC_CHECKSUM="5d2cac4ae21146084e4f40b0143393943cc31fe88e8af3ce008a268795e40b15" ;;
+    POCKETIC_CHECKSUM="83e16ef92cafab5a0b155b8db868c28191b92915e4fba04c76544cca09081ab1" ;;
   Darwin/x86_64)
     POCKETIC_PLATFORM="x86_64-darwin"
-    POCKETIC_CHECKSUM="67baa56fc4afbaa8935e14ef88d9d60f77d011947f0548adc4d424c3c8819e35" ;;
+    POCKETIC_CHECKSUM="af9ad2d781530a43556ef2d1c8f93db99a2425c6cabdc78520f61922399ed530" ;;
   Darwin/arm64)
     POCKETIC_PLATFORM="arm64-darwin"
-    POCKETIC_CHECKSUM="4bd58559fe4516403dd3c01eb6ab0e753dad510ee113085240b8f9728a595873" ;;
+    POCKETIC_CHECKSUM="9ae843fbb7ae6c6eb30137671c8629a80ef53b3a3652eb85b344847ac39f9fcd" ;;
   *)
     log "Unsupported platform for PocketIC: $(uname -s)/$(uname -m)"
     exit 1 ;;
