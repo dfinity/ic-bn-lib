@@ -72,6 +72,8 @@ macro_rules! principal {
 }
 
 #[doc(hidden)]
+pub use rand as __rand;
+#[doc(hidden)]
 pub use regex as __regex;
 
 /// Converts a string representation to a `regex::Regex`. Panics when an error occurs.
@@ -248,10 +250,6 @@ pub async fn download_url_async(url: &str) -> Result<Bytes, Error> {
 #[macro_export]
 macro_rules! retry_async {
     ($f:expr, $timeout:expr, $delay:expr) => {{
-        use rand::{Rng, SeedableRng};
-        // SmallRng is Send which we require
-        let mut rng = rand::rngs::SmallRng::from_entropy();
-
         let start = std::time::Instant::now();
         let mut delay = $delay;
 
@@ -283,8 +281,9 @@ macro_rules! retry_async {
             }
 
             delay = left.min(delay * 2);
-            // Generate a random jitter in 0.0..0.1 range
-            let jitter: f64 = (rng.r#gen::<f64>() / 10.0);
+            // Generate a random jitter in 0.0..0.1 range. `random()` only uses the thread-local RNG
+            // during the call, so the future stays `Send`.
+            let jitter: f64 = $crate::__rand::random::<f64>() / 10.0;
             let d64 = delay.as_secs_f64();
             delay = Duration::from_secs_f64(d64.mul_add(0.95, d64 * jitter));
             tokio::time::sleep(delay).await;

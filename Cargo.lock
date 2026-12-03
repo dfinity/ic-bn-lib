@@ -2752,7 +2752,7 @@ dependencies = [
  "prometheus",
  "prost",
  "prost-types",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rand_regex",
  "rcgen 0.14.10",
  "regex",
@@ -4957,11 +4957,11 @@ dependencies = [
 
 [[package]]
 name = "rand_regex"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bfbd599a8c757f89100e3ae559fb1ef9efa1cfd9276136862e3089dec627b31"
+checksum = "79e745eeef604742ec751000e44d91cdc0552aacacb2c74bee88cc7685918cfa"
 dependencies = [
- "rand 0.8.8",
+ "rand 0.10.4",
  "regex-syntax",
 ]
 

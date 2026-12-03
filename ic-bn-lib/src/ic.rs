@@ -188,7 +188,13 @@ mod test {
     /// DER-encoded public key (to be passed to `Agent::set_root_key`) alongside the
     /// resulting certificate.
     fn certify(tree: Tree) -> (Vec<u8>, Certificate) {
-        let sk = PrivateKey::random(&mut rand::thread_rng());
+        // `PrivateKey::random()` takes a rand 0.8 RNG, so draw the key bytes with rand 0.10 and retry
+        // until they're below the group order, which is what `PrivateKey::random()` does too.
+        let sk = loop {
+            if let Ok(sk) = PrivateKey::deserialize(&rand::random::<[u8; PrivateKey::BYTES]>()) {
+                break sk;
+            }
+        };
 
         let mut root_key = DER_PREFIX.to_vec();
         root_key.extend_from_slice(&sk.public_key().serialize());
