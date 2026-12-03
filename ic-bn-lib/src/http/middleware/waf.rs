@@ -31,7 +31,6 @@ use governor::{
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
     header::{HOST, RETRY_AFTER},
-    uri::Authority,
 };
 use humantime::parse_duration;
 use itertools::Itertools;
@@ -88,12 +87,15 @@ pub struct WafCli {
     #[clap(env, long, value_parser = parse_duration, default_value = "10s")]
     pub waf_interval: Duration,
 
-    /// Pass requests unfiltered while no ruleset has been loaded yet.
-    /// That is the case after start-up until the first ruleset is loaded from the file or URL,
-    /// or posted to the API. By default such requests are rejected with
-    /// `503 Service Unavailable` instead.
-    #[clap(env, long)]
-    pub waf_fail_open: bool,
+    /// Whether to pass requests unfiltered while no ruleset has been loaded yet, instead of
+    /// rejecting them with `503 Service Unavailable`. That is the case after start-up until
+    /// the first ruleset is loaded from the file or URL, or posted to the API.
+    ///
+    /// By default they're rejected when loading from the file or URL, and passed with the API:
+    /// its update endpoint can be behind the WAF itself, and then rejecting would block
+    /// posting the first ruleset. Set to `false` if it's not.
+    #[clap(env, long, num_args = 0..=1, default_missing_value = "true")]
+    pub waf_fail_open: Option<bool>,
 }
 
 /// Matches HTTP status codes or ranges
@@ -189,21 +191,44 @@ impl PartialOrd for HeaderMatcher {
 impl HeaderMatcher {
     /// Check if the header name/value matches
     pub fn evaluate(&self, name: &HeaderName, value: &HeaderValue) -> bool {
-        if name != self.name {
-            return false;
-        }
-
-        // Header values can contain any bytes except control characters, so they're not
-        // always valid strings. Decode them lossily (invalid UTF-8 sequences become U+FFFD)
-        // instead of skipping them, otherwise adding a single byte >= 0x80 to the value
-        // would make the rule not match.
-        self.regex
-            .is_match(&String::from_utf8_lossy(value.as_bytes()))
+        self.matches(name, value) != Match::No
     }
 
     /// Check if the header map matches
     pub fn evaluate_headermap(&self, map: &HeaderMap) -> bool {
-        map.iter().any(|(name, value)| self.evaluate(name, value))
+        self.matches_headermap(map) != Match::No
+    }
+
+    /// Header values can contain any bytes except control characters, so they're not
+    /// always valid strings. They used to be skipped then, so adding a single byte >= 0x80
+    /// to the value made the rule not match. Now they're decoded lossily (invalid UTF-8
+    /// sequences become U+FFFD), but that only counts for the rules that block or rate-limit:
+    /// otherwise e.g. any garbage would satisfy `.+` and get the request exempted.
+    fn matches(&self, name: &HeaderName, value: &HeaderValue) -> Match {
+        if name != self.name {
+            return Match::No;
+        }
+
+        match value.to_str() {
+            Ok(v) if self.regex.is_match(v) => Match::Full,
+            Ok(_) => Match::No,
+            Err(_)
+                if self
+                    .regex
+                    .is_match(&String::from_utf8_lossy(value.as_bytes())) =>
+            {
+                Match::Partial
+            }
+            Err(_) => Match::No,
+        }
+    }
+
+    /// Best match of any of the headers
+    fn matches_headermap(&self, map: &HeaderMap) -> Match {
+        map.iter()
+            .map(|(name, value)| self.matches(name, value))
+            .max()
+            .unwrap_or(Match::No)
     }
 }
 
@@ -386,6 +411,58 @@ fn legacy_host<T>(req: &Request<T>) -> &str {
     }
 }
 
+/// Maximum number of the hosts a request can name (see `named_hosts`) if any rule matches
+/// on the host. More is unusual and would make matching expensive, so it's rejected.
+const MAX_NAMED_HOSTS: usize = 16;
+
+/// Returns the hosts that the request names, as received: the elements of each
+/// `X-Forwarded-Host` value, each `Host` value and the URI authority.
+///
+/// The lists are split before decoding, so that an undecodable element doesn't hide the others.
+fn named_hosts<T>(req: &Request<T>) -> impl Iterator<Item = &str> {
+    let values = move |name| {
+        req.headers()
+            .get_all(name)
+            .into_iter()
+            .map(HeaderValue::as_bytes)
+    };
+
+    values(X_FORWARDED_HOST)
+        .flat_map(|x| x.split(|b| *b == b','))
+        .chain(values(HOST))
+        .filter_map(|x| str::from_utf8(x).ok())
+        .map(str::trim)
+        .chain(
+            req.uri()
+                .authority()
+                .and_then(|x| x.as_str().rsplit('@').next()),
+        )
+}
+
+/// Returns the port of `host:port` or `[ipv6]:port`
+fn authority_port(v: &str) -> Option<&str> {
+    if v.starts_with('[') {
+        v.split_once(']')?.1.strip_prefix(':')
+    } else {
+        v.split_once(':').map(|x| x.1)
+    }
+}
+
+/// Sorts and removes the duplicates
+fn dedup<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The spellings of a value (host or path) that a regex is matched against, see `Target`
+struct Spellings<'a> {
+    /// Have to match for the rules that exempt from the later rules
+    required: Vec<Cow<'a, str>>,
+    /// Can also match for the rules that block or rate-limit
+    other: Vec<Cow<'a, str>>,
+}
+
 /// The spellings of the request's host & path that the matchers are matched against.
 ///
 /// The canonical spellings are the ones the request is routed by (see `canonical_host`),
@@ -393,20 +470,20 @@ fn legacy_host<T>(req: &Request<T>) -> &str {
 /// The legacy ones are what the WAF matched before these: the `Host` header or the URI host,
 /// and the path with the query. Both are needed since the router and the backends get the
 /// request as received, and the existing rulesets were written for the legacy spellings.
-/// Also the other hosts that the request names, and the fully decoded path, since a proxy
-/// forwards them as received, and the backends behind it could use or decode them.
+/// Also the other hosts that the request names, and the decoded path, since a proxy forwards
+/// them as received, and the backends behind it could use or decode them.
 ///
 /// The rules that block or rate-limit apply if any spelling matches, the rules that exempt
-/// from the later rules only if all of them do. So compared to matching only the legacy
-/// spellings, no rule restricts less or exempts more, and the other spellings close
-/// the bypasses through the different spellings of the same host or path.
+/// from the later rules only if all of the required ones do. So compared to matching only
+/// the legacy spellings, no rule restricts less or exempts more, and the other spellings
+/// close the bypasses through the different spellings of the same host or path.
 ///
 /// Computed lazily and once per request, so that the rules share them.
 struct Target<'a, T> {
     req: &'a Request<T>,
-    hosts: OnceCell<Vec<Cow<'a, str>>>,
-    path: OnceCell<Cow<'a, str>>,
-    decoded_path: OnceCell<Cow<'a, str>>,
+    hosts: OnceCell<Spellings<'a>>,
+    paths: OnceCell<Spellings<'a>>,
+    paths_with_query: OnceCell<Spellings<'a>>,
 }
 
 impl<'a, T> Target<'a, T> {
@@ -414,66 +491,85 @@ impl<'a, T> Target<'a, T> {
         Self {
             req,
             hosts: OnceCell::new(),
-            path: OnceCell::new(),
-            decoded_path: OnceCell::new(),
+            paths: OnceCell::new(),
+            paths_with_query: OnceCell::new(),
         }
     }
 
-    /// The host the request is routed by (canonical), the legacy host,
-    /// and each host that the request names (canonical): the elements of each
-    /// `X-Forwarded-Host` value, the URI authority and each `Host` value.
-    fn hosts(&self) -> &[Cow<'a, str>] {
+    /// Required: the host the request is routed by (canonical), the legacy host,
+    /// and each host the request names (canonical, see `named_hosts`).
+    /// Other: each host the request names as received, and canonical with the port.
+    /// The port doesn't change which host it is, so exemptions don't depend on it.
+    fn hosts(&self) -> &Spellings<'a> {
         self.hosts.get_or_init(|| {
             let req = self.req;
-            let values = |name| {
-                req.headers()
-                    .get_all(name)
-                    .into_iter()
-                    .map(HeaderValue::as_bytes)
-            };
+            let mut required = vec![canonical_host(req), Cow::Borrowed(legacy_host(req))];
+            let mut other = vec![];
 
-            // Split the lists before decoding, so that an undecodable element doesn't
-            // hide the others
-            let named = values(X_FORWARDED_HOST)
-                .flat_map(|x| x.split(|b| *b == b','))
-                .chain(values(HOST))
-                .filter_map(|x| str::from_utf8(x).ok())
-                .map(str::trim)
-                .chain(req.uri().authority().map(Authority::host))
-                .filter_map(extract_host)
-                .map(canonicalize_host);
+            for v in named_hosts(req) {
+                other.push(Cow::Borrowed(v));
 
-            [canonical_host(req), Cow::Borrowed(legacy_host(req))]
-                .into_iter()
-                .chain(named)
-                .collect()
+                let Some(host) = extract_host(v) else {
+                    continue;
+                };
+                let host = canonicalize_host(host);
+
+                if let Some(port) = authority_port(v) {
+                    other.push(Cow::Owned(if v.starts_with('[') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    }));
+                }
+
+                required.push(host);
+            }
+
+            Spellings {
+                required: dedup(required),
+                other: dedup(other),
+            }
         })
     }
 
-    /// Normalized path, path as received, path with the query as received if requested,
-    /// and the normalized fully decoded path
-    fn paths(&self, with_query: bool) -> [&str; 4] {
-        let uri = self.req.uri();
-        let path = uri.path();
-        let path_and_query = if with_query {
-            uri.path_and_query().map_or(path, |x| x.as_str())
-        } else {
-            path
-        };
+    /// Normalized path, path as received, the decoded path as is and normalized.
+    /// All of them are required: the router uses the path as received, and the backends could
+    /// decode or normalize it.
+    fn paths(&self) -> &Spellings<'a> {
+        self.paths.get_or_init(|| {
+            let path = self.req.uri().path();
+            let mut required = vec![normalize_path(path), Cow::Borrowed(path)];
 
-        [
-            self.path.get_or_init(|| normalize_path(path)),
-            path,
-            path_and_query,
-            self.decoded_path.get_or_init(|| {
-                if path.contains('%') {
-                    let decoded = String::from_utf8_lossy(&percent_decode(path)).into_owned();
-                    Cow::Owned(normalize_path(&decoded).into_owned())
-                } else {
-                    Cow::Borrowed(path)
-                }
-            }),
-        ]
+            if path.contains('%') {
+                let decoded = String::from_utf8_lossy(&percent_decode(path)).into_owned();
+                required.push(Cow::Owned(normalize_path(&decoded).into_owned()));
+                required.push(Cow::Owned(decoded));
+            }
+
+            Spellings {
+                required: dedup(required),
+                other: vec![],
+            }
+        })
+    }
+
+    /// Same as `paths`, and each of them with the query as received
+    fn paths_with_query(&self) -> &Spellings<'a> {
+        self.paths_with_query.get_or_init(|| {
+            let paths = &self.paths().required;
+            let Some(query) = self.req.uri().query() else {
+                return Spellings {
+                    required: paths.clone(),
+                    other: vec![],
+                };
+            };
+
+            let with_query = paths.iter().map(|x| Cow::Owned(format!("{x}?{query}")));
+            Spellings {
+                required: dedup(paths.iter().cloned().chain(with_query).collect()),
+                other: vec![],
+            }
+        })
     }
 }
 
@@ -490,22 +586,17 @@ enum Match {
 
 impl Match {
     /// Matches the regex against the spellings
-    fn spellings<S: AsRef<str>>(re: &Regex, spellings: &[S]) -> Self {
+    fn spellings(re: &Regex, spellings: &Spellings<'_>) -> Self {
         let (mut any, mut all) = (false, true);
-        for (i, v) in spellings.iter().enumerate() {
-            // Skip the duplicates, usually they're all the same
-            if spellings[..i].iter().any(|x| x.as_ref() == v.as_ref()) {
-                continue;
-            }
-
-            let matched = re.is_match(v.as_ref());
+        for v in &spellings.required {
+            let matched = re.is_match(v);
             any |= matched;
             all &= matched;
         }
 
         if all {
             Self::Full
-        } else if any {
+        } else if any || spellings.other.iter().any(|x| re.is_match(x)) {
             Self::Partial
         } else {
             Self::No
@@ -524,7 +615,7 @@ pub struct RequestMatcher {
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub host: Option<Regex>,
     /// Matched against the normalized path (see `normalize_path`), the path as received
-    /// and the normalized fully decoded path (e.g. with `%2F` decoded to `/`).
+    /// and the fully decoded path (e.g. with `%2F` decoded to `/`), as is and normalized.
     /// Unless there's a `query` matcher, also against the path with the query as received,
     /// see `Target` for how these combine. E.g. `^/health$` doesn't exempt `/health?x`:
     /// add a `query` matcher to match the path alone, like `^$` (no query) or `.*` (any).
@@ -591,7 +682,12 @@ impl RequestMatcher {
 
         // Check if path matches
         if let Some(v) = &self.path {
-            result = result.min(Match::spellings(v, &target.paths(self.query.is_none())));
+            let paths = if self.query.is_none() {
+                target.paths_with_query()
+            } else {
+                target.paths()
+            };
+            result = result.min(Match::spellings(v, paths));
             if result == Match::No {
                 return result;
             }
@@ -625,10 +721,11 @@ impl RequestMatcher {
         }
 
         // Check that all of header rules match
-        if let Some(v) = &self.headers
-            && !v.iter().all(|rule| rule.evaluate_headermap(req.headers()))
-        {
-            return Match::No;
+        for rule in self.headers.iter().flatten() {
+            result = result.min(rule.matches_headermap(req.headers()));
+            if result == Match::No {
+                return result;
+            }
         }
 
         // Empty rule matches anything
@@ -647,22 +744,24 @@ pub struct ResponseMatcher {
 impl ResponseMatcher {
     /// Check if the response matches
     pub fn evaluate<T>(&self, req: &Response<T>) -> bool {
+        self.matches(req) != Match::No
+    }
+
+    fn matches<T>(&self, req: &Response<T>) -> Match {
         // Check status codes
         if let Some(v) = &self.status
             && !v.iter().any(|x| x.evaluate(req.status()))
         {
-            return false;
+            return Match::No;
         }
 
         // Check that all of header rules match
-        if let Some(v) = &self.headers
-            && !v.iter().all(|rule| rule.evaluate_headermap(req.headers()))
-        {
-            return false;
-        }
-
-        // Empty rule matches anything
-        true
+        self.headers
+            .iter()
+            .flatten()
+            .fold(Match::Full, |acc, rule| {
+                acc.min(rule.matches_headermap(req.headers()))
+            })
     }
 }
 
@@ -992,7 +1091,7 @@ impl ResponseRule {
             return None;
         }
 
-        if !self.matcher.evaluate(resp) {
+        if self.matcher.matches(resp) < required {
             return None;
         }
 
@@ -1043,12 +1142,22 @@ impl Ruleset {
         self.request_matchers().any(|x| x.path.is_some())
     }
 
+    /// Returns `true` if any of the rules matches on the host
+    fn has_host_rules(&self) -> bool {
+        self.request_matchers().any(|x| x.host.is_some())
+    }
+
     /// Evaluate given request against ruleset
     fn evaluate_request<B>(&self, req: &Request<B>) -> Decision {
         // Paths with dot-segments can't be matched unambiguously: the router and the backends
         // get the original path and may resolve them differently, or not at all.
         // So reject them if any rule depends on the path.
         if has_dot_segments(req.uri().path()) && self.has_path_rules() {
+            return Decision::Block(StatusCode::BAD_REQUEST);
+        }
+
+        // Each of these is matched, see `Target`
+        if named_hosts(req).nth(MAX_NAMED_HOSTS).is_some() && self.has_host_rules() {
             return Decision::Block(StatusCode::BAD_REQUEST);
         }
 
@@ -1275,12 +1384,21 @@ impl WafLayer {
             })
         };
 
+        // See `WafCli::waf_fail_open`
+        let fail_open = cli.waf_fail_open.unwrap_or_else(|| fetcher.is_none());
+        if fail_open && cli.waf_fail_open.is_none() {
+            warn!(
+                "WAF: requests are passed unfiltered until a ruleset is posted to the API, \
+                set --waf-fail-open=false to reject them if the API isn't behind the WAF"
+            );
+        }
+
         Ok(Self {
             // No ruleset until the first one is loaded
             ruleset: Arc::new(ArcSwapOption::empty()),
             fetcher,
             interval: cli.waf_interval,
-            fail_open: cli.waf_fail_open,
+            fail_open,
         })
     }
 
@@ -2246,6 +2364,65 @@ mod test {
                 Version::HTTP_11,
                 false,
             ),
+            // Each named host as received
+            (
+                "host: ^Admin\\.example\\.com$",
+                "/",
+                vec![
+                    ("host", "public.example.com"),
+                    ("x-forwarded-host", "Admin.example.com"),
+                ],
+                Version::HTTP_11,
+                true,
+            ),
+            // Port-qualified: each named host as received, and canonical with the port
+            (
+                "host: ^admin\\.example\\.com:443$",
+                "/",
+                vec![
+                    ("host", "public.example.com:443"),
+                    ("x-forwarded-host", "admin.example.com:443"),
+                ],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "host: ^admin\\.example\\.com:443$",
+                "/",
+                vec![("host", "ADMIN.EXAMPLE.COM.:443")],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "host: ^\\[::1\\]:443$",
+                "/",
+                vec![("host", "[::1]:443")],
+                Version::HTTP_11,
+                true,
+            ),
+            // The query paired with the normalized and decoded paths too
+            (
+                "path: ^/login\\?admin=1$",
+                "/%6cogin?admin=1",
+                vec![],
+                Version::HTTP_11,
+                true,
+            ),
+            (
+                "path: ^/login\\?admin=1$",
+                "/%6Cogin%3Fadmin=1",
+                vec![],
+                Version::HTTP_11,
+                true,
+            ),
+            // The decoded path as is, not only normalized
+            (
+                "path: ^/admin/.+$",
+                "/admin%2F%2F",
+                vec![],
+                Version::HTTP_11,
+                true,
+            ),
         ];
 
         for (matcher, uri, headers, version, applies) in &cases {
@@ -2417,6 +2594,22 @@ mod test {
                 Version::HTTP_11,
                 true,
             ),
+            // The port doesn't change which host it is
+            (
+                "host: ^public\\.example\\.com$",
+                "https://public.example.com:8443/",
+                vec![],
+                Version::HTTP_2,
+                true,
+            ),
+            // The query paired with the decoded path has to match too
+            (
+                "path: ^/a(?:\\?b=1)?$",
+                "/%61?b=1",
+                vec![],
+                Version::HTTP_11,
+                false,
+            ),
         ];
 
         for (matcher, uri, headers, version, applies) in &cases {
@@ -2467,6 +2660,119 @@ mod test {
             .unwrap();
         assert!(rule.evaluate(&req));
         assert!(!rule.evaluate_strict(&req));
+    }
+
+    #[test]
+    fn test_header_lossy_exemptions() {
+        // Undecodable values match lossily for blocking, but don't get exempted
+        let ruleset = parse_ruleset(
+            b"requests:
+- match:
+    headers:
+    - name: x-trusted
+      regex: .+
+  action: pass
+- match:
+    headers:
+    - name: x-evil
+      regex: ^evil
+  action: block:451
+- match: {}
+  action: block
+",
+        )
+        .unwrap();
+
+        for (name, value, decision) in [
+            ("x-trusted", &b"yes"[..], Decision::Pass),
+            ("x-trusted", b"\xff", Decision::Block(StatusCode::FORBIDDEN)),
+            (
+                "x-trusted",
+                b"yes\xff",
+                Decision::Block(StatusCode::FORBIDDEN),
+            ),
+            (
+                "x-evil",
+                b"evil\xff",
+                Decision::Block(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS),
+            ),
+        ] {
+            let req = Request::builder()
+                .uri("/")
+                .header(name, HeaderValue::from_bytes(value).unwrap())
+                .body(())
+                .unwrap();
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                decision,
+                "{name}: {value:?}"
+            );
+        }
+
+        // Response exemptions too
+        let ruleset = parse_ruleset(
+            b"responses:
+- match_resp:
+    headers:
+    - name: x-cache
+      regex: .+
+  action: pass
+- match_resp: {}
+  action: block
+",
+        )
+        .unwrap();
+
+        let req = Request::builder().uri("/").body(()).unwrap();
+        for (value, decision) in [
+            (&b"hit"[..], Decision::Pass),
+            (b"\xff", Decision::Block(StatusCode::FORBIDDEN)),
+        ] {
+            let resp = Response::builder()
+                .header("x-cache", HeaderValue::from_bytes(value).unwrap())
+                .body(())
+                .unwrap();
+            assert_eq!(
+                ruleset.evaluate_response(&req, &resp),
+                decision,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_too_many_named_hosts() {
+        let hosts = |n: usize| (0..n).map(|i| format!("h{i}.example")).join(", ");
+        let req = |n| {
+            Request::builder()
+                .uri("/")
+                .header("host", "public.example")
+                .header("x-forwarded-host", hosts(n))
+                .body(())
+                .unwrap()
+        };
+
+        // With host rules: rejected beyond the limit
+        let ruleset =
+            parse_ruleset(b"requests:\n- match:\n    host: ^admin\\.example$\n  action: block\n")
+                .unwrap();
+        assert_eq!(
+            ruleset.evaluate_request(&req(MAX_NAMED_HOSTS - 1)),
+            Decision::Pass
+        );
+        assert_eq!(
+            ruleset.evaluate_request(&req(MAX_NAMED_HOSTS)),
+            Decision::Block(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            ruleset.evaluate_request(&req(1000)),
+            Decision::Block(StatusCode::BAD_REQUEST)
+        );
+
+        // Without: not matched, so passed
+        let ruleset =
+            parse_ruleset(b"requests:\n- match:\n    path: ^/admin$\n  action: block\n").unwrap();
+        assert_eq!(ruleset.evaluate_request(&req(1000)), Decision::Pass);
     }
 
     #[test]
@@ -3646,50 +3952,66 @@ mod test {
 
     #[test]
     fn test_waflayer_new_from_cli() {
-        // Neither url nor file -> no fetcher
-        let cli = WafCli {
-            waf_enable: false,
-            waf_api: false,
-            waf_url: None,
-            waf_file: None,
+        let cli = |api: bool, url: Option<&str>, file: Option<&str>, fail_open| WafCli {
+            waf_enable: true,
+            waf_api: api,
+            waf_url: url.map(|x| Url::parse(x).unwrap()),
+            waf_file: file.map(PathBuf::from),
             waf_interval: Duration::from_secs(1),
-            waf_fail_open: false,
+            waf_fail_open: fail_open,
         };
-        let layer = WafLayer::new_from_cli(&cli, None).unwrap();
+
+        // API only -> no fetcher, passes requests until the rules are posted by default:
+        // the update endpoint can be behind the WAF
+        let layer = WafLayer::new_from_cli(&cli(true, None, None, None), None).unwrap();
         assert!(layer.fetcher.is_none());
         // Nothing is loaded at start
         assert!(!layer.is_loaded());
+        assert!(layer.fail_open);
+        let layer = WafLayer::new_from_cli(&cli(true, None, None, Some(false)), None).unwrap();
         assert!(!layer.fail_open);
 
-        // File source -> file fetcher, no HTTP client needed
-        let cli = WafCli {
-            waf_enable: false,
-            waf_api: false,
-            waf_url: None,
-            waf_file: Some(PathBuf::from("/tmp/does-not-need-to-exist.yaml")),
-            waf_interval: Duration::from_secs(1),
-            waf_fail_open: true,
-        };
-        let layer = WafLayer::new_from_cli(&cli, None).unwrap();
+        // File source -> file fetcher, no HTTP client needed, rejects requests by default
+        let file = Some("/tmp/does-not-need-to-exist.yaml");
+        let layer = WafLayer::new_from_cli(&cli(false, None, file, None), None).unwrap();
         assert!(layer.fetcher.is_some());
         assert!(!layer.is_loaded());
+        assert!(!layer.fail_open);
+        let layer = WafLayer::new_from_cli(&cli(false, None, file, Some(true)), None).unwrap();
         assert!(layer.fail_open);
 
         // URL source without an HTTP client -> error
-        let cli = WafCli {
-            waf_enable: false,
-            waf_api: false,
-            waf_url: Some(Url::parse("http://example.com/waf").unwrap()),
-            waf_file: None,
-            waf_interval: Duration::from_secs(1),
-            waf_fail_open: false,
-        };
+        let cli = cli(false, Some("http://example.com/waf"), None, None);
         assert!(WafLayer::new_from_cli(&cli, None).is_err());
 
-        // URL source with an HTTP client -> URL fetcher
+        // URL source with an HTTP client -> URL fetcher, rejects requests by default
         let client: Arc<dyn Client> = Arc::new(MockClient::new());
         let layer = WafLayer::new_from_cli(&cli, Some(client)).unwrap();
         assert!(layer.fetcher.is_some());
+        assert!(!layer.fail_open);
+    }
+
+    #[test]
+    fn test_waf_cli_fail_open() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            waf: WafCli,
+        }
+
+        let parse = |args: &[&str]| {
+            <Cli as clap::Parser>::try_parse_from(
+                ["test", "--waf-enable", "--waf-api"].iter().chain(args),
+            )
+            .unwrap()
+            .waf
+            .waf_fail_open
+        };
+
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--waf-fail-open"]), Some(true));
+        assert_eq!(parse(&["--waf-fail-open=true"]), Some(true));
+        assert_eq!(parse(&["--waf-fail-open=false"]), Some(false));
     }
 
     struct OkFetcher(&'static [u8]);
@@ -3833,13 +4155,14 @@ mod test {
 
     #[tokio::test]
     async fn test_waf_fails_closed_until_loaded() {
-        for (api, file) in [
-            // API source: nothing until the rules are posted
-            (true, None),
-            // Missing file
+        for (api, file, fail_open) in [
+            // API source, explicitly: nothing until the rules are posted
+            (true, None, Some(false)),
+            // Missing file, by default
             (
                 false,
                 Some(PathBuf::from("/nonexistent/path/does-not-exist.yaml")),
+                None,
             ),
         ] {
             let cli = WafCli {
@@ -3848,7 +4171,7 @@ mod test {
                 waf_url: None,
                 waf_file: file,
                 waf_interval: Duration::from_secs(1),
-                waf_fail_open: false,
+                waf_fail_open: fail_open,
             };
             let layer = WafLayer::new_from_cli(&cli, None).unwrap();
             layer.update_ruleset().await;
@@ -3881,7 +4204,7 @@ mod test {
             waf_url: None,
             waf_file: Some(file.path().to_path_buf()),
             waf_interval: Duration::from_secs(1),
-            waf_fail_open: false,
+            waf_fail_open: None,
         };
         let layer = WafLayer::new_from_cli(&cli, None).unwrap();
         layer.update_ruleset().await;
