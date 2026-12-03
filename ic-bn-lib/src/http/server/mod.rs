@@ -14,10 +14,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use axum::Router;
-use hyper_util::{
-    rt::{TokioExecutor, TokioTimer},
-    server::conn::auto::Builder,
-};
+use hyper_util::{rt::TokioTimer, server::conn::auto::Builder};
 use prometheus::Registry;
 use proxy_protocol::ProxyProtocolStream;
 use rustls::sign::SingleCertAndKey;
@@ -213,7 +210,7 @@ pub struct Server {
     tracker: TaskTracker,
     options: ServerOptions,
     metrics: Metrics,
-    builder: Builder<TokioExecutor>,
+    builder: Builder<conn::ConnExecutor>,
     rustls_cfg: Option<Arc<rustls::ServerConfig>>,
 }
 
@@ -234,7 +231,7 @@ impl Server {
     ) -> Self {
         // Prepare Hyper connection builder
         // It automatically figures out whether to do HTTP1 or HTTP2
-        let mut builder = Builder::new(TokioExecutor::new());
+        let mut builder = Builder::new(conn::ConnExecutor);
         builder
             .http1()
             .timer(TokioTimer::new()) // Needed for the keepalives below
