@@ -443,6 +443,65 @@ async fn test_bdat() {
     );
 }
 
+/// A chunk size that overflows when added to the buffered bytes must be rejected, not panic
+#[tokio::test]
+async fn test_bdat_chunk_size_overflow() {
+    let stream = create_basic_stream()
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<dead@beef>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"BDAT 10\r\n0123456789")
+        .write(b"250 2.6.0 Chunk accepted.\r\n")
+        // The parser rejects exactly `usize::MAX`, so use the largest value it accepts
+        .read(format!("BDAT {}\r\n", usize::MAX - 1).as_bytes())
+        .build();
+
+    let mut session = create_session(stream, None);
+    let res = session.handle(CancellationToken::new()).await;
+
+    // The oversized chunk is being discarded when the client goes away
+    assert!(matches!(session.state, SessionState::DataTooLarge(_)));
+    assert!(
+        matches!(&res, Err(SessionError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof),
+        "{res:?}"
+    );
+}
+
+/// BDAT chunks adding up to exactly the limit are accepted, one byte more is rejected
+#[tokio::test]
+async fn test_bdat_max_message_size() {
+    let stream = create_basic_stream()
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<dead@beef>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(format!("BDAT 500\r\n{}", "1".repeat(500)).as_bytes())
+        .write(b"250 2.6.0 Chunk accepted.\r\n")
+        .read(format!("BDAT 12 LAST\r\n{}", "1".repeat(12)).as_bytes())
+        .write(
+            b"250 2.0.0 Message (512 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<dead@beef>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(format!("BDAT 500\r\n{}", "1".repeat(500)).as_bytes())
+        .write(b"250 2.6.0 Chunk accepted.\r\n")
+        .read(format!("BDAT 13 LAST\r\n{}", "1".repeat(13)).as_bytes())
+        .write(b"552 5.3.4 Message too big, we accept up to 512 bytes.\r\n")
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let mut session = create_session(stream, None);
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+}
+
 #[tokio::test]
 async fn test_data() {
     let mut builder = create_basic_stream();

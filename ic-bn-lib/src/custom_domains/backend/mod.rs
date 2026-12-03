@@ -23,6 +23,7 @@ use crate::{
     custom_domains::{
         base::{
             cli::CustomDomainsCli,
+            traits::{repository::Repository, validation::ValidatesDomains},
             types::{
                 acme::AcmeClientConfig,
                 cipher::CertificateCipher,
@@ -41,6 +42,11 @@ use router::{RateLimitConfig, create_router};
 
 /// Sets up everything required to run Custom Domains.
 /// Returns Worker, Axum Router and a CanisterClient to access data.
+///
+/// Every API route of the Router is rate limited per client IP (see the `custom_domains_rate_limit_*`
+/// options), so requests must carry the `RemoteAddr` extension, e.g. by serving the Router behind
+/// the `request_meta` middleware. Requests without it are rejected with 500, unless they carry
+/// the rate limiter bypass token.
 pub async fn setup(
     cli: &CustomDomainsCli,
     dns_opts: DnsOptions,
@@ -147,16 +153,44 @@ pub async fn setup(
         workers.push(worker);
     }
 
-    let router = create_router(
+    let router = build_router(
+        cli,
         repository.clone(),
         validator,
         metrics_registry,
-        RateLimitConfig::default(),
-        false,
         rate_limiter_bypass_token,
     );
 
     Ok((workers, router, repository))
+}
+
+/// Builds the API router of `setup()`, with every route rate limited as configured on the CLI
+fn build_router(
+    cli: &CustomDomainsCli,
+    repository: Arc<dyn Repository>,
+    validator: Arc<dyn ValidatesDomains>,
+    metrics_registry: Registry,
+    rate_limiter_bypass_token: Option<String>,
+) -> Router {
+    create_router(
+        repository,
+        validator,
+        metrics_registry,
+        rate_limits(cli),
+        false,
+        rate_limiter_bypass_token,
+    )
+}
+
+/// Per-client-IP rate limits for every API route, as configured on the CLI
+const fn rate_limits(cli: &CustomDomainsCli) -> RateLimitConfig {
+    RateLimitConfig {
+        limit_get: Some(cli.custom_domains_rate_limit_get),
+        limit_create: Some(cli.custom_domains_rate_limit_create),
+        limit_patch: Some(cli.custom_domains_rate_limit_update),
+        limit_delete: Some(cli.custom_domains_rate_limit_delete),
+        limit_validate: Some(cli.custom_domains_rate_limit_validate),
+    }
 }
 
 #[cfg(test)]
@@ -166,9 +200,24 @@ mod test {
     use base64::prelude::BASE64_URL_SAFE;
     use fqdn::FQDN;
 
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::{Service, ServiceExt};
+
     use super::*;
     use crate::{
-        custom_domains::base::types::cipher::EncryptionMode, principal, reqwest::Url,
+        custom_domains::base::{
+            traits::{
+                repository::MockRepository,
+                validation::{MockValidatesDomains, ValidationError},
+            },
+            types::cipher::EncryptionMode,
+        },
+        http::middleware::RemoteAddr,
+        principal,
+        reqwest::Url,
         tls::acme::AcmeUrl,
     };
 
@@ -191,6 +240,11 @@ mod test {
             custom_domains_acme_url: AcmeUrl::LetsEncryptStaging,
             custom_domains_acme_account: PathBuf::from("/nonexistent/ic-bn-lib-test/acme.json"),
             custom_domains_workers_count: 1,
+            custom_domains_rate_limit_get: 5,
+            custom_domains_rate_limit_create: 1,
+            custom_domains_rate_limit_update: 1,
+            custom_domains_rate_limit_delete: 1,
+            custom_domains_rate_limit_validate: 1,
         }
     }
 
@@ -266,5 +320,98 @@ mod test {
             setup_err(&BASE64_STANDARD.encode(key)).await,
             "unable to read identity from file"
         );
+    }
+
+    #[tokio::test]
+    async fn setup_rate_limits_every_route_per_client_ip() {
+        let mut cli = cli("");
+        // The slowest refill (one token per second) leaves slow runners ample time per burst
+        cli.custom_domains_rate_limit_get = 1;
+        let burst = |limit: u32| 2 * limit as usize;
+        let (get, create, update, delete, validate) = (
+            burst(cli.custom_domains_rate_limit_get),
+            burst(cli.custom_domains_rate_limit_create),
+            burst(cli.custom_domains_rate_limit_update),
+            burst(cli.custom_domains_rate_limit_delete),
+            burst(cli.custom_domains_rate_limit_validate),
+        );
+
+        // Only requests within the burst may reach the handlers. Validation fails, so no task
+        // is ever submitted.
+        let invalid = || ValidationError::ExistingDnsTxtCanisterId { src: String::new() };
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate()
+            .times(create + update + validate)
+            .returning(move |_| Box::pin(async move { Err(invalid()) }));
+        validator
+            .expect_validate_deletion()
+            .times(delete)
+            .returning(move |_| Box::pin(async move { Err(invalid()) }));
+        let mut repository = MockRepository::new();
+        repository
+            .expect_get_domain_status()
+            .times(get)
+            .returning(|_| Box::pin(async { Ok(None) }));
+        repository.expect_try_add_task().never();
+
+        let mut router = build_router(
+            &cli,
+            Arc::new(repository),
+            Arc::new(validator),
+            Registry::new(),
+            None,
+        )
+        .into_service();
+
+        let client = RemoteAddr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        for (method, uri, burst) in [
+            ("GET", "/v1/example.org", get),
+            ("POST", "/v1/example.org", create),
+            ("PATCH", "/v1/example.org", update),
+            ("DELETE", "/v1/example.org", delete),
+            ("GET", "/v1/example.org/validate", validate),
+        ] {
+            for i in 0..=burst {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .extension(client)
+                    .body(Body::empty())
+                    .unwrap();
+                let status = router
+                    .ready()
+                    .await
+                    .unwrap()
+                    .call(request)
+                    .await
+                    .unwrap()
+                    .status();
+
+                assert_eq!(
+                    status == StatusCode::TOO_MANY_REQUESTS,
+                    i == burst,
+                    "{method} {uri} request #{i} got {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limits_map_every_option_to_its_route() {
+        let mut cli = cli("");
+        cli.custom_domains_rate_limit_get = 11;
+        cli.custom_domains_rate_limit_create = 12;
+        cli.custom_domains_rate_limit_update = 13;
+        cli.custom_domains_rate_limit_delete = 14;
+        cli.custom_domains_rate_limit_validate = 15;
+
+        let limits = rate_limits(&cli);
+
+        assert_eq!(limits.limit_get, Some(11));
+        assert_eq!(limits.limit_create, Some(12));
+        assert_eq!(limits.limit_patch, Some(13));
+        assert_eq!(limits.limit_delete, Some(14));
+        assert_eq!(limits.limit_validate, Some(15));
     }
 }
