@@ -39,7 +39,7 @@ candid_parser = "0.4.2"
 chacha20poly1305 = "0.10"
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive", "string", "env"] }
-criterion = { version = "0.6", features = ["html_reports"] }
+criterion = { version = "0.8.2", features = ["html_reports"] }
 derive-new = "0.7.0"
 flate2 = { version = "1.1.11" }
 fqdn = { version = "0.5.2", features = ["punycode"] }
@@ -86,16 +86,16 @@ instant-acme = { version = "0.8.5", default-features = false, features = [
     "hyper-rustls",
 ] }
 itertools = "0.15.0"
-mail-auth = "0.15.1"
+mail-auth = "0.16.1"
 mail-parser = { version = "1.0.3", features = ["full_encoding"] }
 mail-send = { version = "0.7.0", default-features = false, features = [
     "builder",
 ] }
-maxminddb = { version = "0.32", features = ["mmap"] }
+maxminddb = { version = "0.33.0", features = ["mmap"] }
 mockall = "0.15.0"
 mock-io = { version = "0.3.2", features = ["full"] }
 moka = { version = "0.12.16", features = ["sync"] }
-nix = { version = "0.31.0", features = ["signal"] }
+nix = { version = "0.32.0", features = ["signal"] }
 ppp = "2.3.0"
 parse-size = { version = "1.1.0", features = ["std"] }
 pem = "4.0.0"
@@ -174,7 +174,7 @@ url = "2.5.9"
 utoipa = { version = "6.0.0", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum", "vendored"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
-vrl = { version = "0.38.0", default-features = false, features = ["value"] }
+vrl = { version = "0.40.0", default-features = false, features = ["value"] }
 webpki-root-certs = "1.0.12"
 x509-parser = "0.18.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
