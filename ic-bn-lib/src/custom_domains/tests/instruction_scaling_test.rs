@@ -32,6 +32,15 @@ const QUERY_INSTRUCTION_LIMIT: u64 = 5_000_000_000;
 /// Mirrors `ic_custom_domains_canister::storage::MAX_STORED_DOMAINS`
 const MAX_STORED_DOMAINS: u64 = 1_000_000;
 
+/// Mirrors `ic_custom_domains_canister::state::MAX_QUERY_SCANNED_ENTRIES`
+const MAX_QUERY_SCANNED_ENTRIES: u64 = 50_000;
+
+/// Length of the failure reasons stored since they are bounded
+const MAX_FAILURE_REASON_LEN: u64 = 512;
+
+/// Headroom below the query instruction limit, for entries costlier to read than the seeded ones
+const QUERY_BUDGET: u64 = QUERY_INSTRUCTION_LIMIT / 2;
+
 /// Domain counts to sample. Kept well below `MAX_STORED_DOMAINS` (1_000_000) so the run stays
 /// fast; the linear scaling law measured over these points is then extrapolated further.
 const SAMPLE_POINTS: [u64; 5] = [0, 5_000, 20_000, 50_000, 100_000];
@@ -173,25 +182,34 @@ async fn test_instruction_scaling_with_domain_count() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fills the registry to its capacity with never-issued, non-dispatchable entries that are
-/// costly to read, around a few certified domains, and checks that every query-executed
-/// method stays well within the query instruction limit, and that the certified domains can
-/// still be listed page by page.
-#[ignore]
-#[tokio::test]
-async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<()> {
-    init_logging();
+/// Seeds never-issued entries `from..to` (see `bench_seed_unissued_domains`), `chunk` per call
+async fn seed_unissued(
+    env: &TestEnv,
+    from: u64,
+    to: u64,
+    reason_len: u64,
+    chunk: u64,
+) -> anyhow::Result<()> {
+    let mut current = from;
+    while current < to {
+        let count = (to - current).min(chunk);
+        env.pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_seed_unissued_domains",
+                Encode!(&count, &current, &reason_len)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_seed_unissued_domains failed: {e}"))?;
+        current += count;
+    }
 
-    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
-    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+    Ok(())
+}
 
-    // Certified domains sorting before, within and after the block of never-issued ones
-    let certified = [
-        "a.test".to_string(),
-        format!("{}0500000-certified.test", "u".repeat(220)),
-        "z.test".to_string(),
-    ];
-    for name in &certified {
+async fn seed_certified(env: &TestEnv, names: &[String]) -> anyhow::Result<()> {
+    for name in names {
         env.pic
             .update_call(
                 env.canister_id,
@@ -203,56 +221,20 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
             .map_err(|e| anyhow!("bench_seed_certified_domain failed: {e}"))?;
     }
 
-    let unissued = MAX_STORED_DOMAINS - certified.len() as u64;
-    let mut current = 0;
-    while current < unissued {
-        let chunk = (unissued - current).min(SEED_CHUNK);
-        env.pic
-            .update_call(
-                env.canister_id,
-                env.sender,
-                "bench_seed_unissued_domains",
-                Encode!(&chunk, &current)?,
-            )
-            .await
-            .map_err(|e| anyhow!("bench_seed_unissued_domains failed: {e}"))?;
-        current += chunk;
-    }
+    Ok(())
+}
 
-    let count = env
-        .pic
-        .update_call(
-            env.canister_id,
-            env.sender,
-            "bench_domain_count",
-            Encode!()?,
-        )
-        .await
-        .map_err(|e| anyhow!("bench_domain_count failed: {e}"))?;
-    assert_eq!(Decode!(&count, u64)?, MAX_STORED_DOMAINS);
-
-    // Headroom for entries costlier to read than the seeded ones
-    let budget = QUERY_INSTRUCTION_LIMIT / 2;
-
-    for method in [
-        BenchMethod::HasNextTask,
-        BenchMethod::MetricsHttpRequest,
-        BenchMethod::ExpiredDomainsHttpRequest,
-    ] {
-        let used = measure(&env, method.clone()).await?;
-        info!("domains={MAX_STORED_DOMAINS} {method:?} instructions={used}");
-        assert!(used < budget, "{method:?} used {used} instructions");
-    }
-
-    // List all certified domains as `CanisterClient::all_registrations` does
+/// Lists all certified domains page by page as `CanisterClient::all_registrations` does,
+/// checking that no page uses more than `QUERY_BUDGET` instructions
+async fn list_certified(env: &TestEnv) -> anyhow::Result<Vec<String>> {
     let mut listed = Vec::new();
     let mut start_key = None;
     let mut pages = 0;
     loop {
-        let used = measure(&env, BenchMethod::ListCertificatesPage(start_key.clone())).await?;
+        let used = measure(env, BenchMethod::ListCertificatesPage(start_key.clone())).await?;
         info!("list_certificates_page from {start_key:?} instructions={used}");
         assert!(
-            used < budget,
+            used < QUERY_BUDGET,
             "list_certificates_page used {used} instructions"
         );
 
@@ -282,11 +264,75 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
     }
 
     info!("listed {} certified domains in {pages} pages", listed.len());
-    assert_eq!(listed, certified);
+    Ok(listed)
+}
 
-    // At this size, `http_request` serves the stats that timers refresh in replicated mode, where
-    // the full scans fit into the instruction limit
+/// Checks that the query-executed paths of `has_next_task` and `http_request` use less than
+/// `QUERY_BUDGET` instructions
+async fn check_query_methods(env: &TestEnv, label: &str) -> anyhow::Result<()> {
     for method in [
+        BenchMethod::HasNextTask,
+        BenchMethod::MetricsHttpRequest,
+        BenchMethod::ExpiredDomainsHttpRequest,
+    ] {
+        let used = measure(env, method.clone()).await?;
+        info!("{label} {method:?} instructions={used}");
+        assert!(
+            used < QUERY_BUDGET,
+            "{label} {method:?} used {used} instructions"
+        );
+    }
+
+    Ok(())
+}
+
+/// Fills the registry to its capacity with never-issued, non-dispatchable entries that are
+/// costly to read, around a few certified domains, and checks that every query-executed
+/// method stays well within the query instruction limit, and that the certified domains can
+/// still be listed page by page.
+#[ignore]
+#[tokio::test]
+async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    // Certified domains sorting before, within and after the block of never-issued ones
+    let certified = [
+        "a.test".to_string(),
+        format!("{}0500000-certified.test", "u".repeat(220)),
+        "z.test".to_string(),
+    ];
+    seed_certified(&env, &certified).await?;
+    let unissued = MAX_STORED_DOMAINS - certified.len() as u64;
+
+    // The largest registry that queries still scan entirely
+    let scanned = MAX_QUERY_SCANNED_ENTRIES - certified.len() as u64;
+    seed_unissued(&env, 0, scanned, MAX_FAILURE_REASON_LEN, SEED_CHUNK).await?;
+    check_query_methods(&env, &format!("domains={MAX_QUERY_SCANNED_ENTRIES}")).await?;
+
+    seed_unissued(&env, scanned, unissued, MAX_FAILURE_REASON_LEN, SEED_CHUNK).await?;
+    let count = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_domain_count",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_domain_count failed: {e}"))?;
+    assert_eq!(Decode!(&count, u64)?, MAX_STORED_DOMAINS);
+
+    check_query_methods(&env, &format!("domains={MAX_STORED_DOMAINS}")).await?;
+    assert_eq!(list_certified(&env).await?, certified);
+
+    // At this size, `has_next_task` relies on `fetch_next_task`, and `http_request` serves the
+    // stats that timers refresh, all in replicated mode, where the full scans fit into the
+    // instruction limit
+    for method in [
+        BenchMethod::FetchNextTask,
         BenchMethod::ComputeStats,
         BenchMethod::DomainsNearingExpiration,
     ] {
@@ -297,6 +343,9 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
             "{method:?} used {used} instructions"
         );
     }
+
+    // As `fetch_next_task` just found no task, idle workers don't make it scan again right away
+    assert_eq!(env.has_next_task().await?, Ok(false));
 
     env.pic.advance_time(Duration::from_secs(11 * 60)).await;
     env.ticks(100).await;
@@ -320,11 +369,46 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
     let metrics = String::from_utf8(Decode!(&result, HttpResponse)?.body)?;
     for (status, count) in [
         ("registered", certified.len() as u64),
-        ("registering", unissued),
+        ("failed", unissued),
+        ("registering", 0),
     ] {
         let line = format!("domains_total{{registration_status=\"{status}\"}} {count}\n");
         assert!(metrics.contains(&line), "missing {line:?} in:\n{metrics}");
     }
+
+    Ok(())
+}
+
+/// Entries stored before failure reasons were bounded can be far costlier to read, until
+/// `cleanup_stale_domains` has shortened them all. Fills the registry with fewer entries than
+/// `MAX_QUERY_SCANNED_ENTRIES` but too costly for a query to scan entirely, and checks that the
+/// query-executed methods still stay well within the query instruction limit, and that the
+/// certified domains can still be listed page by page.
+#[ignore]
+#[tokio::test]
+async fn test_queries_within_instruction_limit_with_legacy_failure_reasons() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    let certified = [
+        "a.test".to_string(),
+        format!("{}0010000-certified.test", "u".repeat(220)),
+        "z.test".to_string(),
+    ];
+    seed_certified(&env, &certified).await?;
+    seed_unissued(&env, 0, 20_000, 64 * 1024, 500).await?;
+
+    let used = measure(&env, BenchMethod::ComputeStats).await?;
+    info!("full scan instructions={used}");
+    assert!(
+        used > QUERY_INSTRUCTION_LIMIT,
+        "a full scan fits into a query"
+    );
+
+    check_query_methods(&env, "legacy").await?;
+    assert_eq!(list_certified(&env).await?, certified);
 
     Ok(())
 }

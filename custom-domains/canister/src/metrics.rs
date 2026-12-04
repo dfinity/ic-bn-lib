@@ -143,10 +143,10 @@ pub fn recompute_metrics(now: UtcTimestamp) {
         cell.stable_memory_size.borrow_mut().set(memory);
         cell.cycle_balance.set(canister_cycle_balance() as f64);
 
-        // If the registry is too large for a query to scan (see `MAX_QUERY_SCANNED_ENTRIES`),
-        // the stats last stored by `refresh_domain_stats` are exported instead
+        // If the registry is too large for a query to scan (see `query_scan_exhausted`), the
+        // stats last stored by `refresh_domain_stats` are exported instead
         if with_state(|state| state.domains.len()) <= MAX_QUERY_SCANNED_ENTRIES {
-            set_domain_stats(&cell, now);
+            set_domain_stats(&cell, now, true);
         }
     });
 }
@@ -154,11 +154,13 @@ pub fn recompute_metrics(now: UtcTimestamp) {
 /// Recomputes and stores the registry-wide stats. Run periodically in replicated mode, whose
 /// instruction limit a full scan fits into.
 pub fn refresh_domain_stats(now: UtcTimestamp) {
-    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now));
+    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now, false));
 }
 
-fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp) {
-    let stats = with_state(|state| state.compute_stats(now));
+fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp, in_query: bool) {
+    let Some(stats) = with_state(|state| state.compute_stats(now, in_query)) else {
+        return;
+    };
 
     metrics
         .domains_nearing_expiration

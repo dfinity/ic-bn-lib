@@ -9,7 +9,7 @@
 use candid::{CandidType, Principal};
 use ic_cdk::{api::instruction_counter, call::Call, update};
 use ic_custom_domains_canister_api::{
-    ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason, TaskKind,
+    ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
 };
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
@@ -60,20 +60,21 @@ fn bench_seed_domains(count: u64, start_index: u64) {
 
 /// Inserts `count` never-issued domain entries (keyed `{prefix}{start_index..start_index+count}
 /// .unissued.test`, with a long common prefix so that they sort as one block) shaped to be
-/// costly to read: long names and failure reasons of the maximum stored length. Their tasks ran
-/// out of retries, so none of them is dispatchable.
+/// costly to read: long names and failure reasons of `reason_len` bytes (at most 512 are
+/// stored since failure reasons are bounded, more only by earlier versions). Their `Issue`
+/// tasks ran out of retries and were dropped, so none of them is dispatchable.
 #[update]
-fn bench_seed_unissued_domains(count: u64, start_index: u64) {
+fn bench_seed_unissued_domains(count: u64, start_index: u64, reason_len: u64) {
     let now = get_time_secs();
     let prefix = "u".repeat(220);
+    let reason = "x".repeat(reason_len as usize);
 
     with_state_mut(|state| {
         for i in 0..count {
-            let mut entry = DomainEntry::new(Some(TaskKind::Issue), now);
-            entry.task_created_at = Some(now);
+            let mut entry = DomainEntry::new(None, now);
             entry.last_fail_time = Some(now);
             entry.failures_count = MAX_TASK_FAILURES;
-            entry.last_failure_reason = Some(TaskFailReason::GenericFailure("x".repeat(512)));
+            entry.last_failure_reason = Some(TaskFailReason::GenericFailure(reason.clone()));
             state.domains.insert(
                 format!("{prefix}{:07}.unissued.test", start_index + i),
                 entry,
@@ -117,10 +118,10 @@ fn bench_measure(method: BenchMethod) -> u64 {
             let _ = with_state_mut(|state| state.fetch_next_task(now));
         }
         BenchMethod::ComputeStats => {
-            let _ = with_state(|state| state.compute_stats(now));
+            let _ = with_state(|state| state.compute_stats(now, false));
         }
         BenchMethod::DomainsNearingExpiration => {
-            let _ = with_state(|state| state.domains_nearing_expiration(now));
+            let _ = with_state(|state| state.domains_nearing_expiration(now, false));
         }
         BenchMethod::CleanupStaleDomains => {
             with_state_mut(|state| state.cleanup_stale_domains(now));
