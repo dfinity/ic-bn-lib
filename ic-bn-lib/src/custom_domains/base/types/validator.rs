@@ -13,6 +13,7 @@ use reqwest::{Method, Request, Url};
 use tracing::{Span, debug, info, instrument};
 
 use crate::{
+    DurationDisplay,
     custom_domains::base::traits::validation::{ValidatesDomains, ValidationError},
     dns::{
         Options as DnsOptions, is_error_negative_lookup,
@@ -31,10 +32,10 @@ const KNOWN_DOMAINS_MAX_SIZE: usize = 64 * 1024;
 /// Maximum time to spend reading the canister's `/.well-known/ic-domains` body
 const KNOWN_DOMAINS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum time for a whole request for the canister's `/.well-known/ic-domains` (body
-/// included), so that trying each validation domain in turn fits in a worker's time limit for
+/// Maximum time for checking the canister's `/.well-known/ic-domains` on all validation domains,
+/// shared equally by them, so that each one is tried within a worker's time limit for
 /// validation (see `WorkerConfig::validation_timeout`)
-const KNOWN_DOMAINS_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const KNOWN_DOMAINS_CHECK_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// DNS validator for custom domain registration.
 ///
@@ -117,10 +118,7 @@ impl Validator {
         dns_opts.opts.cache_size = 0;
         let resolver = Resolver::new(dns_opts).context("unable to create Resolver")?;
 
-        let http_opts = ClientOptions {
-            timeout: KNOWN_DOMAINS_REQUEST_TIMEOUT,
-            ..ClientOptions::default()
-        };
+        let http_opts = ClientOptions::default();
         let http_resolver = SingleResolver::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         let client = ReqwestClient::new(http_opts, Some(http_resolver))
             .context("unable to create HTTP client")?;
@@ -145,16 +143,27 @@ impl Validator {
     ) -> Result<(), ValidationError> {
         let mut last_error = None;
         let domain_str = domain.to_string();
+        let attempt_timeout = KNOWN_DOMAINS_CHECK_TIMEOUT
+            / u32::try_from(self.validation_domains.len().max(1)).unwrap_or(u32::MAX);
 
         for validation_domain in &self.validation_domains {
             // Verify domain name is stored inside the canister, confirming canister ownership
             let url = format!("https://{canister_id}.{validation_domain}/.well-known/ic-domains");
             debug!("checking canister owner, calling '{url}'");
 
-            match self
-                .fetch_and_verify_domain_ownership(&url, &domain_str, canister_id)
-                .await
-            {
+            let attempt = tokio::time::timeout(
+                attempt_timeout,
+                self.fetch_and_verify_domain_ownership(&url, &domain_str, canister_id),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ValidationError::KnownDomainsUnavailable {
+                    id: canister_id.to_string(),
+                    error: format!("timed out after {}", attempt_timeout.display()),
+                })
+            });
+
+            match attempt {
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     info!("got validation error: {e:#}");
@@ -1028,6 +1037,46 @@ mod test {
             .unwrap_err();
 
         assert!(matches!(err, ValidationError::MissingKnownDomains { .. }));
+    }
+
+    /// HTTP client that never answers for `icp0.io` and lists `example.com` elsewhere
+    #[derive(Debug)]
+    struct HangingClient;
+
+    #[async_trait]
+    impl Client for HangingClient {
+        async fn execute(
+            &self,
+            req: reqwest::Request,
+        ) -> Result<reqwest::Response, reqwest::Error> {
+            if req.url().as_str().contains("icp0.io") {
+                std::future::pending::<()>().await;
+            }
+            Ok(text_response("example.com"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canister_owner_tries_every_validation_domain_in_time() {
+        // Unresponsive validation domains ahead of a working one
+        let validator = Validator {
+            client: Arc::new(HangingClient),
+            resolver: Arc::new(UnusedResolver),
+            delegation_domain: fqdn!("icp2.io"),
+            validation_domains: vec![
+                fqdn!("a.icp0.io"),
+                fqdn!("b.icp0.io"),
+                fqdn!("c.icp0.io"),
+                fqdn!("ic0.app"),
+            ],
+        };
+
+        let start = tokio::time::Instant::now();
+        validator
+            .validate_canister_owner(principal!("aaaaa-aa"), &fqdn!("example.com"))
+            .await
+            .unwrap();
+        assert!(start.elapsed() <= KNOWN_DOMAINS_CHECK_TIMEOUT);
     }
 
     #[tokio::test]

@@ -61,11 +61,6 @@ const MAX_SCANNED_ENTRIES_PER_CLEANUP: usize = 100_000;
 /// the whole registry, so the rate at which a single domain can cause that is bounded.
 const MIN_CANISTER_UPDATE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-/// How long a dispatched task counts toward its group's share of task execution (see
-/// `task_group`). Covering the time a registration has to be dispatched, a group that keeps
-/// adding tasks can't delay other groups' registrations past it.
-const FAIR_SCHEDULING_WINDOW: Duration = UNREGISTERED_DOMAIN_EXPIRATION_TIME;
-
 /// The party a task is attributed to, so that tasks are dispatched fairly between parties.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TaskGroup {
@@ -77,24 +72,34 @@ enum TaskGroup {
     Unattributed,
 }
 
-/// Groups tasks by the canister their domain points to, which one registrant controls: the
-/// one confirmed by the last successful task, else the one validated at submission
+/// Groups tasks by the canister their domain points to, which one registrant controls. A
+/// submitted `Issue`/`Update` belongs to the canister it was validated against at submission,
+/// other tasks (renewals, deletions) to the one confirmed by the last successful task.
 fn task_group(entry: &DomainEntry) -> TaskGroup {
-    match entry.canister_id.or(entry.validated_canister_id) {
+    let canister_id = match entry.task {
+        Some(TaskKind::Issue | TaskKind::Update) => {
+            entry.validated_canister_id.or(entry.canister_id)
+        }
+        _ => entry.canister_id.or(entry.validated_canister_id),
+    };
+
+    match canister_id {
         Some(canister_id) => TaskGroup::Canister(canister_id),
         None => TaskGroup::Unattributed,
     }
 }
 
-/// Task groups dispatched within `FAIR_SCHEDULING_WINDOW`, in the order of their last dispatch.
-/// Kept apart from the domain entries, so that removing or retargeting an entry doesn't erase
-/// its group's turns. It is not kept across upgrades, which only resets whose turn it is.
+/// Round-robin queue of the task groups waiting for a dispatch. A group joins it when one of
+/// its tasks is queued, goes to its back after each turn if it has other tasks waiting, and
+/// leaves it otherwise. Kept apart from the domain entries, so that removing or retargeting an
+/// entry doesn't change its group's place. It is not kept across upgrades, which only resets
+/// the order.
 #[derive(Debug, Default)]
-pub struct DispatchHistory {
-    /// Sequence number of the last dispatch (dispatches within a second are ordered too)
+pub struct GroupQueue {
+    /// Sequence number of the last group to join the queue
     last_seq: u64,
-    /// Sequence number and time of each group's last dispatch
-    groups: HashMap<TaskGroup, (u64, UtcTimestamp)>,
+    /// When and as which one each waiting group last joined the queue (its place in it)
+    groups: HashMap<TaskGroup, (UtcTimestamp, u64)>,
 }
 
 /// A task still taken had its lease expire without a result (e.g. the worker failed before
@@ -379,7 +384,7 @@ pub struct CanisterState {
     pub last_change: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
     pub certificates: StableBTreeMap<String, CertificateEntry, VirtualMemory<DefaultMemoryImpl>>,
     pub max_domains: u64,
-    pub dispatch_history: DispatchHistory,
+    pub group_queue: GroupQueue,
 }
 
 impl CanisterState {
@@ -416,8 +421,9 @@ impl CanisterState {
 
     pub fn fetch_next_task(&mut self, now: UtcTimestamp) -> FetchTaskResult {
         let mut domains_to_update = Vec::new();
-        // The oldest pending task of each group, by (not renewal-critical, task_created_at)
-        let mut oldest_group_tasks: HashMap<TaskGroup, ((bool, UtcTimestamp), String)> =
+        // The oldest pending task of each group, by (not renewal-critical, task_created_at), and
+        // the number of its pending tasks
+        let mut oldest_group_tasks: HashMap<TaskGroup, ((bool, UtcTimestamp), String, usize)> =
             HashMap::new();
 
         // Pass through all domains:
@@ -448,12 +454,13 @@ impl CanisterState {
                 // Keep track of the oldest task of the group
                 if let Some(task_created_at) = domain_entry.task_created_at {
                     let task_key = (!renewal_critical(&domain_entry, now), task_created_at);
-                    let group = task_group(&domain_entry);
-                    if oldest_group_tasks
-                        .get(&group)
-                        .is_none_or(|(oldest_key, _)| task_key < *oldest_key)
-                    {
-                        oldest_group_tasks.insert(group, (task_key, domain.clone()));
+                    let (oldest_key, oldest_domain, pending) = oldest_group_tasks
+                        .entry(task_group(&domain_entry))
+                        .or_insert_with(|| (task_key, domain.clone(), 0));
+                    *pending += 1;
+                    if task_key < *oldest_key {
+                        *oldest_key = task_key;
+                        *oldest_domain = domain.clone();
                     }
                 }
             }
@@ -464,26 +471,47 @@ impl CanisterState {
             self.domains.insert(domain, domain_entry);
         }
 
-        // Schedule the oldest task of the group served least recently, renewal-critical tasks
+        // Groups no longer waiting leave the queue, and groups now waiting join it when their
+        // oldest tasks were queued
+        let queue = &mut self.group_queue;
+        queue
+            .groups
+            .retain(|group, _| oldest_group_tasks.contains_key(group));
+        let mut joining: Vec<_> = oldest_group_tasks
+            .iter()
+            .filter(|(group, _)| !queue.groups.contains_key(*group))
+            .map(|(group, ((_, queued_at), domain, _))| ((*queued_at, domain), group))
+            .collect();
+        joining.sort_by_key(|(task, _)| *task);
+        for ((queued_at, _), group) in joining {
+            queue.last_seq += 1;
+            queue
+                .groups
+                .insert(group.clone(), (queued_at, queue.last_seq));
+        }
+
+        // Schedule the oldest task of the group first in the queue, renewal-critical tasks
         // first (see `renewal_critical`), so they can't be starved by any number of other (e.g.
         // new registration) tasks. Groups take turns, so however many tasks one group (e.g.
         // a registrant's canister) has pending, the others' tasks don't wait behind them.
-        let history = &mut self.dispatch_history;
-        history
-            .groups
-            .retain(|_, (_, at)| at.saturating_add(FAIR_SCHEDULING_WINDOW.as_secs()) > now);
         let next_task = oldest_group_tasks
             .into_iter()
-            .map(|(group, ((not_critical, task_created_at), domain))| {
-                let last_seq = history.groups.get(&group).map_or(0, |(seq, _)| *seq);
-                ((not_critical, last_seq, task_created_at), domain, group)
-            })
+            .map(
+                |(group, ((not_critical, task_created_at), domain, pending))| {
+                    let place = queue.groups.get(&group).copied().unwrap_or_default();
+                    (
+                        (not_critical, place, task_created_at),
+                        domain,
+                        (group, pending),
+                    )
+                },
+            )
             .min_by(|(key_a, domain_a, _), (key_b, domain_b, _)| {
                 (key_a, domain_a).cmp(&(key_b, domain_b))
             });
 
         match next_task {
-            Some((_, domain, group)) => {
+            Some((_, domain, (group, pending))) => {
                 // Load the entry again (with its renewal task, if created above) and requeue
                 // its expired lease as it was when it was chosen
                 let mut domain_entry = self.domains.get(&domain).ok_or_else(|| {
@@ -491,8 +519,14 @@ impl CanisterState {
                 })?;
                 requeue_expired_lease(&mut domain_entry, now);
 
-                history.last_seq += 1;
-                history.groups.insert(group, (history.last_seq, now));
+                // After its turn, the group goes to the back of the queue if it has other tasks
+                // waiting, and leaves it otherwise
+                if pending > 1 {
+                    queue.last_seq += 1;
+                    queue.groups.insert(group, (now, queue.last_seq));
+                } else {
+                    queue.groups.remove(&group);
+                }
 
                 // Mark task as taken with a unique ID (several tasks of a domain may be
                 // dispatched within the same second, see `last_task_id`) and update the value
@@ -1456,7 +1490,7 @@ mod tests {
             last_change,
             certificates,
             max_domains: MAX_STORED_DOMAINS,
-            dispatch_history: DispatchHistory::default(),
+            group_queue: GroupQueue::default(),
         }
     }
 
@@ -1476,7 +1510,7 @@ mod tests {
             last_change,
             certificates,
             max_domains: MAX_STORED_DOMAINS,
-            dispatch_history: DispatchHistory::default(),
+            group_queue: GroupQueue::default(),
         };
 
         let canister_id_1 = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
@@ -1846,7 +1880,7 @@ mod tests {
             last_change,
             certificates,
             max_domains: MAX_STORED_DOMAINS,
-            dispatch_history: DispatchHistory::default(),
+            group_queue: GroupQueue::default(),
         };
 
         let input = ListCertificatesPageInput {
@@ -2228,8 +2262,8 @@ mod tests {
             );
         }
 
-        // Registrations for another canister submitted afterwards take turns with the backlog
-        // instead of waiting behind it
+        // Registrations for another canister submitted afterwards wait for the backlog's turn
+        // only, then take turns with it instead of waiting behind it
         state
             .try_add_task(task_for("a.other.com", other), now)
             .unwrap();
@@ -2250,7 +2284,7 @@ mod tests {
                 now,
             );
         }
-        assert_eq!(dispatched, [true, false, true, false]);
+        assert_eq!(dispatched, [false, true, false, true]);
     }
 
     #[test]
@@ -2371,6 +2405,58 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(dispatched, [false, true, false, true]);
+    }
+
+    #[test]
+    fn test_new_groups_queue_behind_waiting_groups() {
+        let mut state = create_test_empty_state();
+        let task_for = |domain: &str, canister: u8| InputTask {
+            validated_canister_id: Some(Principal::from_slice(&[canister])),
+            ..input_task(domain, TaskKind::Issue)
+        };
+
+        // A backlog of one canister
+        for i in 1..=3 {
+            state
+                .try_add_task(task_for(&format!("a{i}.com"), 0), i)
+                .unwrap();
+        }
+
+        // Tasks of a new canister arriving before every fetch but the first
+        let mut dispatched = Vec::new();
+        for i in 1..=4 {
+            let now = 10 + i;
+            if i > 1 {
+                state
+                    .try_add_task(task_for(&format!("n{i}.com"), i as u8), now)
+                    .unwrap();
+            }
+            dispatched.push(state.fetch_next_task(now).unwrap().unwrap().domain);
+        }
+
+        // The backlog keeps taking turns instead of waiting behind every newcomer
+        assert_eq!(dispatched, ["a1.com", "a2.com", "n2.com", "a3.com"]);
+    }
+
+    #[test]
+    fn test_pending_update_is_grouped_by_its_validated_canister() {
+        let mut state = create_test_empty_state();
+        let target = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+
+        // A domain registered for another canister (see `insert_registered`), being repointed
+        insert_registered(&mut state, "test.com", 1_000_000);
+        state
+            .try_add_task(
+                InputTask {
+                    validated_canister_id: Some(target),
+                    ..input_task("test.com", TaskKind::Update)
+                },
+                1000,
+            )
+            .unwrap();
+
+        let entry = state.domains.get(&"test.com".to_string()).unwrap();
+        assert_eq!(task_group(&entry), TaskGroup::Canister(target));
     }
 
     #[test]
