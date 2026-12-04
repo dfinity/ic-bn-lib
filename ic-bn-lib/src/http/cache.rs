@@ -15,15 +15,17 @@ use async_trait::async_trait;
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use bytes::Bytes;
 use http::{
-    HeaderMap, HeaderName, Method, StatusCode,
+    Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{
         ACCEPT_ENCODING, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
         AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, IF_MATCH, IF_MODIFIED_SINCE,
         IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, ORIGIN, PROXY_AUTHORIZATION, RANGE,
         SET_COOKIE, VARY,
     },
+    response::Parts,
 };
 use http_body::Body as _;
+use hyper::ext::ReasonPhrase;
 use moka::{
     Expiry,
     sync::{Cache as MokaCache, CacheBuilder as MokaCacheBuilder},
@@ -39,7 +41,7 @@ use strum_macros::{Display, IntoStaticStr};
 use tokio::{select, sync::Mutex, time::sleep};
 use tokio_util::sync::CancellationToken;
 
-use super::{body::buffer_body, calc_headers_size, extract_authority};
+use super::{body::buffer_body, extract_authority};
 use crate::{
     http::{
         Error as HttpError,
@@ -111,6 +113,9 @@ pub enum CacheBypassReason<R: CustomBypassReason> {
     MethodNotCacheable,
     SizeUnknown,
     BodyTooBig,
+    /// Response's body fits the maximum item size, but not along with its headers & the rest
+    /// of the entry (e.g. a tiny body with lots of headers)
+    EntryTooBig,
     HTTPError,
     UnableToExtractKey,
     UnableToRunBypasser,
@@ -548,6 +553,9 @@ impl<K: KeyExtractor, B: Bypasser> CacheBuilder<K, B> {
     }
 
     /// Sets the maximum entry size. Default 16MB.
+    ///
+    /// It covers the response body along with the estimated memory taken by the headers,
+    /// the extensions & the entry itself (~1KB), and so does the cache size.
     pub const fn max_item_size(mut self, v: usize) -> Self {
         self.opts.max_item_size = v;
         self
@@ -641,13 +649,77 @@ pub struct Cache<K: KeyExtractor, B: Bypasser = NoopBypasser> {
     opts: Opts,
 }
 
+/// Memory taken by each cache entry regardless of its response: the entry itself and the
+/// cache's bookkeeping (~0.45KB), with room for the spare capacity of its header map,
+/// which is up to ~0.65KB for the small maps that weren't cloned.
+const ENTRY_OVERHEAD: usize = 1024;
+
+/// Memory taken by each header value besides its name & value bytes: the header map's bucket
+/// & index (with the spare capacity), the shared representations of the name & the value
+/// and the allocator's overhead. It's ~70-210 bytes, depending on whether the names repeat.
+const HEADER_OVERHEAD: usize = 256;
+
+/// Memory assumed to be taken by each response extension, since they're type-erased & can't
+/// be measured (except for the reason phrase, which is weighed on top of it).
+/// Extensions are stored along with the response, so they must stay small (e.g. request
+/// metadata), larger ones should be removed before the response reaches the cache.
+const EXTENSION_OVERHEAD: usize = 512;
+
+/// Conservatively estimates the memory taken by a cache entry with the given response parts.
+/// The wire size of the headers is way below their memory footprint, which would let
+/// the responses with lots of tiny headers take many times more memory than the cache size.
+fn weigh_response<K: KeyExtractor>(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    body_size: usize,
+) -> usize {
+    let headers_size = headers
+        .iter()
+        .map(|(k, v)| k.as_str().len() + v.len() + HEADER_OVERHEAD)
+        .fold(0usize, usize::saturating_add);
+
+    // The upstream controls the size of the non-canonical reason phrase that Hyper stores
+    let reason_size = extensions
+        .get::<ReasonPhrase>()
+        .map_or(0, |x| x.as_bytes().len());
+
+    (size_of::<K::Key>() + ENTRY_OVERHEAD)
+        .saturating_add(headers_size)
+        .saturating_add(extensions.len().saturating_mul(EXTENSION_OVERHEAD))
+        .saturating_add(reason_size)
+        .saturating_add(body_size)
+}
+
+/// Copies the parts of the response that might point into larger upstream buffers
+/// (e.g. the read buffer of the HTTP client holding the whole response head)
+/// into allocations of their own, so that the cache entry doesn't keep those alive
+/// beyond its weight.
+fn own_response(mut parts: Parts, body: &Bytes) -> Response<Bytes> {
+    for v in parts.headers.values_mut() {
+        // The value is valid already, so copying it can't fail
+        if let Ok(mut x) = HeaderValue::from_bytes(v.as_bytes()) {
+            x.set_sensitive(v.is_sensitive());
+            *v = x;
+        }
+    }
+
+    if let Some(x) = parts.extensions.get::<ReasonPhrase>() {
+        match ReasonPhrase::try_from(x.as_bytes()) {
+            Ok(x) => parts.extensions.insert(x),
+            Err(_) => parts.extensions.remove::<ReasonPhrase>(),
+        };
+    }
+
+    Response::from_parts(parts, Bytes::copy_from_slice(body))
+}
+
 fn weigh_entry<K: KeyExtractor>(_k: &K::Key, v: &Arc<Entry>) -> u32 {
-    let mut size = size_of::<K::Key>() + size_of::<Arc<Entry>>();
+    let r = &v.response;
 
-    size += calc_headers_size(v.response.headers());
-    size += v.response.body().len();
-
-    size as u32
+    // Saturate instead of wrapping around, so that a huge entry isn't taken for a small one
+    weigh_response::<K>(r.headers(), r.extensions(), r.body().len())
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
@@ -661,6 +733,13 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         if opts.max_item_size as u64 >= opts.cache_size {
             return Err(CacheError::Other(
                 "Cache item size should be less than whole cache size".into(),
+            ));
+        }
+
+        // Entries are weighed with u32, larger ones would be taken for smaller than they are
+        if u32::try_from(opts.max_item_size).is_err() {
+            return Err(CacheError::Other(
+                "Cache item size should fit into 32 bits".into(),
             ));
         }
 
@@ -1026,6 +1105,17 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             ));
         }
 
+        // Nor the ones that would take more than that along with their headers.
+        // It's the same weight as the cache accounts for, so that the headers count as well.
+        if weigh_response::<K>(response.headers(), response.extensions(), body_size)
+            > self.opts.max_item_size
+        {
+            return Ok(ResponseType::Streamed(
+                response,
+                CacheBypassReason::EntryTooBig,
+            ));
+        }
+
         let ttl = match infer_ttl(&response) {
             // Do not cache if a shared cache must not store the response (e.g. it's `private`).
             // That's obeyed regardless of `obey_cache_control`, which only governs the TTL.
@@ -1058,10 +1148,7 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
                 _ => CacheError::FetchBody(e.to_string()),
             })?;
 
-        Ok(ResponseType::Fetched(
-            Response::from_parts(parts, body),
-            ttl,
-        ))
+        Ok(ResponseType::Fetched(own_response(parts, &body), ttl))
     }
 }
 
@@ -1232,8 +1319,9 @@ mod tests {
         }
     }
 
-    const MAX_ITEM_SIZE: usize = 1024;
-    const MAX_CACHE_SIZE: u64 = 32768;
+    // Entries weigh at least ~1KB on their own, along with their headers
+    const MAX_ITEM_SIZE: usize = 4096;
+    const MAX_CACHE_SIZE: u64 = 131072;
     const PROXY_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
     async fn dispatch_get_request(router: &mut Router, uri: String) -> Option<CacheStatus> {
@@ -1362,6 +1450,16 @@ mod tests {
 
     async fn handler_too_big(_request: Request<Body>) -> impl IntoResponse {
         "a".repeat(MAX_ITEM_SIZE + 1)
+    }
+
+    /// Returns an empty body with lots of tiny headers, whose wire size fits
+    /// the maximum item size, unlike the memory they take
+    async fn handler_many_headers(_request: Request<Body>) -> Response<Body> {
+        let mut response = Response::new(Body::empty());
+        for _ in 0..MAX_ITEM_SIZE / 8 {
+            response.headers_mut().append("a", hval!(""));
+        }
+        response
     }
 
     async fn handler_cache_control_max_age_1d(_request: Request<Body>) -> impl IntoResponse {
@@ -1626,6 +1724,61 @@ mod tests {
         let a: CacheBypassReason<CustomReasonTest> = CacheBypassReason::BodyTooBig;
         let txt = a.into_str();
         assert_eq!(txt, "body_too_big");
+
+        let a: CacheBypassReason<CustomReasonTest> = CacheBypassReason::EntryTooBig;
+        let txt = a.into_str();
+        assert_eq!(txt, "entry_too_big");
+    }
+
+    #[test]
+    fn test_weigh_response() {
+        let weigh = weigh_response::<KeyExtractorTest>;
+        let base = weigh(&HeaderMap::new(), &Extensions::new(), 0);
+        assert!(base >= ENTRY_OVERHEAD);
+
+        // Each header value counts with its overhead, not just its wire size
+        let mut headers = HeaderMap::new();
+        for _ in 0..1000 {
+            headers.append("a", hval!(""));
+        }
+        let size = weigh(&headers, &Extensions::new(), 0);
+        assert_eq!(size, base + 1000 * (1 + HEADER_OVERHEAD));
+
+        // And so do the extensions
+        let mut extensions = Extensions::new();
+        extensions.insert(1u8);
+        extensions.insert("foo");
+        let size = weigh(&HeaderMap::new(), &extensions, 0);
+        assert_eq!(size, base + 2 * EXTENSION_OVERHEAD);
+
+        // The reason phrase counts with its size on top of that, since it comes from upstream
+        let mut extensions = Extensions::new();
+        extensions.insert(ReasonPhrase::try_from("a".repeat(1000)).unwrap());
+        let size = weigh(&HeaderMap::new(), &extensions, 0);
+        assert_eq!(size, base + EXTENSION_OVERHEAD + 1000);
+
+        // The body counts as is
+        assert_eq!(
+            weigh(&HeaderMap::new(), &Extensions::new(), 100),
+            base + 100
+        );
+
+        // A huge entry saturates instead of wrapping around
+        assert_eq!(
+            weigh(&headers, &extensions, usize::MAX - base / 2),
+            usize::MAX
+        );
+
+        let response = Response::new(Bytes::new());
+        let entry = Arc::new(Entry {
+            response,
+            delta: 0.0,
+            expires: Instant::now(),
+        });
+        assert_eq!(
+            weigh_entry::<KeyExtractorTest>(&[0; 20], &entry),
+            base as u32
+        );
     }
 
     #[test]
@@ -1937,6 +2090,21 @@ mod tests {
             .max_ttl(Duration::from_secs(1))
             .build();
         assert!(cache.is_err());
+
+        // Entries are weighed with u32, so the larger ones can't be accounted for
+        if let Ok(v) = usize::try_from(u64::from(u32::MAX) + 1) {
+            let cache = CacheBuilder::new(KeyExtractorTest)
+                .cache_size(u64::MAX)
+                .max_item_size(v)
+                .build();
+            assert!(cache.is_err());
+        }
+
+        let cache = CacheBuilder::new(KeyExtractorTest)
+            .cache_size(u64::MAX)
+            .max_item_size(u32::MAX as usize)
+            .build();
+        assert!(cache.is_ok());
     }
 
     #[tokio::test]
@@ -1952,6 +2120,7 @@ mod tests {
             .route("/", post(handler))
             .route("/", get(handler))
             .route("/too_big", get(handler_too_big))
+            .route("/many_headers", get(handler_many_headers))
             .route("/echo_body", get(handler_echo_body))
             .layer(from_fn_with_state(Arc::clone(&cache), middleware));
 
@@ -2030,17 +2199,90 @@ mod tests {
         );
         assert_eq!(result.status(), StatusCode::OK);
         assert_eq!(cache.len(), 0);
+
+        // Test empty body with too many headers: they're counted along with the body
+        let req = Request::get("/many_headers").body(Body::empty()).unwrap();
+        let result = app.call(req).await.unwrap();
+        let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+        assert_eq!(
+            cache_status,
+            CacheStatus::Bypass(CacheBypassReason::EntryTooBig)
+        );
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(
+            result.headers().get_all("a").iter().count(),
+            MAX_ITEM_SIZE / 8
+        );
+        cache.housekeep();
+        assert_eq!(cache.len(), 0);
     }
 
     #[tokio::test]
-    async fn test_cache_full_headers() {
-        // Default cache size, since the full header map alone weighs hundreds of KBs
+    async fn test_cache_owns_entries() {
         let cache = Arc::new(
             CacheBuilder::new(KeyExtractorTest)
                 .max_item_size(MAX_ITEM_SIZE)
                 .build()
                 .unwrap(),
         );
+
+        // Upstream response parts might point into a larger buffer (e.g. the read buffer
+        // of the HTTP client), like the header values, the body & the reason phrase here
+        let buf = Bytes::from(vec![b'a'; 65536]);
+        // The handler takes it, so that it doesn't keep it alive itself
+        let slot = Arc::new(std::sync::Mutex::new(Some(buf.clone())));
+        let mut app = Router::new()
+            .route(
+                "/",
+                get(move || {
+                    let buf = slot.lock().unwrap().take().unwrap();
+                    async move {
+                        let mut response = Response::new(Body::from(buf.slice(0..4)));
+                        let value = HeaderValue::from_maybe_shared(buf.slice(4..8)).unwrap();
+                        response.headers_mut().insert("x-foo", value.clone());
+                        response.headers_mut().append("x-foo", value);
+                        let reason = ReasonPhrase::try_from(buf.slice(8..12)).unwrap();
+                        response.extensions_mut().insert(reason);
+                        response
+                    }
+                }),
+            )
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        let (cache_status, headers, body) = dispatch_with_header(&mut app, "/", None).await;
+        assert!(matches!(cache_status, CacheStatus::Miss(_)));
+        assert_eq!(headers.get_all("x-foo").iter().count(), 2);
+        assert_eq!(body, "aaaa");
+        cache.housekeep();
+        assert_eq!(cache.len(), 1);
+
+        // The entry has copies of its own, so it doesn't keep the whole buffer alive
+        assert!(buf.is_unique());
+
+        // And it's served as is
+        let req = Request::get("/").body(Body::empty()).unwrap();
+        let result = app.call(req).await.unwrap();
+        let cache_status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+        assert!(matches!(cache_status, CacheStatus::Hit(_)));
+        assert_eq!(
+            result
+                .extensions()
+                .get::<ReasonPhrase>()
+                .unwrap()
+                .as_bytes(),
+            b"aaaa"
+        );
+        assert_eq!(result.headers().get_all("x-foo").iter().count(), 2);
+        assert_eq!(
+            to_bytes(result.into_body(), usize::MAX).await.unwrap(),
+            "aaaa"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_full_headers() {
+        // Default cache & item sizes, since the full header map alone weighs megabytes
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorTest).build().unwrap());
 
         let mut app = Router::new()
             .route("/full", get(handler_full_headers))
