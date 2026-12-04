@@ -73,7 +73,11 @@ tokio::task_local! {
 }
 
 /// Largest data chunk handed to Hyper by an HTTP/2 response body, see [`ResponseBody`]
-const MAX_STREAM_CHUNK: usize = 16384;
+const MAX_STREAM_CHUNK: usize = 65536;
+
+/// HTTP/2 stream send buffer size used with the send stall timeout, see [`ResponseBody`].
+/// Hyper hands the next chunk to a stream only when its buffer has room.
+pub(crate) const HTTP2_MAX_SEND_BUF_SIZE: usize = 1;
 
 /// Since when the response body of the HTTP/2 stream served by a task waits for the client
 /// to accept the data that it has handed to Hyper. `None` if it doesn't wait for that.
@@ -97,12 +101,13 @@ tokio::task_local! {
 
 /// Response body that reports to the [`SendStall`] of its HTTP/2 stream, if any.
 ///
-/// Hyper polls the body for the next chunk only once the previous one has flow-control
-/// capacity, so a chunk that waits too long means that the client doesn't accept the data.
+/// With the send buffer limited to [`HTTP2_MAX_SEND_BUF_SIZE`], Hyper polls the body for the
+/// next chunk only once the previous one has left the stream's send buffer, so a chunk that
+/// waits too long means that the client doesn't accept the data.
 /// Chunks are capped at [`MAX_STREAM_CHUNK`] bytes so that a progressing download is polled
-/// regularly, and the last byte of each chunk is handed over separately, so that the body can
-/// only finish once all its data has flow-control capacity and is not left buffered in the
-/// HTTP/2 connection without supervision.
+/// regularly, and the last byte of each chunk is handed over separately (as a copy), so that
+/// the body can only finish once all its other data is sent, and at most that byte can stay
+/// buffered in the HTTP/2 connection without supervision.
 struct ResponseBody<B> {
     inner: B,
     stall: Option<SendStall>,
@@ -156,14 +161,18 @@ impl<B: HttpBody<Data = Bytes> + Unpin> HttpBody for ResponseBody<B> {
             }
         }
 
-        let len = if this.rest.len() > 1 {
-            (this.rest.len() - 1).min(MAX_STREAM_CHUNK)
+        let chunk = if this.rest.len() > 1 {
+            this.rest
+                .split_to((this.rest.len() - 1).min(MAX_STREAM_CHUNK))
         } else {
-            1
+            // Copy so that it doesn't keep the whole buffer alive if it is never sent
+            let v = Bytes::copy_from_slice(&this.rest);
+            this.rest.clear();
+            v
         };
 
         stall.set(Some(tokio::time::Instant::now()));
-        Poll::Ready(Some(Ok(Frame::data(this.rest.split_to(len)))))
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -188,7 +197,8 @@ impl<B: HttpBody<Data = Bytes> + Unpin> HttpBody for ResponseBody<B> {
 /// tracks its lifetime.
 ///
 /// If the response body of a stream waits longer than `stall_timeout` for the client to accept
-/// its data (see [`ResponseBody`]), the task is dropped, which resets the stream and releases it.
+/// its data (see [`ResponseBody`]), the task is dropped and the connection is closed, which
+/// releases all its streams even if something else still holds their request bodies.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ConnExecutor {
     pub(crate) stall_timeout: Option<Duration>,
@@ -210,10 +220,18 @@ where
             let _ = tx.send(RequestState::End);
         });
 
-        let stall_timeout = self.stall_timeout;
-        let stall = SendStall::default();
+        let Some(stall_timeout) = self.stall_timeout else {
+            // Tasks spawned from this one (e.g. a tunnel from its stream) report to the same connection
+            tokio::spawn(REQUEST_STATE.scope(state_tx, async move {
+                let _end_guard = end_guard;
+                fut.await
+            }));
+            return;
+        };
 
-        // Tasks spawned from this one (e.g. a tunnel from its stream) report to the same connection
+        let stall = SendStall::default();
+        let stall_tx = state_tx.clone();
+
         tokio::spawn(REQUEST_STATE.scope(
             state_tx,
             SEND_STALL.scope(stall.clone(), async move {
@@ -226,14 +244,14 @@ where
                         return Poll::Ready(());
                     }
 
-                    if let (Some(timeout), Some(since)) = (stall_timeout, stall.get()) {
-                        let deadline = since + timeout;
+                    if let Some(since) = stall.get() {
+                        let deadline = since + stall_timeout;
                         if timer.deadline() != deadline {
                             timer.as_mut().reset(deadline);
                         }
 
                         if timer.as_mut().poll(cx).is_ready() {
-                            debug!("HTTP/2 response stalled for more than {timeout:?}, resetting");
+                            let _ = stall_tx.send(RequestState::Stalled);
                             return Poll::Ready(());
                         }
                     }
@@ -630,6 +648,11 @@ impl Conn {
                                 idle_timer.as_mut().reset(tokio::time::Instant::now() + v);
                             }
                         }
+
+                        RequestState::Stalled => {
+                            debug!("{self}: HTTP/2 response stalled for more than the write timeout, closing");
+                            break;
+                        }
                     }
                 },
 
@@ -706,6 +729,9 @@ mod test {
             .http2()
             .timer(TokioTimer::new())
             .max_concurrent_streams(Some(opts.http2_max_streams));
+        if opts.write_timeout.is_some() {
+            builder.http2().max_send_buf_size(HTTP2_MAX_SEND_BUF_SIZE);
+        }
         builder
     }
 
@@ -1862,15 +1888,13 @@ mod test {
         assert_eq!(label(&m, "recycled"), "no");
     }
 
-    /// A client that gives no flow-control credit and only sends PINGs must not pin the
-    /// responses: the streams are reset after the write timeout and the responses dropped.
-    #[tokio::test]
-    async fn test_conn_handle_h2c_stalled_responses_are_reset() {
+    /// Runs `streams` requests for a `size`-byte response with a client that gives each stream
+    /// `window` bytes of flow-control credit, never reads the bodies and only sends PINGs.
+    /// The connection must be closed by the write timeout and all responses dropped.
+    async fn assert_stalled_responses_are_released(size: usize, window: u32, streams: u32) {
         use bytes::Bytes;
         use futures::StreamExt;
-        use http_body_util::{BodyExt, Empty};
-
-        const STREAMS: u32 = 16;
+        use http_body_util::Empty;
 
         let dropped = Arc::new(AtomicU32::new(0));
         let dropped2 = dropped.clone();
@@ -1885,7 +1909,7 @@ mod test {
                     Body::from_stream(
                         futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![
                             0u8;
-                            1 << 20
+                            size
                         ]))])
                         .map(move |x| {
                             let _ = &g;
@@ -1897,19 +1921,18 @@ mod test {
         );
         let opts = ServerOptions {
             write_timeout: Some(Duration::from_millis(300)),
-            idle_timeout: Some(Duration::from_millis(500)),
-            http2_max_streams: STREAMS,
+            http2_max_streams: streams,
             ..test_opts()
         };
         let conn = make_conn(opts, &registry, router, None);
 
         let (client, server) = tcp_pair().await;
 
-        let (res, ()) = timeout(Duration::from_secs(10), async {
+        let (res, resps) = timeout(Duration::from_secs(10), async {
             tokio::join!(conn.handle(Box::new(server)), async move {
                 let (sender, h2) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
                     .timer(TokioTimer::new())
-                    .initial_stream_window_size(0)
+                    .initial_stream_window_size(window)
                     .keep_alive_interval(Duration::from_millis(50))
                     .keep_alive_while_idle(true)
                     .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
@@ -1917,7 +1940,7 @@ mod test {
                     .unwrap();
                 let driver = tokio::spawn(h2);
 
-                let resps = futures::future::join_all((0..STREAMS).map(|_| {
+                let resps = futures::future::join_all((0..streams).map(|_| {
                     let mut sender = sender.clone();
                     async move {
                         let req = http::Request::builder()
@@ -1929,24 +1952,48 @@ mod test {
                 }))
                 .await;
 
-                // No data can be sent, the streams must get reset
-                for resp in resps {
-                    assert_eq!(resp.status(), StatusCode::OK);
-                    assert!(resp.into_body().frame().await.unwrap().is_err());
-                }
-
-                // Only the idle timer can close the connection now
+                // Only the stall supervision can close the connection
                 let _ = driver.await;
                 drop(sender);
+                resps
             })
         })
         .await
-        .expect("stalled responses were not reset");
+        .expect("stalled responses did not close the connection");
 
         res.unwrap();
-        assert_eq!(dropped.load(Ordering::SeqCst), STREAMS);
-        assert_eq!(conn.requests.load(Ordering::SeqCst), 0);
+        for resp in resps {
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
         assert_eq!(gauge(&registry, "conn_requests_inflight"), 0.0);
+
+        // Stream tasks end once they notice that the connection is gone
+        timeout(Duration::from_secs(5), async {
+            while dropped.load(Ordering::SeqCst) != streams {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("responses were not dropped");
+    }
+
+    /// A client that gives no flow-control credit and only sends PINGs must not pin the
+    /// responses, even with all streams in use.
+    #[tokio::test]
+    async fn test_conn_handle_h2c_stalled_responses_are_released() {
+        assert_stalled_responses_are_released(1 << 20, 0, 16).await;
+    }
+
+    /// Same for a one-byte response
+    #[tokio::test]
+    async fn test_conn_handle_h2c_stalled_one_byte_response_is_released() {
+        assert_stalled_responses_are_released(1, 0, 1).await;
+    }
+
+    /// Same for a response that gets credit for all but its last byte
+    #[tokio::test]
+    async fn test_conn_handle_h2c_response_stalled_at_last_byte_is_released() {
+        assert_stalled_responses_are_released(40000, 39999, 1).await;
     }
 
     /// A download that makes progress must not be reset, even if it takes longer than the
@@ -2006,7 +2053,7 @@ mod test {
 
     #[tokio::test]
     async fn test_response_body_chunks_and_tracks_stall() {
-        let data = Bytes::from(vec![7u8; 40000]);
+        let data = Bytes::from(vec![7u8; 150000]);
 
         // Outside of an HTTP/2 stream the body is passed through
         let mut body = ResponseBody::new(Body::from(data.clone()));
@@ -2018,16 +2065,16 @@ mod test {
         SEND_STALL
             .scope(stall.clone(), async {
                 let mut body = ResponseBody::new(Body::from(data.clone()));
-                assert_eq!(body.size_hint().exact(), Some(40000));
+                assert_eq!(body.size_hint().exact(), Some(150000));
                 assert!(stall.get().is_none());
 
                 let mut sizes = vec![];
                 while let Some(v) = body.frame().await {
                     sizes.push(v.unwrap().into_data().unwrap().len());
                     assert!(stall.get().is_some());
-                    assert_eq!(body.is_end_stream(), sizes.iter().sum::<usize>() == 40000);
+                    assert_eq!(body.is_end_stream(), sizes.iter().sum::<usize>() == 150000);
                 }
-                assert_eq!(sizes, vec![16384, 16384, 7231, 1]);
+                assert_eq!(sizes, vec![65536, 65536, 18927, 1]);
                 assert!(stall.get().is_none());
 
                 body.stall

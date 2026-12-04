@@ -111,6 +111,8 @@ impl From<&ServerOptions> for TcpKeepalive {
 enum RequestState {
     Start,
     End,
+    /// An HTTP/2 response waited longer than the write timeout for the client to accept its data
+    Stalled,
 }
 
 /// Builder for a `Server`
@@ -248,6 +250,13 @@ impl Server {
             .keep_alive_interval(options.http2_keepalive_interval)
             .keep_alive_timeout(options.http2_keepalive_timeout)
             .enable_connect_protocol(); // Needed for Websockets
+
+        // Needed for the send stall timeout of HTTP/2 responses
+        if options.write_timeout.is_some() {
+            builder
+                .http2()
+                .max_send_buf_size(conn::HTTP2_MAX_SEND_BUF_SIZE);
+        }
 
         Self {
             addr,
