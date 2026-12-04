@@ -42,9 +42,13 @@ jobs:
             exit 1
           fi
 
-          # Full ref name: a tag called "origin/main" would take precedence over the short name
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
-            echo "Tagged commit $(git rev-parse HEAD) is not on main"
+          # Only main's own (first-parent) history: the commits of a merged branch are ancestors of
+          # main as well, but they might have changes that were reverted before it was approved.
+          # Full ref name: a tag called "origin/main" would take precedence over the short name.
+          # No `grep -q`: it would stop reading early and fail `git rev-list` with SIGPIPE.
+          head="$(git rev-parse HEAD)"
+          if ! git rev-list --first-parent refs/remotes/origin/main | grep -xF "${head}" >/dev/null; then
+            echo "Tagged commit ${head} is not on the first-parent history of main"
             exit 1
           fi
 

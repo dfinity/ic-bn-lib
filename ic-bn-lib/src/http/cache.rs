@@ -743,6 +743,14 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
             ));
         }
 
+        // Every entry weighs at least as much as an empty one, so a smaller limit would bypass all
+        let min_item_size = weigh_response::<K>(&HeaderMap::new(), &Extensions::new(), 0);
+        if opts.max_item_size < min_item_size {
+            return Err(CacheError::Other(format!(
+                "Cache item size should be at least {min_item_size} bytes (the weight of an empty entry)"
+            )));
+        }
+
         if opts.ttl > opts.max_ttl {
             return Err(CacheError::Other("TTL should be <= max TTL".into()));
         }
@@ -2103,6 +2111,18 @@ mod tests {
         let cache = CacheBuilder::new(KeyExtractorTest)
             .cache_size(u64::MAX)
             .max_item_size(u32::MAX as usize)
+            .build();
+        assert!(cache.is_ok());
+
+        // No entry fits into a limit below the weight of an empty one
+        let min = weigh_response::<KeyExtractorTest>(&HeaderMap::new(), &Extensions::new(), 0);
+        let cache = CacheBuilder::new(KeyExtractorTest)
+            .max_item_size(min - 1)
+            .build();
+        assert!(cache.is_err());
+
+        let cache = CacheBuilder::new(KeyExtractorTest)
+            .max_item_size(min)
             .build();
         assert!(cache.is_ok());
     }
