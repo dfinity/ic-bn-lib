@@ -2124,6 +2124,14 @@ mod tests {
         in_flight: Mutex<HashMap<Principal, (usize, usize)>>,
         /// Abort calls seen
         aborts: AtomicUsize,
+        /// Commit calls seen
+        commit_calls: AtomicUsize,
+        /// Uploads that were committed (delivered)
+        committed: Mutex<Vec<(Principal, String)>>,
+        /// Commits are applied, but their reply never comes
+        stall_commit_reply: bool,
+        /// Status queries never get an answer
+        stall_status: bool,
     }
 
     /// Counts a chunk upload call as in flight until dropped (finished or cancelled)
@@ -2335,6 +2343,8 @@ mod tests {
             canister_id: Principal,
             commit: SmtpUploadCommit,
         ) -> Result<SmtpResponse, IcSmtpDeliveryAgentError> {
+            self.commit_calls.fetch_add(1, Ordering::SeqCst);
+
             let up = {
                 let mut uploads = self.uploads.lock().unwrap();
                 match uploads.remove(&(canister_id, commit.message_id.clone())) {
@@ -2376,6 +2386,14 @@ mod tests {
                 },
                 up.envelope.clone().unwrap(),
             ));
+            self.committed
+                .lock()
+                .unwrap()
+                .push((canister_id, commit.message_id));
+
+            if self.stall_commit_reply {
+                std::future::pending::<()>().await;
+            }
 
             Ok(SmtpResponse::Ok(SmtpOk {}))
         }
@@ -2385,9 +2403,22 @@ mod tests {
             canister_id: Principal,
             upload: SmtpUploadId,
         ) -> Result<SmtpUploadStatusResponse, IcSmtpDeliveryAgentError> {
+            if self.stall_status {
+                std::future::pending::<()>().await;
+            }
+
+            let id = (canister_id, upload.message_id);
+            if self.committed.lock().unwrap().contains(&id) {
+                return Ok(SmtpUploadStatusResponse::Ok(SmtpUploadStatus {
+                    known: true,
+                    committed: true,
+                    result: Some(SmtpResponse::Ok(SmtpOk {})),
+                }));
+            }
+
             let known = {
                 let uploads = self.uploads.lock().unwrap();
-                uploads.contains_key(&(canister_id, upload.message_id))
+                uploads.contains_key(&id)
             };
 
             Ok(SmtpUploadStatusResponse::Ok(SmtpUploadStatus {
@@ -3155,6 +3186,68 @@ mod tests {
         assert_eq!(exec.in_flight(principal!(STALLING)).0, 0);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
+    }
+
+    /// A commit that the canister applied but whose reply doesn't come within the
+    /// call timeout is resolved through the status query: the mail counts as
+    /// delivered, so it isn't sent again, and the upload isn't aborted
+    #[tokio::test]
+    async fn test_commit_timeout_is_resolved_by_status() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_millis(100),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall_commit_reply: true,
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.delivered.lock().unwrap().len(), 1);
+        assert_eq!(exec.commit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    /// If the status query doesn't get an answer either, the outcome is unknown:
+    /// a temporary error within the call timeouts, and still no abort
+    #[tokio::test]
+    async fn test_commit_and_status_timeout_is_temporary() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_millis(100),
+            delivery_timeout: Duration::from_secs(60),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall_commit_reply: true,
+            stall_status: true,
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        let start = Instant::now();
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v == "commit outcome could not be determined"),
+            "{err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.commit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
     }
 
     /// An upload that the delivery timeout cuts short is released on the canister,

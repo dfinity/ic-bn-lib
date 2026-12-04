@@ -946,15 +946,18 @@ mod test {
         assert!(verify(&mut session, body).await.is_none());
         assert_eq!(Capture::take(&out), "");
 
-        let body = "Received: x\r\n".repeat(51) + "\r\nbody";
-        assert!(matches!(
-            verify(&mut session, body).await,
-            Some(MessageError::TooManyReceivedHeaders)
-        ));
-        assert_eq!(
-            Capture::take(&out),
-            "450 4.4.6 Too many 'Received' headers. Possible loop detected.\r\n"
-        );
+        // Also when the names have whitespace in them, the way the verifier takes them
+        for name in ["Received", "Received ", "RECEIVED\t", "received \t "] {
+            let body = format!("{name}: x\r\n").repeat(51) + "\r\nbody";
+            assert!(matches!(
+                verify(&mut session, body).await,
+                Some(MessageError::TooManyReceivedHeaders)
+            ));
+            assert_eq!(
+                Capture::take(&out),
+                "450 4.4.6 Too many 'Received' headers. Possible loop detected.\r\n"
+            );
+        }
     }
 
     /// With DKIM verification off nothing is done with the signatures at all,
@@ -992,6 +995,17 @@ mod test {
 
         // Signatures
         let res = verify(&mut session, signed_message(17, 100)).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.contains("signatures (17, max 16)")),
+            "{res:?}"
+        );
+        assert_eq!(Capture::take(&out), refused);
+
+        // Signatures with whitespace in the name count too
+        let body = "DKIM-Signature : v=1; a=rsa-sha256; d=b.c; s=s; h=from; bh=AAAA; b=AAAA\r\n"
+            .repeat(17)
+            + "\r\nbody";
+        let res = verify(&mut session, body).await;
         assert!(
             matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.contains("signatures (17, max 16)")),
             "{res:?}"
