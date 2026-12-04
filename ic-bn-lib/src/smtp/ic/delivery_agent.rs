@@ -633,16 +633,18 @@ impl IcSmtpDeliveryAgent {
         // Create & upload chunks
         let res = stream::iter(0..plan.total_chunks)
             .map(|index| async move {
-                let chunk = build_chunk(
-                    plan,
-                    index,
-                    &parsed.body,
-                    &parsed.headers,
-                    envelope,
-                    message_id,
-                );
+                let build = || {
+                    build_chunk(
+                        plan,
+                        index,
+                        &parsed.body,
+                        &parsed.headers,
+                        envelope,
+                        message_id,
+                    )
+                };
 
-                self.upload_one_chunk(canister_id, &chunk).await
+                self.upload_one_chunk(canister_id, index, build).await
             })
             .buffer_unordered(concurrency)
             .try_collect::<Vec<_>>()
@@ -671,11 +673,16 @@ impl IcSmtpDeliveryAgent {
         res
     }
 
-    /// Uploads a single chunk, retrying transient failures
+    /// Uploads a single chunk, retrying transient failures.
+    ///
+    /// The chunk (a copy of its part of the body) is built only once the upload
+    /// permits are held & is dropped along with them, so the chunks in memory are
+    /// bounded by the permits rather than by the deliveries waiting for them.
     async fn upload_one_chunk(
         &self,
         canister_id: Principal,
-        chunk: &SmtpUploadChunk,
+        index: u32,
+        build: impl Fn() -> SmtpUploadChunk,
     ) -> Result<(), ChunkFailure> {
         let mut attempt = 0usize;
 
@@ -692,16 +699,18 @@ impl IcSmtpDeliveryAgent {
                 .await
                 .ok_or_else(closed)?;
             let permit = self.upload_permits.acquire().await.map_err(|_| closed())?;
+            let chunk = build();
 
             // The canister decides when (if ever) it answers, so bound the call
             let start = Instant::now();
             let res = self
                 .request_executor
-                .canister_upload_chunk(canister_id, chunk)
+                .canister_upload_chunk(canister_id, &chunk)
                 .timeout(self.upload_cfg.call_timeout)
                 .await
                 .unwrap_or(Err(IcSmtpDeliveryAgentError::Timeout));
 
+            drop(chunk);
             drop(permit);
             drop(canister_permit);
 
@@ -720,7 +729,7 @@ impl IcSmtpDeliveryAgent {
                     let error = map_canister_error(&e);
                     info!(
                         "{self}: {canister_id}: chunk {} rejected: {} {error}",
-                        chunk.index, e.code
+                        index, e.code
                     );
                     return Err(ChunkFailure::give_up(error));
                 }
@@ -745,7 +754,7 @@ impl IcSmtpDeliveryAgent {
             if is_payload_too_large(&e) {
                 return Err(ChunkFailure::give_up(DeliveryError::Permanent(format!(
                     "chunk {} rejected as too large by canister {canister_id}",
-                    chunk.index
+                    index
                 ))));
             }
 
@@ -753,7 +762,7 @@ impl IcSmtpDeliveryAgent {
             if attempt >= self.upload_cfg.chunk_retries {
                 info!(
                     "{self}: {canister_id}: chunk {} upload failed: {}",
-                    chunk.index,
+                    index,
                     log_text(&e)
                 );
 
@@ -764,7 +773,7 @@ impl IcSmtpDeliveryAgent {
                 } else {
                     ChunkFailure::give_up(DeliveryError::Temporary(format!(
                         "chunk {} upload failed: {}",
-                        chunk.index,
+                        index,
                         describe_call_error(&e)
                     )))
                 });
@@ -782,7 +791,7 @@ impl IcSmtpDeliveryAgent {
 
             debug!(
                 "{self}: {canister_id}: chunk {} attempt {attempt} failed ({}), retrying in {delay:?}",
-                chunk.index,
+                index,
                 log_text(&e)
             );
 
@@ -3041,6 +3050,76 @@ mod tests {
         for v in stuck {
             v.abort();
         }
+    }
+
+    /// A chunk waiting for an upload permit isn't built yet, so the waiting
+    /// deliveries don't hold copies of the body
+    #[tokio::test]
+    async fn test_chunk_is_built_only_with_the_permits() {
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 1,
+            canister_concurrency: 1,
+            call_timeout: Duration::from_secs(60),
+            delivery_timeout: Duration::from_secs(120),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall: Some(principal!(STALLING)),
+            ..Default::default()
+        });
+        let agent = Arc::new(create_chunking_agent(exec.clone(), cfg));
+
+        // The only permit is held by a stalled upload
+        let stuck = {
+            let agent = agent.clone();
+            tokio::spawn(async move {
+                agent
+                    .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.in_flight(principal!(STALLING)), (1, 1));
+
+        let builds = AtomicUsize::new(0);
+        let build = || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            // Unsupported version - the canister refuses it right away
+            SmtpUploadChunk {
+                version: 0,
+                message_id: "mid".into(),
+                envelope: tiny_envelope(),
+                index: 0,
+                total_chunks: 1,
+                chunk_size: 1,
+                body_size: 1,
+                payload_sha256: Sha256::digest([0]).to_vec(),
+                payload: vec![0],
+                headers: None,
+                gateway_flags: None,
+            }
+        };
+        let other = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+
+        // Waits for the permit without building the chunk
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                agent.upload_one_chunk(other, 0, build)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+
+        // Built once the permit is free
+        stuck.abort();
+        let _ = stuck.await;
+        let res = agent.upload_one_chunk(other, 0, build).await;
+        assert!(res.is_err());
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 
     /// A chunk upload that gets no answer is cut short by the per-call timeout,

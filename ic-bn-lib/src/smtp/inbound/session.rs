@@ -3,7 +3,7 @@ use std::{
     fmt::{self, Write as _},
     io::Write as _,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arrayvec::ArrayString;
@@ -17,6 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     runtime::Handle,
     select,
+    time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, time::FutureExt};
 use tracing::{debug, info};
@@ -698,9 +699,15 @@ impl<S: AsyncReadWrite> Session<S> {
     async fn run_dkim_verification(&self, body: Bytes) -> Result<Vec<DkimResult>, &'static str> {
         let permits = self.cfg.verify_dkim_permits.clone();
         let authenticator = self.cfg.authenticator.clone();
-        let deadline = self.cfg.verify_dkim_timeout.min(self.ttl_left());
 
-        async move {
+        // One deadline for everything: waiting for a permit, parsing & verifying
+        let timeout = self.cfg.verify_dkim_timeout.min(self.ttl_left());
+        let deadline = TokioInstant::now()
+            .checked_add(timeout)
+            // Only an absurd timeout would overflow, a day is as good as forever then
+            .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86400));
+
+        timeout_at(deadline, async move {
             let permit = permits
                 .acquire_owned()
                 .await
@@ -713,15 +720,19 @@ impl<S: AsyncReadWrite> Session<S> {
                 let _permit = permit;
 
                 let message = AuthenticatedMessage::parse(&body).ok_or("message parsing failed")?;
-                // DNS lookups need the runtime, which is fine to block on from here
-                let outputs = handle.block_on(authenticator.verify_dkim(&message));
+
+                // DNS lookups need the runtime, which is fine to block on from here.
+                // Dropping the waiting future above doesn't stop this task, so it gets
+                // the same deadline: the lookups (and the permit) must not outlive it.
+                let outputs = handle
+                    .block_on(timeout_at(deadline, authenticator.verify_dkim(&message)))
+                    .map_err(|_| "verification timed out")?;
 
                 Ok(outputs.into_iter().map(|x| x.result().clone()).collect())
             })
             .await
             .map_err(|_| "verifier failed")?
-        }
-        .timeout(deadline)
+        })
         .await
         .map_err(|_| "verification timed out")?
     }
@@ -853,6 +864,7 @@ mod test {
     use std::time::Duration;
 
     use base64::Engine;
+    use hickory_proto::rr::RecordType;
     use sha2::{Digest, Sha256};
     use tokio::sync::OwnedSemaphorePermit;
 
@@ -1034,6 +1046,56 @@ mod test {
                 "451 4.7.20 DKIM validation temporary failure.\r\n"
             );
         }
+    }
+
+    /// The deadline stops the verification itself, not just the waiting for it:
+    /// slow DNS lookups don't keep the permit, so other messages don't wait for them
+    #[tokio::test]
+    async fn test_verify_dkim_deadline_releases_the_permit() {
+        let bh = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(b"hi\r\n"));
+
+        // Every key lookup goes unanswered: 16 x 250ms of resolver timeouts
+        let mut dns = dns::FakeDns::new();
+        let mut body = String::new();
+        for i in 0..16 {
+            dns = dns.answer(
+                &format!("s{i}._domainkey.example.com"),
+                RecordType::TXT,
+                dns::Answer::Drop,
+            );
+            body += &format!(
+                "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; \
+                 s=s{i}; h=from; bh={bh}; b=AAAA\r\n"
+            );
+        }
+        body += "From: a@b.c\r\n\r\nhi\r\n";
+        let dns = dns.spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+        cfg.verify_dkim_timeout = Duration::from_millis(300);
+        cfg.set_verify_dkim_concurrency(1);
+        let permits = cfg.verify_dkim_permits.clone();
+        let (mut session, out) = new_session(cfg);
+
+        let res = verify(&mut session, body).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v == "verification timed out"),
+            "{res:?}"
+        );
+        assert_eq!(
+            Capture::take(&out),
+            "451 4.7.20 DKIM validation temporary failure.\r\n"
+        );
+
+        // The permit comes back right after the deadline, not after all the lookups
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), permits.acquire_owned())
+                .await
+                .is_ok(),
+            "the timed out verification still holds its permit"
+        );
     }
 
     /// The whole verification, including DNS lookups, works from the blocking thread
