@@ -802,6 +802,18 @@ mod test {
             .await
             .unwrap();
         assert_eq!(proofs(res), vec![(RecordType::A, Proof::Insecure)]);
+
+        // An unproven CNAME-only answer fails even though its `Secure` target is cached
+        let name = "forged.example.com.";
+        let err = Resolves::resolve(&resolver, RecordType::A, name)
+            .await
+            .unwrap_err();
+        assert!(!is_error_negative_lookup(&err));
+        assert!(
+            Resolve::resolve(&resolver, Name::from_str(name).unwrap())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

@@ -423,6 +423,7 @@ pub(crate) mod test {
     ///
     /// - `example.com.` A/AAAA/TXT: signed (`Secure`)
     /// - `www.example.com.`: signed CNAME to `example.com.`
+    /// - `forged.example.com.` A/AAAA: only an unsigned CNAME to `example.com.` (`Bogus`)
     /// - `unsigned.test.` A/AAAA: unsigned, delegation provably without DS (`Insecure`)
     pub async fn signed_dnssec_resolver() -> resolvers::Resolver {
         use std::{
@@ -505,6 +506,10 @@ pub(crate) mod test {
             "www.example.com.",
             RData::CNAME(CNAME(Name::from_ascii("example.com.").unwrap())),
         )]);
+        let forged = rr(
+            "forged.example.com.",
+            RData::CNAME(CNAME(Name::from_ascii("example.com.").unwrap())),
+        );
         // Proves that `unsigned.test.` is a delegation (NS) without DS
         let nsec = sign(vec![rr(
             "unsigned.test.",
@@ -540,6 +545,15 @@ pub(crate) mod test {
             (
                 ("www.example.com.", RecordType::CNAME),
                 (cname.clone(), vec![]),
+            ),
+            // Unsigned CNAME-only answers pointing to the signed target
+            (
+                ("forged.example.com.", RecordType::A),
+                (vec![forged.clone()], vec![]),
+            ),
+            (
+                ("forged.example.com.", RecordType::AAAA),
+                (vec![forged], vec![]),
             ),
             (
                 ("www.example.com.", RecordType::A),
