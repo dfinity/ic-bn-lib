@@ -152,15 +152,13 @@ pub fn recompute_metrics(now: UtcTimestamp) {
 }
 
 /// Recomputes and stores the registry-wide stats. Run periodically in replicated mode, whose
-/// instruction limit a full scan fits into.
-pub fn refresh_domain_stats(now: UtcTimestamp) {
-    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now, false));
+/// instruction limit a full scan fits into. Returns the number of domains nearing expiration.
+pub fn refresh_domain_stats(now: UtcTimestamp) -> Option<u32> {
+    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now, false))
 }
 
-fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp, in_query: bool) {
-    let Some(stats) = with_state(|state| state.compute_stats(now, in_query)) else {
-        return;
-    };
+fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp, in_query: bool) -> Option<u32> {
+    let stats = with_state(|state| state.compute_stats(now, in_query))?;
 
     metrics
         .domains_nearing_expiration
@@ -183,6 +181,8 @@ fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp, in_query: bool
             .with_label_values(&[task_kind, status])
             .set(*count as f64);
     }
+
+    Some(stats.domains_nearing_expiration)
 }
 
 #[cfg(test)]

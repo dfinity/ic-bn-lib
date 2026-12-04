@@ -108,7 +108,8 @@ fn bench_seed_exhausted_domains(count: u64, start_index: u64, reason_len: u64) {
     });
 }
 
-/// Inserts a domain with an issued certificate under `name`, nearing expiration if `expiring`
+/// Inserts a domain with an issued certificate under `name`, nearing expiration if `expiring`,
+/// stored like those of `bench_seed_expired_domains`
 #[update]
 fn bench_seed_certified_domain(name: String, expiring: bool) {
     let now = get_time_secs();
@@ -119,7 +120,11 @@ fn bench_seed_certified_domain(name: String, expiring: bool) {
         entry.not_before = Some(now.saturating_sub(1_000_000));
         entry.not_after = Some(now + if expiring { 1_000 } else { 1_000_000_000 });
         state.domains.insert(name.clone(), entry);
-        state.certificates.insert(name, CertificateEntry::default());
+        let cert = CertificateEntry {
+            enc_cert: vec![0xff; 8192],
+            enc_priv_key: vec![0xff; 512],
+        };
+        state.certificates.insert(name, cert);
     });
 }
 

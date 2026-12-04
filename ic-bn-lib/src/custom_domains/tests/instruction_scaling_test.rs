@@ -15,8 +15,8 @@ use std::time::Duration;
 use anyhow::anyhow;
 use candid::{CandidType, Decode, Encode, Principal};
 use ic_custom_domains_canister_api::{
-    CertificatesPage, InitArg, ListCertificatesPageError, ListCertificatesPageInput,
-    STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
+    CertificatesPage, DEFAULT_PAGE_LIMIT, InitArg, ListCertificatesPageError,
+    ListCertificatesPageInput, STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
 };
 use serde::Deserialize;
 use tracing::info;
@@ -421,11 +421,14 @@ async fn test_queries_within_instruction_limit_with_legacy_failure_reasons() -> 
     let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
     let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
 
-    let certified = [
+    // A full page of certified domains follows the costly entries, so that a page reads costly
+    // entries and then returns as many certificates as a page of the listing does
+    let mut certified = vec![
         "a.test".to_string(),
         format!("{}0010000-certified.test", "u".repeat(220)),
-        "z.test".to_string(),
     ];
+    certified.extend((0..DEFAULT_PAGE_LIMIT).map(|i| format!("y{i:03}.test")));
+    certified.push("z.test".to_string());
     seed_certified(&env, &certified, false).await?;
     seed_unissued(&env, 0, 20_000, 64 * 1024, 500).await?;
 

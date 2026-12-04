@@ -1360,6 +1360,12 @@ pub fn refresh_expiring_domains(now: UtcTimestamp) {
     }
 }
 
+/// Stores an empty list for `export_expiring_domains_as_http_response`, when the stats just
+/// computed show that no domain is nearing expiration
+pub fn clear_expiring_domains() {
+    EXPIRING_DOMAINS.set(Vec::new());
+}
+
 /// Returns an HTTP response listing all domain names whose certificate is close to expire,
 /// one domain per line (text/plain). If the registry is too large for a query to scan (see
 /// `query_scan_exhausted`), the list last made by `refresh_expiring_domains` is returned.
