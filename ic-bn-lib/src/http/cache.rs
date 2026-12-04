@@ -690,18 +690,51 @@ fn weigh_response<K: KeyExtractor>(
         .saturating_add(body_size)
 }
 
-/// Copies the parts of the response that might point into larger upstream buffers
-/// (e.g. the read buffer of the HTTP client holding the whole response head)
-/// into allocations of their own, so that the cache entry doesn't keep those alive
-/// beyond its weight.
-fn own_response(mut parts: Parts, body: &Bytes) -> Response<Bytes> {
-    for v in parts.headers.values_mut() {
+/// Copies the header values into allocations of their own, and the header map into one sized
+/// for them, since a map keeps all the capacity it ever had (e.g. for the headers removed from
+/// it since), which the weight doesn't account for. The order, duplicates & sensitivity of
+/// the values are preserved.
+fn own_headers(headers: &mut HeaderMap) {
+    let copy = |v: &HeaderValue| {
         // The value is valid already, so copying it can't fail
-        if let Ok(mut x) = HeaderValue::from_bytes(v.as_bytes()) {
-            x.set_sensitive(v.is_sensitive());
-            *v = x;
+        HeaderValue::from_bytes(v.as_bytes()).map_or_else(
+            |_| v.clone(),
+            |mut x| {
+                x.set_sensitive(v.is_sensitive());
+                x
+            },
+        )
+    };
+
+    let rebuilt = HeaderMap::try_with_capacity(headers.keys_len()).and_then(|mut map| {
+        for (k, v) in headers.iter() {
+            map.try_append(k, copy(v))?;
+        }
+        Ok(map)
+    });
+
+    match rebuilt {
+        // A clone has no spare capacity for its entries, unlike the map built above
+        #[allow(clippy::redundant_clone)]
+        Ok(map) => *headers = map.clone(),
+
+        // Building it might fail for a map close to its maximum size (e.g. on the hash
+        // collisions), which has little spare capacity anyway: copy the values in place then.
+        Err(_) => {
+            for v in headers.values_mut() {
+                let x = copy(v);
+                *v = x;
+            }
         }
     }
+}
+
+/// Copies the parts of the response that might point into larger upstream buffers
+/// (e.g. the read buffer of the HTTP client holding the whole response head)
+/// or have spare capacity into allocations of their own, so that the cache entry
+/// doesn't keep those alive beyond its weight.
+fn own_response(mut parts: Parts, body: &Bytes) -> Response<Bytes> {
+    own_headers(&mut parts.headers);
 
     if let Some(x) = parts.extensions.get::<ReasonPhrase>() {
         match ReasonPhrase::try_from(x.as_bytes()) {
@@ -787,7 +820,9 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         Some(val.to_response(now))
     }
 
-    /// Insert a new entry into the cache
+    /// Insert a new entry into the cache.
+    /// The response is copied, so that the entry doesn't keep alive the larger buffers
+    /// that its parts might point into.
     pub fn insert(
         &self,
         key: K::Key,
@@ -797,6 +832,9 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         response: Response<Bytes>,
     ) {
         self.metrics.ttl.observe(ttl.as_secs_f64());
+
+        let (parts, body) = response.into_parts();
+        let response = own_response(parts, &body);
 
         self.store.insert(
             key,
@@ -1156,7 +1194,10 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
                 _ => CacheError::FetchBody(e.to_string()),
             })?;
 
-        Ok(ResponseType::Fetched(own_response(parts, &body), ttl))
+        Ok(ResponseType::Fetched(
+            Response::from_parts(parts, body),
+            ttl,
+        ))
     }
 }
 
@@ -1261,7 +1302,7 @@ impl KeyExtractor for KeyExtractorUriRange {
 
 #[cfg(test)]
 mod tests {
-    use crate::{http::headers::full_header_map, hval};
+    use crate::{hname, http::headers::full_header_map, hval};
 
     use super::*;
 
@@ -2276,7 +2317,9 @@ mod tests {
         cache.housekeep();
         assert_eq!(cache.len(), 1);
 
-        // The entry has copies of its own, so it doesn't keep the whole buffer alive
+        // The entry has copies of its own, so it doesn't keep the whole buffer alive.
+        // The response passed on is the upstream one, which is gone once it's been sent.
+        drop(headers);
         assert!(buf.is_unique());
 
         // And it's served as is
@@ -2297,6 +2340,60 @@ mod tests {
             to_bytes(result.into_body(), usize::MAX).await.unwrap(),
             "aaaa"
         );
+    }
+
+    #[test]
+    fn test_cache_insert_owns_entries() {
+        let cache = CacheBuilder::new(KeyExtractorTest).build().unwrap();
+
+        // The parts of a directly inserted response might point into a larger buffer as well
+        let buf = Bytes::from(
+            (0..65536u32)
+                .map(|i| b'a' + (i % 26) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let mut response = Response::new(buf.slice(0..4));
+        // And its header map might have a lot more capacity than its headers need
+        let mut headers = HeaderMap::with_capacity(1000);
+        let value = HeaderValue::from_maybe_shared(buf.slice(4..8)).unwrap();
+        let mut sensitive = HeaderValue::from_maybe_shared(buf.slice(12..16)).unwrap();
+        sensitive.set_sensitive(true);
+        headers.append("x-foo", value.clone());
+        headers.append("x-foo", sensitive);
+        headers.append("x-bar", value);
+        *response.headers_mut() = headers;
+        let reason = ReasonPhrase::try_from(buf.slice(8..12)).unwrap();
+        response.extensions_mut().insert(reason);
+
+        let ttl = Duration::from_secs(10);
+        cache.insert([0; 20], Instant::now(), ttl, Duration::ZERO, response);
+
+        // The entry has copies of its own, so it doesn't keep the whole buffer alive
+        assert!(buf.is_unique());
+
+        // In a header map sized for its headers, which are kept in order along with their sensitivity
+        let entry = cache.store.get(&[0; 20]).unwrap();
+        let headers = entry.response.headers();
+        assert!(headers.capacity() < 64);
+        let foo = headers
+            .get_all("x-foo")
+            .iter()
+            .map(|v| (v.as_bytes(), v.is_sensitive()))
+            .collect::<Vec<_>>();
+        assert_eq!(foo, [(&b"efgh"[..], false), (&b"mnop"[..], true)]);
+        assert_eq!(headers.get("x-bar").unwrap(), "efgh");
+        let reason = entry.response.extensions().get::<ReasonPhrase>().unwrap();
+        assert_eq!(reason.as_bytes(), b"ijkl");
+        assert_eq!(&entry.response.body()[..], b"abcd");
+
+        // The values of a header map at its maximum size are copied as well
+        let value = HeaderValue::from_maybe_shared(buf.slice(4..8)).unwrap();
+        let mut headers = full_header_map(&[(hname!("x-foo"), value)]);
+        let (len, capacity) = (headers.len(), headers.capacity());
+        own_headers(&mut headers);
+        assert!(buf.is_unique());
+        assert_eq!(headers.get("x-foo").unwrap(), "efgh");
+        assert_eq!((headers.len(), headers.capacity()), (len, capacity));
     }
 
     #[tokio::test]
