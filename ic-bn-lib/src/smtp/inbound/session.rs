@@ -7,6 +7,7 @@ use std::{
 };
 
 use arrayvec::ArrayString;
+use bytes::Bytes;
 use mail_auth::{AuthenticatedMessage, DkimResult};
 use smtp_proto::{
     Error as SmtpError, Request,
@@ -14,6 +15,7 @@ use smtp_proto::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    runtime::Handle,
     select,
 };
 use tokio_util::{sync::CancellationToken, time::FutureExt};
@@ -26,9 +28,10 @@ use crate::{
         DeliveryError, EmailMessage, MessageError, ProtocolError,
         inbound::{
             MAX_REPLY_LEN, Session, SessionError, SessionResult, SessionState, SessionUpgrade,
-            request_str,
+            headers::HeaderStats, request_str,
         },
     },
+    truncate,
 };
 
 impl<S: AsyncReadWrite> Session<S> {
@@ -80,7 +83,12 @@ impl<S: AsyncReadWrite> Session<S> {
 
     /// Replies with given codes & message.
     /// It takes a closure that should write a message to a buffer.
-    /// Like reply() it accepts replies up to `MAX_REPLY_LEN`.
+    /// Like reply() it accepts replies up to `MAX_REPLY_LEN`, a longer message is cut.
+    ///
+    /// The message can carry text from remote parties (resolver & delivery agent errors,
+    /// DNS records), so it is always sent as exactly one line: control characters
+    /// are replaced with spaces. Otherwise a CR/LF would end the reply early and
+    /// whatever follows would pass for replies to the client's next commands.
     pub(crate) async fn reply_with(
         &mut self,
         code: &str,
@@ -92,19 +100,30 @@ impl<S: AsyncReadWrite> Session<S> {
             .with_label_values(&[self.labels[0], self.labels[1], code, ext])
             .inc();
 
-        let mut buf = ArrayString::<MAX_REPLY_LEN>::new();
+        // An error means that the closure overflowed the buffer.
+        // The reply has to be sent anyway, so go on with what fits.
+        let mut msg = ArrayString::<MAX_REPLY_LEN>::new();
+        let _ = msg_fn(&mut msg);
 
+        let mut buf = ArrayString::<MAX_REPLY_LEN>::new();
         write!(&mut buf, "{code} {ext} ")?;
-        // Handle the fmt::Error or if the closure overflowed the buffer.
-        // We need to send the SMTP reply anyway (even trucated) with correct CRLF termination.
-        // This shouldn't happen (all our replies are smaller), but just in case.
-        if msg_fn(&mut buf).is_err() || buf.len() > MAX_REPLY_LEN - 2 {
-            self.write(buf.as_bytes()).await?;
-            return self.write(b"\r\n").await;
+
+        // Leave room for the CRLF
+        let room = MAX_REPLY_LEN - 2;
+        for c in msg.chars() {
+            let c = if c.is_control() { ' ' } else { c };
+            if buf.len() + c.len_utf8() > room {
+                break;
+            }
+            buf.push(c);
+        }
+        // Only an absurdly long code/ext could leave no room for the CRLF
+        while buf.len() > room {
+            buf.pop();
         }
 
         debug!("-> {buf}");
-        write!(&mut buf, "\r\n")?;
+        buf.push_str("\r\n");
         self.write(buf.as_bytes()).await
     }
 
@@ -115,13 +134,23 @@ impl<S: AsyncReadWrite> Session<S> {
         .await
     }
 
+    /// Rejects a message body that is too large.
+    ///
+    /// The client considers the mail transaction over after this reply, so it is
+    /// reset: otherwise its sender, recipients & body bytes would carry over
+    /// into the next message sent on this connection.
     pub(crate) async fn message_too_big(&mut self) -> SessionResult<()> {
-        let max_size = self.cfg.max_message_size;
         self.set_error(ProtocolError::MessageTooBig(format!(
             "{} > {}",
             self.data.message.len(),
-            max_size
+            self.cfg.max_message_size
         )));
+        self.reset_message();
+        self.reply_message_too_big().await
+    }
+
+    pub(crate) async fn reply_message_too_big(&mut self) -> SessionResult<()> {
+        let max_size = self.cfg.max_message_size;
         self.reply_with("552", "5.3.4", |buf| {
             write!(buf, "Message too big, we accept up to {max_size} bytes.",)
         })
@@ -247,6 +276,26 @@ impl<S: AsyncReadWrite> Session<S> {
         Ok(())
     }
 
+    /// Ends the session if it has been open for too long or has made too many errors
+    async fn check_session_limits(&mut self) -> SessionResult<()> {
+        if self.counters.started.elapsed() > self.cfg.max_session_duration {
+            self.reply("421", "4.3.2", "Session open for too long.")
+                .await?;
+            return Err(SessionError::TtlExceeded(
+                self.cfg.max_session_duration.as_secs(),
+            ));
+        }
+
+        // `max_errors` is how many errors a session can make:
+        // once it is reached, no further command is run.
+        if self.counters.errors > 0 && self.counters.errors >= self.cfg.max_errors {
+            self.reply("452", "4.3.2", "Too many errors.").await?;
+            return Err(SessionError::TooManyErrors);
+        }
+
+        Ok(())
+    }
+
     /// Main SMTP state machine
     async fn ingest(&mut self, bytes: &[u8]) -> SessionResult<SessionUpgrade> {
         self.counters.bytes_rx += bytes.len();
@@ -265,27 +314,16 @@ impl<S: AsyncReadWrite> Session<S> {
             ));
         }
 
-        // Check if we are over session time quota
-        if Instant::now() > self.counters.started + self.cfg.max_session_duration {
-            self.reply("421", "4.3.2", "Session open for too long.")
-                .await?;
-            return Err(SessionError::TtlExceeded(
-                self.cfg.max_session_duration.as_secs(),
-            ));
-        }
-
-        // Check if we are over error limit
-        if self.counters.errors > self.cfg.max_errors {
-            self.reply("452", "4.3.2", "Too many errors.").await?;
-            return Err(SessionError::TooManyErrors);
-        }
-
         let mut iter = bytes.iter();
         // We can't take mutable ref to self.state & self at the same time,
         // so we extract state temporarily.
         let mut state = std::mem::replace(&mut self.state, SessionState::None);
 
         loop {
+            // A single read can carry any number of pipelined commands,
+            // so the limits are checked before each of them.
+            self.check_session_limits().await?;
+
             match &mut state {
                 SessionState::Greeting => {
                     // This is handled separately
@@ -407,7 +445,8 @@ impl<S: AsyncReadWrite> Session<S> {
                                 self.reply("250", "2.6.0", "Chunk accepted.").await?;
                             }
                         } else {
-                            self.data.message = Vec::with_capacity(0);
+                            // The client considers the transaction over after a rejected chunk
+                            self.reset_message();
                         }
                         state = SessionState::default();
                     } else {
@@ -498,19 +537,20 @@ impl<S: AsyncReadWrite> Session<S> {
         Ok(SessionUpgrade::No)
     }
 
-    /// Verifies the message body using various algorithms.
-    /// TODO: Make it more testable.
-    #[allow(unreachable_code)]
-    async fn verify_message(
-        &mut self,
-        #[allow(unused_variables)] msg: &EmailMessage,
-    ) -> SessionResult<Option<MessageError>> {
+    /// Verifies the message.
+    ///
+    /// The message is untrusted input of up to `max_message_size`, so the work
+    /// done for every message is a single linear pass over its header block.
+    /// Anything heavier (DKIM) is opt-in, bounded & runs off the async workers.
+    async fn verify_message(&mut self, msg: &EmailMessage) -> SessionResult<Option<MessageError>> {
         #[cfg(test)]
-        {
+        if self.cfg.skip_verification {
             return Ok(None);
         }
 
-        let Some(auth_message) = AuthenticatedMessage::parse(&msg.body) else {
+        let headers = HeaderStats::scan(&msg.body);
+
+        if headers.fields == 0 {
             info!(
                 "{self}: {} -> {:?}: message parsing failed",
                 msg.mail_from, msg.rcpt_to
@@ -518,9 +558,9 @@ impl<S: AsyncReadWrite> Session<S> {
             self.reply("550", "5.7.7", "Failed to parse the message")
                 .await?;
             return Ok(Some(MessageError::ParsingFailed));
-        };
+        }
 
-        if auth_message.received_headers_count() > self.cfg.max_received_headers {
+        if headers.received > self.cfg.max_received_headers {
             info!(
                 "{self}: {} -> {:?}: message verification failed: too many 'Received' headers",
                 msg.mail_from, msg.rcpt_to
@@ -535,80 +575,155 @@ impl<S: AsyncReadWrite> Session<S> {
         }
 
         if self.cfg.verify_dkim {
-            let outputs = self.cfg.authenticator.verify_dkim(&auth_message).await;
-            // Make borrow checker happy
-            let strict = self.cfg.verify_dkim_strict;
-            let log_name = self.to_string();
+            return self.verify_dkim(msg, &headers).await;
+        }
 
-            // Replies with either a temporary or a permanent error code
-            let mut reply = async |error: &str| -> SessionResult<()> {
-                if outputs
-                    .iter()
-                    .any(|x| matches!(x.result(), DkimResult::TempError(_)))
-                {
-                    // If any of the signatures that failed with a temporary error - return temporary SMTP error code
-                    info!(
-                        "{log_name}: {} -> {:?}: DKIM verification temporary failure: {error}",
-                        msg.mail_from, msg.rcpt_to
-                    );
-                    self.reply("451", "4.7.20", "DKIM validation temporary failure.")
-                        .await
-                } else {
-                    // Otherwise permanent
-                    info!(
-                        "{log_name}: {} -> {:?}: DKIM verification failure: {error}",
-                        msg.mail_from, msg.rcpt_to
-                    );
-                    self.reply("550", "5.7.20", "DKIM validation failed.").await
-                }
-            };
+        Ok(None)
+    }
 
-            let signatures_passed = outputs
-                .iter()
-                .filter(|x| matches!(x.result(), DkimResult::Pass | DkimResult::None))
-                .count();
+    /// Verifies the DKIM signatures of the message
+    async fn verify_dkim(
+        &mut self,
+        msg: &EmailMessage,
+        headers: &HeaderStats,
+    ) -> SessionResult<Option<MessageError>> {
+        // The work grows with the number of signatures (a DNS lookup & a public-key
+        // operation each) and of the header fields they cover - refuse to start
+        // on a message that has unusually many of them.
+        if headers.fields > self.cfg.verify_dkim_max_headers
+            || headers.signatures > self.cfg.verify_dkim_max_signatures
+        {
+            let error = format!(
+                "too many header fields ({}, max {}) or signatures ({}, max {}) to verify",
+                headers.fields,
+                self.cfg.verify_dkim_max_headers,
+                headers.signatures,
+                self.cfg.verify_dkim_max_signatures
+            );
 
+            info!(
+                "{self}: {} -> {:?}: DKIM verification refused: {error}",
+                msg.mail_from, msg.rcpt_to
+            );
+            self.reply("550", "5.7.20", "Too many headers or signatures to verify.")
+                .await?;
+            return Ok(Some(MessageError::DkimValidationFailed(error)));
+        }
+
+        let results = match self.run_dkim_verification(msg.body.clone()).await {
+            Ok(v) => v,
+            Err(error) => {
+                info!(
+                    "{self}: {} -> {:?}: DKIM verification temporary failure: {error}",
+                    msg.mail_from, msg.rcpt_to
+                );
+                self.reply("451", "4.7.20", "DKIM validation temporary failure.")
+                    .await?;
+                return Ok(Some(MessageError::DkimValidationFailed(error.into())));
+            }
+        };
+
+        let signatures_passed = results
+            .iter()
+            .filter(|x| matches!(x, DkimResult::Pass | DkimResult::None))
+            .count();
+
+        // Strict: Check that *all* signatures have passed validation (or there are none)
+        // else: Check if *any* of the signatures have passed validation (or there are none)
+        let is_valid = if self.cfg.verify_dkim_strict {
+            signatures_passed == results.len()
+        } else {
+            signatures_passed != 0 || results.is_empty()
+        };
+
+        if !is_valid {
             // Get first validation error (if any)
-            let first_error = outputs
+            let error = results
                 .iter()
-                .filter_map(|x| match x.result() {
+                .find_map(|x| match x {
                     DkimResult::Fail(e) | DkimResult::PermError(e) | DkimResult::TempError(e) => {
                         Some(e.to_string())
                     }
                     _ => None,
                 })
-                .next();
+                .unwrap_or_default();
 
-            // Strict: Check that *all* signatures have passed validation (or there are none)
-            // else: Check if *any* of the signatures have passed validation (or there are none)
-            let is_valid = if strict {
-                signatures_passed == outputs.len()
+            if results
+                .iter()
+                .any(|x| matches!(x, DkimResult::TempError(_)))
+            {
+                // If any of the signatures that failed with a temporary error - return temporary SMTP error code
+                info!(
+                    "{self}: {} -> {:?}: DKIM verification temporary failure: {error}",
+                    msg.mail_from, msg.rcpt_to
+                );
+                self.reply("451", "4.7.20", "DKIM validation temporary failure.")
+                    .await?;
             } else {
-                signatures_passed != 0 || outputs.is_empty()
-            };
-
-            if !is_valid {
-                let error = first_error.unwrap_or_default();
-                reply(&error).await?;
-                return Ok(Some(MessageError::DkimValidationFailed(error)));
+                // Otherwise permanent
+                info!(
+                    "{self}: {} -> {:?}: DKIM verification failure: {error}",
+                    msg.mail_from, msg.rcpt_to
+                );
+                self.reply("550", "5.7.20", "DKIM validation failed.")
+                    .await?;
             }
 
-            if signatures_passed > 0 {
-                debug!(
-                    "{log_name}: {} -> {:?}: DKIM validation succeeded ({signatures_passed}/{} signatures passed)",
-                    msg.mail_from,
-                    msg.rcpt_to,
-                    outputs.len()
-                );
-            } else {
-                debug!(
-                    "{log_name}: {} -> {:?}: No DKIM signatures found",
-                    msg.mail_from, msg.rcpt_to,
-                );
-            }
+            return Ok(Some(MessageError::DkimValidationFailed(error)));
+        }
+
+        if signatures_passed > 0 {
+            debug!(
+                "{self}: {} -> {:?}: DKIM validation succeeded ({signatures_passed}/{} signatures passed)",
+                msg.mail_from,
+                msg.rcpt_to,
+                results.len()
+            );
+        } else {
+            debug!(
+                "{self}: {} -> {:?}: No DKIM signatures found",
+                msg.mail_from, msg.rcpt_to,
+            );
         }
 
         Ok(None)
+    }
+
+    /// Parses the message & verifies its DKIM signatures.
+    ///
+    /// Both hash the message, so this runs on a blocking thread: the async workers
+    /// may be shared with other services (e.g. HTTP). The number of messages being
+    /// verified at once is limited & the whole thing has a deadline that also
+    /// respects the session TTL.
+    async fn run_dkim_verification(&self, body: Bytes) -> Result<Vec<DkimResult>, &'static str> {
+        let permits = self.cfg.verify_dkim_permits.clone();
+        let authenticator = self.cfg.authenticator.clone();
+        let deadline = self.cfg.verify_dkim_timeout.min(self.ttl_left());
+
+        async move {
+            let permit = permits
+                .acquire_owned()
+                .await
+                .map_err(|_| "verifier is shut down")?;
+
+            let handle = Handle::current();
+            tokio::task::spawn_blocking(move || {
+                // Hold the permit until the verification is really over,
+                // even if nobody waits for its result anymore
+                let _permit = permit;
+
+                let message = AuthenticatedMessage::parse(&body).ok_or("message parsing failed")?;
+                // DNS lookups need the runtime, which is fine to block on from here
+                let outputs = handle.block_on(authenticator.verify_dkim(&message));
+
+                Ok(outputs.into_iter().map(|x| x.result().clone()).collect())
+            })
+            .await
+            .map_err(|_| "verifier failed")?
+        }
+        .timeout(deadline)
+        .await
+        .map_err(|_| "verification timed out")?
     }
 
     async fn queue_message(&mut self) -> SessionResult<()> {
@@ -652,16 +767,25 @@ impl<S: AsyncReadWrite> Session<S> {
             );
             self.reset_message();
 
+            // Truncate the errors so that they don't overflow the reply buffer
             return match e {
                 DeliveryError::Permanent(v) => {
                     self.reply_with("550", "5.5.0", |buf| {
-                        write!(buf, "Permanent delivery error: {v}")
+                        write!(
+                            buf,
+                            "Permanent delivery error: {}",
+                            truncate(&v, MAX_REPLY_LEN - 40)
+                        )
                     })
                     .await
                 }
                 DeliveryError::Temporary(v) => {
                     self.reply_with("450", "4.5.0", |buf| {
-                        write!(buf, "Temporary delivery error: {v}")
+                        write!(
+                            buf,
+                            "Temporary delivery error: {}",
+                            truncate(&v, MAX_REPLY_LEN - 40)
+                        )
                     })
                     .await
                 }
@@ -705,7 +829,7 @@ impl<S: AsyncReadWrite> Session<S> {
         Ok(true)
     }
 
-    /// Resets the message-related fields to their initial state
+    /// Resets the mail transaction (sender, recipients, body etc) to its initial state
     pub(crate) fn reset_message(&mut self) {
         #[cfg(not(test))]
         {
@@ -718,6 +842,234 @@ impl<S: AsyncReadWrite> Session<S> {
 
         self.data.mail_from = None;
         self.data.rcpt_to.clear();
-        self.data.message.clear();
+        // Release the memory too, it could have been reserved for a large chunk
+        self.data.message = Vec::new();
+        self.data.declared_size = None;
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::time::Duration;
+
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use tokio::sync::OwnedSemaphorePermit;
+
+    use super::*;
+    use crate::{
+        email,
+        smtp::inbound::{
+            SessionConfig,
+            mail_from::test::{Capture, dns, new_session, test_config},
+        },
+    };
+
+    fn verify_config() -> SessionConfig {
+        let mut cfg = test_config();
+        cfg.skip_verification = false;
+        cfg
+    }
+
+    /// Takes all the DKIM verification permits, so a verification can't start
+    async fn block_verification(cfg: &mut SessionConfig) -> OwnedSemaphorePermit {
+        cfg.set_verify_dkim_concurrency(1);
+        cfg.verify_dkim_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap()
+    }
+
+    fn message(body: impl Into<Bytes>) -> EmailMessage {
+        EmailMessage {
+            id: Uuid::nil(),
+            mail_from: email!("a@b.c"),
+            rcpt_to: vec![email!("d@e.f")],
+            body: body.into(),
+        }
+    }
+
+    async fn verify(
+        session: &mut Session<Capture>,
+        body: impl Into<Bytes>,
+    ) -> Option<MessageError> {
+        session.verify_message(&message(body)).await.unwrap()
+    }
+
+    /// Header block with `n` signatures, each with its own `l=`
+    fn signed_message(n: usize, body_len: usize) -> Vec<u8> {
+        let mut msg = b"From: a@b.c\r\nSubject: test\r\n".to_vec();
+        for i in 0..n {
+            msg.extend_from_slice(
+                format!("ARC-Message-Signature: i=1; a=rsa-sha256; c=relaxed/relaxed; d=b.c; s=s; h=from; l={i}; bh=AAAA; b=AAAA\r\n").as_bytes(),
+            );
+        }
+        msg.extend_from_slice(b"\r\n");
+        msg.extend(std::iter::repeat_n(b'a', body_len));
+        msg
+    }
+
+    #[tokio::test]
+    async fn test_verify_message_parsing_failed() {
+        let (mut session, out) = new_session(verify_config());
+
+        for body in [&b""[..], b"foobarmessage\r\n", b"\r\nbody\r\n"] {
+            assert!(matches!(
+                verify(&mut session, body).await,
+                Some(MessageError::ParsingFailed)
+            ));
+            assert_eq!(
+                Capture::take(&out),
+                "550 5.7.7 Failed to parse the message\r\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_verify_message_received_headers() {
+        let (mut session, out) = new_session(verify_config());
+
+        let body = "Received: x\r\n".repeat(50) + "\r\nbody";
+        assert!(verify(&mut session, body).await.is_none());
+        assert_eq!(Capture::take(&out), "");
+
+        let body = "Received: x\r\n".repeat(51) + "\r\nbody";
+        assert!(matches!(
+            verify(&mut session, body).await,
+            Some(MessageError::TooManyReceivedHeaders)
+        ));
+        assert_eq!(
+            Capture::take(&out),
+            "450 4.4.6 Too many 'Received' headers. Possible loop detected.\r\n"
+        );
+    }
+
+    /// With DKIM verification off nothing is done with the signatures at all,
+    /// however many there are
+    #[tokio::test]
+    async fn test_verify_message_ignores_signatures_without_dkim() {
+        let (mut session, out) = new_session(verify_config());
+
+        let start = Instant::now();
+        assert!(
+            verify(&mut session, signed_message(20_000, 1024 * 1024))
+                .await
+                .is_none()
+        );
+        assert_eq!(Capture::take(&out), "");
+        // Way more than a linear pass needs, even in a debug build
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A message with too many signatures or headers isn't handed to the verifier
+    #[tokio::test]
+    async fn test_verify_dkim_limits() {
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        // Any verification that gets started times out
+        cfg.verify_dkim_timeout = Duration::from_millis(50);
+        let _permit = block_verification(&mut cfg).await;
+        let (mut session, out) = new_session(cfg);
+
+        let refused = "550 5.7.20 Too many headers or signatures to verify.\r\n";
+
+        // Signatures
+        let res = verify(&mut session, signed_message(17, 100)).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.contains("signatures (17, max 16)")),
+            "{res:?}"
+        );
+        assert_eq!(Capture::take(&out), refused);
+
+        // Headers
+        let body = "X-Foo: x\r\n".repeat(1001) + "\r\nbody";
+        let res = verify(&mut session, body).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.contains("header fields (1001, max 1000)")),
+            "{res:?}"
+        );
+        assert_eq!(Capture::take(&out), refused);
+
+        // Under the limits the verification is started (and times out)
+        let res = verify(&mut session, signed_message(16, 100)).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v == "verification timed out"),
+            "{res:?}"
+        );
+        assert_eq!(
+            Capture::take(&out),
+            "451 4.7.20 DKIM validation temporary failure.\r\n"
+        );
+    }
+
+    /// The verification has a deadline, bounded by the session TTL too.
+    /// Waiting for the concurrency limit counts against it.
+    #[tokio::test]
+    async fn test_verify_dkim_deadline() {
+        for (timeout, ttl) in [
+            (Duration::from_millis(50), Duration::from_secs(600)),
+            (Duration::from_secs(600), Duration::from_millis(50)),
+        ] {
+            let mut cfg = verify_config();
+            cfg.verify_dkim = true;
+            cfg.verify_dkim_timeout = timeout;
+            cfg.max_session_duration = ttl;
+            let _permit = block_verification(&mut cfg).await;
+            let (mut session, out) = new_session(cfg);
+
+            let start = Instant::now();
+            let res = verify(&mut session, signed_message(1, 100)).await;
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(
+                matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v == "verification timed out"),
+                "{res:?}"
+            );
+            assert_eq!(
+                Capture::take(&out),
+                "451 4.7.20 DKIM validation temporary failure.\r\n"
+            );
+        }
+    }
+
+    /// The whole verification, including DNS lookups, works from the blocking thread
+    #[tokio::test]
+    async fn test_verify_dkim() {
+        // Empty zone: no key is found for any signature
+        let dns = dns::FakeDns::new().spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+        cfg.set_verify_dkim_concurrency(1);
+        let (mut session, out) = new_session(cfg);
+
+        // No signatures - nothing to verify
+        assert!(
+            verify(&mut session, "From: a@b.c\r\n\r\nhi\r\n")
+                .await
+                .is_none()
+        );
+        assert_eq!(Capture::take(&out), "");
+
+        // A signature with the right body hash, so its key is looked up
+        let bh = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(b"hi\r\n"));
+        let body = format!(
+            "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; \
+             s=sel; h=from; bh={bh}; b=AAAA\r\nFrom: a@b.c\r\n\r\nhi\r\n"
+        );
+        let res = verify(&mut session, body).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.contains("DNS record not found")),
+            "{res:?}"
+        );
+        assert_eq!(
+            Capture::take(&out),
+            "550 5.7.20 DKIM validation failed.\r\n"
+        );
     }
 }

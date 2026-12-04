@@ -341,6 +341,24 @@ impl DeliversMail for DummyDeliveryAgent {
     }
 }
 
+/// Makes text that came from an untrusted party safe to put into an SMTP reply,
+/// a log line or a notification: every control character (CR & LF included) becomes
+/// a space, so the text can't end the line it is written into, and the result is
+/// cut to at most `max_len` bytes (on a char boundary).
+pub(crate) fn sanitize_text(s: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_len));
+
+    for c in s.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if out.len() + c.len_utf8() > max_len {
+            break;
+        }
+        out.push(c);
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod test {
     use std::collections::HashSet;
@@ -850,5 +868,22 @@ mod test {
                 .is_ok()
         );
         assert_eq!(format!("{a:?}"), "DummyDeliveryAgent");
+    }
+
+    #[test]
+    fn test_sanitize_text() {
+        // Every control character becomes a space - the line can't be split
+        assert_eq!(
+            sanitize_text("boom\r\n250 hacked\0\t\x1b[1m\u{7f}\u{85}", 100),
+            "boom  250 hacked   [1m  "
+        );
+        // Printable text is untouched, including non-ASCII
+        assert_eq!(sanitize_text("Grüße, мир!", 100), "Grüße, мир!");
+        // Cut to the byte limit, never in the middle of a char
+        assert_eq!(sanitize_text("abcdef", 3), "abc");
+        assert_eq!(sanitize_text("aé", 2), "a");
+        assert_eq!(sanitize_text("aé", 3), "aé");
+        assert_eq!(sanitize_text("", 3), "");
+        assert_eq!(sanitize_text("abc", 0), "");
     }
 }
