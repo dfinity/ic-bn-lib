@@ -3,7 +3,7 @@ use std::{
     cell::OnceCell,
     fmt,
     net::IpAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
     str::FromStr,
     sync::Arc,
@@ -795,13 +795,13 @@ pub struct PerIpLimiter<C: Clock = DefaultClock> {
 impl PerIpLimiter {
     /// Create a new limiter with the given quota
     pub fn new(quota: Quota) -> Self {
-        Self::with_max_keys(quota, MAX_KEYS)
+        Self::with_clock(quota, DefaultClock::default(), MAX_KEYS)
     }
 
     /// Create a new limiter with the given quota that tracks at most `max_keys` clients,
     /// and as many of each of their networks
-    pub fn with_max_keys(quota: Quota, max_keys: usize) -> Self {
-        Self::with_clock(quota, DefaultClock::default(), max_keys)
+    pub fn with_max_keys(quota: Quota, max_keys: NonZeroUsize) -> Self {
+        Self::with_clock(quota, DefaultClock::default(), max_keys.get())
     }
 }
 
@@ -874,10 +874,9 @@ impl FromStr for RateLimitType {
         // An optional `:max_keys` suffix sets the number of keys a `per_ip` limit tracks
         let (limit, max_keys) = match limit.split_once(':') {
             Some((limit, v)) => {
-                let v = v.parse::<usize>().context("unable to parse max keys")?;
-                if v == 0 {
-                    return Err(anyhow!("max keys must be > 0").into());
-                }
+                let v = v
+                    .parse::<NonZeroUsize>()
+                    .context("unable to parse max keys as a positive number")?;
                 (limit, Some(v))
             }
             None => (limit, None),
@@ -912,7 +911,10 @@ impl FromStr for RateLimitType {
             ("global", None) => Self::Global(quota, RateLimiter::direct(quota)),
             ("per_ip", v) => Self::PerIp(
                 quota,
-                PerIpLimiter::with_max_keys(quota, v.unwrap_or(MAX_KEYS)),
+                v.map_or_else(
+                    || PerIpLimiter::new(quota),
+                    |v| PerIpLimiter::with_max_keys(quota, v),
+                ),
             ),
             ("global", Some(_)) => {
                 return Err(anyhow!("max keys only applies to per_ip limits").into());

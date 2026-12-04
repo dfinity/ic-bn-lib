@@ -97,8 +97,9 @@ impl<K: Hash + Eq + Clone> BoundedStateStore<K> {
         }
     }
 
-    // Not `measure_and_replace` itself, since recursing with `&F` would instantiate it endlessly
-    fn measure<T, F, E>(&self, key: &K, f: &F) -> Result<T, E>
+    // Not `measure_and_replace` itself, since recursing with `&F` would instantiate it endlessly.
+    // `inherit` tells if a new key starts from its aggregate's state, only for client keys.
+    fn measure<T, F, E>(&self, key: &K, f: &F, inherit: bool) -> Result<T, E>
     where
         F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>,
     {
@@ -121,19 +122,20 @@ impl<K: Hash + Eq + Clone> BoundedStateStore<K> {
             if !reserved {
                 self.overflowed.fetch_add(1, Ordering::Relaxed);
                 return Err(match &self.coarser {
-                    Some((agg, c)) => c.measure(&agg(key), f),
+                    Some((agg, c)) => c.measure(&agg(key), f, false),
                     None => self.overflow.measure_and_replace(&NotKeyed::NonKey, f),
                 });
             }
 
-            // A new key starts from its aggregate's state, even if its first request is then
-            // rejected, so that a client that has just used it doesn't get a full burst on top
-            // once a slot frees up. Coarser buckets aren't inherited, nor the shared overflow
-            // one, as other networks may have depleted them.
+            // A new client key starts from its aggregate's state, even if its first request is
+            // then rejected, so that a client that has just used it doesn't get a full burst on
+            // top once a slot frees up. Coarser buckets aren't inherited, nor the shared overflow
+            // one, and aggregates start fresh, as other networks may have depleted them.
             let state = InMemoryState::default();
             let agg_tat = self
                 .coarser
                 .as_ref()
+                .filter(|_| inherit)
                 .and_then(|(agg, c)| c.map.get(&agg(key)).and_then(|v| tat(&v)));
             if let Some(t) = agg_tat {
                 let _: Result<(), ()> =
@@ -164,7 +166,7 @@ impl<K: Hash + Eq + Clone> StateStore for BoundedStateStore<K> {
     where
         F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>,
     {
-        self.measure(key, &f)
+        self.measure(key, &f, true)
     }
 }
 
@@ -291,6 +293,9 @@ pub trait KeyExtractor: Clone + Send + Sync + 'static {
     /// Functions giving coarser keys, from the finest, that requests with keys not tracked
     /// because the limiter is full are metered by, each with its own bucket. Without any,
     /// they all share a single bucket.
+    ///
+    /// They're chained: the first one gets the extracted key, and each next one the key
+    /// returned by the previous one, when that one is not tracked either.
     fn aggregates() -> Aggregates<Self::Key> {
         &[]
     }
@@ -1251,6 +1256,60 @@ mod test {
                 status
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_new_aggregate_ignores_coarser_debt() {
+        let clock = FakeRelativeClock::default();
+        let rate_limiter_mw = layer_with_clock(
+            1,
+            1,
+            IpKeyExtractor,
+            (StatusCode::TOO_MANY_REQUESTS, "foo"),
+            NeverBypasser,
+            clock.clone(),
+            1,
+        )
+        .expect("failed to build middleware");
+
+        let state = rate_limiter_mw.state.clone();
+        let limiter = &state.limiter;
+
+        let mut app = Router::new()
+            .route("/", post(handler))
+            .layer(rate_limiter_mw);
+
+        // Fill the client and /24 levels, then deplete a /16's bucket
+        for ip in ["1.1.1.1", "2.2.2.2"] {
+            assert_eq!(
+                send_request(&mut app, ip).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        clock.advance(Duration::from_millis(1500));
+        assert_eq!(
+            send_request(&mut app, "3.3.3.3").await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // A sweep frees the client and /24 slots while the /16's bucket is still depleted
+        clock.advance(Duration::from_millis(500));
+        limiter.retain_recent();
+        assert!(limiter.is_empty());
+        assert_eq!(
+            send_request(&mut app, "9.9.9.9").await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Another /24 of that /16 gets a fresh bucket, still shared within the /24
+        assert_eq!(
+            send_request(&mut app, "3.3.4.4").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_request(&mut app, "3.3.4.5").await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[test]
