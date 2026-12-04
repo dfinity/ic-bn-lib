@@ -9,7 +9,8 @@
 use candid::{CandidType, Principal};
 use ic_cdk::{api::instruction_counter, call::Call, update};
 use ic_custom_domains_canister_api::{
-    ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
+    EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
+    TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
 };
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
@@ -29,7 +30,6 @@ pub enum BenchMethod {
     FetchNextTask,
     ComputeStats,
     DomainsNearingExpiration,
-    CleanupStaleDomains,
     /// `list_certificates_page` from the given start key, with the default limit
     ListCertificatesPage(Option<String>),
     /// What `http_request` runs for `/metrics`
@@ -83,6 +83,31 @@ fn bench_seed_unissued_domains(count: u64, start_index: u64, reason_len: u64) {
     });
 }
 
+/// Inserts `count` live entries like `bench_seed_domains` does, but each holding a pending task
+/// that ran out of retries before that cap applied to it (so `cleanup_stale_domains` has to
+/// rewrite it), along with a failure reason of `reason_len` bytes, like those stored before
+/// failure reasons were bounded.
+#[update]
+fn bench_seed_exhausted_domains(count: u64, start_index: u64, reason_len: u64) {
+    let now = get_time_secs();
+
+    with_state_mut(|state| {
+        for i in 0..count {
+            let mut entry = DomainEntry::new(Some(TaskKind::Update), now);
+            entry.not_before = Some(now.saturating_sub(1_000_000));
+            entry.not_after = Some(now + 1_000_000_000);
+            entry.failures_count = MAX_TASK_FAILURES;
+            entry.last_fail_time = Some(now);
+            entry.last_failure_reason = Some(TaskFailReason::GenericFailure(
+                "x".repeat(reason_len as usize),
+            ));
+            state
+                .domains
+                .insert(format!("bench-{}.test", start_index + i), entry);
+        }
+    });
+}
+
 /// Inserts a domain with an issued certificate under `name`, nearing expiration if `expiring`
 #[update]
 fn bench_seed_certified_domain(name: String, expiring: bool) {
@@ -96,6 +121,54 @@ fn bench_seed_certified_domain(name: String, expiring: bool) {
         state.domains.insert(name.clone(), entry);
         state.certificates.insert(name, CertificateEntry::default());
     });
+}
+
+/// Inserts `count` domain entries that `cleanup_stale_domains` has to remove. They are either
+/// never-issued entries whose registration has expired, like abandoned registrations (keyed
+/// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, entries whose
+/// certificate expired `EXPIRED_DOMAIN_EXPIRATION_TIME` ago, whose removal also deletes their
+/// stored certificate (keyed `bench-cert-expired-{start_index..start_index+count}.test`).
+#[update]
+fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
+    let now = get_time_secs();
+    let created_at = now.saturating_sub(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
+    let not_after = now.saturating_sub(EXPIRED_DOMAIN_EXPIRATION_TIME.as_secs());
+
+    with_state_mut(|state| {
+        for i in 0..count {
+            if !issued {
+                let entry = DomainEntry::new(Some(TaskKind::Issue), created_at);
+                state
+                    .domains
+                    .insert(format!("bench-expired-{}.test", start_index + i), entry);
+                continue;
+            }
+
+            let domain = format!("bench-cert-expired-{}.test", start_index + i);
+            let mut entry = DomainEntry::new(None, created_at);
+            entry.not_before = Some(not_after.saturating_sub(1_000_000));
+            entry.not_after = Some(not_after);
+            state.domains.insert(domain.clone(), entry);
+            // Sized like an encrypted certificate chain and private key, with high-valued bytes,
+            // which CBOR encodes in two bytes each like most bytes of a ciphertext
+            let cert = CertificateEntry {
+                enc_cert: vec![0xff; 8192],
+                enc_priv_key: vec![0xff; 512],
+            };
+            state.certificates.insert(domain, cert);
+        }
+    });
+}
+
+/// Runs one `cleanup_stale_domains` pass from `start_key` and returns the number of WASM
+/// instructions it consumed, along with the key the next pass of the sweep starts from.
+#[update]
+fn bench_measure_cleanup(start_key: Option<String>) -> (u64, Option<String>) {
+    let now = get_time_secs();
+    let start = instruction_counter();
+    let next_key = with_state_mut(|state| state.cleanup_stale_domains(now, start_key));
+
+    (instruction_counter() - start, next_key)
 }
 
 #[update]
@@ -122,9 +195,6 @@ fn bench_measure(method: BenchMethod) -> u64 {
         }
         BenchMethod::DomainsNearingExpiration => {
             let _ = with_state(|state| state.domains_nearing_expiration(now, false));
-        }
-        BenchMethod::CleanupStaleDomains => {
-            with_state_mut(|state| state.cleanup_stale_domains(now));
         }
         BenchMethod::ListCertificatesPage(start_key) => {
             let input = ListCertificatesPageInput {

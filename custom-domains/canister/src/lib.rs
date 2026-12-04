@@ -77,8 +77,7 @@ fn init(init_arg: InitArg) {
     }
 
     set_timer_interval(STALE_DOMAINS_CLEANUP_INTERVAL, async move || {
-        let now = get_time_secs();
-        with_state_mut(|state| state.cleanup_stale_domains(now));
+        cleanup_stale_domains(None);
     });
 
     // Refresh what `http_request` returns for a registry too large for a query to scan, right
@@ -98,6 +97,17 @@ fn init(init_arg: InitArg) {
         let metrics = cell.borrow();
         metrics.last_upgrade_time.set(get_time_secs() as i64);
     });
+}
+
+/// Runs one bounded cleanup pass from `start_key` and continues the sweep in a new message
+/// until it reaches the end of the registry
+fn cleanup_stale_domains(start_key: Option<String>) {
+    let now = get_time_secs();
+    if let Some(next_key) = with_state_mut(|state| state.cleanup_stale_domains(now, start_key)) {
+        set_timer(Duration::ZERO, async move {
+            cleanup_stale_domains(Some(next_key))
+        });
+    }
 }
 
 /// Run every time a canister is upgraded
