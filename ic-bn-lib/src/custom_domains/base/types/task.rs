@@ -37,6 +37,17 @@ pub struct InputTask {
     pub wildcard: bool,
     /// The canister ID associated with the domain (if known at submission time)
     pub canister_id: Option<Principal>,
+    /// The canister the domain was validated to point to at submission. Only used to share
+    /// task execution fairly between canisters, it does not affect validation.
+    #[new(default)]
+    pub validated_canister_id: Option<Principal>,
+}
+
+impl InputTask {
+    pub const fn with_validated_canister_id(mut self, canister_id: Principal) -> Self {
+        self.validated_canister_id = Some(canister_id);
+        self
+    }
 }
 
 /// Scheduled task that is ready for execution by a worker.
@@ -197,6 +208,7 @@ impl From<InputTask> for ApiInputTask {
             domain: task.domain.to_string(),
             wildcard: Some(task.wildcard),
             canister_id: task.canister_id,
+            validated_canister_id: task.validated_canister_id,
         }
     }
 }

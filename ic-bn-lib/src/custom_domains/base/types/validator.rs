@@ -8,6 +8,7 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use candid::Principal;
 use fqdn::{FQDN, fqdn};
+use futures::{StreamExt, stream::FuturesUnordered};
 use hickory_resolver::proto::rr::RecordType;
 use reqwest::{Method, Request, Url};
 use tracing::{Span, debug, info, instrument};
@@ -30,6 +31,11 @@ const KNOWN_DOMAINS_MAX_SIZE: usize = 64 * 1024;
 
 /// Maximum time to spend reading the canister's `/.well-known/ic-domains` body
 const KNOWN_DOMAINS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time for a whole request for the canister's `/.well-known/ic-domains` (body
+/// included). The requests on all validation domains run at once, so this bounds the time the
+/// ownership check waits on the canister, also when validating a submission.
+const KNOWN_DOMAINS_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// DNS validator for custom domain registration.
 ///
@@ -129,7 +135,7 @@ impl Validator {
     ///
     /// Checks the /.well-known/ic-domains asset of the canister to verify
     /// that the domain is listed as a known domain for that canister.
-    /// Tries each validation domain in order until one succeeds.
+    /// Succeeds if one of the validation domains lists it.
     async fn validate_canister_owner(
         &self,
         canister_id: Principal,
@@ -138,15 +144,40 @@ impl Validator {
         let mut last_error = None;
         let domain_str = domain.to_string();
 
-        for validation_domain in &self.validation_domains {
-            // Verify domain name is stored inside the canister, confirming canister ownership
-            let url = format!("https://{canister_id}.{validation_domain}/.well-known/ic-domains");
-            debug!("checking canister owner, calling '{url}'");
+        // Check on all validation domains at once, so that unresponsive ones can't keep the
+        // others from being checked in the time a worker has for validation (see
+        // `WorkerConfig::validation_timeout`)
+        let mut attempts: FuturesUnordered<_> = self
+            .validation_domains
+            .iter()
+            .map(|validation_domain| {
+                // Verify domain name is stored inside the canister, confirming canister ownership
+                let url =
+                    format!("https://{canister_id}.{validation_domain}/.well-known/ic-domains");
+                debug!("checking canister owner, calling '{url}'");
 
-            match self
-                .fetch_and_verify_domain_ownership(&url, &domain_str, canister_id)
-                .await
-            {
+                let domain_str = &domain_str;
+                async move {
+                    tokio::time::timeout(
+                        KNOWN_DOMAINS_REQUEST_TIMEOUT,
+                        self.fetch_and_verify_domain_ownership(&url, domain_str, canister_id),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ValidationError::KnownDomainsUnavailable {
+                            id: canister_id.to_string(),
+                            error: format!(
+                                "timed out after {}s",
+                                KNOWN_DOMAINS_REQUEST_TIMEOUT.as_secs()
+                            ),
+                        })
+                    })
+                }
+            })
+            .collect();
+
+        while let Some(attempt) = attempts.next().await {
+            match attempt {
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     info!("got validation error: {e:#}");
@@ -1020,6 +1051,68 @@ mod test {
             .unwrap_err();
 
         assert!(matches!(err, ValidationError::MissingKnownDomains { .. }));
+    }
+
+    /// HTTP client that never answers for `icp0.io` and lists `example.com` elsewhere
+    #[derive(Debug)]
+    struct HangingClient;
+
+    #[async_trait]
+    impl Client for HangingClient {
+        async fn execute(
+            &self,
+            req: reqwest::Request,
+        ) -> Result<reqwest::Response, reqwest::Error> {
+            if req.url().as_str().contains("icp0.io") {
+                std::future::pending::<()>().await;
+            }
+            Ok(text_response("example.com"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canister_owner_is_not_held_up_by_unresponsive_validation_domain() {
+        // An unresponsive validation domain ahead of a working one
+        let validator = Validator {
+            client: Arc::new(HangingClient),
+            resolver: Arc::new(UnusedResolver),
+            delegation_domain: fqdn!("icp2.io"),
+            validation_domains: vec![fqdn!("icp0.io"), fqdn!("ic0.app")],
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            validator.validate_canister_owner(principal!("aaaaa-aa"), &fqdn!("example.com")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canister_owner_gives_up_on_unresponsive_validation_domains() {
+        let canister_id = principal!("aaaaa-aa");
+        let validator = Validator {
+            client: Arc::new(HangingClient),
+            resolver: Arc::new(UnusedResolver),
+            delegation_domain: fqdn!("icp2.io"),
+            validation_domains: vec![fqdn!("icp0.io"), fqdn!("a.icp0.io")],
+        };
+
+        let start = tokio::time::Instant::now();
+        let err = validator
+            .validate_canister_owner(canister_id, &fqdn!("example.com"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(start.elapsed(), KNOWN_DOMAINS_REQUEST_TIMEOUT);
+        match err {
+            ValidationError::KnownDomainsUnavailable { id, error } => {
+                assert_eq!(id, canister_id.to_string());
+                assert!(error.contains("timed out"), "{error}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[tokio::test]
