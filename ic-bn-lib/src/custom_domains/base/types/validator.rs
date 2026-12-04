@@ -32,6 +32,11 @@ const KNOWN_DOMAINS_MAX_SIZE: usize = 64 * 1024;
 /// Maximum time to spend reading the canister's `/.well-known/ic-domains` body
 const KNOWN_DOMAINS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum time for a whole request for the canister's `/.well-known/ic-domains` (body
+/// included). The requests on all validation domains run at once, so this bounds the time the
+/// ownership check waits on the canister, also when validating a submission.
+const KNOWN_DOMAINS_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// DNS validator for custom domain registration.
 ///
 /// Validates that a domain is properly configured for custom domain registration
@@ -153,8 +158,20 @@ impl Validator {
 
                 let domain_str = &domain_str;
                 async move {
-                    self.fetch_and_verify_domain_ownership(&url, domain_str, canister_id)
-                        .await
+                    tokio::time::timeout(
+                        KNOWN_DOMAINS_REQUEST_TIMEOUT,
+                        self.fetch_and_verify_domain_ownership(&url, domain_str, canister_id),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ValidationError::KnownDomainsUnavailable {
+                            id: canister_id.to_string(),
+                            error: format!(
+                                "timed out after {}s",
+                                KNOWN_DOMAINS_REQUEST_TIMEOUT.as_secs()
+                            ),
+                        })
+                    })
                 }
             })
             .collect();
@@ -1070,6 +1087,32 @@ mod test {
         .await
         .unwrap()
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canister_owner_gives_up_on_unresponsive_validation_domains() {
+        let canister_id = principal!("aaaaa-aa");
+        let validator = Validator {
+            client: Arc::new(HangingClient),
+            resolver: Arc::new(UnusedResolver),
+            delegation_domain: fqdn!("icp2.io"),
+            validation_domains: vec![fqdn!("icp0.io"), fqdn!("a.icp0.io")],
+        };
+
+        let start = tokio::time::Instant::now();
+        let err = validator
+            .validate_canister_owner(canister_id, &fqdn!("example.com"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(start.elapsed(), KNOWN_DOMAINS_REQUEST_TIMEOUT);
+        match err {
+            ValidationError::KnownDomainsUnavailable { id, error } => {
+                assert_eq!(id, canister_id.to_string());
+                assert!(error.contains("timed out"), "{error}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[tokio::test]
