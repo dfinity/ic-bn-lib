@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -28,6 +28,7 @@ use governor::{
 };
 use http::{HeaderName, HeaderValue, StatusCode, header::RETRY_AFTER};
 use tower::{Layer, Service};
+use tracing::warn;
 
 use crate::{constant_time_eq, hname, http::middleware::RemoteAddr};
 
@@ -37,12 +38,37 @@ pub const BYPASS_TOKEN_HEADER: HeaderName = hname!("x-ratelimit-bypass-token");
 /// controls at least a /64, so keying on the full address would give it unlimited buckets.
 pub const IPV6_PREFIX_LEN: u32 = 64;
 
-/// Maximum number of keys a rate limiter tracks. Once reached, requests with keys that are
-/// not tracked yet all share a single bucket, so they're limited rather than exempt.
+/// Default maximum number of keys a rate limiter tracks.
+///
+/// Once reached, requests with keys that are not tracked yet are metered by a coarser key
+/// (see `KeyExtractor::aggregates`), and share a single bucket only when there's none,
+/// so they're limited rather than exempt.
+/// As many of each coarser key are tracked, so a limiter holds up to this many times the
+/// number of aggregates plus one buckets.
 pub const MAX_KEYS: usize = 1_000_000;
 
+/// Function giving a coarser key that an untracked key is metered by
+pub type AggregateFn<K> = fn(&K) -> K;
+
+/// Coarser keys an untracked key is metered by, from the finest
+pub type Aggregates<K> = &'static [AggregateFn<K>];
+
+/// Coarser keys for `ip_rate_limit_key` keys: their IPv4 /24 or IPv6 /48, then /16 or /32.
+/// This way, while the store is full, one network's addresses don't share a bucket with
+/// everyone else's but only with their own network's.
+pub(crate) const IP_AGGREGATES: Aggregates<IpAddr> =
+    &[|ip| ip_prefix(*ip, 24, 48), |ip| ip_prefix(*ip, 16, 32)];
+
+fn ip_prefix(ip: IpAddr, v4_len: u32, v6_len: u32) -> IpAddr {
+    match ip {
+        IpAddr::V4(v) => IpAddr::V4((v.to_bits() & (u32::MAX << (32 - v4_len))).into()),
+        IpAddr::V6(v) => IpAddr::V6((v.to_bits() & (u128::MAX << (128 - v6_len))).into()),
+    }
+}
+
 /// `DashMap`-backed keyed state store that tracks at most `max_keys` keys. When it is full,
-/// untracked keys are all metered against one shared `overflow` bucket.
+/// untracked keys are metered by their aggregate in the `coarser` store, which is bounded the
+/// same way, or against one shared `overflow` bucket when there's no coarser store.
 pub(crate) struct BoundedStateStore<K: Hash + Eq + Clone> {
     map: DashMapStateStore<K>,
     /// Number of keys in `map`, so that the capacity check doesn't lock every shard.
@@ -50,16 +76,76 @@ pub(crate) struct BoundedStateStore<K: Hash + Eq + Clone> {
     count: AtomicUsize,
     overflow: InMemoryState,
     max_keys: usize,
+    /// Number of requests from untracked keys since the last sweep
+    overflowed: AtomicU64,
+    /// Function giving the aggregate of a key, and the store of the aggregates
+    coarser: Option<(AggregateFn<K>, Box<Self>)>,
 }
 
 impl<K: Hash + Eq + Clone> BoundedStateStore<K> {
-    pub(crate) fn new(max_keys: usize) -> Self {
+    /// Creates a store with `max_keys` keys at each level of `aggregates`
+    pub(crate) fn new(max_keys: usize, aggregates: Aggregates<K>) -> Self {
         Self {
             map: DashMapStateStore::default(),
             count: AtomicUsize::new(0),
             overflow: InMemoryState::default(),
             max_keys,
+            overflowed: AtomicU64::new(0),
+            coarser: aggregates
+                .split_first()
+                .map(|(f, rest)| (*f, Box::new(Self::new(max_keys, rest)))),
         }
+    }
+
+    // Not `measure_and_replace` itself, since recursing with `&F` would instantiate it endlessly
+    fn measure<T, F, E>(&self, key: &K, f: &F) -> Result<T, E>
+    where
+        F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>,
+    {
+        if let Some(v) = self.map.get(key) {
+            return v.measure_and_replace(&NotKeyed::NonKey, f);
+        }
+
+        // While holding the entry's lock, reserve a slot so that the bound is exact, or charge
+        // the aggregate if there's none. Holding the lock means that a concurrent request
+        // for the same key can't take a slot freed by a sweep before this one charged it.
+        let v = match self.map.entry(key.clone()).or_try_insert_with(|| {
+            // `fetch_update` is deprecated in favour of `try_update`, which older toolchains lack
+            #[allow(deprecated)]
+            let reserved = self
+                .count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    (c < self.max_keys).then_some(c + 1)
+                })
+                .is_ok();
+            if !reserved {
+                self.overflowed.fetch_add(1, Ordering::Relaxed);
+                return Err(match &self.coarser {
+                    Some((agg, c)) => c.measure(&agg(key), f),
+                    None => self.overflow.measure_and_replace(&NotKeyed::NonKey, f),
+                });
+            }
+
+            // A new key starts from its aggregate's state, even if its first request is then
+            // rejected, so that a client that has just used it doesn't get a full burst on top
+            // once a slot frees up. Coarser buckets aren't inherited, nor the shared overflow
+            // one, as other networks may have depleted them.
+            let state = InMemoryState::default();
+            let agg_tat = self
+                .coarser
+                .as_ref()
+                .and_then(|(agg, c)| c.map.get(&agg(key)).and_then(|v| tat(&v)));
+            if let Some(t) = agg_tat {
+                let _: Result<(), ()> =
+                    state.measure_and_replace(&NotKeyed::NonKey, |_| Ok(((), t)));
+            }
+            Ok(state)
+        }) {
+            Ok(v) => v,
+            Err(overflow_result) => return overflow_result,
+        };
+
+        v.measure_and_replace(&NotKeyed::NonKey, f)
     }
 }
 
@@ -78,41 +164,7 @@ impl<K: Hash + Eq + Clone> StateStore for BoundedStateStore<K> {
     where
         F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>,
     {
-        if let Some(v) = self.map.get(key) {
-            return v.measure_and_replace(&NotKeyed::NonKey, f);
-        }
-
-        // While holding the entry's lock, reserve a slot so that the bound is exact, or charge
-        // the overflow bucket if there's none. Holding the lock means that a concurrent request
-        // for the same key can't take a slot freed by a sweep before this one charged overflow.
-        let v = match self.map.entry(key.clone()).or_try_insert_with(|| {
-            // `fetch_update` is deprecated in favour of `try_update`, which older toolchains lack
-            #[allow(deprecated)]
-            let reserved = self
-                .count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                    (c < self.max_keys).then_some(c + 1)
-                })
-                .is_ok();
-            if !reserved {
-                return Err(self.overflow.measure_and_replace(&NotKeyed::NonKey, &f));
-            }
-
-            // A new key starts from the overflow bucket's state, even if its first request
-            // is then rejected, so that a client that has just used overflow doesn't get
-            // a full burst on top once a slot frees up
-            let state = InMemoryState::default();
-            if let Some(t) = tat(&self.overflow) {
-                let _: Result<(), ()> =
-                    state.measure_and_replace(&NotKeyed::NonKey, |_| Ok(((), t)));
-            }
-            Ok(state)
-        }) {
-            Ok(v) => v,
-            Err(overflow_result) => return overflow_result,
-        };
-
-        v.measure_and_replace(&NotKeyed::NonKey, f)
+        self.measure(key, &f)
     }
 }
 
@@ -126,10 +178,32 @@ impl<K: Hash + Eq + Clone> ShrinkableKeyedStateStore<K> for BoundedStateStore<K>
             }
             keep
         });
+
+        // Sweeps run at most every few seconds, which rate-limits this
+        let n = self.overflowed.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            warn!(
+                "Rate limiter: {} keys tracked out of {} at most, {n} requests from untracked keys since the last sweep were metered by {}",
+                self.len(),
+                self.max_keys,
+                if self.coarser.is_some() {
+                    "their aggregate"
+                } else {
+                    "one shared bucket"
+                }
+            );
+        }
+
+        if let Some((_, c)) = &self.coarser {
+            c.retain_recent(drop_below);
+        }
     }
 
     fn shrink_to_fit(&self) {
         self.map.shrink_to_fit();
+        if let Some((_, c)) = &self.coarser {
+            c.shrink_to_fit();
+        }
     }
 
     fn len(&self) -> usize {
@@ -213,6 +287,13 @@ pub trait KeyExtractor: Clone + Send + Sync + 'static {
     type Key: Clone + Eq + Hash + Send + Sync + 'static;
 
     fn extract<B>(&self, req: &Request<B>) -> Option<Self::Key>;
+
+    /// Functions giving coarser keys, from the finest, that requests with keys not tracked
+    /// because the limiter is full are metered by, each with its own bucket. Without any,
+    /// they all share a single bucket.
+    fn aggregates() -> Aggregates<Self::Key> {
+        &[]
+    }
 }
 
 /// Decides if the rate-limiting for the given request should be bypassed
@@ -233,6 +314,10 @@ impl KeyExtractor for IpKeyExtractor {
         req.extensions()
             .get::<RemoteAddr>()
             .map(|x| ip_rate_limit_key(x.0))
+    }
+
+    fn aggregates() -> Aggregates<Self::Key> {
+        IP_AGGREGATES
     }
 }
 
@@ -429,6 +514,34 @@ pub fn layer<K: KeyExtractor, R: IntoResponse + Clone + Send + Sync + 'static, B
     rate_limited_response: R,
     bypasser: BP,
 ) -> Result<RateLimiterLayer<K, R, BP>, Error> {
+    layer_with_max_keys(
+        rps,
+        burst_size,
+        key_extractor,
+        rate_limited_response,
+        bypasser,
+        MAX_KEYS,
+    )
+}
+
+/// Create a ratelimiter with a provided key extractor that tracks at most `max_keys` keys,
+/// and as many of each of the extractor's aggregates
+pub fn layer_with_max_keys<
+    K: KeyExtractor,
+    R: IntoResponse + Clone + Send + Sync + 'static,
+    BP: Bypasser,
+>(
+    rps: u32,
+    burst_size: u32,
+    key_extractor: K,
+    rate_limited_response: R,
+    bypasser: BP,
+    max_keys: usize,
+) -> Result<RateLimiterLayer<K, R, BP>, Error> {
+    if max_keys == 0 {
+        return Err(anyhow!("max keys is zero"));
+    }
+
     layer_with_clock(
         rps,
         burst_size,
@@ -436,7 +549,7 @@ pub fn layer<K: KeyExtractor, R: IntoResponse + Clone + Send + Sync + 'static, B
         rate_limited_response,
         bypasser,
         DefaultClock::default(),
-        MAX_KEYS,
+        max_keys,
     )
 }
 
@@ -467,7 +580,7 @@ fn layer_with_clock<
         .ok_or_else(|| anyhow!("period is zero"))?
         .allow_burst(burst);
 
-    let store = BoundedStateStore::new(max_keys);
+    let store = BoundedStateStore::new(max_keys, K::aggregates());
     let limiter = Arc::new(GovRateLimiter::<K::Key, C>::new(quota, store, clock));
     let last_cleanup = ArcSwap::new(limiter.clock().now().into());
 
@@ -974,12 +1087,38 @@ mod test {
             );
         }
 
-        // New keys are not tracked, they share a single overflow bucket instead
+        // New keys are not tracked, they share the bucket of their /24 or /48 instead
+        for ip in ["3.3.3.3", "4.4.4.4"] {
+            assert_eq!(
+                send_request(&mut app, ip).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        for ip in ["3.3.3.4", "4.4.4.4"] {
+            assert_eq!(
+                send_request(&mut app, ip).await.unwrap().status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+
+        // Then, as there can be 2 of those too, of their /16 or /32
+        for ip in ["5.5.5.5", "2001:db8::1"] {
+            assert_eq!(
+                send_request(&mut app, ip).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
         assert_eq!(
-            send_request(&mut app, "3.3.3.3").await.unwrap().status(),
+            send_request(&mut app, "5.5.6.6").await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // And finally of a single shared bucket
+        assert_eq!(
+            send_request(&mut app, "6.6.6.6").await.unwrap().status(),
             StatusCode::OK
         );
-        for ip in ["4.4.4.4", "5.5.5.5", "2001:db8::1"] {
+        for ip in ["7.7.7.7", "2001:db9::1"] {
             assert_eq!(
                 send_request(&mut app, ip).await.unwrap().status(),
                 StatusCode::TOO_MANY_REQUESTS
@@ -1031,7 +1170,7 @@ mod test {
             .route("/", post(handler))
             .layer(rate_limiter_mw);
 
-        // Fill the store, then use the overflow bucket from another key
+        // Fill the store, then use the bucket of its /24 from another key
         assert_eq!(
             send_request(&mut app, "1.1.1.1").await.unwrap().status(),
             StatusCode::OK
@@ -1042,7 +1181,7 @@ mod test {
             StatusCode::OK
         );
 
-        // A sweep frees the slot, but the key that just used the overflow bucket
+        // A sweep frees the slot, but the key that just used its /24's bucket
         // doesn't get a fresh burst on top of it
         limiter.retain_recent();
         assert!(limiter.is_empty());
@@ -1061,14 +1200,106 @@ mod test {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_new_key_ignores_others_debt() {
+        let clock = FakeRelativeClock::default();
+        let rate_limiter_mw = layer_with_clock(
+            1,
+            2,
+            IpKeyExtractor,
+            (StatusCode::TOO_MANY_REQUESTS, "foo"),
+            NeverBypasser,
+            clock.clone(),
+            1,
+        )
+        .expect("failed to build middleware");
+
+        let state = rate_limiter_mw.state.clone();
+        let limiter = &state.limiter;
+
+        let mut app = Router::new()
+            .route("/", post(handler))
+            .layer(rate_limiter_mw);
+
+        // Fill the store, then deplete the shared bucket of the last level
+        assert_eq!(
+            send_request(&mut app, "1.1.1.1").await.unwrap().status(),
+            StatusCode::OK
+        );
+        clock.advance(Duration::from_millis(1500));
+        for (ip, status) in [
+            ("2.2.2.2", StatusCode::OK),
+            ("3.3.3.3", StatusCode::OK),
+            ("4.4.4.4", StatusCode::OK),
+            ("5.5.5.5", StatusCode::OK),
+            ("6.6.6.6", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            assert_eq!(send_request(&mut app, ip).await.unwrap().status(), status);
+        }
+
+        // Once a slot frees up, an unrelated client gets a full bucket
+        clock.advance(Duration::from_millis(500));
+        limiter.retain_recent();
+        assert!(limiter.is_empty());
+        for status in [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert_eq!(
+                send_request(&mut app, "7.7.7.7").await.unwrap().status(),
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn test_bounded_store_aggregates_when_full() {
+        let store = BoundedStateStore::new(100, IP_AGGREGATES);
+        // Allows 2 requests per bucket
+        let check = |ip: &str| {
+            store
+                .measure_and_replace(&ip_rate_limit_key(ip.parse().unwrap()), |v| {
+                    let n = v.map_or(0, u64::from);
+                    if n < 2 {
+                        Ok(((), Nanos::from(n + 1)))
+                    } else {
+                        Err(())
+                    }
+                })
+                .is_ok()
+        };
+
+        // A single /48 holds the whole store
+        let passed = (0..10_000)
+            .filter(|i| check(&format!("2001:db8:0:{i:x}::1")))
+            .count();
+        // 100 tracked /64s, then all the others on the /48's bucket
+        assert_eq!(passed, 100 + 2);
+
+        // Clients in it remain limited
+        assert!(!check("2001:db8:0:ffff::1"));
+
+        // Unrelated clients get their usual quota
+        for ip in ["2001:db8:1::1", "2001:db9::1", "1.2.3.4", "5.6.7.8"] {
+            assert!(check(ip), "{ip}");
+            assert!(check(ip), "{ip}");
+            assert!(!check(ip), "{ip}");
+        }
+
+        // The store remains bounded, the aggregates' use counted
+        let (_, l1) = store.coarser.as_ref().unwrap();
+        let (_, l2) = l1.coarser.as_ref().unwrap();
+        assert_eq!(store.map.len(), 100);
+        assert_eq!(l1.map.len(), 5);
+        assert_eq!(l2.map.len(), 0);
+        assert_eq!(store.overflowed.load(Ordering::Relaxed), 9_900 + 1 + 4 * 3);
+    }
+
     #[test]
     fn test_bounded_store_concurrent_accounting() {
-        let store = BoundedStateStore {
-            map: DashMapStateStore::default(),
-            count: AtomicUsize::new(0),
-            overflow: InMemoryState::default(),
-            max_keys: 100,
-        };
+        const AGGREGATES: Aggregates<u32> = &[|k| k / 100];
+        let store = BoundedStateStore::new(100, AGGREGATES);
 
         // Insert distinct keys from several threads while another one keeps sweeping
         std::thread::scope(|s| {
@@ -1089,9 +1320,12 @@ mod test {
             });
         });
 
-        // The count matches the map and the bound is never exceeded
-        assert_eq!(store.count.load(Ordering::Relaxed), store.map.len());
-        assert!(store.map.len() <= 100);
+        // The count matches the map and the bound is never exceeded, at any level
+        let (_, coarser) = store.coarser.as_ref().unwrap();
+        for s in [&store, coarser] {
+            assert_eq!(s.count.load(Ordering::Relaxed), s.map.len());
+            assert!(s.map.len() <= 100);
+        }
     }
 
     #[test]
