@@ -27,7 +27,7 @@ pub struct HttpServerCli {
     /// Timeout for network write calls.
     /// If the write call takes longer than that - the connection is closed.
     /// Also limits how long an HTTP/2 response may wait for the client to accept
-    /// the next chunk of data (flow control). If it takes longer - the connection is closed.
+    /// the next chunk of data (flow control). If it takes longer - the connection is shut down.
     #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
     pub http_server_write_timeout: Duration,
 

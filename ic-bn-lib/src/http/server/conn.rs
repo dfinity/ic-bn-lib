@@ -197,8 +197,9 @@ impl<B: HttpBody<Data = Bytes> + Unpin> HttpBody for ResponseBody<B> {
 /// tracks its lifetime.
 ///
 /// If the response body of a stream waits longer than `stall_timeout` for the client to accept
-/// its data (see [`ResponseBody`]), the task is dropped and the connection is closed, which
-/// releases all its streams even if something else still holds their request bodies.
+/// its data (see [`ResponseBody`]), the task is dropped and the connection is shut down
+/// gracefully, and closed after one more write timeout at the latest. This releases all its
+/// streams even if something else still holds their request bodies.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ConnExecutor {
     pub(crate) stall_timeout: Option<Duration>,
@@ -297,6 +298,29 @@ impl ConnInfo {
 
     pub fn close(&self) {
         self.close.cancel();
+    }
+}
+
+/// Drives the connection after its graceful shutdown has started, until it finishes,
+/// `dur` passes or an HTTP/2 response stalls (see [`ConnExecutor`]).
+/// The connection must still be polled for the shutdown to proceed, its result doesn't matter.
+fn drain<'a, F: Future + Send + 'a>(
+    mut conn: Pin<&'a mut F>,
+    state_rx: &'a mut UnboundedReceiver<RequestState>,
+    dur: Duration,
+) -> impl Future<Output = ()> + Send + 'a {
+    let fut = poll_fn(move |cx| {
+        while let Poll::Ready(Some(v)) = state_rx.poll_recv(cx) {
+            if matches!(v, RequestState::Stalled) {
+                return Poll::Ready(());
+            }
+        }
+
+        conn.as_mut().poll(cx).map(|_| ())
+    });
+
+    async move {
+        let _ = timeout(dur, fut).await;
     }
 }
 
@@ -612,13 +636,9 @@ impl Conn {
                     // For H2: sends GOAWAY frames to the client
                     // For H1: disables keepalives
                     conn.as_mut().graceful_shutdown();
-                    // Nothing reads the notifications anymore, don't let them pile up
-                    state_rx.close();
 
                     // Wait for the grace period to finish or connection to complete.
-                    // Connection must still be polled for the shutdown to proceed.
-                    // We don't really care for the result.
-                    let _ = timeout(self.options.grace_period, conn.as_mut()).await;
+                    drain(conn.as_mut(), &mut state_rx, self.options.grace_period).await;
                     break;
                 },
 
@@ -651,6 +671,11 @@ impl Conn {
 
                         RequestState::Stalled => {
                             debug!("{self}: HTTP/2 response stalled for more than the write timeout, closing");
+
+                            // Give the other requests one more write timeout to finish
+                            conn.as_mut().graceful_shutdown();
+                            let dur = self.options.write_timeout.unwrap_or_default();
+                            drain(conn.as_mut(), &mut state_rx, dur).await;
                             break;
                         }
                     }
@@ -662,10 +687,8 @@ impl Conn {
 
                     // Signal that we're closing
                     conn.as_mut().graceful_shutdown();
-                    // Nothing reads the notifications anymore, don't let them pile up
-                    state_rx.close();
                     // Give the client some time to shut down
-                    let _ = timeout(Duration::from_secs(5), conn.as_mut()).await;
+                    drain(conn.as_mut(), &mut state_rx, Duration::from_secs(5)).await;
                     break;
                 },
 
@@ -1890,8 +1913,15 @@ mod test {
 
     /// Runs `streams` requests for a `size`-byte response with a client that gives each stream
     /// `window` bytes of flow-control credit, never reads the bodies and only sends PINGs.
+    /// If `retain` is set, the handler keeps the request body alive in a spawned task.
     /// The connection must be closed by the write timeout and all responses dropped.
-    async fn assert_stalled_responses_are_released(size: usize, window: u32, streams: u32) {
+    async fn assert_stalled_responses_are_released(
+        size: usize,
+        window: u32,
+        streams: u32,
+        retain: bool,
+        opts: ServerOptions,
+    ) {
         use bytes::Bytes;
         use futures::StreamExt;
         use http_body_util::Empty;
@@ -1901,10 +1931,17 @@ mod test {
         let registry = Registry::new();
         let router = Router::new().route(
             "/big",
-            get(move || {
+            get(move |req: Request| {
                 let g = guard(dropped2.clone(), |x| {
                     x.fetch_add(1, Ordering::SeqCst);
                 });
+                if retain {
+                    let body = req.into_body();
+                    tokio::spawn(async move {
+                        let _body = body;
+                        std::future::pending::<()>().await;
+                    });
+                }
                 async move {
                     Body::from_stream(
                         futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![
@@ -1920,9 +1957,8 @@ mod test {
             }),
         );
         let opts = ServerOptions {
-            write_timeout: Some(Duration::from_millis(300)),
             http2_max_streams: streams,
-            ..test_opts()
+            ..opts
         };
         let conn = make_conn(opts, &registry, router, None);
 
@@ -1981,19 +2017,45 @@ mod test {
     /// responses, even with all streams in use.
     #[tokio::test]
     async fn test_conn_handle_h2c_stalled_responses_are_released() {
-        assert_stalled_responses_are_released(1 << 20, 0, 16).await;
+        assert_stalled_responses_are_released(1 << 20, 0, 16, false, stall_opts()).await;
     }
 
     /// Same for a one-byte response
     #[tokio::test]
     async fn test_conn_handle_h2c_stalled_one_byte_response_is_released() {
-        assert_stalled_responses_are_released(1, 0, 1).await;
+        assert_stalled_responses_are_released(1, 0, 1, false, stall_opts()).await;
     }
 
     /// Same for a response that gets credit for all but its last byte
     #[tokio::test]
     async fn test_conn_handle_h2c_response_stalled_at_last_byte_is_released() {
-        assert_stalled_responses_are_released(40000, 39999, 1).await;
+        assert_stalled_responses_are_released(40000, 39999, 1, false, stall_opts()).await;
+    }
+
+    /// Same if something else keeps the request bodies alive, so dropping the stream
+    /// tasks doesn't reset the streams
+    #[tokio::test]
+    async fn test_conn_handle_h2c_stalled_responses_with_retained_requests_are_released() {
+        assert_stalled_responses_are_released(1 << 20, 0, 16, true, stall_opts()).await;
+    }
+
+    /// A response that stalls while the connection is being recycled must close it
+    /// without waiting for the grace period
+    #[tokio::test]
+    async fn test_conn_handle_h2c_stall_during_graceful_shutdown_closes_connection() {
+        let opts = ServerOptions {
+            max_requests_per_conn: Some(1),
+            grace_period: Duration::from_secs(60),
+            ..stall_opts()
+        };
+        assert_stalled_responses_are_released(1 << 20, 0, 1, true, opts).await;
+    }
+
+    fn stall_opts() -> ServerOptions {
+        ServerOptions {
+            write_timeout: Some(Duration::from_millis(300)),
+            ..test_opts()
+        }
     }
 
     /// A download that makes progress must not be reset, even if it takes longer than the
@@ -2049,6 +2111,48 @@ mod test {
 
         res.unwrap();
         assert_eq!(body, data);
+    }
+
+    /// Empty data, trailers and errors are forwarded unchanged and clear the stall tracker
+    #[tokio::test]
+    async fn test_response_body_forwards_other_frames() {
+        use http_body_util::StreamBody;
+
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-foo", http::HeaderValue::from_static("bar"));
+
+        let stall = SendStall::default();
+        SEND_STALL
+            .scope(stall.clone(), async {
+                let frames = vec![
+                    Ok(Frame::data(Bytes::new())),
+                    Ok(Frame::data(Bytes::from_static(b"abc"))),
+                    Ok(Frame::trailers(trailers.clone())),
+                    Err(std::io::Error::other("boom")),
+                ];
+                let mut body = ResponseBody::new(StreamBody::new(futures::stream::iter(frames)));
+
+                let v = body.frame().await.unwrap().unwrap();
+                assert!(v.into_data().unwrap().is_empty());
+                assert!(stall.get().is_none());
+
+                for chunk in [&b"ab"[..], b"c"] {
+                    let v = body.frame().await.unwrap().unwrap();
+                    assert_eq!(v.into_data().unwrap(), chunk);
+                    assert!(stall.get().is_some());
+                    assert!(!body.is_end_stream());
+                }
+
+                let v = body.frame().await.unwrap().unwrap();
+                assert_eq!(v.into_trailers().unwrap(), trailers);
+                assert!(stall.get().is_none());
+
+                stall.set(Some(tokio::time::Instant::now()));
+                assert!(body.frame().await.unwrap().is_err());
+                assert!(stall.get().is_none());
+                assert!(body.frame().await.is_none());
+            })
+            .await;
     }
 
     #[tokio::test]
