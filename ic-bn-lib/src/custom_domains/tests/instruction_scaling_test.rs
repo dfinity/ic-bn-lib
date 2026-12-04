@@ -1,8 +1,9 @@
 //! Measures how many WASM instructions `CanisterState`'s full-scan methods
-//! (`has_next_task`, `fetch_next_task`, `compute_stats`, `domains_nearing_expiration`,
-//! `cleanup_stale_domains`) consume as a function of the number of domains held, then
-//! extrapolates the domain count at which each would hit the IC's 40B-instruction
-//! per-message budget.
+//! (`has_next_task`, `fetch_next_task`, `compute_stats`, `domains_nearing_expiration`)
+//! consume as a function of the number of domains held, then extrapolates the domain count at
+//! which each would hit the IC's 40B-instruction per-message budget. `cleanup_stale_domains`
+//! scans a bounded number of entries per pass instead, so each of its passes is checked against
+//! the budget separately.
 //!
 //! Requires a canister WASM built with the `bench` feature (see `BENCH_CANISTER_WASM_PATH`
 //! in `run_tests.sh`), which adds test-only endpoints to seed synthetic domains directly into
@@ -35,10 +36,9 @@ enum BenchMethod {
     FetchNextTask,
     ComputeStats,
     DomainsNearingExpiration,
-    CleanupStaleDomains,
 }
 
-const METHODS: [(&str, BenchMethod); 5] = [
+const METHODS: [(&str, BenchMethod); 4] = [
     ("has_next_task", BenchMethod::HasNextTask),
     ("fetch_next_task", BenchMethod::FetchNextTask),
     ("compute_stats", BenchMethod::ComputeStats),
@@ -46,7 +46,6 @@ const METHODS: [(&str, BenchMethod); 5] = [
         "domains_nearing_expiration",
         BenchMethod::DomainsNearingExpiration,
     ),
-    ("cleanup_stale_domains", BenchMethod::CleanupStaleDomains),
 ];
 
 async fn seed_up_to(env: &TestEnv, target: u64, mut current: u64) -> anyhow::Result<u64> {
@@ -187,16 +186,21 @@ async fn seed_expired(env: &TestEnv, count: u64, issued: bool) -> anyhow::Result
 
 /// Each pass of a `cleanup_stale_domains` sweep must stay within the budget however many entries
 /// expired, and one sweep must remove all of them. Live entries are ordered before the expired
-/// ones, so that the first pass reaches both its scan and removal limits and the passes resuming
-/// from it reach the removal limit. The first expired entries are issued ones, whose removal also
-/// deletes a stored certificate, so that the first pass is the costliest one possible.
+/// ones, so that the first pass reaches its scan, rewrite and removal limits and the passes
+/// resuming from it reach the removal limit. Some live entries hold exhausted legacy tasks and
+/// oversized failure reasons, which are rewritten, and the first expired entries are issued ones,
+/// whose removal also deletes a stored certificate, so that the first pass is the costliest one
+/// possible.
 #[ignore]
 #[tokio::test]
 async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result<()> {
     // The scan limit (100,000) minus the removal limit (5,000) of a pass
     const LIVE_DOMAINS: u64 = 95_000;
+    // The rewrite limit of a pass
+    const EXHAUSTED_DOMAINS: u64 = 1_000;
     const NEVER_ISSUED_DOMAINS: u64 = 50_000;
     const ISSUED_DOMAINS: u64 = 50_000;
+    const REASON_LEN: u64 = 4096;
 
     init_logging();
 
@@ -206,7 +210,8 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
     // Live entries (`bench-{i}.test`) are ordered before the issued expired ones
     // (`bench-cert-expired-{i}.test`), which are ordered before the never-issued ones
     // (`bench-expired-{i}.test`)
-    seed_up_to(&env, LIVE_DOMAINS, 0).await?;
+    seed_exhausted(&env, EXHAUSTED_DOMAINS, REASON_LEN).await?;
+    seed_up_to(&env, LIVE_DOMAINS, EXHAUSTED_DOMAINS).await?;
     seed_expired(&env, NEVER_ISSUED_DOMAINS, false).await?;
     seed_expired(&env, ISSUED_DOMAINS, true).await?;
 
@@ -236,6 +241,27 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
     }
     assert_eq!(remaining, 0, "a sweep left expired domains");
     assert_eq!(domain_count(&env).await?, LIVE_DOMAINS);
+
+    Ok(())
+}
+
+/// Seeds `count` live entries that `cleanup_stale_domains` has to rewrite, keyed like those of
+/// `seed_up_to` (see `bench_seed_exhausted_domains`)
+async fn seed_exhausted(env: &TestEnv, count: u64, reason_len: u64) -> anyhow::Result<()> {
+    let mut current = 0;
+    while current < count {
+        let chunk = (count - current).min(SEED_CHUNK);
+        env.pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_seed_exhausted_domains",
+                Encode!(&chunk, &current, &reason_len)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_seed_exhausted_domains failed: {e}"))?;
+        current += chunk;
+    }
 
     Ok(())
 }

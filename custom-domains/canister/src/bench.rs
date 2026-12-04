@@ -9,7 +9,8 @@
 use candid::{CandidType, Principal};
 use ic_cdk::{api::instruction_counter, call::Call, update};
 use ic_custom_domains_canister_api::{
-    EXPIRED_DOMAIN_EXPIRATION_TIME, TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    EXPIRED_DOMAIN_EXPIRATION_TIME, MAX_TASK_FAILURES, TaskFailReason, TaskKind,
+    UNREGISTERED_DOMAIN_EXPIRATION_TIME,
 };
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
@@ -25,7 +26,6 @@ pub enum BenchMethod {
     FetchNextTask,
     ComputeStats,
     DomainsNearingExpiration,
-    CleanupStaleDomains,
 }
 
 /// Inserts `count` synthetic domain entries (keyed `bench-{start_index..start_index+count}.test`)
@@ -41,6 +41,31 @@ fn bench_seed_domains(count: u64, start_index: u64) {
             let mut entry = DomainEntry::new(None, now);
             entry.not_before = Some(now.saturating_sub(1_000_000));
             entry.not_after = Some(now + 1_000_000_000);
+            state
+                .domains
+                .insert(format!("bench-{}.test", start_index + i), entry);
+        }
+    });
+}
+
+/// Inserts `count` live entries like `bench_seed_domains` does, but each holding a pending task
+/// that ran out of retries before that cap applied to it (so `cleanup_stale_domains` has to
+/// rewrite it), along with a failure reason of `reason_len` bytes, like those stored before
+/// failure reasons were bounded.
+#[update]
+fn bench_seed_exhausted_domains(count: u64, start_index: u64, reason_len: u64) {
+    let now = get_time_secs();
+
+    with_state_mut(|state| {
+        for i in 0..count {
+            let mut entry = DomainEntry::new(Some(TaskKind::Update), now);
+            entry.not_before = Some(now.saturating_sub(1_000_000));
+            entry.not_after = Some(now + 1_000_000_000);
+            entry.failures_count = MAX_TASK_FAILURES;
+            entry.last_fail_time = Some(now);
+            entry.last_failure_reason = Some(TaskFailReason::GenericFailure(
+                "x".repeat(reason_len as usize),
+            ));
             state
                 .domains
                 .insert(format!("bench-{}.test", start_index + i), entry);
@@ -120,9 +145,6 @@ fn bench_measure(method: BenchMethod) -> u64 {
         }
         BenchMethod::DomainsNearingExpiration => {
             let _ = state.domains_nearing_expiration(now);
-        }
-        BenchMethod::CleanupStaleDomains => {
-            let _ = state.cleanup_stale_domains(now, None);
         }
     });
 

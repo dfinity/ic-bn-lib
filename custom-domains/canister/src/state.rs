@@ -44,8 +44,9 @@ pub const MAX_EXPIRING_DOMAINS_BYTES: usize = 256 * 1024;
 /// Maximum length (in bytes) of the message of a stored task failure reason
 const MAX_FAILURE_REASON_LEN: usize = 512;
 
-/// Maximum number of entries whose oversized failure reasons are shortened per cleanup run
-const MAX_BOUNDED_ENTRIES_PER_CLEANUP: usize = 1000;
+/// Maximum number of entries rewritten per cleanup run, to drop their exhausted tasks or shorten
+/// their oversized failure reasons (the next run of the sweep resumes)
+const MAX_UPDATED_ENTRIES_PER_CLEANUP: usize = 1000;
 
 /// Maximum number of stale entries removed per cleanup run, so that a run's cost does not
 /// depend on how many entries expired at once (the next run of the sweep resumes)
@@ -549,8 +550,9 @@ impl CanisterState {
     /// `submit_task_result` (e.g. rate-limited more than `MAX_TASK_FAILURES` times before
     /// that cap applied to them), so the domain can be resubmitted or removed.
     /// A run scans from `start_key` (or the first entry) at most
-    /// `MAX_SCANNED_ENTRIES_PER_CLEANUP` entries and removes at most
-    /// `MAX_REMOVED_ENTRIES_PER_CLEANUP` of them. Returns the key the next run of the sweep
+    /// `MAX_SCANNED_ENTRIES_PER_CLEANUP` entries, removes at most
+    /// `MAX_REMOVED_ENTRIES_PER_CLEANUP` of them and rewrites at most
+    /// `MAX_UPDATED_ENTRIES_PER_CLEANUP` of them. Returns the key the next run of the sweep
     /// has to start from, or `None` once the sweep reached the end of the registry.
     pub fn cleanup_stale_domains(
         &mut self,
@@ -560,7 +562,6 @@ impl CanisterState {
         let mut domains_to_remove = Vec::new();
         let mut next_key = None;
         let mut domains_to_update = Vec::new();
-        let mut bounded_entries = 0;
 
         let domains_iter = match &start_key {
             Some(start_key) => self
@@ -609,14 +610,14 @@ impl CanisterState {
                 continue;
             }
 
-            // Shorten failure reasons stored before they were bounded. Rewriting such an entry
-            // decodes its oversized value again, so only a limited number is done per run
-            // (the next runs resume, as shortened entries are no longer oversized).
-            let reasons_bounded = bounded_entries < MAX_BOUNDED_ENTRIES_PER_CLEANUP
-                && domain_entry.bound_failure_reasons();
-            bounded_entries += usize::from(reasons_bounded);
+            // Shorten failure reasons stored before they were bounded
+            let reasons_bounded = domain_entry.bound_failure_reasons();
 
             if task_exhausted || reasons_bounded {
+                if domains_to_update.len() >= MAX_UPDATED_ENTRIES_PER_CLEANUP {
+                    next_key = Some(domain);
+                    break;
+                }
                 domains_to_update.push((domain, domain_entry));
             }
         }
@@ -3656,7 +3657,7 @@ mod tests {
     fn test_cleanup_bounds_a_limited_number_of_legacy_failure_reasons_per_run() {
         let mut state = create_test_empty_state();
         let renewal_at = 100_000;
-        let total = MAX_BOUNDED_ENTRIES_PER_CLEANUP + 5;
+        let total = MAX_UPDATED_ENTRIES_PER_CLEANUP + 5;
         let legacy = "x".repeat(MAX_FAILURE_REASON_LEN + 1);
         for i in 0..total {
             let domain = format!("d{i}.com");
@@ -3677,9 +3678,38 @@ mod tests {
         };
 
         state.cleanup_stale_domains(renewal_at, None);
-        assert_eq!(oversized(&state), total - MAX_BOUNDED_ENTRIES_PER_CLEANUP);
+        assert_eq!(oversized(&state), total - MAX_UPDATED_ENTRIES_PER_CLEANUP);
         state.cleanup_stale_domains(renewal_at, None);
         assert_eq!(oversized(&state), 0);
+        assert_eq!(state.domains.len(), total as u64);
+    }
+
+    #[test]
+    fn test_cleanup_drops_a_limited_number_of_exhausted_tasks_per_run() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        let total = MAX_UPDATED_ENTRIES_PER_CLEANUP + 5;
+        for i in 0..total {
+            let domain = format!("d{i}.com");
+            insert_registered(&mut state, &domain, renewal_at);
+            let mut entry = state.domains.get(&domain).unwrap();
+            entry.task = Some(TaskKind::Update);
+            entry.failures_count = MAX_TASK_FAILURES;
+            state.domains.insert(domain, entry);
+        }
+        let with_task = |state: &CanisterState| {
+            state
+                .domains
+                .iter()
+                .filter(|e| e.value().task.is_some())
+                .count()
+        };
+
+        let next_key = state.cleanup_stale_domains(renewal_at, None);
+        assert!(next_key.is_some());
+        assert_eq!(with_task(&state), total - MAX_UPDATED_ENTRIES_PER_CLEANUP);
+        assert_eq!(state.cleanup_stale_domains(renewal_at, next_key), None);
+        assert_eq!(with_task(&state), 0);
         assert_eq!(state.domains.len(), total as u64);
     }
 
