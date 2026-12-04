@@ -302,26 +302,49 @@ impl ConnInfo {
 }
 
 /// Drives the connection after its graceful shutdown has started, until it finishes,
-/// `dur` passes or an HTTP/2 response stalls (see [`ConnExecutor`]).
+/// `dur` passes, `forceful` is cancelled or, if `stop_on_stall` is set, an HTTP/2 response
+/// stalls (see [`ConnExecutor`]). If `graceful` is given and gets cancelled, the deadline
+/// is brought forward to its grace period, if that is sooner.
 /// The connection must still be polled for the shutdown to proceed, its result doesn't matter.
 fn drain<'a, F: Future + Send + 'a>(
     mut conn: Pin<&'a mut F>,
     state_rx: &'a mut UnboundedReceiver<RequestState>,
     dur: Duration,
+    stop_on_stall: bool,
+    forceful: &'a CancellationToken,
+    graceful: Option<(&'a CancellationToken, Duration)>,
 ) -> impl Future<Output = ()> + Send + 'a {
-    let fut = poll_fn(move |cx| {
+    let mut forceful = Box::pin(forceful.cancelled());
+    let mut graceful = graceful.map(|(t, d)| (Box::pin(t.cancelled()), d));
+    let mut deadline = Box::pin(sleep(dur));
+
+    poll_fn(move |cx| {
+        if forceful.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+
+        if let Some((token, grace)) = &mut graceful
+            && token.as_mut().poll(cx).is_ready()
+        {
+            let v = tokio::time::Instant::now() + *grace;
+            if v < deadline.deadline() {
+                deadline.as_mut().reset(v);
+            }
+            graceful = None;
+        }
+
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+
         while let Poll::Ready(Some(v)) = state_rx.poll_recv(cx) {
-            if matches!(v, RequestState::Stalled) {
+            if stop_on_stall && matches!(v, RequestState::Stalled) {
                 return Poll::Ready(());
             }
         }
 
         conn.as_mut().poll(cx).map(|_| ())
-    });
-
-    async move {
-        let _ = timeout(dur, fut).await;
-    }
+    })
 }
 
 pub(crate) struct Conn {
@@ -638,7 +661,8 @@ impl Conn {
                     conn.as_mut().graceful_shutdown();
 
                     // Wait for the grace period to finish or connection to complete.
-                    drain(conn.as_mut(), &mut state_rx, self.options.grace_period).await;
+                    let dur = self.options.grace_period;
+                    drain(conn.as_mut(), &mut state_rx, dur, true, &self.token_forceful, None).await;
                     break;
                 },
 
@@ -672,10 +696,12 @@ impl Conn {
                         RequestState::Stalled => {
                             debug!("{self}: HTTP/2 response stalled for more than the write timeout, closing");
 
-                            // Give the other requests one more write timeout to finish
+                            // Give the other requests one more write timeout to finish,
+                            // even if more of them stall, unless the server shuts down
                             conn.as_mut().graceful_shutdown();
                             let dur = self.options.write_timeout.unwrap_or_default();
-                            drain(conn.as_mut(), &mut state_rx, dur).await;
+                            let graceful = (&self.token_graceful, self.options.grace_period);
+                            drain(conn.as_mut(), &mut state_rx, dur, false, &self.token_forceful, Some(graceful)).await;
                             break;
                         }
                     }
@@ -688,7 +714,8 @@ impl Conn {
                     // Signal that we're closing
                     conn.as_mut().graceful_shutdown();
                     // Give the client some time to shut down
-                    drain(conn.as_mut(), &mut state_rx, Duration::from_secs(5)).await;
+                    let dur = Duration::from_secs(5);
+                    drain(conn.as_mut(), &mut state_rx, dur, true, &self.token_forceful, None).await;
                     break;
                 },
 
@@ -2049,6 +2076,135 @@ mod test {
             ..stall_opts()
         };
         assert_stalled_responses_are_released(1 << 20, 0, 1, true, opts).await;
+    }
+
+    /// Router for the stall drain tests: `/big` returns 1MB and keeps the request body alive
+    /// forever in a spawned task, `/wait` returns an empty response after 750ms
+    fn stall_drain_router() -> Router {
+        Router::new()
+            .route(
+                "/big",
+                get(|req: Request| async move {
+                    let body = req.into_body();
+                    tokio::spawn(async move {
+                        let _body = body;
+                        std::future::pending::<()>().await;
+                    });
+                    vec![0u8; 1 << 20]
+                }),
+            )
+            .route(
+                "/wait",
+                get(|| async {
+                    sleep(Duration::from_millis(750)).await;
+                    StatusCode::NO_CONTENT
+                }),
+            )
+    }
+
+    /// Sends the requests for `paths` concurrently over h2c with a client that gives no
+    /// flow-control credit and sends PINGs, returns the response statuses (or `None` on error)
+    async fn stall_drain_client(client: TcpStream, paths: &[&str]) -> Vec<Option<StatusCode>> {
+        use bytes::Bytes;
+        use http_body_util::Empty;
+
+        let (sender, h2) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .initial_stream_window_size(0)
+            .keep_alive_interval(Duration::from_millis(50))
+            .keep_alive_while_idle(true)
+            .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(h2);
+
+        let resps = futures::future::join_all(paths.iter().map(|path| {
+            let mut sender = sender.clone();
+            async move {
+                let req = http::Request::builder()
+                    .uri(format!("http://foo.bar{path}"))
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                sender.send_request(req).await.ok()
+            }
+        }))
+        .await;
+
+        // Keep the responses and the sender until the server closes the connection,
+        // dropping them would make the client end the streams
+        let _ = driver.await;
+        drop(sender);
+        resps
+            .iter()
+            .map(|x| x.as_ref().map(|x| x.status()))
+            .collect()
+    }
+
+    /// Several responses stalling at once must not cut short the grace period that the
+    /// other requests get after the first stall
+    #[tokio::test]
+    async fn test_conn_handle_h2c_simultaneous_stalls_keep_grace_period() {
+        let registry = Registry::new();
+        let opts = ServerOptions {
+            write_timeout: Some(Duration::from_millis(500)),
+            ..test_opts()
+        };
+        let conn = make_conn(opts, &registry, stall_drain_router(), None);
+        let (client, server) = tcp_pair().await;
+
+        let (res, statuses) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                conn.handle(Box::new(server)),
+                stall_drain_client(client, &["/big", "/big", "/wait"])
+            )
+        })
+        .await
+        .expect("connection was not closed");
+
+        res.unwrap();
+        assert_eq!(statuses[2], Some(StatusCode::NO_CONTENT));
+    }
+
+    /// Cancelling the connection or shutting the server down must cut short the time
+    /// that the other requests get after a stall
+    #[tokio::test]
+    async fn test_conn_handle_h2c_stall_drain_honors_cancellation() {
+        for forceful in [true, false] {
+            let registry = Registry::new();
+            let opts = ServerOptions {
+                write_timeout: Some(Duration::from_secs(1)),
+                grace_period: Duration::from_millis(100),
+                ..test_opts()
+            };
+            let conn = make_conn(opts, &registry, stall_drain_router(), None);
+            let (client, server) = tcp_pair().await;
+
+            let start = Instant::now();
+            let (res, _, ()) = timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    conn.handle(Box::new(server)),
+                    stall_drain_client(client, &["/big"]),
+                    async {
+                        // After the stall, while the retained request keeps the connection open
+                        sleep(Duration::from_millis(1300)).await;
+                        if forceful {
+                            conn.token_forceful.cancel();
+                        } else {
+                            conn.token_graceful.cancel();
+                        }
+                    }
+                )
+            })
+            .await
+            .expect("connection was not closed");
+
+            res.unwrap();
+            // Without the cancellation it would take 2s: the stall and one more write timeout
+            assert!(
+                start.elapsed() < Duration::from_millis(1800),
+                "forceful: {forceful}"
+            );
+        }
     }
 
     fn stall_opts() -> ServerOptions {
