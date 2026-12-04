@@ -52,9 +52,11 @@ impl BackendService {
             self.validator.validate(&fqdn).await?
         };
 
-        // Carry forward only the caller-supplied (bypass) canister ID, not the resolved
-        // one. The worker uses this field to decide whether to trust it or derive it from DNS
-        let task = InputTask::new(task, fqdn, wildcard, canister_id);
+        // Carry forward only the caller-supplied (bypass) canister ID as `canister_id`. The
+        // worker uses this field to decide whether to trust it or derive it from DNS.
+        // The resolved one only tells the canister whose task it is, to schedule fairly.
+        let task = InputTask::new(task, fqdn, wildcard, canister_id)
+            .with_validated_canister_id(resolved_canister_id);
 
         self.repository.try_add_task(task).await?;
         Ok(resolved_canister_id)

@@ -99,6 +99,7 @@ impl TestEnv {
             kind,
             wildcard: None,
             canister_id: None,
+            validated_canister_id: None,
         };
         let arg = Encode!(&task)?;
 

@@ -31,6 +31,11 @@ const KNOWN_DOMAINS_MAX_SIZE: usize = 64 * 1024;
 /// Maximum time to spend reading the canister's `/.well-known/ic-domains` body
 const KNOWN_DOMAINS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum time for a whole request for the canister's `/.well-known/ic-domains` (body
+/// included), so that trying each validation domain in turn fits in a worker's time limit for
+/// validation (see `WorkerConfig::validation_timeout`)
+const KNOWN_DOMAINS_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// DNS validator for custom domain registration.
 ///
 /// Validates that a domain is properly configured for custom domain registration
@@ -112,7 +117,10 @@ impl Validator {
         dns_opts.opts.cache_size = 0;
         let resolver = Resolver::new(dns_opts).context("unable to create Resolver")?;
 
-        let http_opts = ClientOptions::default();
+        let http_opts = ClientOptions {
+            timeout: KNOWN_DOMAINS_REQUEST_TIMEOUT,
+            ..ClientOptions::default()
+        };
         let http_resolver = SingleResolver::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         let client = ReqwestClient::new(http_opts, Some(http_resolver))
             .context("unable to create HTTP client")?;
