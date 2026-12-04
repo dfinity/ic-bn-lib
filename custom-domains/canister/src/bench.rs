@@ -83,16 +83,16 @@ fn bench_seed_unissued_domains(count: u64, start_index: u64, reason_len: u64) {
     });
 }
 
-/// Inserts a domain with an issued certificate under `name`
+/// Inserts a domain with an issued certificate under `name`, nearing expiration if `expiring`
 #[update]
-fn bench_seed_certified_domain(name: String) {
+fn bench_seed_certified_domain(name: String, expiring: bool) {
     let now = get_time_secs();
 
     with_state_mut(|state| {
         let mut entry = DomainEntry::new(None, now);
         entry.canister_id = Some(Principal::management_canister());
         entry.not_before = Some(now.saturating_sub(1_000_000));
-        entry.not_after = Some(now + 1_000_000_000);
+        entry.not_after = Some(now + if expiring { 1_000 } else { 1_000_000_000 });
         state.domains.insert(name.clone(), entry);
         state.certificates.insert(name, CertificateEntry::default());
     });

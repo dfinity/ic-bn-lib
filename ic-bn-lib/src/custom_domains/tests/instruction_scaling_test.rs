@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use candid::{CandidType, Decode, Encode, Principal};
 use ic_custom_domains_canister_api::{
-    CertificatesPage, ListCertificatesPageError, ListCertificatesPageInput,
+    CertificatesPage, InitArg, ListCertificatesPageError, ListCertificatesPageInput, TaskKind,
 };
 use serde::Deserialize;
 use tracing::info;
@@ -119,6 +119,28 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
+/// Returns the body of `http_request` for `path`, called as an anonymous query
+async fn http_get(env: &TestEnv, path: &str) -> anyhow::Result<String> {
+    let request = HttpRequest {
+        method: "GET".to_string(),
+        url: path.to_string(),
+        headers: vec![],
+        body: vec![],
+    };
+    let result = env
+        .pic
+        .query_call(
+            env.canister_id,
+            Principal::anonymous(),
+            "http_request",
+            Encode!(&request)?,
+        )
+        .await
+        .map_err(|e| anyhow!("http_request failed: {e}"))?;
+
+    Ok(String::from_utf8(Decode!(&result, HttpResponse)?.body)?)
+}
+
 /// Ordinary least-squares fit of `instructions ~= intercept + slope * domains`.
 fn linear_fit(points: &[(f64, f64)]) -> (f64, f64) {
     let n = points.len() as f64;
@@ -210,14 +232,14 @@ async fn seed_unissued(
     Ok(())
 }
 
-async fn seed_certified(env: &TestEnv, names: &[String]) -> anyhow::Result<()> {
+async fn seed_certified(env: &TestEnv, names: &[String], expiring: bool) -> anyhow::Result<()> {
     for name in names {
         env.pic
             .update_call(
                 env.canister_id,
                 env.sender,
                 "bench_seed_certified_domain",
-                Encode!(name)?,
+                Encode!(name, &expiring)?,
             )
             .await
             .map_err(|e| anyhow!("bench_seed_certified_domain failed: {e}"))?;
@@ -306,7 +328,7 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
         format!("{}0500000-certified.test", "u".repeat(220)),
         "z.test".to_string(),
     ];
-    seed_certified(&env, &certified).await?;
+    seed_certified(&env, &certified, false).await?;
     let unissued = MAX_STORED_DOMAINS - certified.len() as u64;
 
     // The largest registry that queries still scan entirely
@@ -352,23 +374,7 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
     env.pic.advance_time(Duration::from_secs(11 * 60)).await;
     env.ticks(100).await;
 
-    let request = HttpRequest {
-        method: "GET".to_string(),
-        url: "/metrics".to_string(),
-        headers: vec![],
-        body: vec![],
-    };
-    let result = env
-        .pic
-        .query_call(
-            env.canister_id,
-            Principal::anonymous(),
-            "http_request",
-            Encode!(&request)?,
-        )
-        .await
-        .map_err(|e| anyhow!("http_request failed: {e}"))?;
-    let metrics = String::from_utf8(Decode!(&result, HttpResponse)?.body)?;
+    let metrics = http_get(&env, "/metrics").await?;
     for (status, count) in [
         ("registered", certified.len() as u64),
         ("failed", unissued),
@@ -399,7 +405,7 @@ async fn test_queries_within_instruction_limit_with_legacy_failure_reasons() -> 
         format!("{}0010000-certified.test", "u".repeat(220)),
         "z.test".to_string(),
     ];
-    seed_certified(&env, &certified).await?;
+    seed_certified(&env, &certified, false).await?;
     seed_unissued(&env, 0, 20_000, 64 * 1024, 500).await?;
 
     let used = measure(&env, BenchMethod::ComputeStats).await?;
@@ -411,6 +417,43 @@ async fn test_queries_within_instruction_limit_with_legacy_failure_reasons() -> 
 
     check_query_methods(&env, "legacy").await?;
     assert_eq!(list_certified(&env).await?, certified);
+
+    // A certificate due for renewal, beyond the entries a query can scan
+    let expiring = "zz-expiring.test".to_string();
+    seed_certified(&env, std::slice::from_ref(&expiring), true).await?;
+
+    // Its renewal is reported as possibly due, and found by the full scan of `fetch_next_task`
+    assert_eq!(env.has_next_task().await?, Ok(true));
+    let task = env
+        .fetch_next_task()
+        .await?
+        .map_err(|e| anyhow!("fetch_next_task failed: {e:?}"))?
+        .ok_or_else(|| anyhow!("no task fetched"))?;
+    assert_eq!(
+        (task.kind, task.domain),
+        (TaskKind::Renew, expiring.clone())
+    );
+
+    // `/expired_domains` serves the list last refreshed by a timer, at install and periodically
+    assert_eq!(http_get(&env, "/expired_domains").await?, "");
+    env.pic.advance_time(Duration::from_secs(11 * 60)).await;
+    env.ticks(100).await;
+    assert_eq!(http_get(&env, "/expired_domains").await?, expiring);
+
+    // and right after an upgrade, which clears it
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: None
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
+    env.ticks(10).await;
+    assert_eq!(http_get(&env, "/expired_domains").await?, expiring);
 
     Ok(())
 }
