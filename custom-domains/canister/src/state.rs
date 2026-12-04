@@ -89,17 +89,17 @@ fn task_group(entry: &DomainEntry) -> TaskGroup {
     }
 }
 
-/// Round-robin queue of the task groups waiting for a dispatch. A group joins it when one of
-/// its tasks is queued, goes to its back after each turn if it has other tasks waiting, and
-/// leaves it otherwise. Kept apart from the domain entries, so that removing or retargeting an
-/// entry doesn't change its group's place. It is not kept across upgrades, which only resets
+/// Round-robin queue of the task groups waiting for a dispatch. A group joins its back when one
+/// of its tasks is queued, goes to its back again after each turn if it has other tasks waiting,
+/// and leaves it otherwise. Kept apart from the domain entries, so that removing or retargeting
+/// an entry doesn't change its group's place. It is not kept across upgrades, which only resets
 /// the order.
 #[derive(Debug, Default)]
 pub struct GroupQueue {
     /// Sequence number of the last group to join the queue
     last_seq: u64,
-    /// When and as which one each waiting group last joined the queue (its place in it)
-    groups: HashMap<TaskGroup, (UtcTimestamp, u64)>,
+    /// The sequence number each waiting group last joined the queue with (its place in it)
+    groups: HashMap<TaskGroup, u64>,
 }
 
 /// A task still taken had its lease expire without a result (e.g. the worker failed before
@@ -471,8 +471,8 @@ impl CanisterState {
             self.domains.insert(domain, domain_entry);
         }
 
-        // Groups no longer waiting leave the queue, and groups now waiting join it when their
-        // oldest tasks were queued
+        // Groups no longer waiting leave the queue, and groups now waiting join its back, in the
+        // order their oldest tasks were queued
         let queue = &mut self.group_queue;
         queue
             .groups
@@ -483,11 +483,9 @@ impl CanisterState {
             .map(|(group, ((_, queued_at), domain, _))| ((*queued_at, domain), group))
             .collect();
         joining.sort_by_key(|(task, _)| *task);
-        for ((queued_at, _), group) in joining {
+        for (_, group) in joining {
             queue.last_seq += 1;
-            queue
-                .groups
-                .insert(group.clone(), (queued_at, queue.last_seq));
+            queue.groups.insert(group.clone(), queue.last_seq);
         }
 
         // Schedule the oldest task of the group first in the queue, renewal-critical tasks
@@ -523,7 +521,7 @@ impl CanisterState {
                 // waiting, and leaves it otherwise
                 if pending > 1 {
                     queue.last_seq += 1;
-                    queue.groups.insert(group, (now, queue.last_seq));
+                    queue.groups.insert(group, queue.last_seq);
                 } else {
                     queue.groups.remove(&group);
                 }
@@ -883,7 +881,11 @@ impl CanisterState {
                         rate_limit_failures_count: entry.rate_limit_failures_count,
                     });
 
-                if task.validated_canister_id.is_some() {
+                // An `Issue`/`Update` without one (from an older client) clears the validated
+                // canister of a previous task, so it isn't grouped by a stale one
+                if task.validated_canister_id.is_some()
+                    || matches!(task.kind, TaskKind::Issue | TaskKind::Update)
+                {
                     entry.validated_canister_id = task.validated_canister_id;
                 }
 
@@ -2457,6 +2459,63 @@ mod tests {
 
         let entry = state.domains.get(&"test.com".to_string()).unwrap();
         assert_eq!(task_group(&entry), TaskGroup::Canister(target));
+    }
+
+    #[test]
+    fn test_update_without_validated_canister_is_grouped_by_the_confirmed_one() {
+        let mut state = create_test_empty_state();
+        let confirmed = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+        let stale = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+
+        // A domain registered for `confirmed` (see `insert_registered`), whose last task was
+        // validated against another canister
+        insert_registered(&mut state, "test.com", 1_000_000);
+        let mut entry = state.domains.get(&"test.com".to_string()).unwrap();
+        entry.validated_canister_id = Some(stale);
+        state.domains.insert("test.com".to_string(), entry);
+
+        // An `Update` from a client that doesn't send the validated canister
+        state
+            .try_add_task(input_task("test.com", TaskKind::Update), 1000)
+            .unwrap();
+
+        let entry = state.domains.get(&"test.com".to_string()).unwrap();
+        assert_eq!(task_group(&entry), TaskGroup::Canister(confirmed));
+    }
+
+    #[test]
+    fn test_retried_group_rejoins_behind_waiting_groups() {
+        let mut state = create_test_empty_state();
+        let task_for = |domain: &str, canister: u8| InputTask {
+            validated_canister_id: Some(Principal::from_slice(&[canister])),
+            ..input_task(domain, TaskKind::Issue)
+        };
+
+        // A single task of one canister, queued before a backlog of another
+        state.try_add_task(task_for("b1.com", 1), 1).unwrap();
+        for i in 1..=3 {
+            state
+                .try_add_task(task_for(&format!("a{i}.com"), 0), 2)
+                .unwrap();
+        }
+        let task = state.fetch_next_task(10).unwrap().unwrap();
+        assert_eq!(task.domain, "b1.com");
+
+        // It fails before the backlog's turn and is retried after its back-off
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::Timeout { duration_secs: 1 },
+            11,
+        );
+        let mut dispatched = vec![state.fetch_next_task(12).unwrap().unwrap().domain];
+        let retry_at = 11 + MIN_TASK_RETRY_DELAY.as_secs();
+        for _ in 0..2 {
+            dispatched.push(state.fetch_next_task(retry_at).unwrap().unwrap().domain);
+        }
+
+        // The retry waits for the turn of the backlog, which was waiting since its last one
+        assert_eq!(dispatched, ["a1.com", "a2.com", "b1.com"]);
     }
 
     #[test]
