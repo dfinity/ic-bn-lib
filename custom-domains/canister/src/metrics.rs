@@ -11,7 +11,7 @@ use prometheus::{
     register_gauge_with_registry, register_int_gauge_with_registry,
 };
 
-use crate::state::{UtcTimestamp, with_state};
+use crate::state::{MAX_QUERY_SCANNED_ENTRIES, UtcTimestamp, with_state};
 
 pub const TRY_ADD_TASK_FUNC: &str = "try_add_task";
 pub const FETCH_NEXT_TASK_FUNC: &str = "fetch_next_task";
@@ -143,25 +143,46 @@ pub fn recompute_metrics(now: UtcTimestamp) {
         cell.stable_memory_size.borrow_mut().set(memory);
         cell.cycle_balance.set(canister_cycle_balance() as f64);
 
-        let stats = with_state(|state| state.compute_stats(now));
-
-        cell.domains_nearing_expiration
-            .set(stats.domains_nearing_expiration as i64);
-
-        for (status, count) in stats.registrations.iter() {
-            let status: &'static str = status.into();
-            cell.domains_total
-                .with_label_values(&[status])
-                .set(*count as f64);
-        }
-
-        for (task_status, count) in stats.tasks.iter() {
-            let (status, task_kind) = task_status.as_str_pair();
-            cell.tasks_total
-                .with_label_values(&[task_kind, status])
-                .set(*count as f64);
+        // If the registry is too large for a query to scan (see `query_scan_exhausted`), the
+        // stats last stored by `refresh_domain_stats` are exported instead
+        if with_state(|state| state.domains.len()) <= MAX_QUERY_SCANNED_ENTRIES {
+            set_domain_stats(&cell, now, true);
         }
     });
+}
+
+/// Recomputes and stores the registry-wide stats. Run periodically in replicated mode, whose
+/// instruction limit a full scan fits into. Returns the number of domains nearing expiration.
+pub fn refresh_domain_stats(now: UtcTimestamp) -> Option<u32> {
+    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now, false))
+}
+
+fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp, in_query: bool) -> Option<u32> {
+    let stats = with_state(|state| state.compute_stats(now, in_query))?;
+
+    metrics
+        .domains_nearing_expiration
+        .set(stats.domains_nearing_expiration as i64);
+
+    for (status, count) in stats.registrations.iter() {
+        let status: &'static str = status.into();
+        metrics
+            .domains_total
+            .with_label_values(&[status])
+            .set(*count as f64);
+    }
+
+    // Drop the counts of task statuses that no longer occur, which stored stats would keep
+    metrics.tasks_total.reset();
+    for (task_status, count) in stats.tasks.iter() {
+        let (status, task_kind) = task_status.as_str_pair();
+        metrics
+            .tasks_total
+            .with_label_values(&[task_kind, status])
+            .set(*count as f64);
+    }
+
+    Some(stats.domains_nearing_expiration)
 }
 
 #[cfg(test)]
@@ -669,5 +690,40 @@ tasks_total{status=\"pending\",task_kind=\"issue\"} 2
         assert_eq!(SUBMIT_TASK_RESULT_FUNC, "submit_task_result");
         assert_eq!(SUCCESS_STATUS, "success");
         assert_eq!(FAILURE_STATUS, "failure");
+    }
+
+    /// Stats a query can't compute keep the stored ones, and a refresh drops the series of task
+    /// statuses that no longer occur.
+    #[test]
+    fn test_domain_stats_are_kept_by_exhausted_query_scans_and_replaced_by_refreshes() {
+        use crate::state::{DomainEntry, with_state_mut};
+
+        let m = CanisterMetrics::new().unwrap();
+        let now = 10_000;
+        with_state_mut(|state| {
+            for i in 0..=MAX_QUERY_SCANNED_ENTRIES {
+                state
+                    .domains
+                    .insert(format!("{i:06}.com"), DomainEntry::new(None, now));
+            }
+            let issue = DomainEntry::new(Some(TaskKind::Issue), now);
+            state.domains.insert("issue.com".to_string(), issue);
+        });
+        let issue_series = "task_kind=\"issue\"} 1\n";
+
+        set_domain_stats(&m, now, false);
+        assert!(encode(&m).contains(issue_series));
+
+        with_state_mut(|state| {
+            let delete = DomainEntry::new(Some(TaskKind::Delete), now);
+            state.domains.insert("issue.com".to_string(), delete)
+        });
+        set_domain_stats(&m, now, true);
+        assert!(encode(&m).contains(issue_series));
+
+        set_domain_stats(&m, now, false);
+        let text = encode(&m);
+        assert!(!text.contains("task_kind=\"issue\""), "{text}");
+        assert!(text.contains("task_kind=\"delete\"} 1\n"), "{text}");
     }
 }

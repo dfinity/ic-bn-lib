@@ -420,6 +420,8 @@ service: (InitArg) -> {
   //
   // The response includes a `next_key` field that can be used as `start_key`
   // for the following page. When `next_key` is null, there are no more results.
+  // A page may hold fewer than `limit` (or no) items while `next_key` is not null, as
+  // the number of domain entries read per call is bounded.
   //
   // Default limit: 100 domains per page
   // Maximum limit: 400 domains per page

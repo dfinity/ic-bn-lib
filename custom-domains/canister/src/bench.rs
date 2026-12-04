@@ -9,23 +9,33 @@
 use candid::{CandidType, Principal};
 use ic_cdk::{api::instruction_counter, call::Call, update};
 use ic_custom_domains_canister_api::{
-    EXPIRED_DOMAIN_EXPIRATION_TIME, MAX_TASK_FAILURES, TaskFailReason, TaskKind,
-    UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
+    TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
 };
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
 
 use crate::{
     get_time_secs,
-    state::{CertificateEntry, DomainEntry, with_state, with_state_mut},
+    metrics::export_metrics_as_http_response,
+    state::{
+        CertificateEntry, DomainEntry, export_expiring_domains_as_http_response, with_state,
+        with_state_mut,
+    },
 };
 
-#[derive(CandidType, Deserialize, Clone, Copy, Debug)]
+#[derive(CandidType, Deserialize, Clone, Debug)]
 pub enum BenchMethod {
     HasNextTask,
     FetchNextTask,
     ComputeStats,
     DomainsNearingExpiration,
+    /// `list_certificates_page` from the given start key, with the default limit
+    ListCertificatesPage(Option<String>),
+    /// What `http_request` runs for `/metrics`
+    MetricsHttpRequest,
+    /// What `http_request` runs for `/expired_domains`
+    ExpiredDomainsHttpRequest,
 }
 
 /// Inserts `count` synthetic domain entries (keyed `bench-{start_index..start_index+count}.test`)
@@ -44,6 +54,31 @@ fn bench_seed_domains(count: u64, start_index: u64) {
             state
                 .domains
                 .insert(format!("bench-{}.test", start_index + i), entry);
+        }
+    });
+}
+
+/// Inserts `count` never-issued domain entries (keyed `{prefix}{start_index..start_index+count}
+/// .unissued.test`, with a long common prefix so that they sort as one block) shaped to be
+/// costly to read: long names and failure reasons of `reason_len` bytes (at most 512 are
+/// stored since failure reasons are bounded, more only by earlier versions). Their `Issue`
+/// tasks ran out of retries and were dropped, so none of them is dispatchable.
+#[update]
+fn bench_seed_unissued_domains(count: u64, start_index: u64, reason_len: u64) {
+    let now = get_time_secs();
+    let prefix = "u".repeat(220);
+    let reason = "x".repeat(reason_len as usize);
+
+    with_state_mut(|state| {
+        for i in 0..count {
+            let mut entry = DomainEntry::new(None, now);
+            entry.last_fail_time = Some(now);
+            entry.failures_count = MAX_TASK_FAILURES;
+            entry.last_failure_reason = Some(TaskFailReason::GenericFailure(reason.clone()));
+            state.domains.insert(
+                format!("{prefix}{:07}.unissued.test", start_index + i),
+                entry,
+            );
         }
     });
 }
@@ -70,6 +105,26 @@ fn bench_seed_exhausted_domains(count: u64, start_index: u64, reason_len: u64) {
                 .domains
                 .insert(format!("bench-{}.test", start_index + i), entry);
         }
+    });
+}
+
+/// Inserts a domain with an issued certificate under `name`, nearing expiration if `expiring`,
+/// stored like those of `bench_seed_expired_domains`
+#[update]
+fn bench_seed_certified_domain(name: String, expiring: bool) {
+    let now = get_time_secs();
+
+    with_state_mut(|state| {
+        let mut entry = DomainEntry::new(None, now);
+        entry.canister_id = Some(Principal::management_canister());
+        entry.not_before = Some(now.saturating_sub(1_000_000));
+        entry.not_after = Some(now + if expiring { 1_000 } else { 1_000_000_000 });
+        state.domains.insert(name.clone(), entry);
+        let cert = CertificateEntry {
+            enc_cert: vec![0xff; 8192],
+            enc_priv_key: vec![0xff; 512],
+        };
+        state.certificates.insert(name, cert);
     });
 }
 
@@ -133,20 +188,33 @@ fn bench_measure(method: BenchMethod) -> u64 {
     let now = get_time_secs();
     let start = instruction_counter();
 
-    with_state_mut(|state| match method {
+    match method {
         BenchMethod::HasNextTask => {
-            let _ = state.has_next_task(now);
+            let _ = with_state(|state| state.has_next_task(now));
         }
         BenchMethod::FetchNextTask => {
-            let _ = state.fetch_next_task(now);
+            let _ = with_state_mut(|state| state.fetch_next_task(now));
         }
         BenchMethod::ComputeStats => {
-            let _ = state.compute_stats(now);
+            let _ = with_state(|state| state.compute_stats(now, false));
         }
         BenchMethod::DomainsNearingExpiration => {
-            let _ = state.domains_nearing_expiration(now);
+            let _ = with_state(|state| state.domains_nearing_expiration(now, false));
         }
-    });
+        BenchMethod::ListCertificatesPage(start_key) => {
+            let input = ListCertificatesPageInput {
+                start_key,
+                limit: None,
+            };
+            let _ = with_state(|state| state.list_certificates_page(input));
+        }
+        BenchMethod::MetricsHttpRequest => {
+            let _ = export_metrics_as_http_response(now);
+        }
+        BenchMethod::ExpiredDomainsHttpRequest => {
+            let _ = export_expiring_domains_as_http_response(now);
+        }
+    }
 
     instruction_counter() - start
 }

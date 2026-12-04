@@ -17,10 +17,17 @@ use ic_custom_domains_canister_api::{
 use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 
 use crate::{
-    metrics::{METRICS, export_metrics_as_http_response},
-    state::{UtcTimestamp, export_expiring_domains_as_http_response, with_state, with_state_mut},
+    metrics::{METRICS, export_metrics_as_http_response, refresh_domain_stats},
+    state::{
+        UtcTimestamp, clear_expiring_domains, export_expiring_domains_as_http_response,
+        refresh_expiring_domains, with_state, with_state_mut,
+    },
     storage::AUTHORIZED_PRINCIPAL,
 };
+
+/// Interval of the refresh of the stats served by `http_request` for a registry too large for
+/// a query to scan
+const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
 
 #[cfg(feature = "bench")]
 mod bench;
@@ -73,10 +80,30 @@ fn init(init_arg: InitArg) {
         cleanup_stale_domains(None);
     });
 
+    // Refresh what `http_request` returns for a registry too large for a query to scan, right
+    // away and then periodically
+    set_timer(Duration::ZERO, async { refresh_domain_snapshots() });
+    set_timer_interval(DOMAIN_STATS_REFRESH_INTERVAL, || async {
+        refresh_domain_snapshots()
+    });
+
     METRICS.with(|cell| {
         let metrics = cell.borrow();
         metrics.last_upgrade_time.set(get_time_secs() as i64);
     });
+}
+
+/// Refreshes the domain stats and, unless they show that no domain is nearing expiration, the
+/// list of those domains. Listing them takes another full scan, which runs in a new message, as
+/// a full scan may take a large part of the instruction limit of one.
+fn refresh_domain_snapshots() {
+    if refresh_domain_stats(get_time_secs()) == Some(0) {
+        clear_expiring_domains();
+    } else {
+        set_timer(Duration::ZERO, async {
+            refresh_expiring_domains(get_time_secs())
+        });
+    }
 }
 
 /// Runs one bounded cleanup pass from `start_key` and continues the sweep in a new message
