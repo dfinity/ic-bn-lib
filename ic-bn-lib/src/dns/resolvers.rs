@@ -67,12 +67,25 @@ impl Resolver {
     /// Creates a new resolver with given options.
     /// It must be called in Tokio context.
     pub fn new(o: Options) -> Result<Self, NetError> {
-        let validate = o.opts.validate;
         let resolver = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
             .with_options(o.opts)
             .build()?;
 
-        Ok(Self(Arc::new(resolver), validate))
+        Ok(Self::from_inner(resolver))
+    }
+
+    /// Wraps a built Hickory resolver.
+    /// Hickory may enable validation by itself (e.g. when a trust anchor is configured),
+    /// so the effective setting is taken from the built resolver.
+    pub(crate) fn from_inner(resolver: TokioResolver) -> Self {
+        let validate = resolver.options().validate;
+        Self(Arc::new(resolver), validate)
+    }
+
+    /// Enables or disables the proof checks regardless of Hickory's own validation
+    #[cfg(test)]
+    pub(crate) const fn set_enforce_dnssec(&mut self, enforce: bool) {
+        self.1 = enforce;
     }
 
     /// With DNSSEC validation enabled, makes sure that every answer record (including CNAMEs)
@@ -430,7 +443,7 @@ impl Resolve for SingleResolver {
 
 #[cfg(test)]
 mod test {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use hickory_proto::{
         dnssec::{
@@ -441,7 +454,10 @@ mod test {
         rr::{Name as DnsName, RData, rdata::TXT},
     };
 
-    use crate::dns::{Protocol, is_error_negative_lookup, test::forged_dnssec_resolver};
+    use crate::dns::{
+        Protocol, is_error_negative_lookup,
+        test::{forged_dnssec_resolver, signed_dnssec_resolver},
+    };
 
     use super::*;
 
@@ -516,8 +532,12 @@ mod test {
             .build()
             .unwrap();
 
-        for validate in [true, false] {
+        // (Hickory validates, wrapper enforces proofs).
+        // With Hickory validating, it already rejects the unsigned answers itself (`DnssecBogus`).
+        // Without it the answers come back `Indeterminate`, so only the wrapper check rejects them.
+        for (validate, enforce) in [(true, true), (false, true), (false, false)] {
             let mut resolver = forged_dnssec_resolver(validate).await;
+            resolver.set_enforce_dnssec(enforce);
             let mut api_bn = ApiBnResolver::new(resolver.clone(), agent.clone());
 
             let res =
@@ -536,7 +556,7 @@ mod test {
                 .call(HyperName::from_str("example.com.").unwrap())
                 .await;
 
-            if validate {
+            if enforce {
                 let err = res.unwrap_err();
                 assert!(!is_error_negative_lookup(&err), "{err:?}");
                 let err = res_cname.unwrap_err();
@@ -564,6 +584,79 @@ mod test {
             let res = resolver.lookup_ip("127.0.0.1").await.unwrap();
             assert_eq!(res.iter().collect::<Vec<_>>(), vec![addr.ip()]);
         }
+    }
+
+    #[tokio::test]
+    async fn test_dnssec_secure_and_insecure_answers() {
+        let agent = Agent::builder()
+            .with_url("http://127.0.0.1:1")
+            .build()
+            .unwrap();
+
+        let mut resolver = signed_dnssec_resolver().await;
+        // Validation is enabled by Hickory because of the trust anchor
+        assert!(resolver.1);
+        let mut api_bn = ApiBnResolver::new(resolver.clone(), agent);
+
+        let want = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        ];
+        let sorted = |mut v: Vec<SocketAddr>| {
+            v.sort();
+            v
+        };
+
+        // Signed, signed CNAME chain, provably unsigned
+        for name in ["example.com.", "www.example.com.", "unsigned.test."] {
+            let res = Resolve::resolve(&resolver, Name::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want, "{name}");
+            let res = resolver
+                .call(HyperName::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want, "{name}");
+            let res = Resolve::resolve(&api_bn, Name::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want, "{name}");
+            let res = api_bn
+                .call(HyperName::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want, "{name}");
+        }
+
+        let proofs = |records: Vec<Record>| {
+            records
+                .into_iter()
+                .filter(|x| x.record_type() != RecordType::RRSIG)
+                .map(|x| (x.record_type(), x.proof))
+                .collect::<Vec<_>>()
+        };
+
+        let res = Resolves::resolve(&resolver, RecordType::TXT, "example.com.")
+            .await
+            .unwrap();
+        assert_eq!(proofs(res), vec![(RecordType::TXT, Proof::Secure)]);
+
+        let res = Resolves::resolve(&resolver, RecordType::A, "www.example.com.")
+            .await
+            .unwrap();
+        assert_eq!(
+            proofs(res),
+            vec![
+                (RecordType::CNAME, Proof::Secure),
+                (RecordType::A, Proof::Secure)
+            ]
+        );
+
+        let res = Resolves::resolve(&resolver, RecordType::A, "unsigned.test.")
+            .await
+            .unwrap();
+        assert_eq!(proofs(res), vec![(RecordType::A, Proof::Insecure)]);
     }
 
     #[test]

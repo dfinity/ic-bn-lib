@@ -1312,16 +1312,18 @@ mod test {
     async fn validate_fails_on_forged_dnssec_positive_answers() {
         let domain = fqdn!("example.com");
 
-        for validate in [true, false] {
+        // (Hickory validates, resolver enforces proofs), see `test_forged_dnssec_positive_answer`
+        for (validate, enforce) in [(true, true), (false, true), (false, false)] {
             // Unsigned `_acme-challenge` CNAME / TXT and `_canister-id` TXT answers
-            let resolver = Arc::new(forged_dnssec_resolver(validate).await);
-            let validator = mk_validator(Arc::new(UnusedClient), resolver);
+            let mut resolver = forged_dnssec_resolver(validate).await;
+            resolver.set_enforce_dnssec(enforce);
+            let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
 
             let cname = validator.validate_cname_delegation(&domain).await;
             let txt_challenge = validator.validate_no_txt_challenge(&domain).await;
             let mapping = validator.validate_canister_mapping(&domain).await;
 
-            if validate {
+            if enforce {
                 assert!(matches!(cname, Err(ValidationError::UnexpectedError(_))));
                 assert!(matches!(
                     txt_challenge,
