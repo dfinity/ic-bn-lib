@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use candid::Principal;
 use ic_cdk::{
     api::{accept_message, in_replicated_execution, msg_caller, time},
     init, inspect_message, post_upgrade, query, trap, update,
 };
-use ic_cdk_timers::set_timer_interval;
+use ic_cdk_timers::{set_timer, set_timer_interval};
 use ic_custom_domains_canister_api::{
     FetchTaskError, FetchTaskResult, GetDomainEntryError, GetDomainEntryResult,
     GetDomainStatusError, GetDomainStatusResult, GetLastChangeTimeError, GetLastChangeTimeResult,
@@ -68,14 +70,24 @@ fn init(init_arg: InitArg) {
     }
 
     set_timer_interval(STALE_DOMAINS_CLEANUP_INTERVAL, async move || {
-        let now = get_time_secs();
-        with_state_mut(|state| state.cleanup_stale_domains(now));
+        cleanup_stale_domains(None);
     });
 
     METRICS.with(|cell| {
         let metrics = cell.borrow();
         metrics.last_upgrade_time.set(get_time_secs() as i64);
     });
+}
+
+/// Runs one bounded cleanup pass from `start_key` and continues the sweep in a new message
+/// until it reaches the end of the registry
+fn cleanup_stale_domains(start_key: Option<String>) {
+    let now = get_time_secs();
+    if let Some(next_key) = with_state_mut(|state| state.cleanup_stale_domains(now, start_key)) {
+        set_timer(Duration::ZERO, async move {
+            cleanup_stale_domains(Some(next_key))
+        });
+    }
 }
 
 /// Run every time a canister is upgraded
