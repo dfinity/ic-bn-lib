@@ -691,4 +691,39 @@ tasks_total{status=\"pending\",task_kind=\"issue\"} 2
         assert_eq!(SUCCESS_STATUS, "success");
         assert_eq!(FAILURE_STATUS, "failure");
     }
+
+    /// Stats a query can't compute keep the stored ones, and a refresh drops the series of task
+    /// statuses that no longer occur.
+    #[test]
+    fn test_domain_stats_are_kept_by_exhausted_query_scans_and_replaced_by_refreshes() {
+        use crate::state::{DomainEntry, with_state_mut};
+
+        let m = CanisterMetrics::new().unwrap();
+        let now = 10_000;
+        with_state_mut(|state| {
+            for i in 0..=MAX_QUERY_SCANNED_ENTRIES {
+                state
+                    .domains
+                    .insert(format!("{i:06}.com"), DomainEntry::new(None, now));
+            }
+            let issue = DomainEntry::new(Some(TaskKind::Issue), now);
+            state.domains.insert("issue.com".to_string(), issue);
+        });
+        let issue_series = "task_kind=\"issue\"} 1\n";
+
+        set_domain_stats(&m, now, false);
+        assert!(encode(&m).contains(issue_series));
+
+        with_state_mut(|state| {
+            let delete = DomainEntry::new(Some(TaskKind::Delete), now);
+            state.domains.insert("issue.com".to_string(), delete)
+        });
+        set_domain_stats(&m, now, true);
+        assert!(encode(&m).contains(issue_series));
+
+        set_domain_stats(&m, now, false);
+        let text = encode(&m);
+        assert!(!text.contains("task_kind=\"issue\""), "{text}");
+        assert!(text.contains("task_kind=\"delete\"} 1\n"), "{text}");
+    }
 }

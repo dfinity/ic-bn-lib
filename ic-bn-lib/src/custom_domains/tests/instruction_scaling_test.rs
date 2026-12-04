@@ -38,8 +38,10 @@ const MAX_QUERY_SCANNED_ENTRIES: u64 = 50_000;
 /// Length of the failure reasons stored since they are bounded
 const MAX_FAILURE_REASON_LEN: u64 = 512;
 
-/// Headroom below the query instruction limit, for entries costlier to read than the seeded ones
-const QUERY_BUDGET: u64 = QUERY_INSTRUCTION_LIMIT / 2;
+/// Ceiling on the instructions of the query paths, well below the query instruction limit. Above
+/// the 2.5B at which the canister stops its scans, to allow for the entry read when the budget
+/// runs out and for building the reply.
+const QUERY_BUDGET: u64 = 3_000_000_000;
 
 /// Domain counts to sample. Kept well below `MAX_STORED_DOMAINS` (1_000_000) so the run stays
 /// fast; the linear scaling law measured over these points is then extrapolated further.
