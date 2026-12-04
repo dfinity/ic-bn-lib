@@ -373,8 +373,8 @@ pub(crate) mod test {
 
     /// Spawns a local upstream serving a zone signed by a test root key and returns a
     /// `Resolver` that trusts that key. Validation is enabled only through the trust
-    /// anchor (`opts.validate` is left `false`), the default A+AAAA strategy is used and
-    /// CNAME chains are preserved.
+    /// anchor (`opts.validate` is left `false`). Otherwise the options are the production
+    /// ones: the default A+AAAA strategy, CNAME chains not preserved, caching on.
     ///
     /// - `example.com.` A/AAAA/TXT: signed (`Secure`)
     /// - `www.example.com.`: signed CNAME to `example.com.`
@@ -578,16 +578,12 @@ pub(crate) mod test {
         let o = Options::simple(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
         let mut opts = o.opts;
         opts.validate = false;
-        opts.preserve_intermediates = true;
         opts.ip_strategy = LookupStrategy::default().into();
 
-        let resolver = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
-            .with_options(opts)
-            .with_trust_anchor(Arc::new(trust_anchors))
-            .build()
-            .unwrap();
+        let builder = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
+            .with_trust_anchor(Arc::new(trust_anchors));
 
-        resolvers::Resolver::from_inner(resolver)
+        resolvers::Resolver::build(builder, opts).unwrap()
     }
 
     #[tokio::test]

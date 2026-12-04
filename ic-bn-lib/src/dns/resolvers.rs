@@ -11,7 +11,8 @@ use hickory_proto::rr::{
     domain::usage::{IN_ADDR_ARPA_127, IP6_ARPA_1, LOCALHOST},
 };
 use hickory_resolver::{
-    TokioResolver,
+    ResolverBuilder, TokioResolver,
+    config::ResolverOpts,
     lookup::Lookup,
     lookup_ip::LookupIp,
     net::{NetError, runtime::TokioRuntimeProvider},
@@ -56,9 +57,10 @@ pub trait CloneableHyperDnsResolver:
 }
 
 /// DNS-resolver based on Hickory.
-/// The second field tells whether DNSSEC validation is enabled.
+/// The second field tells whether DNSSEC validation is enabled,
+/// the third one whether CNAME chains are to be removed from the `Resolves` results.
 #[derive(Debug, Clone)]
-pub struct Resolver(Arc<TokioResolver>, bool);
+pub struct Resolver(Arc<TokioResolver>, bool, bool);
 impl CloneableDnsResolver for Resolver {}
 impl HyperDnsResolver for Resolver {}
 impl CloneableHyperDnsResolver for Resolver {}
@@ -67,19 +69,28 @@ impl Resolver {
     /// Creates a new resolver with given options.
     /// It must be called in Tokio context.
     pub fn new(o: Options) -> Result<Self, NetError> {
-        let resolver = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
-            .with_options(o.opts)
-            .build()?;
-
-        Ok(Self::from_inner(resolver))
+        Self::build(
+            TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default()),
+            o.opts,
+        )
     }
 
-    /// Wraps a built Hickory resolver.
-    /// Hickory may enable validation by itself (e.g. when a trust anchor is configured),
-    /// so the effective setting is taken from the built resolver.
-    pub(crate) fn from_inner(resolver: TokioResolver) -> Self {
+    /// Builds the Hickory resolver with given options.
+    pub(crate) fn build(
+        builder: ResolverBuilder<TokioRuntimeProvider>,
+        mut opts: ResolverOpts,
+    ) -> Result<Self, NetError> {
+        // Hickory drops the CNAME chain from the answers unless told to preserve it.
+        // Always keep it so that its DNSSEC proofs get checked, and drop it later if needed.
+        let strip_intermediates = !opts.preserve_intermediates;
+        opts.preserve_intermediates = true;
+
+        let resolver = builder.with_options(opts).build()?;
+        // Hickory may enable validation by itself (e.g. when a trust anchor is configured),
+        // so the effective setting is taken from the built resolver.
         let validate = resolver.options().validate;
-        Self(Arc::new(resolver), validate)
+
+        Ok(Self(Arc::new(resolver), validate, strip_intermediates))
     }
 
     /// Enables or disables the proof checks regardless of Hickory's own validation
@@ -163,7 +174,18 @@ impl Resolves for Resolver {
     async fn resolve(&self, record_type: RecordType, name: &str) -> Result<Vec<Record>, NetError> {
         let lookup = self.0.lookup(name, record_type).await?;
         self.check_dnssec(&lookup)?;
-        Ok(lookup.answers().to_vec())
+        let mut records = lookup.answers().to_vec();
+
+        // Remove the followed CNAME chain, like Hickory does without `preserve_intermediates`
+        if self.2
+            && !record_type.is_any()
+            && record_type != RecordType::CNAME
+            && records.iter().any(|r| r.record_type() == RecordType::CNAME)
+        {
+            records.retain(|r| r.record_type() == record_type);
+        }
+
+        Ok(records)
     }
 
     fn flush_cache(&self) {
@@ -642,16 +664,38 @@ mod test {
             .unwrap();
         assert_eq!(proofs(res), vec![(RecordType::TXT, Proof::Secure)]);
 
-        let res = Resolves::resolve(&resolver, RecordType::A, "www.example.com.")
-            .await
-            .unwrap();
-        assert_eq!(
-            proofs(res),
-            vec![
-                (RecordType::CNAME, Proof::Secure),
-                (RecordType::A, Proof::Secure)
-            ]
-        );
+        // The CNAME chain is not returned, as `preserve_intermediates` is off,
+        // but it is still checked: the second lookup is served from the cache
+        for _ in 0..2 {
+            let res = Resolves::resolve(&resolver, RecordType::A, "www.example.com.")
+                .await
+                .unwrap();
+            assert_eq!(proofs(res), vec![(RecordType::A, Proof::Secure)]);
+
+            let mut lookup = resolver
+                .0
+                .lookup("www.example.com.", RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(
+                proofs(lookup.answers().to_vec()),
+                vec![
+                    (RecordType::CNAME, Proof::Secure),
+                    (RecordType::A, Proof::Secure)
+                ]
+            );
+            assert!(resolver.check_dnssec(&lookup).is_ok());
+
+            // An unproven alias in front of a valid target is rejected
+            let mut message = lookup.message().clone();
+            message
+                .answers
+                .iter_mut()
+                .filter(|x| x.record_type() == RecordType::CNAME)
+                .for_each(|x| x.proof = Proof::Indeterminate);
+            lookup = Lookup::new_with_max_ttl(lookup.query().clone(), message.answers);
+            assert!(resolver.check_dnssec(&lookup).is_err());
+        }
 
         let res = Resolves::resolve(&resolver, RecordType::A, "unsigned.test.")
             .await
