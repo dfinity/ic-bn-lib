@@ -820,9 +820,10 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         Some(val.to_response(now))
     }
 
-    /// Insert a new entry into the cache.
+    /// Insert a new entry into the cache, replacing the existing one.
     /// The response is copied, so that the entry doesn't keep alive the larger buffers
-    /// that its parts might point into.
+    /// that its parts might point into. A response that weighs more than the max item size
+    /// isn't stored (like a fetched one), but it still removes the existing entry.
     pub fn insert(
         &self,
         key: K::Key,
@@ -831,6 +832,17 @@ impl<K: KeyExtractor + 'static, B: Bypasser + 'static> Cache<K, B> {
         delta: Duration,
         response: Response<Bytes>,
     ) {
+        // Check it before making the copy, which might be huge otherwise
+        if weigh_response::<K>(
+            response.headers(),
+            response.extensions(),
+            response.body().len(),
+        ) > self.opts.max_item_size
+        {
+            self.store.invalidate(&key);
+            return;
+        }
+
         self.metrics.ttl.observe(ttl.as_secs_f64());
 
         let (parts, body) = response.into_parts();
@@ -2394,6 +2406,30 @@ mod tests {
         assert!(buf.is_unique());
         assert_eq!(headers.get("x-foo").unwrap(), "efgh");
         assert_eq!((headers.len(), headers.capacity()), (len, capacity));
+    }
+
+    #[test]
+    fn test_cache_insert_too_big() {
+        let cache = CacheBuilder::new(KeyExtractorTest)
+            .max_item_size(MAX_ITEM_SIZE)
+            .build()
+            .unwrap();
+
+        let insert = |body_size| {
+            let response = Response::new(Bytes::from(vec![b'a'; body_size]));
+            let ttl = Duration::from_secs(10);
+            cache.insert([0; 20], Instant::now(), ttl, Duration::ZERO, response);
+        };
+        let stored = || cache.store.get(&[0; 20]).is_some();
+
+        // The weight of the entry counts, not just its body size
+        let min = weigh_response::<KeyExtractorTest>(&HeaderMap::new(), &Extensions::new(), 0);
+        insert(MAX_ITEM_SIZE - min);
+        assert!(stored());
+
+        // A heavier one isn't stored, and it doesn't leave the existing entry in its place
+        insert(MAX_ITEM_SIZE - min + 1);
+        assert!(!stored());
     }
 
     #[tokio::test]
