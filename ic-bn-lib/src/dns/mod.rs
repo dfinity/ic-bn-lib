@@ -301,6 +301,7 @@ pub(crate) mod test {
     /// - TXT `_acme-challenge.*` -> CNAME `N.icp2.io.` + TXT there
     /// - TXT `N` -> canister ID
     /// - A `N` -> 127.0.0.1
+    /// - A `alias.example.com.` -> CNAME `target.example.com.` + A there + unrelated A
     /// - anything else (NS, DS, DNSKEY...) -> empty NOERROR
     pub async fn forged_dnssec_resolver(validate: bool) -> resolvers::Resolver {
         use hickory_resolver::proto::rr::rdata::{A, CNAME, TXT};
@@ -353,6 +354,25 @@ pub(crate) mod test {
                     RecordType::TXT => response
                         .answers
                         .push(txt(name, "qoctq-giaaa-aaaaa-aaaea-cai")),
+                    RecordType::A if name.to_ascii() == "alias.example.com." => {
+                        let target = Name::from_ascii("target.example.com.").unwrap();
+                        let unrelated = Name::from_ascii("unrelated.example.com.").unwrap();
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target.clone())),
+                        ));
+                        response.answers.push(Record::from_rdata(
+                            target,
+                            300,
+                            RData::A(A::new(127, 0, 0, 1)),
+                        ));
+                        response.answers.push(Record::from_rdata(
+                            unrelated,
+                            300,
+                            RData::A(A::new(10, 0, 0, 1)),
+                        ));
+                    }
                     RecordType::A => response.answers.push(Record::from_rdata(
                         name,
                         300,

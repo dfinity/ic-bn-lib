@@ -7,8 +7,9 @@ use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use hickory_proto::rr::{
-    Record, RecordType,
+    RData, Record, RecordType,
     domain::usage::{IN_ADDR_ARPA_127, IP6_ARPA_1, LOCALHOST},
+    rdata::CNAME,
 };
 use hickory_resolver::{
     ResolverBuilder, TokioResolver,
@@ -140,8 +141,50 @@ impl Resolver {
             self.check_dnssec(lookup.as_lookup())?;
         }
 
-        Ok(lookup)
+        if !self.2 {
+            return Ok(lookup);
+        }
+
+        let records = strip_cname_chain(lookup.as_lookup(), |x| {
+            matches!(x, RecordType::A | RecordType::AAAA)
+        });
+        let query = lookup.query().clone();
+        Ok(Lookup::new_with_max_ttl(query, records).into())
     }
+}
+
+/// Without `preserve_intermediates` Hickory returns, from an answer with a CNAME chain,
+/// only the records of the requested type at the queried name or at the chain's target.
+/// The chain is always preserved for the DNSSEC checks, so the same filtering is done here.
+fn strip_cname_chain(lookup: &Lookup, type_matches: impl Fn(RecordType) -> bool) -> Vec<Record> {
+    let query = lookup.query();
+
+    // Follow the chain in order, like Hickory does
+    let mut target = query.name();
+    let mut was_cname = false;
+    for r in lookup.answers() {
+        if let RData::CNAME(CNAME(cname)) = &r.data
+            && &r.name == target
+        {
+            target = cname;
+            was_cname = true;
+        }
+    }
+
+    if !was_cname {
+        return lookup.answers().to_vec();
+    }
+
+    lookup
+        .answers()
+        .iter()
+        .filter(|r| {
+            r.dns_class == query.query_class()
+                && type_matches(r.record_type())
+                && (&r.name == target || &r.name == query.name())
+        })
+        .cloned()
+        .collect()
 }
 
 impl Default for Resolver {
@@ -174,18 +217,13 @@ impl Resolves for Resolver {
     async fn resolve(&self, record_type: RecordType, name: &str) -> Result<Vec<Record>, NetError> {
         let lookup = self.0.lookup(name, record_type).await?;
         self.check_dnssec(&lookup)?;
-        let mut records = lookup.answers().to_vec();
 
-        // Remove the followed CNAME chain, like Hickory does without `preserve_intermediates`
-        if self.2
-            && !record_type.is_any()
-            && record_type != RecordType::CNAME
-            && records.iter().any(|r| r.record_type() == RecordType::CNAME)
-        {
-            records.retain(|r| r.record_type() == record_type);
+        // Return as-is if the chain was asked for, or if Hickory does not follow CNAMEs (ANY, CNAME)
+        if !self.2 || record_type.is_any() || record_type == RecordType::CNAME {
+            return Ok(lookup.answers().to_vec());
         }
 
-        Ok(records)
+        Ok(strip_cname_chain(&lookup, |x| x == record_type))
     }
 
     fn flush_cache(&self) {
@@ -606,6 +644,35 @@ mod test {
             let res = resolver.lookup_ip("127.0.0.1").await.unwrap();
             assert_eq!(res.iter().collect::<Vec<_>>(), vec![addr.ip()]);
         }
+    }
+
+    #[tokio::test]
+    async fn test_cname_chain_unrelated_records_dropped() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+        // `preserve_intermediates` is off: only the chain's target records are returned
+        let mut resolver = forged_dnssec_resolver(false).await;
+        let res = Resolves::resolve(&resolver, RecordType::A, "alias.example.com.")
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].name.to_ascii(), "target.example.com.");
+        let res = Resolve::resolve(&resolver, Name::from_str("alias.example.com.").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.collect::<Vec<_>>(), vec![addr]);
+        let res = resolver
+            .call(HyperName::from_str("alias.example.com.").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.collect::<Vec<_>>(), vec![addr]);
+
+        // `preserve_intermediates` is on: the answer is returned as-is, like Hickory does
+        resolver.2 = false;
+        let res = Resolves::resolve(&resolver, RecordType::A, "alias.example.com.")
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 3);
     }
 
     #[tokio::test]
