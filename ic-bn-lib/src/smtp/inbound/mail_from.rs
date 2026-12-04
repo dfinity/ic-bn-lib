@@ -625,7 +625,7 @@ pub mod test {
                 self.records(
                     owner,
                     RecordType::TXT,
-                    vec![RData::TXT(TXT::new(vec![value.into()]))],
+                    vec![RData::TXT(TXT::try_from(value.to_string()).unwrap())],
                 )
             }
 

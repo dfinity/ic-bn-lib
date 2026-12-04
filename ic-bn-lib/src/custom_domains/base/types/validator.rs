@@ -517,7 +517,7 @@ mod test {
         Record::from_rdata(
             Name::from_ascii(name).unwrap(),
             300,
-            RData::TXT(TXT::new(vec![value.to_string()])),
+            RData::TXT(TXT::try_from(value.to_string()).unwrap()),
         )
     }
 

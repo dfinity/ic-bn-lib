@@ -2,11 +2,10 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::anyhow;
 use clap::Args;
-use humantime::parse_duration;
 use url::Url;
 
 use crate::{
-    parse_size,
+    parse_duration, parse_size,
     smtp::{ic::upload::IcSmtpUploadConfig, inbound::SessionConfig},
 };
 

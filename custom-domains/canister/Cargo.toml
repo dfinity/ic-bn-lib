@@ -3,7 +3,6 @@ name = "ic-custom-domains-canister"
 version.workspace = true
 edition.workspace = true
 description = "Canister that manages custom domains lifecycle"
-homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 

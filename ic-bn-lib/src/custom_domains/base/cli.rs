@@ -3,11 +3,11 @@ use std::{path::PathBuf, time::Duration};
 use candid::Principal;
 use clap::Args;
 use fqdn::FQDN;
-use humantime::parse_duration;
 use reqwest::Url;
 
 use crate::{
     custom_domains::base::types::cipher::EncryptionMode,
+    parse_duration,
     tls::acme::{AcmeUrl, dns::cloudflare::DEFAULT_CLOUDFLARE_URL},
 };
 
@@ -445,7 +445,7 @@ mod test {
     }
 
     #[test]
-    fn interval_arguments_are_humantime_durations() {
+    fn interval_arguments_are_human_friendly_durations() {
         assert_eq!(
             parse(&["--custom-domains-canister-poll-interval=0s"])
                 .custom_domains_canister_poll_interval,

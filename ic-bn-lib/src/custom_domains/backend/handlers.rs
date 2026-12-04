@@ -122,7 +122,7 @@ pub async fn create_handler(
             (status = 202, description = "Update request accepted", body = super::models::ApiResponse<CreateOrUpdateResponse>),
             (status = 400, description = "Invalid request data", body = super::models::ApiResponse<ErrorResponse>),
             (status = 404, description = "Domain not found", body = super::models::ApiResponse<ErrorResponse>),
-            (status = 409, description = "Conflict - another task already in progress", body = super::models::ApiResponse<ErrorResponse>)
+            (status = 409, description = "Conflict - another task already in progress, or the canister was changed recently", body = super::models::ApiResponse<ErrorResponse>)
         ),
         tag = "domains"
     )
@@ -923,6 +923,8 @@ mod test {
             (Some(BYPASS_TOKEN), Some(WRONG_TOKEN), false),
             (Some(BYPASS_TOKEN), None, false),
             (None, Some(BYPASS_TOKEN), false),
+            // An empty configured token must not match an empty presented one
+            (Some(""), Some(""), false),
         ];
 
         for (configured, presented, expected) in cases {
@@ -1043,6 +1045,39 @@ mod test {
     }
 
     #[tokio::test]
+    async fn create_and_update_handlers_ignore_canister_id_when_the_configured_token_is_empty() {
+        for kind in [TaskKind::Issue, TaskKind::Update] {
+            let mut validator = MockValidatesDomains::new();
+            validator
+                .expect_validate()
+                .times(1)
+                .returning(|_| Box::pin(async { Ok(principal!(CANISTER_ID)) }));
+            // `validate_limited()` is intentionally not mocked: it must not be called.
+
+            let mut repository = MockRepository::new();
+            repository
+                .expect_try_add_task()
+                .withf(|t| t.canister_id.is_none())
+                .times(1)
+                .returning(|_| Box::pin(async { Ok(()) }));
+
+            // An empty Bearer token against an empty configured one
+            let state = service(repository, validator, Some(""));
+            let path = Path("example.org".to_string());
+            let q = query(false, Some(OTHER_CANISTER_ID));
+            let resp = if kind == TaskKind::Issue {
+                create_handler(state, path, q, bearer("")).await
+            } else {
+                update_handler(state, path, q, bearer("")).await
+            };
+
+            let (status, body) = into_json(resp).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(body["data"]["canister_id"], CANISTER_ID);
+        }
+    }
+
+    #[tokio::test]
     async fn update_handler_takes_the_bypass_canister_id_but_still_never_requests_a_wildcard() {
         let mut validator = MockValidatesDomains::new();
         validator
@@ -1157,7 +1192,7 @@ mod test {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
             body["errors"],
-            "conflict: Another task for example.org is already in progress. Please retry after it completes."
+            "conflict: Another task for example.org is already in progress, or its canister was changed recently. Please retry later."
         );
         assert_eq!(body["data"]["domain"], "example.org");
         assert_eq!(body["message"], "Delete domain registration request failed");

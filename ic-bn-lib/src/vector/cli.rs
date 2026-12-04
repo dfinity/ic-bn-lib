@@ -1,9 +1,8 @@
 use std::time::Duration;
 
-use humantime::parse_duration;
 use url::Url;
 
-use crate::{parse_size_decimal_usize, parse_size_usize};
+use crate::{parse_duration, parse_size_decimal_usize, parse_size_usize};
 
 /// Vector CLI
 #[derive(clap::Args, Clone)]

@@ -8,11 +8,10 @@ use anyhow::Error;
 use axum::{extract::State, response::IntoResponse};
 use bytes::Bytes;
 use http::StatusCode;
-use humantime::parse_duration;
 use moka::sync::{Cache, CacheBuilder};
 use sev::firmware::guest::Firmware;
 
-use crate::parse_size;
+use crate::{parse_duration, parse_size};
 
 /// SEV-SNP CLI
 #[derive(clap::Args)]

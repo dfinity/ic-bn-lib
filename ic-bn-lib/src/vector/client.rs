@@ -1159,7 +1159,7 @@ mod test {
                 format!("foo{i}"): format!("bar{i}"),
             });
 
-            vector.send(event.clone());
+            vector.send(event);
         }
 
         vector.stop().await;

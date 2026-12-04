@@ -11,6 +11,7 @@
 #[cfg(feature = "custom-domains")]
 pub mod custom_domains;
 pub mod dns;
+mod duration;
 pub mod geoip;
 pub mod health;
 pub mod http;
@@ -40,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 use tokio::io::AsyncWriteExt;
 
+pub use duration::{ParseDurationError, parse_duration};
 pub use hickory_proto;
 pub use hickory_resolver;
 pub use hyper;
@@ -71,6 +73,8 @@ macro_rules! principal {
     ($id:expr) => {{ candid::Principal::from_text($id).unwrap() }};
 }
 
+#[doc(hidden)]
+pub use rand as __rand;
 #[doc(hidden)]
 pub use regex as __regex;
 
@@ -248,10 +252,6 @@ pub async fn download_url_async(url: &str) -> Result<Bytes, Error> {
 #[macro_export]
 macro_rules! retry_async {
     ($f:expr, $timeout:expr, $delay:expr) => {{
-        use rand::{Rng, SeedableRng};
-        // SmallRng is Send which we require
-        let mut rng = rand::rngs::SmallRng::from_entropy();
-
         let start = std::time::Instant::now();
         let mut delay = $delay;
 
@@ -283,8 +283,9 @@ macro_rules! retry_async {
             }
 
             delay = left.min(delay * 2);
-            // Generate a random jitter in 0.0..0.1 range
-            let jitter: f64 = (rng.r#gen::<f64>() / 10.0);
+            // Generate a random jitter in 0.0..0.1 range. `random()` only uses the thread-local RNG
+            // during the call, so the future stays `Send`.
+            let jitter: f64 = $crate::__rand::random::<f64>() / 10.0;
             let d64 = delay.as_secs_f64();
             delay = Duration::from_secs_f64(d64.mul_add(0.95, d64 * jitter));
             tokio::time::sleep(delay).await;
@@ -390,9 +391,13 @@ pub fn truncate(s: &str, n: usize) -> &str {
     &s[..m]
 }
 
-/// Best-effort (w/o assembly) constant-time comparison for byte slices
+/// Best-effort (w/o assembly) constant-time comparison for byte slices.
+///
+/// Meant for checking a presented secret against the expected one, so empty slices never
+/// match: a secret that is configured but empty (e.g. a blank env var) must not authorize
+/// a request that presents an empty value.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    if a.is_empty() || a.len() != b.len() {
         return false;
     }
 
@@ -528,6 +533,11 @@ mod test {
         assert!(constant_time_eq(b"foo", b"foo"));
         assert!(!constant_time_eq(b"foo", b"bar"));
         assert!(!constant_time_eq(b"foobar", b"bar"));
+
+        // Empty values never match, not even each other
+        assert!(!constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"foo"));
+        assert!(!constant_time_eq(b"foo", b""));
     }
 
     #[test]

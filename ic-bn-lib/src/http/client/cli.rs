@@ -1,9 +1,11 @@
 use std::time::Duration;
 
 use clap::Args;
-use humantime::parse_duration;
 
-use crate::http::client::{ClientOptions, HttpVersion};
+use crate::{
+    http::client::{ClientOptions, HttpVersion},
+    parse_duration,
+};
 
 /// HTTP Client CLI
 #[derive(Args, Clone, Debug, Eq, PartialEq)]
@@ -201,7 +203,7 @@ mod test {
     }
 
     #[test]
-    fn test_humantime_parser_accepts_compound_and_subsecond() {
+    fn test_duration_parser_accepts_compound_and_subsecond() {
         let c = parse(&[
             "--http-client-timeout=1m30s",
             "--http-client-timeout-connect=250ms",
@@ -219,7 +221,7 @@ mod test {
 
     #[test]
     fn test_invalid_values_are_rejected() {
-        // Bare numbers have no unit, so humantime rejects them
+        // Bare numbers have no unit, so the parser rejects them
         assert!(parse(&["--http-client-timeout=60"]).is_err());
         assert!(parse(&["--http-client-timeout=notaduration"]).is_err());
         assert!(parse(&["--http-client-timeout="]).is_err());
