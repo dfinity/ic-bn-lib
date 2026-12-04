@@ -808,28 +808,39 @@ mod test {
         }
     }
 
-    /// The resolver's message is passed through to the client verbatim - it is only
-    /// length-clamped, never escaped.
-    ///
-    /// NOTE: documents the current behaviour. The text comes from the locally
-    /// configured `ResolvesRecipient`, so a control character in it is an operator
-    /// problem rather than a remote one - but if the reply text ever gets
-    /// sanitised, update this expectation.
+    /// The resolver's message can relay remote text (e.g. a canister's reply), so
+    /// it must never be able to end the reply line early & forge another reply:
+    /// CR, LF and any other control character become a space.
     #[tokio::test]
-    async fn test_rcpt_to_resolver_error_text_is_passed_through_verbatim() {
-        let (mut session, out, _) =
-            session_ready(Outcome::Permanent("boom\r\n250 hacked".into()), 5).await;
-        session
-            .handle_rcpt_to(rcpt_to("a@example.com"))
-            .await
-            .unwrap();
+    async fn test_rcpt_to_resolver_error_text_cannot_inject_replies() {
+        let evil = "boom\r\n250 hacked\n250\rok\0\x1b[0m\u{85}";
 
-        // NOTE: documents the current behaviour - the CRLF goes straight through.
-        // If the reply text ever gets sanitised, update this expectation.
-        assert_eq!(
-            out.take(),
-            "550 5.1.3 Permanent error: boom\r\n250 hacked\r\n"
-        );
+        for (outcome, prefix) in [
+            (
+                Outcome::Permanent(evil.into()),
+                "550 5.1.3 Permanent error: ",
+            ),
+            (
+                Outcome::Temporary(evil.into()),
+                "451 4.4.3 Temporary error: ",
+            ),
+        ] {
+            let (mut session, out, _) = session_ready(outcome, 5).await;
+            session
+                .handle_rcpt_to(rcpt_to("a@example.com"))
+                .await
+                .unwrap();
+
+            let reply = out.take();
+            assert_eq!(reply, format!("{prefix}boom  250 hacked 250 ok  [0m \r\n"));
+            // Exactly one line, no control characters except the final CRLF
+            assert_eq!(reply.matches('\n').count(), 1, "{reply:?}");
+            assert_eq!(reply.matches('\r').count(), 1, "{reply:?}");
+            assert!(
+                !reply.trim_end_matches("\r\n").chars().any(char::is_control),
+                "{reply:?}"
+            );
+        }
     }
 
     /// The recipient list survives a rejected recipient untouched

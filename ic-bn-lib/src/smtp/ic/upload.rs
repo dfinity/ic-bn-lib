@@ -44,8 +44,17 @@ pub struct IcSmtpUploadConfig {
     /// default) so that the capability and validate queries
     /// aren't queued due to chunk uploads.
     pub global_concurrency: usize,
+    /// Max chunk uploads in flight to one destination canister, across every session.
+    /// The destination is picked by the SMTP client and can be made to stall,
+    /// so it must be lower than `global_concurrency` for other destinations to
+    /// always get their share.
+    pub canister_concurrency: usize,
     /// Retries for one chunk that failed. Chunks are idempotent so retrying is safe.
     pub chunk_retries: usize,
+    /// Timeout for a single upload call (chunk, commit, status, abort).
+    /// Should be well below `delivery_timeout` so that a destination that doesn't
+    /// answer can't hold the upload capacity for the whole delivery.
+    pub call_timeout: Duration,
     /// Timeout for delivering one message to all of its destinations.
     pub delivery_timeout: Duration,
     /// How long to cache a canister's advertised capabilities.
@@ -59,7 +68,9 @@ impl Default for IcSmtpUploadConfig {
             chunk_size: 1024 * 1024,
             max_inflight_bytes: 2 * 1024 * 1024,
             global_concurrency: 16,
+            canister_concurrency: 4,
             chunk_retries: 2,
+            call_timeout: Duration::from_secs(20),
             delivery_timeout: Duration::from_secs(90),
             capabilities_cache_ttl: Duration::from_secs(600),
         }
