@@ -3,7 +3,10 @@
 use std::{
     fmt::Display,
     str::FromStr,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -166,25 +169,43 @@ impl CanisterPermits {
     }
 }
 
-/// Releases a partial upload on the canister when dropped, unless disarmed.
+/// Releases a partial upload on the canister when dropped, if armed.
 /// Covers every way an upload can be abandoned: an error, the delivery
 /// timeout, or the delivery future being dropped.
 struct AbortOnDrop<'a> {
     agent: &'a IcSmtpDeliveryAgent,
     canister_id: Principal,
     message_id: &'a str,
-    armed: bool,
+    armed: AtomicBool,
 }
 
-impl AbortOnDrop<'_> {
-    const fn disarm(&mut self) {
-        self.armed = false;
+impl<'a> AbortOnDrop<'a> {
+    const fn new(
+        agent: &'a IcSmtpDeliveryAgent,
+        canister_id: Principal,
+        message_id: &'a str,
+    ) -> Self {
+        Self {
+            agent,
+            canister_id,
+            message_id,
+            armed: AtomicBool::new(false),
+        }
+    }
+
+    /// There's something to release: a chunk is being sent
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Relaxed);
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
     }
 }
 
 impl Drop for AbortOnDrop<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed.load(Ordering::Relaxed) {
             self.agent.spawn_abort(self.canister_id, self.message_id);
         }
     }
@@ -621,14 +642,11 @@ impl IcSmtpDeliveryAgent {
             plan.body_size, plan.total_chunks, plan.chunk_size
         );
 
-        // Until the commit is sent, an upload that ends early for whatever reason
-        // (including the delivery timeout) leaves the chunks on the canister - release them.
-        let mut abort = AbortOnDrop {
-            agent: self,
-            canister_id,
-            message_id,
-            armed: true,
-        };
+        // Once a chunk is sent and until the commit is, an upload that ends early for
+        // whatever reason (including the delivery timeout) leaves the chunks on the
+        // canister - release them. Nothing was sent if it ends while waiting for a permit.
+        let abort = AbortOnDrop::new(self, canister_id, message_id);
+        let abort_ref = &abort;
 
         // Create & upload chunks
         let res = stream::iter(0..plan.total_chunks)
@@ -644,7 +662,8 @@ impl IcSmtpDeliveryAgent {
                     )
                 };
 
-                self.upload_one_chunk(canister_id, index, build).await
+                self.upload_one_chunk(canister_id, index, build, abort_ref)
+                    .await
             })
             .buffer_unordered(concurrency)
             .try_collect::<Vec<_>>()
@@ -683,6 +702,7 @@ impl IcSmtpDeliveryAgent {
         canister_id: Principal,
         index: u32,
         build: impl Fn() -> SmtpUploadChunk,
+        abort: &AbortOnDrop<'_>,
     ) -> Result<(), ChunkFailure> {
         let mut attempt = 0usize;
 
@@ -700,6 +720,7 @@ impl IcSmtpDeliveryAgent {
                 .ok_or_else(closed)?;
             let permit = self.upload_permits.acquire().await.map_err(|_| closed())?;
             let chunk = build();
+            abort.arm();
 
             // The canister decides when (if ever) it answers, so bound the call
             let start = Instant::now();
@@ -897,7 +918,12 @@ impl IcSmtpDeliveryAgent {
         }
     }
 
-    /// Best-effort release of an upload we are giving up on
+    /// Best-effort release of an upload we are giving up on.
+    ///
+    /// It's an upload call to the same canister, so it takes the same permits
+    /// (the canister's own first): a canister that stalls its calls can't get more
+    /// of them in flight through aborts. Waiting for them counts against the call
+    /// timeout - the canister expires the upload anyway if the abort never makes it.
     fn spawn_abort(&self, canister_id: Principal, message_id: &str) {
         // Can be called from a drop, possibly outside of the runtime
         let Ok(handle) = Handle::try_current() else {
@@ -905,17 +931,24 @@ impl IcSmtpDeliveryAgent {
         };
 
         let executor = self.request_executor.clone();
+        let canister_permits = self.canister_upload_permits.semaphore(canister_id);
+        let permits = self.upload_permits.clone();
         let timeout = self.upload_cfg.call_timeout;
         let upload = SmtpUploadId {
             message_id: message_id.to_string(),
         };
 
-        handle.spawn(async move {
-            let _ = executor
-                .canister_upload_abort(canister_id, upload)
-                .timeout(timeout)
-                .await;
-        });
+        handle.spawn(
+            async move {
+                let _canister_permit = canister_permits.acquire_owned().await.ok()?;
+                let _permit = permits.acquire_owned().await.ok()?;
+                executor
+                    .canister_upload_abort(canister_id, upload)
+                    .await
+                    .ok()
+            }
+            .timeout(timeout),
+        );
     }
 
     fn observe_upload_call(&self, method: &str, error: &str, start: Instant) {
@@ -3133,24 +3166,150 @@ mod tests {
             }
         };
         let other = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+        let abort = AbortOnDrop::new(&agent, other, "mid");
 
         // Waits for the permit without building the chunk
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                agent.upload_one_chunk(other, 0, build)
+                agent.upload_one_chunk(other, 0, build, &abort)
             )
             .await
             .is_err()
         );
         assert_eq!(builds.load(Ordering::SeqCst), 0);
+        // Nothing was sent, so there's nothing to abort
+        assert!(!abort.armed.load(Ordering::SeqCst));
 
         // Built once the permit is free
         stuck.abort();
         let _ = stuck.await;
-        let res = agent.upload_one_chunk(other, 0, build).await;
+        let res = agent.upload_one_chunk(other, 0, build, &abort).await;
         assert!(res.is_err());
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(abort.armed.load(Ordering::SeqCst));
+        abort.disarm();
+    }
+
+    /// A delivery that ends while still waiting for its first upload permit has
+    /// sent nothing, so there's nothing to abort
+    #[tokio::test]
+    async fn test_no_abort_before_anything_is_sent() {
+        let cfg = IcSmtpUploadConfig {
+            delivery_timeout: Duration::from_millis(200),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), cfg.clone());
+
+        // All the upload permits are taken
+        let permits = agent
+            .upload_permits
+            .acquire_many(cfg.global_concurrency as u32)
+            .await
+            .unwrap();
+
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.starts_with("delivery timed out")),
+            "{err:?}"
+        );
+
+        drop(permits);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    /// An abort is an upload call like any other: it waits for the canister's
+    /// and the shared upload permits
+    #[tokio::test]
+    async fn test_abort_takes_the_upload_permits() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_secs(10),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), cfg.clone());
+        let canister_id = principal!(STALLING);
+        let other = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+
+        // The canister's own permits are taken
+        let mut held = vec![];
+        for _ in 0..cfg.canister_concurrency {
+            held.push(
+                agent
+                    .canister_upload_permits
+                    .acquire(canister_id)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        agent.spawn_abort(canister_id, "mid");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+
+        // Another canister's abort isn't held up
+        agent.spawn_abort(other, "mid");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
+
+        // Once they're free it goes ahead
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
+
+        // Same with the shared ones
+        let permits = agent
+            .upload_permits
+            .acquire_many(cfg.global_concurrency as u32)
+            .await
+            .unwrap();
+
+        agent.spawn_abort(canister_id, "mid");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
+
+        drop(permits);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 3);
+    }
+
+    /// The wait for the permits counts against the abort's call timeout
+    #[tokio::test]
+    async fn test_abort_gives_up_waiting_for_permits() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_millis(100),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), cfg.clone());
+
+        let permits = agent
+            .upload_permits
+            .acquire_many(cfg.global_concurrency as u32)
+            .await
+            .unwrap();
+
+        agent.spawn_abort(principal!(STALLING), "mid");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(permits);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
     }
 
     /// A chunk upload that gets no answer is cut short by the per-call timeout,
