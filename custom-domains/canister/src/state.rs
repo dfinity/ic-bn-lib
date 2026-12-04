@@ -6,13 +6,14 @@ use candid::Principal;
 use ic_custom_domains_canister_api::{
     CERT_EXPIRATION_ALERT_THRESHOLD, CERTIFICATE_VALIDITY_FRACTION, CertificatesPage,
     DEFAULT_PAGE_LIMIT, DomainEntry as DomainEntryApi, DomainStatus, DomainsPage,
-    EXPIRED_DOMAIN_EXPIRATION_TIME, FetchTaskResult, GetDomainEntryResult, GetDomainStatusResult,
-    GetLastChangeTimeResult, HasNextTaskResult, InputTask, ListCertificatesPageInput,
-    ListCertificatesPageResult, ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry,
-    MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
-    RegisteredDomain, RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult,
-    TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
-    TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    EXPIRED_DOMAIN_EXPIRATION_TIME, FetchTaskError, FetchTaskResult, GetDomainEntryResult,
+    GetDomainStatusResult, GetLastChangeTimeResult, HasNextTaskResult, InputTask,
+    ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageInput,
+    ListDomainsPageResult, ListedDomainEntry, MAX_PAGE_LIMIT, MAX_TASK_FAILURES,
+    MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY, RegisteredDomain, RegistrationStatus,
+    ScheduledTask, SubmitTaskError, SubmitTaskResult, TASK_TIMEOUT, TaskFailReason, TaskKind,
+    TaskOutcome, TaskOutput, TaskResult, TryAddTaskError, TryAddTaskResult,
+    UNREGISTERED_DOMAIN_EXPIRATION_TIME,
 };
 use ic_http_types::{HttpResponse, HttpResponseBuilder};
 use ic_stable_structures::{
@@ -85,9 +86,29 @@ fn task_group(entry: &DomainEntry) -> TaskGroup {
     }
 }
 
-/// When a task of the entry was last dispatched (see `last_task_id`), or 0 if never
-fn last_dispatched_at(entry: &DomainEntry) -> UtcTimestamp {
-    entry.last_task_id.max(entry.taken_at.unwrap_or(0))
+/// Task groups dispatched within `FAIR_SCHEDULING_WINDOW`, in the order of their last dispatch.
+/// Kept apart from the domain entries, so that removing or retargeting an entry doesn't erase
+/// its group's turns. It is not kept across upgrades, which only resets whose turn it is.
+#[derive(Debug, Default)]
+pub struct DispatchHistory {
+    /// Sequence number of the last dispatch (dispatches within a second are ordered too)
+    last_seq: u64,
+    /// Sequence number and time of each group's last dispatch
+    groups: HashMap<TaskGroup, (u64, UtcTimestamp)>,
+}
+
+/// A task still taken had its lease expire without a result (e.g. the worker failed before
+/// running it), and is scheduled as if it failed then: the attempt counts toward the renewal
+/// priority budget (even before a renewal is due) and the task is requeued in FIFO order. This
+/// is only stored when the task is dispatched, starting a new lease, so each attempt is counted
+/// once.
+fn requeue_expired_lease(entry: &mut DomainEntry, now: UtcTimestamp) {
+    if let Some(taken_at) = entry.taken_at {
+        if entry.task == Some(TaskKind::Renew) || renewal_critical(entry, now) {
+            entry.failures_count = entry.failures_count.saturating_add(1);
+        }
+        entry.task_created_at = Some(taken_at.saturating_add(TASK_TIMEOUT.as_secs()));
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +379,7 @@ pub struct CanisterState {
     pub last_change: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
     pub certificates: StableBTreeMap<String, CertificateEntry, VirtualMemory<DefaultMemoryImpl>>,
     pub max_domains: u64,
+    pub dispatch_history: DispatchHistory,
 }
 
 impl CanisterState {
@@ -395,28 +417,15 @@ impl CanisterState {
     pub fn fetch_next_task(&mut self, now: UtcTimestamp) -> FetchTaskResult {
         let mut domains_to_update = Vec::new();
         // The oldest pending task of each group, by (not renewal-critical, task_created_at)
-        let mut oldest_group_tasks: HashMap<
-            TaskGroup,
-            ((bool, UtcTimestamp), String, DomainEntry),
-        > = HashMap::new();
-        // When a task of each group was last dispatched within `FAIR_SCHEDULING_WINDOW`
-        let mut groups_last_dispatched_at: HashMap<TaskGroup, UtcTimestamp> = HashMap::new();
+        let mut oldest_group_tasks: HashMap<TaskGroup, ((bool, UtcTimestamp), String)> =
+            HashMap::new();
 
         // Pass through all domains:
         // - create all needed renewal tasks and track domain entries that need updates
         // - find the oldest pending task of each group, prioritizing renewal-critical ones
-        // - find when each group was last served
         for entry in self.domains.iter() {
             let domain = entry.key();
             let mut domain_entry = entry.value();
-
-            let dispatched_at = last_dispatched_at(&domain_entry);
-            if dispatched_at.saturating_add(FAIR_SCHEDULING_WINDOW.as_secs()) > now {
-                let last = groups_last_dispatched_at
-                    .entry(task_group(&domain_entry))
-                    .or_default();
-                *last = (*last).max(dispatched_at);
-            }
 
             if let Some(task_kind) = next_pending_task(&domain_entry, now) {
                 // Create Renew task (possibly replacing a failing task, see `next_pending_task`).
@@ -434,20 +443,7 @@ impl CanisterState {
                     domains_to_update.push((domain.clone(), domain_entry.clone()));
                 }
 
-                // A task still taken here had its lease expire without a result (e.g. the
-                // worker failed before running it), and is scheduled as if it failed then: the
-                // attempt counts toward the renewal priority budget (even before a renewal is
-                // due) and the task is requeued in FIFO order. This is only stored when the
-                // task is dispatched, starting a new lease, so each attempt is counted once.
-                if let Some(taken_at) = domain_entry.taken_at {
-                    if domain_entry.task == Some(TaskKind::Renew)
-                        || renewal_critical(&domain_entry, now)
-                    {
-                        domain_entry.failures_count = domain_entry.failures_count.saturating_add(1);
-                    }
-                    domain_entry.task_created_at =
-                        Some(taken_at.saturating_add(TASK_TIMEOUT.as_secs()));
-                }
+                requeue_expired_lease(&mut domain_entry, now);
 
                 // Keep track of the oldest task of the group
                 if let Some(task_created_at) = domain_entry.task_created_at {
@@ -455,9 +451,9 @@ impl CanisterState {
                     let group = task_group(&domain_entry);
                     if oldest_group_tasks
                         .get(&group)
-                        .is_none_or(|(oldest_key, _, _)| task_key < *oldest_key)
+                        .is_none_or(|(oldest_key, _)| task_key < *oldest_key)
                     {
-                        oldest_group_tasks.insert(group, (task_key, domain.clone(), domain_entry));
+                        oldest_group_tasks.insert(group, (task_key, domain.clone()));
                     }
                 }
             }
@@ -472,25 +468,32 @@ impl CanisterState {
         // first (see `renewal_critical`), so they can't be starved by any number of other (e.g.
         // new registration) tasks. Groups take turns, so however many tasks one group (e.g.
         // a registrant's canister) has pending, the others' tasks don't wait behind them.
+        let history = &mut self.dispatch_history;
+        history
+            .groups
+            .retain(|_, (_, at)| at.saturating_add(FAIR_SCHEDULING_WINDOW.as_secs()) > now);
         let next_task = oldest_group_tasks
             .into_iter()
-            .map(
-                |(group, ((not_critical, task_created_at), domain, domain_entry))| {
-                    let group_last_dispatched_at =
-                        groups_last_dispatched_at.get(&group).copied().unwrap_or(0);
-                    (
-                        (not_critical, group_last_dispatched_at, task_created_at),
-                        domain,
-                        domain_entry,
-                    )
-                },
-            )
+            .map(|(group, ((not_critical, task_created_at), domain))| {
+                let last_seq = history.groups.get(&group).map_or(0, |(seq, _)| *seq);
+                ((not_critical, last_seq, task_created_at), domain, group)
+            })
             .min_by(|(key_a, domain_a, _), (key_b, domain_b, _)| {
                 (key_a, domain_a).cmp(&(key_b, domain_b))
             });
 
         match next_task {
-            Some((_, domain, mut domain_entry)) => {
+            Some((_, domain, group)) => {
+                // Load the entry again (with its renewal task, if created above) and requeue
+                // its expired lease as it was when it was chosen
+                let mut domain_entry = self.domains.get(&domain).ok_or_else(|| {
+                    FetchTaskError::InternalError(format!("domain {domain} disappeared"))
+                })?;
+                requeue_expired_lease(&mut domain_entry, now);
+
+                history.last_seq += 1;
+                history.groups.insert(group, (history.last_seq, now));
+
                 // Mark task as taken with a unique ID (several tasks of a domain may be
                 // dispatched within the same second, see `last_task_id`) and update the value
                 let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
@@ -1453,6 +1456,7 @@ mod tests {
             last_change,
             certificates,
             max_domains: MAX_STORED_DOMAINS,
+            dispatch_history: DispatchHistory::default(),
         }
     }
 
@@ -1472,6 +1476,7 @@ mod tests {
             last_change,
             certificates,
             max_domains: MAX_STORED_DOMAINS,
+            dispatch_history: DispatchHistory::default(),
         };
 
         let canister_id_1 = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
@@ -1841,6 +1846,7 @@ mod tests {
             last_change,
             certificates,
             max_domains: MAX_STORED_DOMAINS,
+            dispatch_history: DispatchHistory::default(),
         };
 
         let input = ListCertificatesPageInput {
@@ -2278,6 +2284,93 @@ mod tests {
         assert!(first.domain.ends_with(".legacy.com"));
         let second = state.fetch_next_task(now).unwrap().unwrap();
         assert_eq!(second.domain, "a.other.com");
+    }
+
+    #[test]
+    fn test_groups_take_turns_within_the_same_second() {
+        let mut state = create_test_empty_state();
+        let a = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+        let b = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let now = 1000;
+
+        // An older backlog for `a`, then tasks for `b`
+        for (domain, canister_id, created_at) in [
+            ("a1.com", a, 1),
+            ("a2.com", a, 2),
+            ("a3.com", a, 3),
+            ("b1.com", b, 10),
+            ("b2.com", b, 11),
+        ] {
+            state
+                .try_add_task(
+                    InputTask {
+                        validated_canister_id: Some(canister_id),
+                        ..input_task(domain, TaskKind::Issue)
+                    },
+                    created_at,
+                )
+                .unwrap();
+        }
+
+        // Several workers fetching within the same second
+        let dispatched: Vec<_> = (0..4)
+            .map(|_| state.fetch_next_task(now).unwrap().unwrap().domain)
+            .collect();
+        assert_eq!(dispatched, ["a1.com", "b1.com", "a2.com", "b2.com"]);
+    }
+
+    #[test]
+    fn test_removed_entries_do_not_erase_their_groups_turns() {
+        let mut state = create_test_empty_state();
+        let other = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let mut now = 1000;
+
+        // Deletions of registered domains of one canister (see `insert_registered`), queued
+        // after the tasks of another canister
+        for i in 0..3 {
+            state
+                .try_add_task(
+                    InputTask {
+                        validated_canister_id: Some(other),
+                        ..input_task(&format!("d{i}.other.com"), TaskKind::Issue)
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        now += 1;
+        for i in 0..3 {
+            let domain = format!("d{i}.deleted.com");
+            insert_registered(&mut state, &domain, 1_000_000);
+            state
+                .try_add_task(input_task(&domain, TaskKind::Delete), now)
+                .unwrap();
+        }
+
+        // Each successful deletion removes its entry, but its group's turn still counts
+        let mut dispatched = Vec::new();
+        for _ in 0..4 {
+            now += 60;
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            dispatched.push(task.domain.ends_with(".deleted.com"));
+            let outcome = match task.kind {
+                TaskKind::Delete => TaskOutcome::Success(TaskOutput::Delete),
+                _ => TaskOutcome::Failure(TaskFailReason::Timeout { duration_secs: 60 }),
+            };
+            state
+                .submit_task_result(
+                    TaskResult {
+                        domain: task.domain.clone(),
+                        outcome,
+                        task_id: task.id,
+                        task_kind: task.kind,
+                        duration_secs: 1,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        assert_eq!(dispatched, [false, true, false, true]);
     }
 
     #[test]
