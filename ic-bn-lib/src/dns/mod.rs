@@ -298,13 +298,16 @@ pub(crate) mod test {
     /// `Resolver` that uses it.
     ///
     /// - CNAME `N` -> `N.icp2.io.`
+    /// - TXT `_acme-challenge.split.example.com.` -> only CNAME `N.icp2.io.`
     /// - TXT `_acme-challenge.*` -> CNAME `N.icp2.io.` + TXT there
     /// - TXT `N` -> canister ID
     /// - A `N` -> 127.0.0.1
     /// - A `alias.example.com.` -> CNAME `target.example.com.` + A there + unrelated A
+    /// - AAAA `alias.example.com.` -> only CNAME `target6.example.com.`
+    /// - AAAA `target6.example.com.` -> ::1
     /// - anything else (NS, DS, DNSKEY...) -> empty NOERROR
     pub async fn forged_dnssec_resolver(validate: bool) -> resolvers::Resolver {
-        use hickory_resolver::proto::rr::rdata::{A, CNAME, TXT};
+        use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, TXT};
 
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();
@@ -340,6 +343,13 @@ pub(crate) mod test {
                         300,
                         RData::CNAME(CNAME(target)),
                     )),
+                    RecordType::TXT if name.to_ascii() == "_acme-challenge.split.example.com." => {
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target)),
+                        ));
+                    }
                     RecordType::TXT
                         if name.to_ascii().starts_with("_acme-challenge.")
                             && !name.to_ascii().ends_with("icp2.io.") =>
@@ -378,6 +388,21 @@ pub(crate) mod test {
                         300,
                         RData::A(A::new(127, 0, 0, 1)),
                     )),
+                    RecordType::AAAA if name.to_ascii() == "alias.example.com." => {
+                        let target = Name::from_ascii("target6.example.com.").unwrap();
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target)),
+                        ));
+                    }
+                    RecordType::AAAA if name.to_ascii() == "target6.example.com." => {
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                        ));
+                    }
                     _ => {}
                 }
 
@@ -387,7 +412,7 @@ pub(crate) mod test {
 
         let mut opts = Options::simple(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
         opts.opts.validate = validate;
-        opts.opts.ip_strategy = LookupIpStrategy::Ipv4Only;
+        opts.opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
         resolvers::Resolver::new(opts).unwrap()
     }
 
