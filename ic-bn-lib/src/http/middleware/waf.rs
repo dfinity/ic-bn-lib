@@ -3,7 +3,7 @@ use std::{
     cell::OnceCell,
     fmt,
     net::IpAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
     str::FromStr,
     sync::Arc,
@@ -52,7 +52,8 @@ use crate::{
         middleware::{
             RemoteAddr,
             rate_limiter::{
-                BoundedStateStore, GovRateLimiter, MAX_KEYS, ip_rate_limit_key, sweep_if_due,
+                BoundedStateStore, GovRateLimiter, IP_AGGREGATES, MAX_KEYS, ip_rate_limit_key,
+                sweep_if_due,
             },
         },
     },
@@ -783,7 +784,8 @@ pub enum RateLimitDecision {
 /// IPv6 clients are keyed by their network prefix (see `ip_rate_limit_key`), so that rotating
 /// the address within it does not give a client a fresh quota. The number of tracked keys is
 /// bounded, and the buckets that have refilled are swept periodically, so that the memory
-/// usage does not grow with the number of distinct addresses seen.
+/// usage does not grow with the number of distinct addresses seen. While the limit is reached,
+/// untracked clients are metered by their network (see `IP_AGGREGATES`).
 pub struct PerIpLimiter<C: Clock = DefaultClock> {
     limiter: Arc<GovRateLimiter<IpAddr, C>>,
     last_cleanup: ArcSwap<C::Instant>,
@@ -795,13 +797,19 @@ impl PerIpLimiter {
     pub fn new(quota: Quota) -> Self {
         Self::with_clock(quota, DefaultClock::default(), MAX_KEYS)
     }
+
+    /// Create a new limiter with the given quota that tracks at most `max_keys` clients,
+    /// and as many of each of their networks
+    pub fn with_max_keys(quota: Quota, max_keys: NonZeroUsize) -> Self {
+        Self::with_clock(quota, DefaultClock::default(), max_keys.get())
+    }
 }
 
 impl<C: Clock + Send + Sync + 'static> PerIpLimiter<C> {
     fn with_clock(quota: Quota, clock: C, max_keys: usize) -> Self {
         let limiter = Arc::new(GovRateLimiter::new(
             quota,
-            BoundedStateStore::new(max_keys),
+            BoundedStateStore::new(max_keys, IP_AGGREGATES),
             clock,
         ));
         let last_cleanup = ArcSwap::new(limiter.clock().now().into());
@@ -863,6 +871,17 @@ impl FromStr for RateLimitType {
             return Err(anyhow!("expecting limit in 'type:rate' format").into());
         };
 
+        // An optional `:max_keys` suffix sets the number of keys a `per_ip` limit tracks
+        let (limit, max_keys) = match limit.split_once(':') {
+            Some((limit, v)) => {
+                let v = v
+                    .parse::<NonZeroUsize>()
+                    .context("unable to parse max keys as a positive number")?;
+                (limit, Some(v))
+            }
+            None => (limit, None),
+        };
+
         let Some((rate, dur)) = limit.split_once("/") else {
             return Err(anyhow!("expecting rate in 'rate/duration' format").into());
         };
@@ -888,9 +907,18 @@ impl FromStr for RateLimitType {
             .unwrap()
             .allow_burst(NonZeroU32::new(rate).unwrap());
 
-        Ok(match typ {
-            "global" => Self::Global(quota, RateLimiter::direct(quota)),
-            "per_ip" => Self::PerIp(quota, PerIpLimiter::new(quota)),
+        Ok(match (typ, max_keys) {
+            ("global", None) => Self::Global(quota, RateLimiter::direct(quota)),
+            ("per_ip", v) => Self::PerIp(
+                quota,
+                v.map_or_else(
+                    || PerIpLimiter::new(quota),
+                    |v| PerIpLimiter::with_max_keys(quota, v),
+                ),
+            ),
+            ("global", Some(_)) => {
+                return Err(anyhow!("max keys only applies to per_ip limits").into());
+            }
             _ => return Err(anyhow!("unknown rate limiter type {typ}").into()),
         })
     }
@@ -900,7 +928,7 @@ impl PartialEq for RateLimitType {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Global(q1, _), Self::Global(q2, _)) => q1 == q2,
-            (Self::PerIp(q1, _), Self::PerIp(q2, _)) => q1 == q2,
+            (Self::PerIp(q1, l1), Self::PerIp(q2, l2)) => q1 == q2 && l1.max_keys == l2.max_keys,
             _ => false,
         }
     }
@@ -3365,6 +3393,11 @@ mod test {
     fn test_rate_limit_type_from_str() {
         assert!(RateLimitType::from_str("global:10/1m").is_ok());
         assert!(RateLimitType::from_str("per_ip:10/1m").is_ok());
+        assert!(RateLimitType::from_str("per_ip:10/1m:1000").is_ok());
+        // Max keys must be a positive number, and only apply to per_ip limits
+        assert!(RateLimitType::from_str("per_ip:10/1m:0").is_err());
+        assert!(RateLimitType::from_str("per_ip:10/1m:foo").is_err());
+        assert!(RateLimitType::from_str("global:10/1m:1000").is_err());
 
         // Missing ':' for the 'type:rate' format
         assert!(RateLimitType::from_str("10/1m").is_err());
@@ -3406,6 +3439,9 @@ mod test {
         let d = RateLimitType::from_str("per_ip:10/1m").unwrap();
         let e = RateLimitType::from_str("per_ip:10/1m").unwrap();
         let f = RateLimitType::from_str("per_ip:20/1m").unwrap();
+        let g = RateLimitType::from_str("per_ip:10/1m:1000").unwrap();
+        assert_ne!(d, g);
+        assert_eq!(g, RateLimitType::from_str("per_ip:10/1m:1000").unwrap());
         assert_eq!(d, e);
         assert_ne!(d, f);
 
@@ -3566,7 +3602,7 @@ mod test {
             .allow_burst(NonZeroU32::new(1).unwrap());
         let l = PerIpLimiter::with_clock(quota, FakeRelativeClock::default(), 10);
 
-        // Addresses beyond the limit aren't tracked, but share a single bucket
+        // Addresses beyond the limit aren't tracked, but share the bucket of their /24
         let mut passed = 0;
         for i in 0..1000_u32 {
             if l.check(IpAddr::from((0x0a00_0000 + i).to_be_bytes()))
@@ -3577,8 +3613,12 @@ mod test {
         }
 
         assert_eq!(l.len(), 10);
-        // 10 tracked addresses and one request on the shared overflow bucket
-        assert_eq!(passed, 11);
+        // 10 tracked addresses and one request for each of the 4 /24s
+        assert_eq!(passed, 14);
+
+        // An address in another network still gets its quota
+        assert!(l.check(IpAddr::from([192, 0, 2, 1])).is_ok());
+        assert!(l.check(IpAddr::from([192, 0, 2, 1])).is_err());
     }
 
     #[test]
