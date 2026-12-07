@@ -1,4 +1,11 @@
-use std::{net::SocketAddr, str::FromStr, sync::Mutex};
+use std::{
+    net::SocketAddr,
+    str::FromStr,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use async_trait::async_trait;
 use mail_parser::MessageParser;
@@ -206,6 +213,8 @@ async fn test_basic_session() {
         .build();
 
     let mut session = create_session(stream, None);
+    // The session above makes 5 errors, don't let it hit the limit
+    Arc::get_mut(&mut session.cfg).unwrap().max_errors = 6;
 
     assert!(matches!(
         session.handle(CancellationToken::new()).await.unwrap_err(),
@@ -685,9 +694,7 @@ async fn test_max_errors() {
         .write(b"500 5.5.1 Invalid command.\r\n")
         .read(b"FOO\r\n")
         .write(b"500 5.5.1 Invalid command.\r\n")
-        .read(b"FOO\r\n")
-        .write(b"500 5.5.1 Invalid command.\r\n")
-        .read(b"FOO\r\n")
+        // The 5th error closes the session right away
         .write(b"452 4.3.2 Too many errors.\r\n")
         .build();
 
@@ -951,4 +958,268 @@ fn test_session_error() {
 
     let s: &'static str = SessionError::TooManyMessagesPerSession.into();
     assert_eq!(s, "too_many_messages_per_session");
+}
+
+/// Accepts or rejects every recipient (after a delay, if set) & counts the calls
+#[derive(Debug, Default)]
+struct CountingResolver {
+    reject: bool,
+    delay: Duration,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ResolvesRecipient for CountingResolver {
+    async fn resolve_recipient(
+        &self,
+        _from: &EmailAddress,
+        _rcpt: &EmailAddress,
+    ) -> Result<RecipientPolicy, RecipientResolveError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+
+        if self.reject {
+            Err(RecipientResolveError::UnknownRecipient)
+        } else {
+            Ok(RecipientPolicy::Accept)
+        }
+    }
+}
+
+/// Session with an accept-all resolver & a delivery agent that keeps the last message
+fn create_delivering_session<S: AsyncReadWrite>(stream: S) -> (Session<S>, Arc<TestDeliveryAgent>) {
+    let agent = Arc::new(TestDeliveryAgent::default());
+    let mut session = create_session(stream, None);
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.delivery_agent = agent.clone();
+    cfg.recipient_resolver = Arc::new(CountingResolver::default());
+
+    (session, agent)
+}
+
+fn queued(size: usize) -> Vec<u8> {
+    format!(
+        "250 2.0.0 Message ({size} bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n"
+    )
+    .into_bytes()
+}
+
+/// A message rejected as too big ends the transaction: a client that goes on
+/// without RSET can't have its next message sent to the old recipients
+#[tokio::test]
+async fn test_too_big_data_resets_the_transaction() {
+    let stream = create_basic_stream()
+        .read(b"MAIL FROM:<a@b.c>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<victim@x.y>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(format!("{}\r\n.\r\n", "1".repeat(600)).as_bytes())
+        .write(b"552 5.3.4 Message too big, we accept up to 512 bytes.\r\n")
+        // No sender anymore
+        .read(b"RCPT TO:<other@x.y>\r\n")
+        .write(b"503 5.5.1 MAIL FROM is required first.\r\n")
+        .read(b"MAIL FROM:<c@d.e>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<other@x.y>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"Subject: x\r\n\r\nhi\r\n.\r\n")
+        .write(&queued(18))
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let (mut session, agent) = create_delivering_session(stream);
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+
+    assert_eq!(
+        agent.0.lock().unwrap().clone().unwrap().as_ref(),
+        &EmailMessage {
+            id: Uuid::nil(),
+            mail_from: email!("c@d.e"),
+            rcpt_to: vec![email!("other@x.y")],
+            body: "Subject: x\r\n\r\nhi\r\n".into(),
+        }
+    );
+}
+
+/// Same for a BDAT chunk over the limit: the chunks buffered before it are gone too
+#[tokio::test]
+async fn test_too_big_bdat_resets_the_transaction() {
+    let stream = create_basic_stream()
+        .read(b"MAIL FROM:<a@b.c>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<victim@x.y>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(format!("BDAT 300\r\n{}", "1".repeat(300)).as_bytes())
+        .write(b"250 2.6.0 Chunk accepted.\r\n")
+        .read(format!("BDAT 300 LAST\r\n{}", "2".repeat(300)).as_bytes())
+        .write(b"552 5.3.4 Message too big, we accept up to 512 bytes.\r\n")
+        // A new transaction can start right away
+        .read(b"MAIL FROM:<c@d.e>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<other@x.y>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"BDAT 5 LAST\r\nhello")
+        .write(&queued(5))
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let (mut session, agent) = create_delivering_session(stream);
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+
+    assert_eq!(
+        agent.0.lock().unwrap().clone().unwrap().as_ref(),
+        &EmailMessage {
+            id: Uuid::nil(),
+            mail_from: email!("c@d.e"),
+            rcpt_to: vec![email!("other@x.y")],
+            body: "hello".into(),
+        }
+    );
+}
+
+/// A BDAT refused for the lack of recipients ends the transaction too
+#[tokio::test]
+async fn test_bdat_without_recipients_resets_the_transaction() {
+    let stream = create_basic_stream()
+        .read(b"MAIL FROM:<a@b.c>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"BDAT 5 LAST\r\nhello")
+        .write(b"503 5.5.1 RCPT TO is required first.\r\n")
+        .read(b"RCPT TO:<other@x.y>\r\n")
+        .write(b"503 5.5.1 MAIL FROM is required first.\r\n")
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let (mut session, _) = create_delivering_session(stream);
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+    assert!(session.data.message.is_empty());
+}
+
+/// Runs a session over an in-memory pipe with everything the client sends
+/// arriving in a single read. Returns the session result & all it replied.
+async fn run_pipelined(
+    mut session: Session<tokio::io::DuplexStream>,
+    mut client: tokio::io::DuplexStream,
+    input: &[u8],
+) -> (SessionResult<SessionUpgrade>, String) {
+    assert!(input.len() < 8192, "must fit into a single read");
+    client.write_all(input).await.unwrap();
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.handle(CancellationToken::new()),
+    )
+    .await
+    .expect("session must end");
+    drop(session);
+
+    let mut out = String::new();
+    client.read_to_string(&mut out).await.unwrap();
+    (res, out)
+}
+
+/// The error limit holds for pipelined commands: the session ends as soon as it
+/// is reached, the rest of what came in the same read is not run
+#[tokio::test]
+async fn test_max_errors_pipelined() {
+    let (server, client) = duplex(65536);
+    let resolver = Arc::new(CountingResolver {
+        reject: true,
+        ..Default::default()
+    });
+    let mut session = create_session(server, None);
+    Arc::get_mut(&mut session.cfg).unwrap().recipient_resolver = resolver.clone();
+
+    let mut input = b"EHLO foo.bar\r\nMAIL FROM:<a@b.c>\r\n".to_vec();
+    for i in 0..20 {
+        input.extend_from_slice(format!("RCPT TO:<r{i}@x.y>\r\n").as_bytes());
+    }
+
+    let (res, out) = run_pipelined(session, client, &input).await;
+    assert!(matches!(res, Err(SessionError::TooManyErrors)), "{res:?}");
+
+    // Exactly `max_errors` failures, then the session is closed
+    assert_eq!(
+        out.matches("550 5.1.2 Mailbox does not exist.\r\n").count(),
+        5
+    );
+    assert!(out.ends_with("550 5.1.2 Mailbox does not exist.\r\n452 4.3.2 Too many errors.\r\n"));
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 5);
+}
+
+/// So does the session TTL: slow commands that came in the same read
+/// can't keep the session going past it
+#[tokio::test]
+async fn test_ttl_pipelined() {
+    let (server, client) = duplex(65536);
+    let resolver = Arc::new(CountingResolver {
+        delay: Duration::from_millis(100),
+        ..Default::default()
+    });
+    let mut session = create_session(server, None);
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.recipient_resolver = resolver.clone();
+    cfg.max_recipients = 100;
+    cfg.max_session_duration = Duration::from_millis(250);
+
+    let mut input = b"EHLO foo.bar\r\nMAIL FROM:<a@b.c>\r\n".to_vec();
+    for i in 0..20 {
+        input.extend_from_slice(format!("RCPT TO:<r{i}@x.y>\r\n").as_bytes());
+    }
+
+    let (res, out) = run_pipelined(session, client, &input).await;
+    assert!(matches!(res, Err(SessionError::TtlExceeded(_))), "{res:?}");
+    assert!(
+        out.ends_with("421 4.3.2 Session open for too long.\r\n"),
+        "{out}"
+    );
+    // ~3 fit into the TTL, leave some room for a slow machine
+    let calls = resolver.calls.load(Ordering::SeqCst);
+    assert!((1..10).contains(&calls), "{calls}");
+}
+
+/// A delivery error text can't add lines to the reply
+#[tokio::test]
+async fn test_delivery_error_text_cannot_inject_replies() {
+    let stream = create_basic_stream()
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<dead@beef>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(b"450 4.5.0 Temporary delivery error: boom  250 2.0.0 hacked  \r\n")
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let mut session = create_session(stream, None);
+    Arc::get_mut(&mut session.cfg).unwrap().delivery_agent = Arc::new(TestDeliveryAgent(
+        Mutex::default(),
+        Some(DeliveryError::Temporary(
+            "boom\r\n250 2.0.0 hacked\r\n".into(),
+        )),
+    ));
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
 }

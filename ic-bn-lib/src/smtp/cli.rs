@@ -92,9 +92,20 @@ pub struct SmtpServerCli {
     #[clap(env, long, default_value = "16")]
     pub smtp_server_ic_upload_global_concurrency: usize,
 
+    /// Ceiling on chunk uploads in flight to a single destination canister,
+    /// across all sessions. Should be lower than the global one, so that a canister
+    /// that stalls its uploads can't take all of the upload capacity.
+    #[clap(env, long, default_value = "4")]
+    pub smtp_server_ic_upload_canister_concurrency: usize,
+
     /// How many times to retry a single chunk that failed transiently.
     #[clap(env, long, default_value = "2")]
     pub smtp_server_ic_upload_chunk_retries: usize,
+
+    /// Timeout for a single chunked upload call to a canister (chunk, commit etc).
+    /// Must be lower than the delivery timeout.
+    #[clap(env, long, default_value = "20s", value_parser = parse_duration)]
+    pub smtp_server_ic_upload_call_timeout: Duration,
 
     /// Timeout for delivering one message to all of its destinations,
     /// including every chunk, the commit and any retries.
@@ -150,6 +161,16 @@ pub struct SmtpServerCli {
     #[clap(env, long)]
     pub smtp_server_verify_dkim_strict: bool,
 
+    /// Messages with more signature headers (`DKIM-Signature`, `ARC-Seal` etc)
+    /// than this are refused rather than DKIM-verified, since each one costs
+    /// a DNS lookup and a public-key operation.
+    #[clap(env, long, default_value = "16")]
+    pub smtp_server_verify_dkim_max_signatures: usize,
+
+    /// How long DKIM verification of a single message may take
+    #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
+    pub smtp_server_verify_dkim_timeout: Duration,
+
     /// Setting this enables logging of SMTP sessions/messages/errors to Vector using native protocol.
     /// The rest of the options are used from LOG_VECTOR_* parameters.
     #[clap(env, long)]
@@ -202,6 +223,8 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
         cfg.verify_spf = v.smtp_server_verify_spf;
         cfg.verify_dkim = v.smtp_server_verify_dkim;
         cfg.verify_dkim_strict = v.smtp_server_verify_dkim_strict;
+        cfg.verify_dkim_max_signatures = v.smtp_server_verify_dkim_max_signatures;
+        cfg.verify_dkim_timeout = v.smtp_server_verify_dkim_timeout;
 
         Ok(cfg)
     }
@@ -220,6 +243,21 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             ));
         }
 
+        if v.smtp_server_ic_upload_canister_concurrency == 0 {
+            return Err(anyhow!(
+                "`smtp_server_ic_upload_canister_concurrency` must be at least 1"
+            ));
+        }
+
+        if v.smtp_server_ic_upload_call_timeout >= v.smtp_server_ic_delivery_timeout {
+            return Err(anyhow!(
+                "`smtp_server_ic_upload_call_timeout` ({:?}) must be lower than \
+                 `smtp_server_ic_delivery_timeout` ({:?})",
+                v.smtp_server_ic_upload_call_timeout,
+                v.smtp_server_ic_delivery_timeout
+            ));
+        }
+
         // How much of a chunk is actually payload is worked out per message from
         // the measured Candid overhead, but zero isn't good
         if chunk_size == 0 {
@@ -233,7 +271,9 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             chunk_size,
             max_inflight_bytes: v.smtp_server_ic_max_inflight_bytes as usize,
             global_concurrency: v.smtp_server_ic_upload_global_concurrency,
+            canister_concurrency: v.smtp_server_ic_upload_canister_concurrency,
             chunk_retries: v.smtp_server_ic_upload_chunk_retries,
+            call_timeout: v.smtp_server_ic_upload_call_timeout,
             delivery_timeout: v.smtp_server_ic_delivery_timeout,
             capabilities_cache_ttl: v.smtp_server_ic_capabilities_cache_ttl,
         })
@@ -471,6 +511,10 @@ mod test {
             "--smtp-server-verify-ehlo-hostname",
             "--smtp-server-verify-spf",
             "--smtp-server-verify-dkim-strict",
+            "--smtp-server-verify-dkim-max-signatures",
+            "3",
+            "--smtp-server-verify-dkim-timeout",
+            "4s",
         ]);
 
         let cfg = SessionConfig::try_from(&cli).unwrap();
@@ -486,6 +530,8 @@ mod test {
         assert!(cfg.verify_ehlo_hostname);
         assert!(cfg.verify_spf);
         assert!(cfg.verify_dkim_strict);
+        assert_eq!(cfg.verify_dkim_max_signatures, 3);
+        assert_eq!(cfg.verify_dkim_timeout, Duration::from_secs(4));
         // Not requested - must stay off
         assert!(!cfg.verify_reverse_ip);
         assert!(!cfg.verify_reverse_ip_strict);
@@ -506,7 +552,12 @@ mod test {
         assert_eq!(c.smtp_server_ic_upload_chunk_size, 1024 * 1024);
         assert_eq!(c.smtp_server_ic_max_inflight_bytes, 2 * 1024 * 1024);
         assert_eq!(c.smtp_server_ic_upload_global_concurrency, 16);
+        assert_eq!(c.smtp_server_ic_upload_canister_concurrency, 4);
         assert_eq!(c.smtp_server_ic_upload_chunk_retries, 2);
+        assert_eq!(
+            c.smtp_server_ic_upload_call_timeout,
+            Duration::from_secs(20)
+        );
         assert_eq!(c.smtp_server_ic_delivery_timeout, Duration::from_secs(90));
         assert_eq!(
             c.smtp_server_ic_capabilities_cache_ttl,
@@ -529,8 +580,12 @@ mod test {
             "4MB",
             "--smtp-server-ic-upload-global-concurrency",
             "8",
+            "--smtp-server-ic-upload-canister-concurrency",
+            "3",
             "--smtp-server-ic-upload-chunk-retries",
             "5",
+            "--smtp-server-ic-upload-call-timeout",
+            "15s",
             "--smtp-server-ic-delivery-timeout",
             "45s",
             "--smtp-server-ic-capabilities-cache-ttl",
@@ -542,7 +597,9 @@ mod test {
         assert_eq!(cfg.chunk_size, 512 * 1024);
         assert_eq!(cfg.max_inflight_bytes, 4 * 1024 * 1024);
         assert_eq!(cfg.global_concurrency, 8);
+        assert_eq!(cfg.canister_concurrency, 3);
         assert_eq!(cfg.chunk_retries, 5);
+        assert_eq!(cfg.call_timeout, Duration::from_secs(15));
         assert_eq!(cfg.delivery_timeout, Duration::from_secs(45));
         assert_eq!(cfg.capabilities_cache_ttl, Duration::from_secs(60));
 
@@ -613,6 +670,27 @@ mod test {
     }
 
     #[test]
+    fn test_zero_canister_concurrency_is_rejected() {
+        let cli = parse(&["--smtp-server-ic-upload-canister-concurrency", "0"]);
+        assert!(IcSmtpUploadConfig::try_from(&cli).is_err());
+    }
+
+    /// A call timeout that isn't below the delivery one doesn't bound anything
+    #[test]
+    fn test_call_timeout_not_below_delivery_timeout_is_rejected() {
+        for call_timeout in ["90s", "2m"] {
+            let cli = parse(&["--smtp-server-ic-upload-call-timeout", call_timeout]);
+            assert!(
+                IcSmtpUploadConfig::try_from(&cli).is_err(),
+                "{call_timeout}"
+            );
+        }
+
+        let cli = parse(&["--smtp-server-ic-upload-call-timeout", "89s"]);
+        assert!(IcSmtpUploadConfig::try_from(&cli).is_ok());
+    }
+
+    #[test]
     fn test_session_config_mapping_defaults() {
         let cli = parse(&[
             "--smtp-server-listen",
@@ -628,6 +706,8 @@ mod test {
         assert_eq!(cfg.max_session_data, 50 * 1024 * 1024);
         assert_eq!(cfg.max_session_duration, Duration::from_secs(120));
         assert_eq!(cfg.timeout, Duration::from_secs(30));
+        assert_eq!(cfg.verify_dkim_max_signatures, 16);
+        assert_eq!(cfg.verify_dkim_timeout, Duration::from_secs(30));
     }
     /// `SessionConfig`'s `max_message_size` field is private and `SessionConfig`
     /// has no `Debug`, so the only way to observe that the CLI actually wires

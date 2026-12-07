@@ -62,17 +62,13 @@ impl<S: AsyncReadWrite> Session<S> {
             return self.ext_unsupported("MT-PRIORITY").await;
         }
 
-        // Save the size for the per-recipient check in RCPT TO.
-        // `0` means "not declared".
-        self.data.declared_size = (from.size > 0).then_some(from.size);
-
         if from.size > self.cfg.max_message_size {
             self.set_error(ProtocolError::MessageTooBig(format!(
                 "MAIL FROM-specified size is too big: {} > {}",
                 from.size, self.cfg.max_message_size
             )));
 
-            return self.message_too_big().await;
+            return self.reply_message_too_big().await;
         }
 
         if from.hold_for != 0 || from.hold_until != 0 {
@@ -224,6 +220,9 @@ impl<S: AsyncReadWrite> Session<S> {
 
         self.reply("250", "2.1.0", "OK").await?;
         self.data.mail_from = Some(address);
+        // Save the size for the per-recipient check in RCPT TO.
+        // `0` means "not declared".
+        self.data.declared_size = (from.size > 0).then_some(from.size);
 
         Ok(())
     }
@@ -920,12 +919,13 @@ pub mod test {
             "552 5.3.4 Message too big, we accept up to 512 bytes.\r\n"
         );
         assert!(session.data.mail_from.is_none());
-        // Both the MAIL FROM-specific error & the generic one from `message_too_big()`
-        assert_eq!(session.counters.errors, 2);
+        assert!(session.data.declared_size.is_none());
+        // One bad command is one error
+        assert_eq!(session.counters.errors, 1);
         assert!(matches!(
             session.data.last_error,
-            // Nothing has been received yet, hence 0
-            Some(ProtocolError::MessageTooBig(ref v)) if v == "0 > 512"
+            Some(ProtocolError::MessageTooBig(ref v))
+                if v == "MAIL FROM-specified size is too big: 513 > 512"
         ));
     }
 
@@ -1488,15 +1488,11 @@ pub mod test {
         assert!(!reply.contains('y'), "{reply:?}");
     }
 
-    /// The `exp=` explanation comes from the sender's own DNS zone and reaches
-    /// `reply_with()` unsanitised, so a CRLF in it splits the 550 into two SMTP
-    /// response lines - the second one entirely attacker-chosen.
-    ///
-    /// NOTE: this pins the CURRENT (vulnerable) behaviour so the injection cannot
-    /// regress silently. Once the explanation is filtered, this test must be
-    /// updated to assert a single sanitised line.
+    /// The `exp=` explanation comes from the sender's own DNS zone, so a CRLF in it
+    /// would split the 550 into two SMTP response lines - the second one entirely
+    /// attacker-chosen. `reply_with()` turns it into a single line.
     #[tokio::test]
-    async fn test_mail_from_spf_explanation_can_inject_a_second_reply_line() {
+    async fn test_mail_from_spf_explanation_cannot_inject_a_second_reply_line() {
         let dns = dns::FakeDns::new()
             .txt("example.com", "v=spf1 ip4:9.9.9.9 -all exp=exp.example.com")
             .txt("exp.example.com", "boom\r\n250 hacked")
@@ -1512,10 +1508,9 @@ pub mod test {
         let reply = out.take();
         assert_eq!(
             reply,
-            "550 5.7.23 SPF validation failed: boom\r\n250 hacked\r\n"
+            "550 5.7.23 SPF validation failed: boom  250 hacked\r\n"
         );
-        // Two CRLF-terminated lines instead of the one the protocol allows
-        assert_eq!(reply.matches("\r\n").count(), 2);
+        assert_eq!(reply.matches('\n').count(), 1);
         assert!(session.data.mail_from.is_none());
     }
 

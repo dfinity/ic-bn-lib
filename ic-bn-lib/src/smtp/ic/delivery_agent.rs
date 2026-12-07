@@ -3,7 +3,10 @@
 use std::{
     fmt::Display,
     str::FromStr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -12,11 +15,14 @@ use async_trait::async_trait;
 use candid::Principal;
 use futures::{StreamExt, TryStreamExt, future::join_all, stream};
 use http::Method;
-use ic_agent::Agent;
+use ic_agent::{Agent, AgentError};
 use moka::sync::Cache;
 use show_option::ShowOption as _;
 use strum::IntoStaticStr;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::{
+    runtime::Handle,
+    sync::{OnceCell, OwnedSemaphorePermit, Semaphore},
+};
 use tokio_util::time::FutureExt;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -43,6 +49,7 @@ use crate::{
                 plan_chunks, single_shot_encoded_len,
             },
         },
+        sanitize_text,
     },
     truncate,
 };
@@ -52,6 +59,37 @@ use crate::{
 const SMTP_CANISTER_ID_MAX_BODY_SIZE: usize = 128;
 /// Timeout for the whole SMTP canister ID lookup
 const SMTP_CANISTER_ID_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much of the text that comes from a canister (error messages) is passed on
+/// to the SMTP client, notifications etc
+const CANISTER_TEXT_MAX_LEN: usize = 128;
+/// How much of an error (which may embed canister text) is logged
+const LOG_TEXT_MAX_LEN: usize = 512;
+
+/// Makes the text a canister replied with safe to put into an SMTP reply, a notification
+/// or a log. The destination canister is picked by the SMTP client, so it's untrusted.
+fn canister_text(s: &str) -> String {
+    sanitize_text(s, CANISTER_TEXT_MAX_LEN)
+}
+
+/// Makes an error safe to log: it can carry canister text (reject messages etc)
+fn log_text(e: &impl Display) -> String {
+    sanitize_text(&e.to_string(), LOG_TEXT_MAX_LEN)
+}
+
+/// Describes a failed canister call in a way that is safe to show to the SMTP client.
+///
+/// The error itself can carry remote text (reject messages, replica responses)
+/// and internal details (replica URLs, transport errors), so it's only logged.
+const fn describe_call_error(e: &IcSmtpDeliveryAgentError) -> &'static str {
+    match e {
+        IcSmtpDeliveryAgentError::Agent(
+            AgentError::CertifiedReject { .. } | AgentError::UncertifiedReject { .. },
+        ) => "canister rejected the call",
+        IcSmtpDeliveryAgentError::Agent(AgentError::HttpError(_)) => "replica returned an error",
+        IcSmtpDeliveryAgentError::Timeout => "canister call timed out",
+        _ => "canister call failed",
+    }
+}
 
 type InflightLookups = Mutex<AHashMap<Principal, Arc<OnceCell<Principal>>>>;
 
@@ -86,6 +124,93 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Limits how many uploads can be in flight to each destination canister.
+///
+/// A semaphore lives as long as somebody holds or waits for one of its permits
+/// (they keep a strong reference), the map only keeps weak ones. So a canister
+/// gets a fresh semaphore only when nobody holds a permit for it.
+#[derive(Debug)]
+struct CanisterPermits {
+    permits: usize,
+    semaphores: Mutex<AHashMap<Principal, Weak<Semaphore>>>,
+}
+
+impl CanisterPermits {
+    fn new(permits: usize) -> Self {
+        Self {
+            permits: permits.max(1),
+            semaphores: Mutex::default(),
+        }
+    }
+
+    fn semaphore(&self, canister_id: Principal) -> Arc<Semaphore> {
+        let mut semaphores = self
+            .semaphores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(v) = semaphores.get(&canister_id).and_then(Weak::upgrade) {
+            return v;
+        }
+
+        // Drop the entries of the canisters nobody uploads to anymore before
+        // the map has to grow. This keeps it at most ~2x the live entries.
+        if semaphores.len() >= semaphores.capacity() {
+            semaphores.retain(|_, v| v.strong_count() > 0);
+        }
+
+        let semaphore = Arc::new(Semaphore::new(self.permits));
+        semaphores.insert(canister_id, Arc::downgrade(&semaphore));
+        semaphore
+    }
+
+    async fn acquire(&self, canister_id: Principal) -> Option<OwnedSemaphorePermit> {
+        self.semaphore(canister_id).acquire_owned().await.ok()
+    }
+}
+
+/// Releases a partial upload on the canister when dropped, if armed.
+/// Covers every way an upload can be abandoned: an error, the delivery
+/// timeout, or the delivery future being dropped.
+struct AbortOnDrop<'a> {
+    agent: &'a IcSmtpDeliveryAgent,
+    canister_id: Principal,
+    message_id: &'a str,
+    armed: AtomicBool,
+}
+
+impl<'a> AbortOnDrop<'a> {
+    const fn new(
+        agent: &'a IcSmtpDeliveryAgent,
+        canister_id: Principal,
+        message_id: &'a str,
+    ) -> Self {
+        Self {
+            agent,
+            canister_id,
+            message_id,
+            armed: AtomicBool::new(false),
+        }
+    }
+
+    /// There's something to release: a chunk is being sent
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Relaxed);
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed.load(Ordering::Relaxed) {
+            self.agent.spawn_abort(self.canister_id, self.message_id);
+        }
+    }
+}
+
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum IcSmtpDeliveryAgentError {
@@ -97,6 +222,8 @@ pub enum IcSmtpDeliveryAgentError {
     Unsupported(&'static str),
     #[error("Chunked upload failed: {0}")]
     Upload(String),
+    #[error("Canister call timed out")]
+    Timeout,
     #[error("{0}")]
     Other(#[from] anyhow::Error),
 }
@@ -112,6 +239,7 @@ pub struct IcSmtpDeliveryAgent {
     caps_cache: Cache<Principal, Arc<SmtpCapabilities>, RandomState>,
     upload_cfg: IcSmtpUploadConfig,
     upload_permits: Arc<Semaphore>,
+    canister_upload_permits: CanisterPermits,
     metrics: Metrics,
     notification_handler: Option<Arc<dyn ReceivesIcSmtpNotifications>>,
 }
@@ -150,6 +278,7 @@ impl IcSmtpDeliveryAgent {
             smtp_canister_id_inflight: Mutex::default(),
             caps_cache: Self::build_caps_cache(&upload_cfg, cache_capacity),
             upload_permits: Arc::new(Semaphore::new(upload_cfg.global_concurrency)),
+            canister_upload_permits: CanisterPermits::new(upload_cfg.canister_concurrency),
             upload_cfg,
             metrics,
             notification_handler,
@@ -177,6 +306,7 @@ impl IcSmtpDeliveryAgent {
 
         self.caps_cache = Self::build_caps_cache(&cfg, capacity);
         self.upload_permits = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
+        self.canister_upload_permits = CanisterPermits::new(cfg.canister_concurrency);
         self.upload_cfg = cfg;
 
         self
@@ -212,7 +342,10 @@ impl IcSmtpDeliveryAgent {
             }
 
             Err(e) => {
-                debug!("{self}: {canister_id}: capability lookup failed: {e:#}");
+                debug!(
+                    "{self}: {canister_id}: capability lookup failed: {}",
+                    log_text(&e)
+                );
                 Arc::new(SmtpCapabilities::default())
             }
         };
@@ -465,19 +598,21 @@ impl IcSmtpDeliveryAgent {
             .request_executor
             .canister_request(canister_id, ic_smtp_request, false)
             .await
-            .map_err(|e| map_delivery_error(canister_id, &e))?;
+            .map_err(|e| {
+                info!(
+                    "{self}: {canister_id}: mail delivery call failed: {}",
+                    log_text(&e)
+                );
+                map_delivery_error(canister_id, &e)
+            })?;
 
         if let SmtpResponse::Err(e) = ic_smtp_response {
+            let error = map_canister_error(&e);
             info!(
-                "{self}: {canister_id}: mail delivery failed: {} {}",
-                e.code, e.message
+                "{self}: {canister_id}: mail delivery failed: {} {error}",
+                e.code
             );
-
-            if e.code >= 500 && e.code < 600 {
-                return Err(DeliveryError::Permanent(e.message));
-            }
-
-            return Err(DeliveryError::Temporary(e.message));
+            return Err(error);
         }
 
         Ok(())
@@ -499,37 +634,36 @@ impl IcSmtpDeliveryAgent {
         let concurrency = self
             .upload_cfg
             .concurrency(plan.chunk_size)
-            .min(self.upload_cfg.global_concurrency.max(1));
+            .min(self.upload_cfg.global_concurrency.max(1))
+            .min(self.upload_cfg.canister_concurrency.max(1));
 
         debug!(
             "{self}: {canister_id}: uploading {} bytes in {} chunks of {} ({concurrency} in flight)",
             plan.body_size, plan.total_chunks, plan.chunk_size
         );
 
+        // Once a chunk is sent and until the commit is, an upload that ends early for
+        // whatever reason (including the delivery timeout) leaves the chunks on the
+        // canister - release them. Nothing was sent if it ends while waiting for a permit.
+        let abort = AbortOnDrop::new(self, canister_id, message_id);
+        let abort_ref = &abort;
+
         // Create & upload chunks
         let res = stream::iter(0..plan.total_chunks)
             .map(|index| async move {
-                let _permit = self
-                    .upload_permits
-                    .clone()
-                    .acquire_owned()
+                let build = || {
+                    build_chunk(
+                        plan,
+                        index,
+                        &parsed.body,
+                        &parsed.headers,
+                        envelope,
+                        message_id,
+                    )
+                };
+
+                self.upload_one_chunk(canister_id, index, build, abort_ref)
                     .await
-                    .map_err(|_| {
-                        ChunkFailure::give_up(DeliveryError::Temporary(
-                            "upload semaphore closed".into(),
-                        ))
-                    })?;
-
-                let chunk = build_chunk(
-                    plan,
-                    index,
-                    &parsed.body,
-                    &parsed.headers,
-                    envelope,
-                    message_id,
-                );
-
-                self.upload_one_chunk(canister_id, &chunk).await
             })
             .buffer_unordered(concurrency)
             .try_collect::<Vec<_>>()
@@ -539,14 +673,17 @@ impl IcSmtpDeliveryAgent {
         if let Err(e) = res {
             self.observe_upload(start, Some(&e.error));
 
-            // If the error tells us to abort the upload, do so
-            if !e.keep_upload {
-                self.spawn_abort(canister_id, message_id);
+            // Unless the error tells us to keep the upload, it's aborted on return
+            if e.keep_upload {
+                abort.disarm();
             }
 
             return Err(e.error);
         }
 
+        // From now on the commit takes care of the upload: its outcome may be unknown,
+        // and then the upload must stay.
+        abort.disarm();
         self.metrics.upload_bytes.inc_by(plan.body_size as u64);
 
         // Commit the uploaded chunks to finalize the message
@@ -555,20 +692,48 @@ impl IcSmtpDeliveryAgent {
         res
     }
 
-    /// Uploads a single chunk, retrying transient failures
+    /// Uploads a single chunk, retrying transient failures.
+    ///
+    /// The chunk (a copy of its part of the body) is built only once the upload
+    /// permits are held & is dropped along with them, so the chunks in memory are
+    /// bounded by the permits rather than by the deliveries waiting for them.
     async fn upload_one_chunk(
         &self,
         canister_id: Principal,
-        chunk: &SmtpUploadChunk,
+        index: u32,
+        build: impl Fn() -> SmtpUploadChunk,
+        abort: &AbortOnDrop<'_>,
     ) -> Result<(), ChunkFailure> {
         let mut attempt = 0usize;
 
         loop {
+            // The permits are held for this attempt only, never across the backoff.
+            // The canister's own share first, so that a canister that is at its limit
+            // does not sit on the shared permits while waiting.
+            let closed = || {
+                ChunkFailure::give_up(DeliveryError::Temporary("upload semaphore closed".into()))
+            };
+            let canister_permit = self
+                .canister_upload_permits
+                .acquire(canister_id)
+                .await
+                .ok_or_else(closed)?;
+            let permit = self.upload_permits.acquire().await.map_err(|_| closed())?;
+            let chunk = build();
+            abort.arm();
+
+            // The canister decides when (if ever) it answers, so bound the call
             let start = Instant::now();
             let res = self
                 .request_executor
-                .canister_upload_chunk(canister_id, chunk)
-                .await;
+                .canister_upload_chunk(canister_id, &chunk)
+                .timeout(self.upload_cfg.call_timeout)
+                .await
+                .unwrap_or(Err(IcSmtpDeliveryAgentError::Timeout));
+
+            drop(chunk);
+            drop(permit);
+            drop(canister_permit);
 
             let err_lbl: &'static str = match &res {
                 Ok(SmtpUploadChunkResponse::Ok(_)) => "",
@@ -582,11 +747,12 @@ impl IcSmtpDeliveryAgent {
 
                 // The canister gave a verdict; it will give the same one again.
                 Ok(SmtpUploadChunkResponse::Err(e)) => {
+                    let error = map_canister_error(&e);
                     info!(
-                        "{self}: {canister_id}: chunk {} rejected: {} {}",
-                        chunk.index, e.code, e.message
+                        "{self}: {canister_id}: chunk {} rejected: {} {error}",
+                        index, e.code
                     );
-                    return Err(ChunkFailure::give_up(map_canister_error(&e)));
+                    return Err(ChunkFailure::give_up(error));
                 }
 
                 Err(e) => e,
@@ -609,20 +775,27 @@ impl IcSmtpDeliveryAgent {
             if is_payload_too_large(&e) {
                 return Err(ChunkFailure::give_up(DeliveryError::Permanent(format!(
                     "chunk {} rejected as too large by canister {canister_id}",
-                    chunk.index
+                    index
                 ))));
             }
 
             let rate_limited = is_rate_limited(&e);
             if attempt >= self.upload_cfg.chunk_retries {
+                info!(
+                    "{self}: {canister_id}: chunk {} upload failed: {}",
+                    index,
+                    log_text(&e)
+                );
+
                 return Err(if rate_limited {
                     ChunkFailure::resumable(DeliveryError::Temporary(format!(
-                        "canister {canister_id} rate limited the upload: {e}"
+                        "canister {canister_id} rate limited the upload"
                     )))
                 } else {
                     ChunkFailure::give_up(DeliveryError::Temporary(format!(
-                        "chunk {} upload failed: {e}",
-                        chunk.index
+                        "chunk {} upload failed: {}",
+                        index,
+                        describe_call_error(&e)
                     )))
                 });
             }
@@ -638,8 +811,9 @@ impl IcSmtpDeliveryAgent {
             let delay = Duration::from_millis(base * (1 << (attempt - 1)) as u64);
 
             debug!(
-                "{self}: {canister_id}: chunk {} attempt {attempt} failed ({e}), retrying in {delay:?}",
-                chunk.index
+                "{self}: {canister_id}: chunk {} attempt {attempt} failed ({}), retrying in {delay:?}",
+                index,
+                log_text(&e)
             );
 
             tokio::time::sleep(delay).await;
@@ -659,7 +833,9 @@ impl IcSmtpDeliveryAgent {
         let res = self
             .request_executor
             .canister_upload_commit(canister_id, commit)
-            .await;
+            .timeout(self.upload_cfg.call_timeout)
+            .await
+            .unwrap_or(Err(IcSmtpDeliveryAgentError::Timeout));
 
         let err_lbl: &'static str = match &res {
             Ok(SmtpResponse::Ok(_)) => "",
@@ -672,22 +848,24 @@ impl IcSmtpDeliveryAgent {
             Ok(SmtpResponse::Ok(_)) => Ok(()),
 
             Ok(SmtpResponse::Err(e)) => {
-                info!(
-                    "{self}: {canister_id}: commit rejected: {} {}",
-                    e.code, e.message
-                );
-                Err(map_canister_error(&e))
+                let error = map_canister_error(&e);
+                info!("{self}: {canister_id}: commit rejected: {} {error}", e.code);
+                Err(error)
             }
 
-            // The commit may or may not have succeeded.
+            // The commit may or may not have succeeded (that includes our own timeout).
             // Retrying can deliver the same mail twice, so ask the canister what actually happened.
             Err(e) if is_ambiguous(&e) => {
-                warn!("{self}: {canister_id}: commit outcome unknown ({e:#}), querying status");
+                warn!(
+                    "{self}: {canister_id}: commit outcome unknown ({}), querying status",
+                    log_text(&e)
+                );
                 self.resolve_ambiguous_commit(canister_id, message_id).await
             }
 
             // If the failure is final - abort the upload and report the error
             Err(e) => {
+                info!("{self}: {canister_id}: commit failed: {}", log_text(&e));
                 self.spawn_abort(canister_id, message_id);
                 Err(map_delivery_error(canister_id, &e))
             }
@@ -709,7 +887,9 @@ impl IcSmtpDeliveryAgent {
                     message_id: message_id.to_string(),
                 },
             )
-            .await;
+            .timeout(self.upload_cfg.call_timeout)
+            .await
+            .unwrap_or(Err(IcSmtpDeliveryAgentError::Timeout));
         self.observe_upload_call("status", if res.is_ok() { "" } else { "agent" }, start);
 
         match res {
@@ -738,16 +918,37 @@ impl IcSmtpDeliveryAgent {
         }
     }
 
-    /// Best-effort release of an upload we are giving up on
+    /// Best-effort release of an upload we are giving up on.
+    ///
+    /// It's an upload call to the same canister, so it takes the same permits
+    /// (the canister's own first): a canister that stalls its calls can't get more
+    /// of them in flight through aborts. Waiting for them counts against the call
+    /// timeout - the canister expires the upload anyway if the abort never makes it.
     fn spawn_abort(&self, canister_id: Principal, message_id: &str) {
+        // Can be called from a drop, possibly outside of the runtime
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+
         let executor = self.request_executor.clone();
+        let canister_permits = self.canister_upload_permits.semaphore(canister_id);
+        let permits = self.upload_permits.clone();
+        let timeout = self.upload_cfg.call_timeout;
         let upload = SmtpUploadId {
             message_id: message_id.to_string(),
         };
 
-        tokio::spawn(async move {
-            let _ = executor.canister_upload_abort(canister_id, upload).await;
-        });
+        handle.spawn(
+            async move {
+                let _canister_permit = canister_permits.acquire_owned().await.ok()?;
+                let _permit = permits.acquire_owned().await.ok()?;
+                executor
+                    .canister_upload_abort(canister_id, upload)
+                    .await
+                    .ok()
+            }
+            .timeout(timeout),
+        );
     }
 
     fn observe_upload_call(&self, method: &str, error: &str, start: Instant) {
@@ -923,15 +1124,20 @@ fn map_delivery_error(canister_id: Principal, e: &IcSmtpDeliveryAgentError) -> D
         ));
     }
 
-    DeliveryError::Temporary(e.to_string())
+    DeliveryError::Temporary(format!(
+        "canister {canister_id}: {}",
+        describe_call_error(e)
+    ))
 }
 
 /// Maps a canister-reported SMTP error to a delivery outcome
 fn map_canister_error(e: &SmtpRequestError) -> DeliveryError {
+    let message = canister_text(&e.message);
+
     if (500..600).contains(&e.code) {
-        DeliveryError::Permanent(e.message.clone())
+        DeliveryError::Permanent(message)
     } else {
-        DeliveryError::Temporary(e.message.clone())
+        DeliveryError::Temporary(message)
     }
 }
 
@@ -1202,7 +1408,12 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
                     dest.smtp
                 ))
             } else {
-                RecipientResolveError::Temporary(e.to_string())
+                info!(
+                    "{self}: {}: recipient validation call failed: {}",
+                    dest.smtp,
+                    log_text(&e)
+                );
+                RecipientResolveError::Temporary(describe_call_error(&e).into())
             }
         });
 
@@ -1217,9 +1428,10 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
             .observe(start.elapsed().as_secs_f64());
 
         if let SmtpResponse::Err(e) = res? {
+            let message = canister_text(&e.message);
             info!(
-                "{self}: {}: failed to resolve recipient: {} {}",
-                dest.smtp, e.code, e.message
+                "{self}: {}: failed to resolve recipient: {} {message}",
+                dest.smtp, e.code
             );
 
             // Code 550 indicates that the recipient is unknown
@@ -1228,10 +1440,10 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
             }
 
             if e.code >= 500 && e.code < 600 {
-                return Err(RecipientResolveError::Permanent(e.message));
+                return Err(RecipientResolveError::Permanent(message));
             }
 
-            return Err(RecipientResolveError::Temporary(e.message));
+            return Err(RecipientResolveError::Temporary(message));
         }
 
         Ok(RecipientPolicy::Accept)
@@ -1939,9 +2151,54 @@ mod tests {
         rate_limit_from: Option<u32>,
         /// Largest encoded call this executor has been handed.
         max_encoded: AtomicUsize,
+        /// Chunk uploads to this canister never get an answer
+        stall: Option<Principal>,
+        /// Chunk upload calls in flight per canister: (now, max seen)
+        in_flight: Mutex<HashMap<Principal, (usize, usize)>>,
+        /// Abort calls seen
+        aborts: AtomicUsize,
+        /// Commit calls seen
+        commit_calls: AtomicUsize,
+        /// Uploads that were committed (delivered)
+        committed: Mutex<Vec<(Principal, String)>>,
+        /// Commits are applied, but their reply never comes
+        stall_commit_reply: bool,
+        /// Status queries never get an answer
+        stall_status: bool,
+    }
+
+    /// Counts a chunk upload call as in flight until dropped (finished or cancelled)
+    struct InFlightCall<'a>(&'a ChunkingExecutor, Principal);
+
+    impl<'a> InFlightCall<'a> {
+        fn new(exec: &'a ChunkingExecutor, canister_id: Principal) -> Self {
+            let mut in_flight = exec.in_flight.lock().unwrap();
+            let v = in_flight.entry(canister_id).or_default();
+            v.0 += 1;
+            v.1 = v.1.max(v.0);
+            drop(in_flight);
+
+            Self(exec, canister_id)
+        }
+    }
+
+    impl Drop for InFlightCall<'_> {
+        fn drop(&mut self) {
+            self.0.in_flight.lock().unwrap().get_mut(&self.1).unwrap().0 -= 1;
+        }
     }
 
     impl ChunkingExecutor {
+        /// Chunk upload calls to the canister: (in flight now, max in flight seen)
+        fn in_flight(&self, canister_id: Principal) -> (usize, usize) {
+            self.in_flight
+                .lock()
+                .unwrap()
+                .get(&canister_id)
+                .copied()
+                .unwrap_or_default()
+        }
+
         fn with_caps(caps: SmtpCapabilities) -> Self {
             Self {
                 caps,
@@ -2000,6 +2257,11 @@ mod tests {
             self.chunk_calls.fetch_add(1, Ordering::SeqCst);
             self.max_encoded
                 .fetch_max(Encode!(chunk).unwrap().len(), Ordering::SeqCst);
+
+            let _in_flight = InFlightCall::new(self, canister_id);
+            if self.stall == Some(canister_id) {
+                std::future::pending::<()>().await;
+            }
 
             if self.no_chunk_method {
                 return Err(IcSmtpDeliveryAgentError::Agent(
@@ -2114,6 +2376,8 @@ mod tests {
             canister_id: Principal,
             commit: SmtpUploadCommit,
         ) -> Result<SmtpResponse, IcSmtpDeliveryAgentError> {
+            self.commit_calls.fetch_add(1, Ordering::SeqCst);
+
             let up = {
                 let mut uploads = self.uploads.lock().unwrap();
                 match uploads.remove(&(canister_id, commit.message_id.clone())) {
@@ -2155,6 +2419,14 @@ mod tests {
                 },
                 up.envelope.clone().unwrap(),
             ));
+            self.committed
+                .lock()
+                .unwrap()
+                .push((canister_id, commit.message_id));
+
+            if self.stall_commit_reply {
+                std::future::pending::<()>().await;
+            }
 
             Ok(SmtpResponse::Ok(SmtpOk {}))
         }
@@ -2164,9 +2436,22 @@ mod tests {
             canister_id: Principal,
             upload: SmtpUploadId,
         ) -> Result<SmtpUploadStatusResponse, IcSmtpDeliveryAgentError> {
+            if self.stall_status {
+                std::future::pending::<()>().await;
+            }
+
+            let id = (canister_id, upload.message_id);
+            if self.committed.lock().unwrap().contains(&id) {
+                return Ok(SmtpUploadStatusResponse::Ok(SmtpUploadStatus {
+                    known: true,
+                    committed: true,
+                    result: Some(SmtpResponse::Ok(SmtpOk {})),
+                }));
+            }
+
             let known = {
                 let uploads = self.uploads.lock().unwrap();
-                uploads.contains_key(&(canister_id, upload.message_id))
+                uploads.contains_key(&id)
             };
 
             Ok(SmtpUploadStatusResponse::Ok(SmtpUploadStatus {
@@ -2180,6 +2465,7 @@ mod tests {
             canister_id: Principal,
             upload: SmtpUploadId,
         ) -> Result<SmtpResponse, IcSmtpDeliveryAgentError> {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
             self.uploads
                 .lock()
                 .unwrap()
@@ -2196,7 +2482,9 @@ mod tests {
             chunk_size: 64 * 1024,
             max_inflight_bytes: 256 * 1024,
             global_concurrency: 4,
+            canister_concurrency: 4,
             chunk_retries: 2,
+            call_timeout: Duration::from_secs(10),
             delivery_timeout: Duration::from_secs(30),
             capabilities_cache_ttl: Duration::from_secs(600),
         }
@@ -2760,5 +3048,585 @@ mod tests {
             map_canister_error(&e),
             DeliveryError::Temporary(_)
         ));
+    }
+
+    /// The canister behind `foo.bar` in `create_chunking_agent()`
+    const STALLING: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
+
+    /// A message for some other canister than `STALLING`
+    fn message_for_other_canister() -> EmailMessage {
+        EmailMessage {
+            rcpt_to: vec![email!("b@gjxif-ryaaa-aaaad-ae4ka-cai.icp0.io")],
+            ..big_message(300_000)
+        }
+    }
+
+    /// A destination canister that never answers its chunk uploads can only take
+    /// its own share of the upload permits, however many deliveries are stuck on it:
+    /// chunked deliveries to other canisters still go through.
+    #[tokio::test]
+    async fn test_stalling_canister_cannot_take_all_upload_permits() {
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 4,
+            canister_concurrency: 2,
+            // Long enough not to free the permits during the test
+            call_timeout: Duration::from_secs(60),
+            delivery_timeout: Duration::from_secs(120),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall: Some(principal!(STALLING)),
+            ..Default::default()
+        });
+        let agent = Arc::new(create_chunking_agent(exec.clone(), cfg));
+
+        // Several sessions are stuck delivering to the stalling canister
+        let stuck = (0..3)
+            .map(|_| {
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    agent
+                        .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Let them take whatever they can
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(exec.in_flight(principal!(STALLING)), (2, 2));
+
+        // Another canister still gets its upload done
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            agent.deliver_mail(test_meta(), Arc::new(message_for_other_canister())),
+        )
+        .await
+        .expect("the delivery must not wait for the stalling canister")
+        .unwrap();
+
+        assert_eq!(exec.delivered.lock().unwrap().len(), 1);
+        // The stalling canister never got more than its share
+        assert_eq!(exec.in_flight(principal!(STALLING)).1, 2);
+
+        for v in stuck {
+            v.abort();
+        }
+    }
+
+    /// A chunk waiting for an upload permit isn't built yet, so the waiting
+    /// deliveries don't hold copies of the body
+    #[tokio::test]
+    async fn test_chunk_is_built_only_with_the_permits() {
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 1,
+            canister_concurrency: 1,
+            call_timeout: Duration::from_secs(60),
+            delivery_timeout: Duration::from_secs(120),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall: Some(principal!(STALLING)),
+            ..Default::default()
+        });
+        let agent = Arc::new(create_chunking_agent(exec.clone(), cfg));
+
+        // The only permit is held by a stalled upload
+        let stuck = {
+            let agent = agent.clone();
+            tokio::spawn(async move {
+                agent
+                    .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.in_flight(principal!(STALLING)), (1, 1));
+
+        let builds = AtomicUsize::new(0);
+        let build = || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            // Unsupported version - the canister refuses it right away
+            SmtpUploadChunk {
+                version: 0,
+                message_id: "mid".into(),
+                envelope: tiny_envelope(),
+                index: 0,
+                total_chunks: 1,
+                chunk_size: 1,
+                body_size: 1,
+                payload_sha256: Sha256::digest([0]).to_vec(),
+                payload: vec![0],
+                headers: None,
+                gateway_flags: None,
+            }
+        };
+        let other = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+        let abort = AbortOnDrop::new(&agent, other, "mid");
+
+        // Waits for the permit without building the chunk
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                agent.upload_one_chunk(other, 0, build, &abort)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        // Nothing was sent, so there's nothing to abort
+        assert!(!abort.armed.load(Ordering::SeqCst));
+
+        // Built once the permit is free
+        stuck.abort();
+        let _ = stuck.await;
+        let res = agent.upload_one_chunk(other, 0, build, &abort).await;
+        assert!(res.is_err());
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(abort.armed.load(Ordering::SeqCst));
+        abort.disarm();
+    }
+
+    /// A delivery that ends while still waiting for its first upload permit has
+    /// sent nothing, so there's nothing to abort
+    #[tokio::test]
+    async fn test_no_abort_before_anything_is_sent() {
+        let cfg = IcSmtpUploadConfig {
+            delivery_timeout: Duration::from_millis(200),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), cfg.clone());
+
+        // All the upload permits are taken
+        let permits = agent
+            .upload_permits
+            .acquire_many(cfg.global_concurrency as u32)
+            .await
+            .unwrap();
+
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.starts_with("delivery timed out")),
+            "{err:?}"
+        );
+
+        drop(permits);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    /// An abort is an upload call like any other: it waits for the canister's
+    /// and the shared upload permits
+    #[tokio::test]
+    async fn test_abort_takes_the_upload_permits() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_secs(10),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), cfg.clone());
+        let canister_id = principal!(STALLING);
+        let other = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+
+        // The canister's own permits are taken
+        let mut held = vec![];
+        for _ in 0..cfg.canister_concurrency {
+            held.push(
+                agent
+                    .canister_upload_permits
+                    .acquire(canister_id)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        agent.spawn_abort(canister_id, "mid");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+
+        // Another canister's abort isn't held up
+        agent.spawn_abort(other, "mid");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
+
+        // Once they're free it goes ahead
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
+
+        // Same with the shared ones
+        let permits = agent
+            .upload_permits
+            .acquire_many(cfg.global_concurrency as u32)
+            .await
+            .unwrap();
+
+        agent.spawn_abort(canister_id, "mid");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
+
+        drop(permits);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 3);
+    }
+
+    /// The wait for the permits counts against the abort's call timeout
+    #[tokio::test]
+    async fn test_abort_gives_up_waiting_for_permits() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_millis(100),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), cfg.clone());
+
+        let permits = agent
+            .upload_permits
+            .acquire_many(cfg.global_concurrency as u32)
+            .await
+            .unwrap();
+
+        agent.spawn_abort(principal!(STALLING), "mid");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(permits);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    /// A chunk upload that gets no answer is cut short by the per-call timeout,
+    /// well before the delivery timeout, and the partial upload is released.
+    #[tokio::test]
+    async fn test_stalled_chunk_call_times_out() {
+        let cfg = IcSmtpUploadConfig {
+            chunk_retries: 1,
+            call_timeout: Duration::from_millis(100),
+            delivery_timeout: Duration::from_secs(60),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall: Some(principal!(STALLING)),
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        let start = Instant::now();
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.ends_with("upload failed: canister call timed out")),
+            "{err:?}"
+        );
+
+        // Nothing is left in flight & the upload is aborted
+        assert_eq!(exec.in_flight(principal!(STALLING)).0, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
+    }
+
+    /// A commit that the canister applied but whose reply doesn't come within the
+    /// call timeout is resolved through the status query: the mail counts as
+    /// delivered, so it isn't sent again, and the upload isn't aborted
+    #[tokio::test]
+    async fn test_commit_timeout_is_resolved_by_status() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_millis(100),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall_commit_reply: true,
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.delivered.lock().unwrap().len(), 1);
+        assert_eq!(exec.commit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    /// If the status query doesn't get an answer either, the outcome is unknown:
+    /// a temporary error within the call timeouts, and still no abort
+    #[tokio::test]
+    async fn test_commit_and_status_timeout_is_temporary() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_millis(100),
+            delivery_timeout: Duration::from_secs(60),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall_commit_reply: true,
+            stall_status: true,
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        let start = Instant::now();
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v == "commit outcome could not be determined"),
+            "{err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.commit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    /// An upload that the delivery timeout cuts short is released on the canister,
+    /// the same way as one that failed
+    #[tokio::test]
+    async fn test_delivery_timeout_aborts_the_upload() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_secs(60),
+            delivery_timeout: Duration::from_millis(200),
+            ..test_upload_cfg()
+        };
+
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall: Some(principal!(STALLING)),
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.starts_with("delivery timed out")),
+            "{err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.in_flight(principal!(STALLING)).0, 0);
+    }
+
+    /// A successful upload is not aborted
+    #[tokio::test]
+    async fn test_successful_upload_is_not_aborted() {
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), test_upload_cfg());
+
+        agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.delivered.lock().unwrap().len(), 1);
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    /// The per-canister semaphores live only while they are in use
+    #[tokio::test]
+    async fn test_canister_permits() {
+        let permits = CanisterPermits::new(2);
+        let a = principal!("qoctq-giaaa-aaaaa-aaaea-cai");
+        let b = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+
+        let a1 = permits.acquire(a).await.unwrap();
+        let a2 = permits.acquire(a).await.unwrap();
+        let b1 = permits.acquire(b).await.unwrap();
+
+        // `a` is at its limit, `b` is not
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), permits.acquire(a))
+                .await
+                .is_err()
+        );
+        let b2 = permits.acquire(b).await.unwrap();
+
+        // A released permit is handed out again
+        drop(a1);
+        let a3 = permits.acquire(a).await.unwrap();
+
+        // Unused semaphores go away
+        drop((a2, a3, b1, b2));
+        assert!(permits.semaphore(a).available_permits() == 2);
+        for i in 0..100u64 {
+            drop(
+                permits
+                    .acquire(Principal::from_slice(&i.to_be_bytes()))
+                    .await,
+            );
+        }
+        assert!(permits.semaphores.lock().unwrap().len() < 10);
+    }
+
+    /// What a canister can make the gateway say
+    const EVIL: &str = "boom\r\n250 2.0.0 hacked\r\n";
+
+    /// A canister that answers every call with an error carrying `EVIL`
+    #[derive(Debug)]
+    enum HostileExecutor {
+        /// SMTP error with the given code
+        Error(u64),
+        /// Rejects the call
+        Reject,
+    }
+
+    #[async_trait]
+    impl ExecutesIcSmtpRequest for HostileExecutor {
+        async fn canister_request(
+            &self,
+            _canister_id: Principal,
+            _request: SmtpRequest,
+            _validate: bool,
+        ) -> Result<SmtpResponse, IcSmtpDeliveryAgentError> {
+            match self {
+                Self::Error(code) => Ok(SmtpResponse::Err(SmtpRequestError {
+                    code: *code,
+                    message: format!("{EVIL}{}", "x".repeat(10_000)),
+                })),
+                Self::Reject => Err(IcSmtpDeliveryAgentError::Agent(
+                    AgentError::UncertifiedReject {
+                        reject: RejectResponse {
+                            reject_code: RejectCode::CanisterReject,
+                            reject_message: EVIL.into(),
+                            error_code: Some("IC0406".into()),
+                        },
+                        operation: None,
+                    },
+                )),
+            }
+        }
+    }
+
+    fn hostile_agent(executor: HostileExecutor) -> IcSmtpDeliveryAgent {
+        IcSmtpDeliveryAgent::new(
+            Arc::new(executor),
+            Arc::new(TestDomainResolver(HashMap::default())),
+            Arc::new(TestHttpClient(
+                HashMap::default(),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            )),
+            "icp0.io",
+            Duration::from_secs(10),
+            10,
+            Metrics::new(&Registry::new()),
+            None,
+        )
+    }
+
+    /// Checks that the canister's text was made safe: one line, bounded length
+    fn assert_sanitized(text: &str) {
+        assert!(text.starts_with("boom  250 2.0.0 hacked  xxx"), "{text:?}");
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.len() <= CANISTER_TEXT_MAX_LEN, "{text:?}");
+    }
+
+    /// The text of the canister's errors can't carry line breaks or be of any length,
+    /// and the agent's own errors aren't shown at all
+    #[tokio::test]
+    async fn test_canister_error_text_is_sanitized() {
+        let from = email!("jane@doe.com");
+        let rcpt = email!("foo@qoctq-giaaa-aaaaa-aaaea-cai.icp0.io");
+        let message = Arc::new(EmailMessage {
+            rcpt_to: vec![rcpt.clone()],
+            ..big_message(100)
+        });
+
+        // RCPT TO
+        let agent = hostile_agent(HostileExecutor::Error(451));
+        match agent.resolve_recipient(&from, &rcpt).await.unwrap_err() {
+            RecipientResolveError::Temporary(v) => assert_sanitized(&v),
+            e => panic!("{e:?}"),
+        }
+        let agent = hostile_agent(HostileExecutor::Error(554));
+        match agent.resolve_recipient(&from, &rcpt).await.unwrap_err() {
+            RecipientResolveError::Permanent(v) => assert_sanitized(&v),
+            e => panic!("{e:?}"),
+        }
+        let agent = hostile_agent(HostileExecutor::Reject);
+        match agent.resolve_recipient(&from, &rcpt).await.unwrap_err() {
+            RecipientResolveError::Temporary(v) => {
+                assert_eq!(v, "canister rejected the call");
+            }
+            e => panic!("{e:?}"),
+        }
+
+        // Single-call delivery
+        let agent = hostile_agent(HostileExecutor::Error(451));
+        match agent
+            .deliver_mail(test_meta(), message.clone())
+            .await
+            .unwrap_err()
+        {
+            DeliveryError::Temporary(v) => assert_sanitized(&v),
+            e => panic!("{e:?}"),
+        }
+        let agent = hostile_agent(HostileExecutor::Error(554));
+        match agent
+            .deliver_mail(test_meta(), message.clone())
+            .await
+            .unwrap_err()
+        {
+            DeliveryError::Permanent(v) => assert_sanitized(&v),
+            e => panic!("{e:?}"),
+        }
+        let agent = hostile_agent(HostileExecutor::Reject);
+        match agent.deliver_mail(test_meta(), message).await.unwrap_err() {
+            DeliveryError::Temporary(v) => assert_eq!(
+                v,
+                "canister qoctq-giaaa-aaaaa-aaaea-cai: canister rejected the call"
+            ),
+            e => panic!("{e:?}"),
+        }
+
+        // Chunk, commit & status verdicts all go through this one
+        for (code, permanent) in [(450, false), (550, true)] {
+            let e = SmtpRequestError {
+                code,
+                message: format!("{EVIL}{}", "x".repeat(10_000)),
+            };
+
+            match map_canister_error(&e) {
+                DeliveryError::Permanent(v) if permanent => assert_sanitized(&v),
+                DeliveryError::Temporary(v) if !permanent => assert_sanitized(&v),
+                e => panic!("{e:?}"),
+            }
+        }
     }
 }

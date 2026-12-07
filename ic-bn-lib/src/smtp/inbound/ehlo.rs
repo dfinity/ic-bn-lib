@@ -24,11 +24,13 @@ impl<S: AsyncReadWrite> Session<S> {
             return self.reply("550", "5.5.0", "Invalid EHLO hostname.").await;
         };
 
-        // If EHLO hostname is already set to the same value - just reply directly,
-        // avoid redundant checks
+        // If EHLO hostname is already set to the same value - skip the redundant checks.
+        // The transaction is still reset: RFC 5321 4.1.4 says that an accepted EHLO
+        // resets the state exactly like RSET.
         if let Some(v) = &self.data.ehlo_hostname
             && v == &ehlo_hostname
         {
+            self.reset_message();
             return self.send_ehlo(extended).await;
         }
 
@@ -247,7 +249,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_ehlo_resets_the_transaction_only_on_a_new_hostname() {
+    async fn test_ehlo_always_resets_the_transaction() {
         let (mut session, out) = new_session(test_config());
         session.handle_ehlo("foo.bar", true).await.unwrap();
         out.take();
@@ -262,15 +264,16 @@ mod test {
         }
         stage_transaction(&mut session);
 
-        // Repeating the same hostname (case-insensitively) short-circuits and
-        // must leave the in-progress transaction alone
+        // Repeating the same hostname (case-insensitively) skips the checks,
+        // but still resets the transaction like RSET (RFC 5321 4.1.4)
         session.handle_ehlo("FOO.BAR", true).await.unwrap();
         assert!(out.take().starts_with("250-"));
-        assert!(session.data.mail_from.is_some());
-        assert_eq!(session.data.rcpt_to.len(), 1);
-        assert_eq!(session.data.message.as_slice(), b"partial");
+        assert!(session.data.mail_from.is_none());
+        assert!(session.data.rcpt_to.is_empty());
+        assert!(session.data.message.is_empty());
 
-        // A different hostname resets it (RFC 5321 4.1.1.1)
+        // A different hostname resets it too (RFC 5321 4.1.1.1)
+        stage_transaction(&mut session);
         session.handle_ehlo("other.host", true).await.unwrap();
         assert!(out.take().starts_with("250-"));
         assert!(session.data.mail_from.is_none());
@@ -281,11 +284,12 @@ mod test {
             "other.host"
         );
 
-        // Switching from EHLO to HELO with the same hostname is also a no-op
+        // Switching from EHLO to HELO with the same hostname resets as well
         stage_transaction(&mut session);
         session.handle_ehlo("other.host", false).await.unwrap();
         assert_eq!(out.take(), "250 test you had me at HELO\r\n");
-        assert!(session.data.mail_from.is_some());
+        assert!(session.data.mail_from.is_none());
+        assert!(session.data.rcpt_to.is_empty());
     }
 
     #[tokio::test]
@@ -419,7 +423,8 @@ mod test {
     }
 
     /// Repeating the hostname short-circuits before the DNS check, so a zone that
-    /// would reject it doesn't invalidate an already-accepted session
+    /// would reject it doesn't invalidate an already-accepted session.
+    /// The transaction is still reset, like with RSET (RFC 5321 4.1.4).
     #[tokio::test]
     async fn test_ehlo_repeated_hostname_skips_the_dns_check() {
         // Empty zone - any lookup would come back NXDOMAIN
@@ -428,11 +433,24 @@ mod test {
         let (mut session, out) = new_session(verify_config(&dns));
         session.data.ehlo_hostname = Some(FQDN::from_str("foo.bar").unwrap());
         session.data.mail_from = Some("a@example.com".try_into().unwrap());
+        session
+            .data
+            .rcpt_to
+            .push("b@example.com".try_into().unwrap());
+        session.data.message.extend_from_slice(b"partial");
+        session.data.declared_size = Some(100);
 
         session.handle_ehlo("FOO.BAR", true).await.unwrap();
         assert!(out.take().starts_with("250-"));
         assert_eq!(session.counters.errors, 0);
-        assert!(session.data.mail_from.is_some());
+        assert!(session.data.mail_from.is_none());
+        assert!(session.data.rcpt_to.is_empty());
+        assert!(session.data.message.is_empty());
+        assert!(session.data.declared_size.is_none());
+        assert_eq!(
+            session.data.ehlo_hostname.as_ref().unwrap().to_string(),
+            "foo.bar"
+        );
     }
 
     /// A rejected EHLO must leave both the stored hostname & the in-flight
