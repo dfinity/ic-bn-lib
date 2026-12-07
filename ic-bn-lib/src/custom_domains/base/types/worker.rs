@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use candid::Principal;
 use chrono::{DateTime, Utc};
 use derive_new::new;
-use fqdn::{FQDN, Fqdn};
+use fqdn::FQDN;
 use instant_acme::{RevocationReason, RevocationRequest};
 use pem::parse_many;
 use prometheus::{
@@ -31,11 +31,7 @@ use crate::{
     DurationDisplay,
     custom_domains::base::{
         helpers::{format_error_chain, retry_async},
-        traits::{
-            repository::Repository,
-            time::UtcTimestamp,
-            validation::{ValidatesDomains, ValidationError},
-        },
+        traits::{repository::Repository, time::UtcTimestamp, validation::ValidatesDomains},
         types::task::{
             IssueCertificateOutput, ScheduledTask, TaskFailReason, TaskKind, TaskOutcome,
             TaskOutput, TaskResult,
@@ -51,6 +47,9 @@ pub const TASK_DURATION_BUCKETS: &[f64] = &[5.0, 30.0, 60.0, 90.0, 120.0, 180.0,
 const DEFAULT_POLLING_INTERVAL_NO_TASKS: Duration = Duration::from_secs(20);
 /// Maximum time a worker is allowed to spend processing a single task.
 const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+/// Maximum time a task may spend validating its domain. Validation waits on the registrant's
+/// DNS servers and canister, so it is bounded separately and much tighter than the whole task.
+const DEFAULT_VALIDATION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time allowed to attempt submitting the result of a completed task.
 const DEFAULT_TASK_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Interval to wait before retrying to submit a failed task result.
@@ -79,6 +78,9 @@ pub struct WorkerConfig {
     pub worker_utilization_window: Duration,
     /// Delay before revoking on old certificate after a successful renewal
     pub cert_revocation_delay: Duration,
+    /// Maximum time a task may spend validating its domain (part of `task_timeout`)
+    #[new(value = "DEFAULT_VALIDATION_TIMEOUT")]
+    pub validation_timeout: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -114,6 +116,11 @@ impl WorkerConfig {
 
     pub const fn with_task_resubmit_interval(mut self, interval: Duration) -> Self {
         self.task_resubmit_interval = interval;
+        self
+    }
+
+    pub const fn with_validation_timeout(mut self, timeout: Duration) -> Self {
+        self.validation_timeout = timeout;
         self
     }
 }
@@ -238,6 +245,7 @@ impl Worker {
                         task_kind,
                         wildcard,
                         canister_id,
+                        self.config.validation_timeout,
                     )
                     .await
                 }
@@ -254,6 +262,7 @@ impl Worker {
                         task_kind,
                         wildcard,
                         canister_id,
+                        self.config.validation_timeout,
                     )
                     .await;
 
@@ -279,6 +288,7 @@ impl Worker {
                         task_id,
                         task_kind,
                         canister_id,
+                        self.config.validation_timeout,
                     )
                     .await
                 }
@@ -348,8 +358,19 @@ impl Worker {
         task_kind: TaskKind,
         cert: Option<Vec<u8>>,
     ) -> TaskResult {
-        match self.validator.validate_deletion(&domain).await {
-            Ok(()) => {
+        match time::timeout(
+            self.config.validation_timeout,
+            self.validator.validate_deletion(&domain),
+        )
+        .await
+        {
+            Err(_) => TaskResult::failure(
+                domain,
+                validation_timeout_failure(self.config.validation_timeout),
+                task_id,
+                task_kind,
+            ),
+            Ok(Ok(())) => {
                 // Schedule immediate certificate revocation if certificate is present
                 if let Some(certificate) = cert {
                     self.schedule_revocation_with_delay(
@@ -361,7 +382,7 @@ impl Worker {
 
                 TaskResult::success(domain, TaskOutput::Delete, task_id, task_kind)
             }
-            Err(err) => TaskResult::failure(
+            Ok(Err(err)) => TaskResult::failure(
                 domain,
                 TaskFailReason::ValidationFailed(err.to_string()),
                 task_id,
@@ -624,20 +645,38 @@ impl Run for Worker {
     }
 }
 
-fn task_validation_failure(
-    domain: &Fqdn,
-    error: ValidationError,
-    task_id: UtcTimestamp,
-    task_kind: TaskKind,
-) -> TaskResult {
-    TaskResult::failure(
-        domain.into(),
-        TaskFailReason::ValidationFailed(error.to_string()),
-        task_id,
-        task_kind,
-    )
+const fn validation_timeout_failure(timeout: Duration) -> TaskFailReason {
+    TaskFailReason::Timeout {
+        duration_secs: timeout.as_secs(),
+    }
 }
 
+/// Validates the domain of a task and returns its canister ID.
+///
+/// If a canister ID is provided, it is validated with limited checks. Otherwise, a full
+/// validation derives the canister ID from DNS. Validation waits on the registrant's DNS
+/// servers and canister, so it is cut off after `timeout`, however long the task may run.
+async fn validate_task_domain(
+    domain: &FQDN,
+    validator: &dyn ValidatesDomains,
+    canister_id: Option<Principal>,
+    timeout: Duration,
+) -> Result<Principal, TaskFailReason> {
+    let validation = async {
+        match canister_id {
+            Some(v) => validator.validate_limited(domain).await.map(|()| v),
+            None => validator.validate(domain).await,
+        }
+    };
+
+    match time::timeout(timeout, validation).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(TaskFailReason::ValidationFailed(e.to_string())),
+        Err(_) => Err(validation_timeout_failure(timeout)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn issue_task(
     domain: FQDN,
     validator: Arc<dyn ValidatesDomains>,
@@ -646,23 +685,15 @@ async fn issue_task(
     task_kind: TaskKind,
     wildcard: bool,
     canister_id: Option<Principal>,
+    validation_timeout: Duration,
 ) -> TaskResult {
-    // If a canister ID is provided, validate it with limited checks.
-    // Otherwise, perform full validation to derive the canister ID from DNS.
-    let canister_id = if let Some(v) = canister_id {
-        if let Err(e) = validator.validate_limited(&domain).await {
-            return task_validation_failure(&domain, e, task_id, task_kind);
-        };
-
-        v
-    } else {
-        match validator.validate(&domain).await {
+    let canister_id =
+        match validate_task_domain(&domain, validator.as_ref(), canister_id, validation_timeout)
+            .await
+        {
             Ok(v) => v,
-            Err(e) => {
-                return task_validation_failure(&domain, e, task_id, task_kind);
-            }
-        }
-    };
+            Err(reason) => return TaskResult::failure(domain, reason, task_id, task_kind),
+        };
 
     Span::current().record("canister_id", canister_id.to_string());
 
@@ -758,23 +789,15 @@ async fn update_task(
     task_id: UtcTimestamp,
     task_kind: TaskKind,
     canister_id: Option<Principal>,
+    validation_timeout: Duration,
 ) -> TaskResult {
-    // If a canister ID is provided, validate it with limited checks.
-    // Otherwise, perform full validation to derive the canister ID from DNS.
-    let canister_id = if let Some(v) = canister_id {
-        if let Err(e) = validator.validate_limited(&domain).await {
-            return task_validation_failure(&domain, e, task_id, task_kind);
-        };
-
-        v
-    } else {
-        match validator.validate(&domain).await {
+    let canister_id =
+        match validate_task_domain(&domain, validator.as_ref(), canister_id, validation_timeout)
+            .await
+        {
             Ok(v) => v,
-            Err(e) => {
-                return task_validation_failure(&domain, e, task_id, task_kind);
-            }
-        }
-    };
+            Err(reason) => return TaskResult::failure(domain, reason, task_id, task_kind),
+        };
 
     Span::current().record("canister_id", canister_id.to_string());
     TaskResult::success(domain, TaskOutput::Update(canister_id), task_id, task_kind)
@@ -1213,6 +1236,53 @@ mod tests {
             result.outcome,
             TaskOutcome::Failure(TaskFailReason::Timeout { duration_secs: 0 })
         );
+    }
+
+    #[tokio::test]
+    async fn test_slow_validation_is_cut_off_before_task_timeout() {
+        // A registrant's DNS servers and canister answering as slowly as they like
+        let mut validator = MockValidatesDomains::new();
+        validator.expect_validate().returning(|_| {
+            Box::pin(async {
+                sleep(Duration::from_secs(600)).await;
+                Ok(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai"))
+            })
+        });
+        validator.expect_validate_deletion().returning(|_| {
+            Box::pin(async {
+                sleep(Duration::from_secs(600)).await;
+                Ok(())
+            })
+        });
+
+        let worker = Worker::new(
+            "test_worker".to_string(),
+            Arc::new(MockRepository::new()),
+            Arc::new(validator),
+            Arc::new(MockAcmeClient),
+            // The default task timeout is left as is
+            WorkerConfig::default().with_validation_timeout(Duration::from_millis(50)),
+            Arc::new(WorkerMetrics::new(&Registry::new())),
+            CancellationToken::new(),
+        );
+
+        for kind in [
+            TaskKind::Issue,
+            TaskKind::Renew,
+            TaskKind::Update,
+            TaskKind::Delete,
+        ] {
+            let task = ScheduledTask::new(kind, fqdn!("example.org"), 123, None, false, None);
+
+            let result = worker.execute_task_with_timeout(task).await;
+
+            assert_eq!(
+                result.outcome,
+                TaskOutcome::Failure(TaskFailReason::Timeout { duration_secs: 0 }),
+                "{kind:?}"
+            );
+            assert!(result.duration < Duration::from_secs(5), "{kind:?}");
+        }
     }
 
     #[tokio::test]

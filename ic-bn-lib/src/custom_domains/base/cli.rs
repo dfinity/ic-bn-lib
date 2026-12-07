@@ -86,8 +86,9 @@ pub struct CustomDomainsCli {
     #[clap(env, long, required = false)]
     pub custom_domains_acme_account: PathBuf,
 
-    /// How many worker tasks to spawn
-    #[clap(env, long, default_value = "1")]
+    /// How many worker tasks to spawn. Each executes one task at a time, so a few of them keep
+    /// tasks moving while others wait on slow ones
+    #[clap(env, long, default_value = "4")]
     pub custom_domains_workers_count: usize,
 
     /// Per-client-IP rate limit (requests per second, burst is twice that) for `GET /v1/{id}`
@@ -198,7 +199,7 @@ mod test {
         assert_eq!(c.custom_domains_delegation_domain, fqdn("icp2.io"));
         // Doc comment promises the staging ACME endpoint by default
         assert_eq!(c.custom_domains_acme_url, AcmeUrl::LetsEncryptStaging);
-        assert_eq!(c.custom_domains_workers_count, 1);
+        assert_eq!(c.custom_domains_workers_count, 4);
         // Every API route is rate limited by default
         assert_eq!(c.custom_domains_rate_limit_get, 5);
         assert_eq!(c.custom_domains_rate_limit_create, 1);

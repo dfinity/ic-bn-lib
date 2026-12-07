@@ -277,13 +277,15 @@ mod tests {
             FQDN::from_str(domain_normal).unwrap(),
             false,
             None,
-        );
+        )
+        .with_validated_canister_id(expected_canister_id);
         let expected_task_unicode = InputTask::new(
             TaskKind::Issue,
             FQDN::from_str(subdomain_unicode).unwrap(),
             false,
             None,
-        );
+        )
+        .with_validated_canister_id(expected_canister_id);
         mock_repository
             .expect_try_add_task()
             .withf(move |task| *task == expected_task_normal)
@@ -886,13 +888,15 @@ mod tests {
             FQDN::from_str(domain_normal).unwrap(),
             false,
             None,
-        );
+        )
+        .with_validated_canister_id(expected_canister_id);
         let expected_task_unicode = InputTask::new(
             TaskKind::Update,
             FQDN::from_str(subdomain_unicode).unwrap(),
             false,
             None,
-        );
+        )
+        .with_validated_canister_id(expected_canister_id);
         mock_repository
             .expect_try_add_task()
             .withf(move |task| *task == expected_task_normal)
@@ -1209,7 +1213,8 @@ mod tests {
             FQDN::from_str(domain).unwrap(),
             false,
             Some(principal!(OVERRIDE_CANISTER_ID)),
-        );
+        )
+        .with_validated_canister_id(principal!(OVERRIDE_CANISTER_ID));
         let mut mock_repository = MockRepository::new();
         mock_repository
             .expect_try_add_task()
@@ -1262,7 +1267,8 @@ mod tests {
             FQDN::from_str(domain).unwrap(),
             false,
             None,
-        );
+        )
+        .with_validated_canister_id(derived_canister_id);
         let mut mock_repository = MockRepository::new();
         mock_repository
             .expect_try_add_task()
@@ -1546,7 +1552,8 @@ mod tests {
             FQDN::from_str(domain).unwrap(),
             false,
             Some(principal!(OVERRIDE_CANISTER_ID)),
-        );
+        )
+        .with_validated_canister_id(principal!(OVERRIDE_CANISTER_ID));
         let mut mock_repository = MockRepository::new();
         mock_repository
             .expect_try_add_task()
@@ -1597,7 +1604,8 @@ mod tests {
             FQDN::from_str(domain).unwrap(),
             false,
             None,
-        );
+        )
+        .with_validated_canister_id(derived_canister_id);
         let mut mock_repository = MockRepository::new();
         mock_repository
             .expect_try_add_task()

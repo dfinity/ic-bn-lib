@@ -29,6 +29,9 @@ type InputTask = record {
   wildcard: opt bool;
   // The canister ID associated with the domain (if known at submission time)
   canister_id: opt principal;
+  // The canister the domain was validated to point to at submission (only used to share task
+  // execution fairly between canisters)
+  validated_canister_id: opt principal;
 };
 
 // Reasons why a task might fail

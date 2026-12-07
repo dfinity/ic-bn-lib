@@ -101,6 +101,9 @@ pub struct InputTask {
     pub wildcard: Option<bool>,
     /// The canister ID associated with the domain (if known at submission time)
     pub canister_id: Option<Principal>,
+    /// The canister the domain was validated to point to at submission. Only used to share
+    /// task execution fairly between canisters, it does not affect validation.
+    pub validated_canister_id: Option<Principal>,
 }
 
 #[derive(CandidType, Deserialize, Serialize, Debug, Clone, PartialEq, Eq, new)]
@@ -534,7 +537,7 @@ mod test {
         assert_eq!(
             candid_ty::<InputTask>(),
             format!(
-                "record {{ domain : text; kind : {TASK_KIND_TY}; canister_id : opt principal; wildcard : opt bool }}"
+                "record {{ domain : text; validated_canister_id : opt principal; kind : {TASK_KIND_TY}; canister_id : opt principal; wildcard : opt bool }}"
             )
         );
         assert_eq!(
@@ -799,6 +802,7 @@ mod test {
         assert_eq!(task.domain, "old.example.com");
         assert_eq!(task.wildcard, None);
         assert_eq!(task.canister_id, None);
+        assert_eq!(task.validated_canister_id, None);
 
         let bytes = Encode!(&LegacyScheduledTask {
             kind: TaskKind::Renew,
@@ -891,6 +895,7 @@ mod test {
                 domain: "a.example.com".into(),
                 wildcard: Some(true),
                 canister_id: Some(principal()),
+                validated_canister_id: None,
             });
             round_trip(&ScheduledTask::new(
                 kind,
@@ -908,6 +913,7 @@ mod test {
             domain: String::new(),
             wildcard: None,
             canister_id: None,
+            validated_canister_id: None,
         });
         round_trip(&ScheduledTask::new(
             TaskKind::Delete,
