@@ -1,4 +1,5 @@
 pub mod ehlo;
+mod headers;
 pub mod mail_from;
 pub mod manager;
 pub mod rcpt_to;
@@ -27,7 +28,7 @@ use smtp_proto::{
     },
 };
 use strum::{Display, IntoStaticStr};
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::Semaphore};
 use tokio_util::time::FutureExt;
 use uuid::Uuid;
 
@@ -128,6 +129,18 @@ pub struct SessionConfig {
     pub verify_spf: bool,
     pub verify_dkim: bool,
     pub verify_dkim_strict: bool,
+    /// DKIM verification work grows with the number of signatures (a DNS lookup
+    /// and a public-key operation each) and the number of header fields they cover.
+    /// A message with more header fields than this is refused instead of being verified.
+    pub verify_dkim_max_headers: usize,
+    /// A message with more signature fields (`DKIM-Signature`, `ARC-Seal` etc)
+    /// than this is refused instead of being verified.
+    pub verify_dkim_max_signatures: usize,
+    /// How long verifying the DKIM signatures of one message may take.
+    /// It is cut short by the session TTL too.
+    pub verify_dkim_timeout: Duration,
+    /// Limits how many messages are DKIM-verified at once by all sessions sharing this config
+    verify_dkim_permits: Arc<Semaphore>,
     pub greeting_delay: Option<Duration>,
 
     pub timeout: Duration,
@@ -137,6 +150,10 @@ pub struct SessionConfig {
     pub recipient_resolver: Arc<dyn ResolvesRecipient>,
     pub delivery_agent: Arc<dyn DeliversMail>,
     pub notifications_handler: Option<Arc<dyn ReceivesSmtpNotifications>>,
+
+    /// Skips the message verification, so that tests can send bare bodies
+    #[cfg(test)]
+    skip_verification: bool,
 }
 
 impl SessionConfig {
@@ -172,6 +189,12 @@ impl SessionConfig {
             verify_spf: false,
             verify_dkim: false,
             verify_dkim_strict: false,
+            verify_dkim_max_headers: 1000,
+            verify_dkim_max_signatures: 16,
+            verify_dkim_timeout: Duration::from_secs(30),
+            verify_dkim_permits: Arc::new(Semaphore::new(
+                std::thread::available_parallelism().map_or(4, |x| x.get()),
+            )),
 
             greeting_delay: None,
             timeout: Duration::from_secs(30),
@@ -183,7 +206,16 @@ impl SessionConfig {
             recipient_resolver: Arc::new(DummyRecipientResolver),
             delivery_agent: Arc::new(DummyDeliveryAgent),
             notifications_handler: None,
+
+            #[cfg(test)]
+            skip_verification: true,
         }
+    }
+
+    /// Sets how many messages may be DKIM-verified at once by all sessions sharing this config.
+    /// Verification runs on blocking threads, by default as many as there are CPUs.
+    pub fn set_verify_dkim_concurrency(&mut self, n: usize) {
+        self.verify_dkim_permits = Arc::new(Semaphore::new(n.max(1)));
     }
 
     /// Generates all required HELO/EHLO bodies in advance

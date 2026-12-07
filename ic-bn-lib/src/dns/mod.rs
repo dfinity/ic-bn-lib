@@ -293,6 +293,358 @@ pub(crate) mod test {
             .unwrap_err()
     }
 
+    /// Spawns a local upstream that answers with unsigned (no RRSIG) positive records,
+    /// i.e. what forged answers for names under a signed zone look like, and returns a
+    /// `Resolver` that uses it.
+    ///
+    /// - CNAME `N` -> `N.icp2.io.`
+    /// - TXT `_acme-challenge.split.example.com.` -> only CNAME `N.icp2.io.`
+    /// - TXT `_acme-challenge.*` -> CNAME `N.icp2.io.` + TXT there
+    /// - TXT `N` -> canister ID
+    /// - A `N` -> 127.0.0.1
+    /// - A `alias.example.com.` -> CNAME `target.example.com.` + A there + unrelated A
+    /// - AAAA `alias.example.com.` -> only CNAME `target6.example.com.`
+    /// - AAAA `target6.example.com.` -> ::1
+    /// - anything else (NS, DS, DNSKEY...) -> empty NOERROR
+    pub async fn forged_dnssec_resolver(validate: bool) -> resolvers::Resolver {
+        use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, TXT};
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let mut buf = vec![0; 4096];
+
+            loop {
+                let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                let Ok(request) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let Some(query) = request.queries.first().cloned() else {
+                    continue;
+                };
+
+                let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+                response.metadata.recursion_desired = request.metadata.recursion_desired;
+                response.metadata.recursion_available = true;
+                response.queries = request.queries.clone();
+
+                let name = query.name().clone();
+                let target = Name::from_ascii(format!("{name}icp2.io.")).unwrap();
+                let txt = |n: Name, v: &str| {
+                    Record::from_rdata(n, 300, RData::TXT(TXT::try_from(v.to_string()).unwrap()))
+                };
+
+                match query.query_type() {
+                    RecordType::CNAME => response.answers.push(Record::from_rdata(
+                        name,
+                        300,
+                        RData::CNAME(CNAME(target)),
+                    )),
+                    RecordType::TXT if name.to_ascii() == "_acme-challenge.split.example.com." => {
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target)),
+                        ));
+                    }
+                    RecordType::TXT
+                        if name.to_ascii().starts_with("_acme-challenge.")
+                            && !name.to_ascii().ends_with("icp2.io.") =>
+                    {
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target.clone())),
+                        ));
+                        response.answers.push(txt(target, "token"));
+                    }
+                    RecordType::TXT => response
+                        .answers
+                        .push(txt(name, "qoctq-giaaa-aaaaa-aaaea-cai")),
+                    RecordType::A if name.to_ascii() == "alias.example.com." => {
+                        let target = Name::from_ascii("target.example.com.").unwrap();
+                        let unrelated = Name::from_ascii("unrelated.example.com.").unwrap();
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target.clone())),
+                        ));
+                        response.answers.push(Record::from_rdata(
+                            target,
+                            300,
+                            RData::A(A::new(127, 0, 0, 1)),
+                        ));
+                        response.answers.push(Record::from_rdata(
+                            unrelated,
+                            300,
+                            RData::A(A::new(10, 0, 0, 1)),
+                        ));
+                    }
+                    RecordType::A => response.answers.push(Record::from_rdata(
+                        name,
+                        300,
+                        RData::A(A::new(127, 0, 0, 1)),
+                    )),
+                    RecordType::AAAA if name.to_ascii() == "alias.example.com." => {
+                        let target = Name::from_ascii("target6.example.com.").unwrap();
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::CNAME(CNAME(target)),
+                        ));
+                    }
+                    RecordType::AAAA if name.to_ascii() == "target6.example.com." => {
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            300,
+                            RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                        ));
+                    }
+                    _ => {}
+                }
+
+                socket.send_to(&response.to_vec().unwrap(), peer).await.ok();
+            }
+        });
+
+        let mut opts = Options::simple(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
+        opts.opts.validate = validate;
+        opts.opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        resolvers::Resolver::new(opts).unwrap()
+    }
+
+    /// Spawns a local upstream serving a zone signed by a test root key and returns a
+    /// `Resolver` that trusts that key. Validation is enabled only through the trust
+    /// anchor (`opts.validate` is left `false`). Otherwise the options are the production
+    /// ones: the default A+AAAA strategy, CNAME chains not preserved, caching on.
+    ///
+    /// - `example.com.` A/AAAA/TXT: signed (`Secure`)
+    /// - `www.example.com.`: signed CNAME to `example.com.`
+    /// - `forged.example.com.` A/AAAA: only an unsigned CNAME to `example.com.` (`Bogus`)
+    /// - `unsigned.test.` A/AAAA: unsigned, delegation provably without DS (`Insecure`)
+    pub async fn signed_dnssec_resolver() -> resolvers::Resolver {
+        use std::{
+            collections::HashMap,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        use hickory_resolver::{
+            TokioResolver,
+            proto::{
+                dnssec::{
+                    Algorithm, SigningKey, TBS, TrustAnchors,
+                    crypto::Ed25519SigningKey,
+                    rdata::{DNSKEY, DNSSECRData, NSEC, RRSIG, SigInput},
+                },
+                rr::{
+                    DNSClass,
+                    rdata::{A, AAAA, CNAME, NS, TXT},
+                },
+            },
+        };
+
+        let key =
+            Ed25519SigningKey::from_pkcs8(&Ed25519SigningKey::generate_pkcs8().unwrap()).unwrap();
+        let public_key = key.to_public_key().unwrap();
+        let mut trust_anchors = TrustAnchors::empty();
+        trust_anchors.insert(&public_key);
+        let dnskey = DNSKEY::from_key(&public_key);
+        let key_tag = dnskey.calculate_key_tag().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+
+        let rr = |name: &str, rdata: RData| {
+            Record::from_rdata(Name::from_ascii(name).unwrap(), 300, rdata)
+        };
+
+        // Returns the RRset together with its RRSIG made by the root key
+        let sign = |records: Vec<Record>| -> Vec<Record> {
+            let first = &records[0];
+            let input = SigInput {
+                type_covered: first.record_type(),
+                algorithm: Algorithm::ED25519,
+                num_labels: first.name.num_labels(),
+                original_ttl: first.ttl,
+                sig_expiration: (now + 3600).into(),
+                sig_inception: (now - 3600).into(),
+                key_tag,
+                signer_name: Name::root(),
+            };
+            let tbs = TBS::from_input(&first.name, DNSClass::IN, &input, records.iter()).unwrap();
+            let sig = key.sign(&tbs).unwrap();
+            let rrsig = Record::from_rdata(
+                first.name.clone(),
+                first.ttl,
+                RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, sig))),
+            );
+            records.into_iter().chain([rrsig]).collect()
+        };
+
+        let soa = sign(vec![rr(
+            ".",
+            RData::SOA(SOA::new(
+                Name::root(),
+                Name::root(),
+                1,
+                3600,
+                600,
+                86400,
+                300,
+            )),
+        )]);
+        let a = sign(vec![rr("example.com.", RData::A(A::new(127, 0, 0, 1)))]);
+        let aaaa = sign(vec![rr(
+            "example.com.",
+            RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)),
+        )]);
+        let cname = sign(vec![rr(
+            "www.example.com.",
+            RData::CNAME(CNAME(Name::from_ascii("example.com.").unwrap())),
+        )]);
+        let forged = rr(
+            "forged.example.com.",
+            RData::CNAME(CNAME(Name::from_ascii("example.com.").unwrap())),
+        );
+        // Proves that `unsigned.test.` is a delegation (NS) without DS
+        let nsec = sign(vec![rr(
+            "unsigned.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new_cover_self(
+                Name::root(),
+                [RecordType::NS],
+            ))),
+        )]);
+
+        // (name, type) -> (answers, authorities)
+        let zone = HashMap::from([
+            (
+                (".", RecordType::DNSKEY),
+                (
+                    sign(vec![rr(".", RData::DNSSEC(DNSSECRData::DNSKEY(dnskey)))]),
+                    vec![],
+                ),
+            ),
+            (("example.com.", RecordType::A), (a.clone(), vec![])),
+            (("example.com.", RecordType::AAAA), (aaaa.clone(), vec![])),
+            (
+                ("example.com.", RecordType::TXT),
+                (
+                    sign(vec![rr(
+                        "example.com.",
+                        RData::TXT(
+                            TXT::try_from("qoctq-giaaa-aaaaa-aaaea-cai".to_string()).unwrap(),
+                        ),
+                    )]),
+                    vec![],
+                ),
+            ),
+            (
+                ("www.example.com.", RecordType::CNAME),
+                (cname.clone(), vec![]),
+            ),
+            // Unsigned CNAME-only answers pointing to the signed target
+            (
+                ("forged.example.com.", RecordType::A),
+                (vec![forged.clone()], vec![]),
+            ),
+            (
+                ("forged.example.com.", RecordType::AAAA),
+                (vec![forged], vec![]),
+            ),
+            (
+                ("www.example.com.", RecordType::A),
+                ([cname.clone(), a].concat(), vec![]),
+            ),
+            (
+                ("www.example.com.", RecordType::AAAA),
+                ([cname, aaaa].concat(), vec![]),
+            ),
+            (
+                ("unsigned.test.", RecordType::A),
+                (
+                    vec![rr("unsigned.test.", RData::A(A::new(127, 0, 0, 1)))],
+                    vec![],
+                ),
+            ),
+            (
+                ("unsigned.test.", RecordType::AAAA),
+                (
+                    vec![rr(
+                        "unsigned.test.",
+                        RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    )],
+                    vec![],
+                ),
+            ),
+            (
+                ("unsigned.test.", RecordType::NS),
+                (
+                    vec![rr(
+                        "unsigned.test.",
+                        RData::NS(NS(Name::from_ascii("ns.unsigned.test.").unwrap())),
+                    )],
+                    vec![],
+                ),
+            ),
+            (
+                ("unsigned.test.", RecordType::DS),
+                (vec![], [nsec, soa.clone()].concat()),
+            ),
+        ]);
+        let zone: HashMap<_, _> = zone
+            .into_iter()
+            .map(|((name, rtype), v)| ((Name::from_ascii(name).unwrap(), rtype), v))
+            .collect();
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let mut buf = vec![0; 4096];
+
+            loop {
+                let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                let Ok(request) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let Some(query) = request.queries.first().cloned() else {
+                    continue;
+                };
+
+                let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+                response.metadata.recursion_desired = request.metadata.recursion_desired;
+                response.metadata.recursion_available = true;
+                response.queries = request.queries.clone();
+
+                let key = (query.name().to_lowercase(), query.query_type());
+                if let Some((answers, authorities)) = zone.get(&key) {
+                    response.answers = answers.clone();
+                    response.authorities = authorities.clone();
+                } else {
+                    response.authorities = soa.clone();
+                }
+
+                socket.send_to(&response.to_vec().unwrap(), peer).await.ok();
+            }
+        });
+
+        let o = Options::simple(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
+        let mut opts = o.opts;
+        opts.validate = false;
+        opts.ip_strategy = LookupStrategy::default().into();
+
+        let builder = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
+            .with_trust_anchor(Arc::new(trust_anchors));
+
+        resolvers::Resolver::build(builder, opts).unwrap()
+    }
+
     #[tokio::test]
     async fn test_forged_dnssec_denial_is_not_negative_lookup() {
         let err = forged_dnssec_denial("_canister-id.example.com.", RecordType::TXT).await;

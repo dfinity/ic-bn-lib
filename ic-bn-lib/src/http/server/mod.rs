@@ -49,6 +49,8 @@ pub struct ServerOptions {
     pub backlog: u32,
     pub tls_handshake_timeout: Duration,
     pub read_timeout: Option<Duration>,
+    /// Write call timeout, also limits how long an HTTP/2 response may wait for the client
+    /// to accept the next chunk of data
     pub write_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
     pub tcp_keepalive_delay: Option<Duration>,
@@ -109,6 +111,8 @@ impl From<&ServerOptions> for TcpKeepalive {
 enum RequestState {
     Start,
     End,
+    /// An HTTP/2 response waited longer than the write timeout for the client to accept its data
+    Stalled,
 }
 
 /// Builder for a `Server`
@@ -231,7 +235,9 @@ impl Server {
     ) -> Self {
         // Prepare Hyper connection builder
         // It automatically figures out whether to do HTTP1 or HTTP2
-        let mut builder = Builder::new(conn::ConnExecutor);
+        let mut builder = Builder::new(conn::ConnExecutor {
+            stall_timeout: options.write_timeout,
+        });
         builder
             .http1()
             .timer(TokioTimer::new()) // Needed for the keepalives below
@@ -244,6 +250,13 @@ impl Server {
             .keep_alive_interval(options.http2_keepalive_interval)
             .keep_alive_timeout(options.http2_keepalive_timeout)
             .enable_connect_protocol(); // Needed for Websockets
+
+        // Needed for the send stall timeout of HTTP/2 responses
+        if options.write_timeout.is_some() {
+            builder
+                .http2()
+                .max_send_buf_size(conn::HTTP2_MAX_SEND_BUF_SIZE);
+        }
 
         Self {
             addr,

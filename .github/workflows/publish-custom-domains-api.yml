@@ -5,6 +5,13 @@ on:
 
 jobs:
   publish-ic-custom-domains-canister-api:
+    # Only publish reviewed code from main. Every crates.io trusted publisher config of
+    # ic-custom-domains-canister-api must require the environment below, and the environment must
+    # allow deployments only from the selected branch main (not "protected branches"), so a
+    # modified copy of this workflow run on another branch cannot obtain a publish token.
+    if: github.ref == 'refs/heads/main'
+    environment: crates-io-ic-custom-domains-canister-api
+
     runs-on: ubuntu-latest
 
     permissions:

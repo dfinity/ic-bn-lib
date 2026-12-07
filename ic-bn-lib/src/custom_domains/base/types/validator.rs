@@ -423,7 +423,7 @@ mod test {
     use ::http::Response as HttpResponse;
 
     use crate::{
-        dns::test::forged_dnssec_denial,
+        dns::test::{forged_dnssec_denial, forged_dnssec_resolver},
         hickory_resolver::{
             net::{NetError, NoRecords},
             proto::{
@@ -1399,6 +1399,41 @@ mod test {
 
         let result = validator.validate(&fqdn!("example.com")).await.unwrap();
         assert_eq!(result, canister_id);
+    }
+
+    #[tokio::test]
+    async fn validate_fails_on_forged_dnssec_positive_answers() {
+        let domain = fqdn!("example.com");
+
+        // (Hickory validates, resolver enforces proofs), see `test_forged_dnssec_positive_answer`
+        for (validate, enforce) in [(true, true), (false, true), (false, false)] {
+            // Unsigned `_acme-challenge` CNAME / TXT and `_canister-id` TXT answers
+            let mut resolver = forged_dnssec_resolver(validate).await;
+            resolver.set_enforce_dnssec(enforce);
+            let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+
+            let cname = validator.validate_cname_delegation(&domain).await;
+            let txt_challenge = validator.validate_no_txt_challenge(&domain).await;
+            let mapping = validator.validate_canister_mapping(&domain).await;
+
+            if enforce {
+                assert!(matches!(cname, Err(ValidationError::UnexpectedError(_))));
+                assert!(matches!(
+                    txt_challenge,
+                    Err(ValidationError::UnexpectedError(_))
+                ));
+                assert!(matches!(mapping, Err(ValidationError::UnexpectedError(_))));
+                assert!(matches!(
+                    validator.validate(&domain).await,
+                    Err(ValidationError::UnexpectedError(_))
+                ));
+            } else {
+                // Without DNSSEC the very same answers are accepted
+                cname.unwrap();
+                txt_challenge.unwrap();
+                assert_eq!(mapping.unwrap(), principal!("qoctq-giaaa-aaaaa-aaaea-cai"));
+            }
+        }
     }
 
     #[tokio::test]

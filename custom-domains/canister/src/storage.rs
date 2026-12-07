@@ -31,6 +31,7 @@ thread_local! {
             certificates: StableBTreeMap::init(MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(2)))),
             max_domains: MAX_STORED_DOMAINS,
             group_queue: Default::default(),
+            no_task_since: None,
         }
     );
 }
