@@ -1,13 +1,19 @@
 use core::task;
 use std::{
-    collections::BTreeMap, fmt::Debug, net::IpAddr, pin::Pin, str::FromStr, sync::Arc, task::Poll,
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt::Debug,
+    net::IpAddr,
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    task::Poll,
 };
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use hickory_proto::rr::{
-    RData, Record, RecordType,
+    DNSClass, Name as DnsName, RData, Record, RecordType,
     domain::usage::{IN_ADDR_ARPA_127, IP6_ARPA_1, LOCALHOST},
     rdata::CNAME,
 };
@@ -57,11 +63,18 @@ pub trait CloneableHyperDnsResolver:
 {
 }
 
+/// Most CNAME records accepted in one answer. Real chains are a few hops long and recursive
+/// resolvers give up on them after about ten, while `lookup_ip()` merges the A and AAAA
+/// answers, each with its own copy of the chain.
+const MAX_CNAMES: usize = 32;
+
 /// DNS-resolver based on Hickory.
+///
 /// The second field tells whether DNSSEC validation is enabled,
-/// the third one whether CNAME chains are to be removed from the `Resolves` results.
+/// the third one whether CNAME chains are to be removed from the `Resolves` results,
+/// the fourth one holds the domains that relative names are also looked up under.
 #[derive(Debug, Clone)]
-pub struct Resolver(Arc<TokioResolver>, bool, bool);
+pub struct Resolver(Arc<TokioResolver>, bool, bool, Arc<[DnsName]>);
 impl CloneableDnsResolver for Resolver {}
 impl HyperDnsResolver for Resolver {}
 impl CloneableHyperDnsResolver for Resolver {}
@@ -70,16 +83,22 @@ impl Resolver {
     /// Creates a new resolver with given options.
     /// It must be called in Tokio context.
     pub fn new(o: Options) -> Result<Self, NetError> {
+        let search = o.cfg.domain().into_iter().chain(o.cfg.search());
+        let search = search.cloned().collect();
+
         Self::build(
             TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default()),
             o.opts,
+            search,
         )
     }
 
     /// Builds the Hickory resolver with given options.
+    /// `search` are the domains that the builder's config looks up relative names under.
     pub(crate) fn build(
         builder: ResolverBuilder<TokioRuntimeProvider>,
         mut opts: ResolverOpts,
+        search: Vec<DnsName>,
     ) -> Result<Self, NetError> {
         // Hickory drops the CNAME chain from the answers unless told to preserve it.
         // Always keep it so that its DNSSEC proofs get checked, and drop it later if needed.
@@ -91,13 +110,24 @@ impl Resolver {
         // so the effective setting is taken from the built resolver.
         let validate = resolver.options().validate;
 
-        Ok(Self(Arc::new(resolver), validate, strip_intermediates))
+        Ok(Self(
+            Arc::new(resolver),
+            validate,
+            strip_intermediates,
+            search.into(),
+        ))
     }
 
     /// Enables or disables the proof checks regardless of Hickory's own validation
     #[cfg(test)]
     pub(crate) const fn set_enforce_dnssec(&mut self, enforce: bool) {
         self.1 = enforce;
+    }
+
+    /// Sets whether CNAME chains are removed from the `Resolves` results
+    #[cfg(test)]
+    pub(crate) const fn set_strip_intermediates(&mut self, strip: bool) {
+        self.2 = strip;
     }
 
     /// With DNSSEC validation enabled, makes sure that every answer record (including CNAMEs)
@@ -131,81 +161,136 @@ impl Resolver {
         Ok(())
     }
 
+    /// Returns the names that Hickory may send to DNS for the requested one: the name itself
+    /// if it is fully qualified, otherwise also the name under each search domain.
+    fn requested_names(&self, name: &str) -> Vec<DnsName> {
+        let Ok(mut name) = DnsName::from_utf8(name) else {
+            return vec![];
+        };
+        if name.is_fqdn() {
+            return vec![name];
+        }
+
+        let mut names: Vec<_> = self
+            .3
+            .iter()
+            .filter_map(|x| name.clone().append_domain(x).ok())
+            .collect();
+        name.set_fqdn(true);
+        names.push(name);
+        names
+    }
+
+    /// Returns the answer records that belong to the requested `name`: those owned by it or by
+    /// a name reached from it by following the answer's CNAMEs forward. Hickory hands over the
+    /// upstream answer as-is, and `check_dnssec()` only checks each record's own proof, so any
+    /// other record may have been added upstream, e.g. an alias of the name from another zone
+    /// along with data at that alias.
+    ///
+    /// The requested name anchors the chain, not the lookup's query: that names the chain's
+    /// target when Hickory followed it with separate queries, and is taken from the response.
+    /// The CNAMEs leading there are kept in the answer, and the A and AAAA lookups are merged,
+    /// each with its own chain. When Hickory serves the target from its cache instead, the CNAMEs
+    /// are missing, so neither the link nor its proof can be checked, and the lookup fails.
+    ///
+    /// The records of the types that `answers_query` matches are the answer to the query, and the
+    /// lookup fails without any. With `strip` only these are returned, the way Hickory does
+    /// without `preserve_intermediates`.
+    fn owned_records(
+        &self,
+        lookup: &Lookup,
+        name: &str,
+        answers_query: impl Fn(RecordType) -> bool,
+        strip: bool,
+    ) -> Result<Vec<Record>, NetError> {
+        let anchors = self.requested_names(name);
+        let chain = cname_chain(lookup.answers(), &anchors)?;
+
+        let records: Vec<_> = lookup
+            .answers()
+            .iter()
+            .filter(|r| {
+                // All our queries are of IN class
+                r.dns_class == DNSClass::IN
+                    && chain.contains(&r.name)
+                    && (!strip || answers_query(r.record_type()))
+            })
+            .cloned()
+            .collect();
+
+        // Not a negative answer: that needs a proof of its own
+        if !records.iter().any(|r| answers_query(r.record_type())) {
+            return Err(NetError::Msg(format!(
+                "no records owned by {name} in the answer"
+            )));
+        }
+
+        Ok(records)
+    }
+
     /// Looks up IP addresses for the given name, enforcing the DNSSEC proofs
     async fn lookup_ip(&self, name: &str) -> Result<LookupIp, NetError> {
         let lookup = self.0.lookup_ip(name).await?;
 
         // IP addresses are returned by Hickory as-is, without querying DNS
         let ip = IpAddr::from_str(name).ok();
-        if ip.is_none() || lookup.iter().any(|x| Some(x) != ip) {
-            self.check_dnssec(lookup.as_lookup())?;
-        }
-
-        if !self.2 {
+        if ip.is_some() && lookup.iter().all(|x| Some(x) == ip) {
             return Ok(lookup);
         }
 
-        let records = strip_cname_chain(lookup.as_lookup(), |x| {
-            matches!(x, RecordType::A | RecordType::AAAA)
-        });
+        self.check_dnssec(lookup.as_lookup())?;
+        let records = self.owned_records(
+            lookup.as_lookup(),
+            name,
+            |x| matches!(x, RecordType::A | RecordType::AAAA),
+            self.2,
+        )?;
         let query = lookup.query().clone();
         Ok(Lookup::new_with_max_ttl(query, records).into())
     }
 }
 
-/// Without `preserve_intermediates` Hickory returns, from an answer with a CNAME chain,
-/// only the records of the requested type along the chain. The chain is always preserved
-/// for the DNSSEC checks, so the same filtering is done here.
+/// Returns the names reached from `anchors` by following the CNAMEs among `records` forward,
+/// the anchors included.
 ///
-/// The lookup's query names the chain's target if Hickory followed it with separate
-/// queries, and the A and AAAA lookups are merged, each with its own chain. So the names
-/// kept are all those linked by CNAMEs to the start of the chain leading to the query name.
-fn strip_cname_chain(lookup: &Lookup, type_matches: impl Fn(RecordType) -> bool) -> Vec<Record> {
-    let query = lookup.query();
-    let cnames: Vec<_> = lookup
-        .answers()
-        .iter()
-        .filter_map(|r| match &r.data {
-            RData::CNAME(CNAME(target)) => Some((&r.name, target)),
-            _ => None,
-        })
-        .collect();
+/// The records come from upstream, and a hostile answer may hold thousands of CNAMEs, e.g.
+/// many targets for one name or a long chain. So answers with more than `MAX_CNAMES` of them
+/// are rejected, and the walk takes linear time.
+pub(crate) fn cname_chain<'a>(
+    records: &'a [Record],
+    anchors: &'a [DnsName],
+) -> Result<HashSet<&'a DnsName>, NetError> {
+    let cnames = records.iter().filter_map(|r| match &r.data {
+        RData::CNAME(CNAME(target)) => Some((r, target)),
+        _ => None,
+    });
 
-    if cnames.is_empty() {
-        return lookup.answers().to_vec();
-    }
+    // A name has a single CNAME in one answer, but the merged A and AAAA answers may have two
+    let mut targets = HashMap::<_, Vec<_>>::new();
+    for (i, (r, target)) in cnames.enumerate() {
+        if i == MAX_CNAMES {
+            return Err(NetError::Msg(format!(
+                "answer has more than {MAX_CNAMES} CNAME records"
+            )));
+        }
 
-    // Walk back to the start of the chain (bounded in case of loops)
-    let mut start = query.name();
-    for _ in 0..cnames.len() {
-        match cnames.iter().find(|(_, target)| *target == start) {
-            Some((owner, _)) => start = owner,
-            None => break,
+        if r.dns_class == DNSClass::IN {
+            targets.entry(&r.name).or_default().push(target);
         }
     }
 
-    // Collect every name reachable from it
-    let mut names = vec![start];
-    let mut i = 0;
-    while i < names.len() {
-        for (owner, target) in &cnames {
-            if *owner == names[i] && !names.contains(target) {
-                names.push(target);
+    // Every name is expanded once, so loops end and each CNAME is followed at most once
+    let mut chain: HashSet<_> = anchors.iter().collect();
+    let mut queue: Vec<_> = chain.iter().copied().collect();
+    while let Some(name) = queue.pop() {
+        for &target in targets.get(name).into_iter().flatten() {
+            if chain.insert(target) {
+                queue.push(target);
             }
         }
-        i += 1;
     }
 
-    lookup
-        .answers()
-        .iter()
-        .filter(|r| {
-            r.dns_class == query.query_class()
-                && type_matches(r.record_type())
-                && names.contains(&&r.name)
-        })
-        .cloned()
-        .collect()
+    Ok(chain)
 }
 
 impl Default for Resolver {
@@ -239,12 +324,14 @@ impl Resolves for Resolver {
         let lookup = self.0.lookup(name, record_type).await?;
         self.check_dnssec(&lookup)?;
 
-        // Return as-is if the chain was asked for, or if Hickory does not follow CNAMEs (ANY, CNAME)
-        if !self.2 || record_type.is_any() || record_type == RecordType::CNAME {
-            return Ok(lookup.answers().to_vec());
-        }
-
-        Ok(strip_cname_chain(&lookup, |x| x == record_type))
+        // Keep the chain if it was asked for, or if Hickory does not follow CNAMEs (ANY, CNAME)
+        let strip = self.2 && !record_type.is_any() && record_type != RecordType::CNAME;
+        self.owned_records(
+            &lookup,
+            name,
+            |x| record_type.is_any() || x == record_type,
+            strip,
+        )
     }
 
     fn flush_cache(&self) {
@@ -701,12 +788,396 @@ mod test {
         assert_eq!(res[0].record_type(), RecordType::TXT);
         assert_eq!(res[0].name.to_ascii(), format!("{name}icp2.io."));
 
-        // `preserve_intermediates` is on: the answer is returned as-is, like Hickory does
+        // `preserve_intermediates` is on: the chain is kept, but the unrelated record is not
         resolver.2 = false;
         let res = Resolves::resolve(&resolver, RecordType::A, "alias.example.com.")
             .await
             .unwrap();
-        assert_eq!(res.len(), 3);
+        let res: Vec<_> = res
+            .into_iter()
+            .map(|x| (x.name.to_ascii(), x.record_type()))
+            .collect();
+        assert_eq!(
+            res,
+            vec![
+                ("alias.example.com.".into(), RecordType::CNAME),
+                ("target.example.com.".into(), RecordType::A),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_foreign_owner_records_dropped() {
+        let agent = Agent::builder()
+            .with_url("http://127.0.0.1:1")
+            .build()
+            .unwrap();
+
+        let mut resolver = signed_dnssec_resolver().await;
+        let mut api_bn = ApiBnResolver::new(resolver.clone(), agent);
+        let name = "injected.example.com.";
+
+        // The signed answer comes with a CNAME from a provably unsigned name to the queried one
+        // and a record at that name, all of which pass the DNSSEC check on their own proofs
+        let lookup = resolver.0.lookup(name, RecordType::TXT).await.unwrap();
+        assert!(resolver.check_dnssec(&lookup).is_ok());
+        let foreign = |x: &Record| x.name.to_ascii() == "unsigned.test.";
+        assert_eq!(lookup.answers().iter().filter(|x| foreign(x)).count(), 2);
+        assert!(
+            lookup
+                .answers()
+                .iter()
+                .filter(|x| foreign(x))
+                .all(|x| x.proof == Proof::Insecure)
+        );
+
+        let owners = |records: Vec<Record>| {
+            records
+                .into_iter()
+                .map(|x| (x.name.to_ascii(), x.record_type(), x.data.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let want_txt = vec![(
+            name.to_string(),
+            RecordType::TXT,
+            "qoctq-giaaa-aaaaa-aaaea-cai".to_string(),
+        )];
+        let want_addrs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        ];
+        let sorted = |mut v: Vec<SocketAddr>| {
+            v.sort();
+            v
+        };
+
+        // Fully qualified and relative
+        for name in [name, name.trim_end_matches('.')] {
+            let res = Resolves::resolve(&resolver, RecordType::TXT, name)
+                .await
+                .unwrap();
+            assert_eq!(owners(res), want_txt, "{name}");
+
+            let res = Resolve::resolve(&resolver, Name::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want_addrs, "{name}");
+            let res = resolver
+                .call(HyperName::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want_addrs, "{name}");
+            let res = Resolve::resolve(&api_bn, Name::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want_addrs, "{name}");
+            let res = api_bn
+                .call(HyperName::from_str(name).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(sorted(res.collect()), want_addrs, "{name}");
+        }
+
+        // The chain asked for doesn't bring the foreign records back
+        resolver.2 = false;
+        let res = Resolves::resolve(&resolver, RecordType::TXT, name)
+            .await
+            .unwrap();
+        assert!(!res.iter().any(foreign));
+        assert_eq!(
+            res.iter().map(|x| x.record_type()).collect::<Vec<_>>(),
+            vec![RecordType::TXT, RecordType::RRSIG]
+        );
+        let res = Resolve::resolve(&resolver, Name::from_str(name).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(sorted(res.collect()), want_addrs);
+    }
+
+    #[tokio::test]
+    async fn test_foreign_owner_only_answer_fails() {
+        // Hickory itself rejects a signed name's answer without records at that name
+        let resolver = signed_dnssec_resolver().await;
+        let err = Resolves::resolve(&resolver, RecordType::TXT, "foreign.example.com.")
+            .await
+            .unwrap_err();
+        assert!(!is_error_negative_lookup(&err), "{err:?}");
+
+        // Whatever Hickory accepts, records only at other owners are no answer,
+        // nor a proof that there are no records
+        let resolver = forged_dnssec_resolver(true).await;
+        let name = "_canister-id.example.com.";
+        let other = DnsName::from_ascii("_canister-id.evil.com.").unwrap();
+        let at_other = |mut r: Record| {
+            r.name = other.clone();
+            r
+        };
+        let alias = Record::from_rdata(
+            other.clone(),
+            300,
+            RData::CNAME(CNAME(DnsName::from_ascii(name).unwrap())),
+        );
+        let answers = vec![alias, at_other(txt(Proof::Secure)), at_other(rrsig())];
+
+        for (record_type, strip) in [
+            (RecordType::TXT, true),
+            (RecordType::TXT, false),
+            (RecordType::CNAME, false),
+            (RecordType::ANY, false),
+        ] {
+            let l = lookup(name, answers.clone());
+            let err = resolver
+                .owned_records(
+                    &l,
+                    name,
+                    |x| record_type.is_any() || x == record_type,
+                    strip,
+                )
+                .unwrap_err();
+            assert!(!is_error_negative_lookup(&err), "{record_type}: {err:?}");
+        }
+
+        let a = Record::from_rdata(other.clone(), 300, RData::A(Ipv4Addr::LOCALHOST.into()));
+        let l = lookup(name, vec![a]);
+        let ip = |x| matches!(x, RecordType::A | RecordType::AAAA);
+        let err = resolver.owned_records(&l, name, ip, true).unwrap_err();
+        assert!(!is_error_negative_lookup(&err), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_owned_records() {
+        fn owned(
+            resolver: &Resolver,
+            l: &Lookup,
+            name: &str,
+            answers_query: impl Fn(RecordType) -> bool,
+            strip: bool,
+        ) -> Vec<(String, RecordType)> {
+            resolver
+                .owned_records(l, name, answers_query, strip)
+                .unwrap()
+                .into_iter()
+                .map(|x| (x.name.to_ascii(), x.record_type()))
+                .collect()
+        }
+
+        let mut resolver = forged_dnssec_resolver(true).await;
+        let n = |x: &str| DnsName::from_ascii(x).unwrap();
+        let cname = |owner: &str, target: &str| {
+            Record::from_rdata(n(owner), 300, RData::CNAME(CNAME(n(target))))
+        };
+        let a = |owner: &str, ip: [u8; 4]| {
+            Record::from_rdata(n(owner), 300, RData::A(Ipv4Addr::from(ip).into()))
+        };
+        let aaaa = |owner: &str| {
+            Record::from_rdata(n(owner), 300, RData::AAAA(Ipv6Addr::LOCALHOST.into()))
+        };
+        let pair = |name: &str, rt| (name.to_string(), rt);
+        let is_a = |x| x == RecordType::A;
+        let is_ip = |x| matches!(x, RecordType::A | RecordType::AAAA);
+
+        // An alias of the queried name from elsewhere, and records there
+        let injected = vec![
+            cname("evil.test.", "www.example.com."),
+            a("evil.test.", [10, 0, 0, 1]),
+            a("other.test.", [10, 0, 0, 2]),
+        ];
+
+        // Without CNAMEs from the queried name, in any order
+        for answers in [
+            [
+                vec![a("www.example.com.", [127, 0, 0, 1])],
+                injected.clone(),
+            ]
+            .concat(),
+            [
+                injected.clone(),
+                vec![a("www.example.com.", [127, 0, 0, 1])],
+            ]
+            .concat(),
+        ] {
+            let l = lookup("www.example.com.", answers);
+            for strip in [true, false] {
+                assert_eq!(
+                    owned(&resolver, &l, "www.example.com.", is_a, strip),
+                    vec![pair("www.example.com.", RecordType::A)]
+                );
+            }
+        }
+
+        // With merged A and AAAA answers, each with its own chain from the queried name
+        let answers = [
+            vec![
+                cname("www.example.com.", "a.cdn.test."),
+                cname("a.cdn.test.", "b.cdn.test."),
+                a("b.cdn.test.", [127, 0, 0, 1]),
+                cname("www.example.com.", "c.cdn.test."),
+                aaaa("c.cdn.test."),
+            ],
+            injected.clone(),
+        ]
+        .concat();
+        let l = lookup("www.example.com.", answers.clone());
+        assert_eq!(
+            owned(&resolver, &l, "www.example.com", is_ip, true),
+            vec![
+                pair("b.cdn.test.", RecordType::A),
+                pair("c.cdn.test.", RecordType::AAAA),
+            ]
+        );
+        assert_eq!(
+            owned(&resolver, &l, "www.example.com", is_ip, false),
+            vec![
+                pair("www.example.com.", RecordType::CNAME),
+                pair("a.cdn.test.", RecordType::CNAME),
+                pair("b.cdn.test.", RecordType::A),
+                pair("www.example.com.", RecordType::CNAME),
+                pair("c.cdn.test.", RecordType::AAAA),
+            ]
+        );
+
+        // The chain's target was queried separately, so the lookup's query names it,
+        // but the requested name still anchors the chain
+        let l = lookup("b.cdn.test.", answers);
+        assert_eq!(
+            owned(&resolver, &l, "www.example.com.", is_a, true),
+            vec![pair("b.cdn.test.", RecordType::A)]
+        );
+        // The query's name is not trusted on its own
+        assert!(
+            resolver
+                .owned_records(&l, "other.example.com.", is_a, true)
+                .is_err()
+        );
+
+        // CNAME and ANY queries keep everything owned along the chain, and nothing else
+        let answers = [
+            vec![
+                cname("www.example.com.", "a.cdn.test."),
+                a("a.cdn.test.", [127, 0, 0, 1]),
+            ],
+            injected,
+        ]
+        .concat();
+        let l = lookup("www.example.com.", answers);
+        for rt in [RecordType::CNAME, RecordType::ANY] {
+            assert_eq!(
+                owned(
+                    &resolver,
+                    &l,
+                    "www.example.com.",
+                    |x| rt.is_any() || x == rt,
+                    false
+                ),
+                vec![
+                    pair("www.example.com.", RecordType::CNAME),
+                    pair("a.cdn.test.", RecordType::A),
+                ]
+            );
+        }
+
+        // CNAME loops end
+        let l = lookup(
+            "www.example.com.",
+            vec![
+                cname("www.example.com.", "a.cdn.test."),
+                cname("a.cdn.test.", "www.example.com."),
+            ],
+        );
+        assert!(
+            resolver
+                .owned_records(&l, "www.example.com.", is_a, true)
+                .is_err()
+        );
+
+        // Relative names may be answered under a search domain, but not anywhere else
+        resolver.3 = vec![n("corp.test."), n("example.com.")].into();
+        let l = lookup(
+            "www.example.com.",
+            vec![
+                a("www.example.com.", [127, 0, 0, 1]),
+                a("www.corp.test.", [127, 0, 0, 2]),
+                a("www.other.test.", [127, 0, 0, 3]),
+            ],
+        );
+        assert_eq!(
+            owned(&resolver, &l, "www", is_a, true),
+            vec![
+                pair("www.example.com.", RecordType::A),
+                pair("www.corp.test.", RecordType::A),
+            ]
+        );
+        // Fully qualified names are looked up as they are
+        assert!(resolver.owned_records(&l, "www.", is_a, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_hostile_cname_answers() {
+        let resolver = forged_dnssec_resolver(true).await;
+        let name = "_canister-id.example.com.";
+        let n = |x: &str| DnsName::from_ascii(x).unwrap();
+        let j = |i: usize| n(&format!("j{i}.example.com."));
+        let cname = |owner: DnsName, target: DnsName| {
+            Record::from_rdata(owner, 300, RData::CNAME(CNAME(target)))
+        };
+        let txt_at = |owner: DnsName| {
+            let mut r = txt(Proof::Secure);
+            r.name = owner;
+            r
+        };
+
+        // Thousands of CNAMEs: many targets for the queried name, a long chain from it, and a
+        // long chain leading to it (the worst case for walking the chain back)
+        const N: usize = 5000;
+        let many_targets: Vec<_> = (0..N).map(|i| cname(n(name), j(i))).collect();
+        let forward: Vec<_> = std::iter::once(cname(n(name), j(0)))
+            .chain((1..N).map(|i| cname(j(i - 1), j(i))))
+            .chain([txt_at(j(N - 1))])
+            .collect();
+        let reversed: Vec<_> = (1..N)
+            .map(|i| cname(j(i - 1), j(i)))
+            .chain([cname(j(N - 1), n(name)), txt(Proof::Secure)])
+            .collect();
+
+        for answers in [many_targets, forward, reversed] {
+            let l = lookup(name, answers);
+            let start = std::time::Instant::now();
+            for strip in [true, false] {
+                let err = resolver
+                    .owned_records(&l, name, |x| x == RecordType::TXT, strip)
+                    .unwrap_err();
+                assert!(!is_error_negative_lookup(&err), "{err:?}");
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
+
+        // Thousands of other records are dropped in linear time
+        let answers: Vec<_> = (0..N)
+            .map(|i| txt_at(j(i)))
+            .chain([txt(Proof::Secure)])
+            .collect();
+        let l = lookup(name, answers);
+        let start = std::time::Instant::now();
+        let res = resolver
+            .owned_records(&l, name, |x| x == RecordType::TXT, true)
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(res, vec![txt(Proof::Secure)]);
+
+        // Up to the limit, e.g. a chain of `MAX_CNAMES / 2` hops in both the A and AAAA answers
+        let hops = MAX_CNAMES / 2;
+        let chain: Vec<_> = std::iter::once(cname(n(name), j(0)))
+            .chain((1..hops).map(|i| cname(j(i - 1), j(i))))
+            .collect();
+        let a = Record::from_rdata(j(hops - 1), 300, RData::A(Ipv4Addr::LOCALHOST.into()));
+        let aaaa = Record::from_rdata(j(hops - 1), 300, RData::AAAA(Ipv6Addr::LOCALHOST.into()));
+        let answers = [chain.clone(), vec![a], chain, vec![aaaa]].concat();
+        let ip = |x| matches!(x, RecordType::A | RecordType::AAAA);
+        let l = lookup(name, answers.clone());
+        assert_eq!(resolver.owned_records(&l, name, ip, true).unwrap().len(), 2);
+
+        let l = lookup(name, [answers, vec![cname(j(N), j(N + 1))]].concat());
+        assert!(resolver.owned_records(&l, name, ip, true).is_err());
     }
 
     #[tokio::test]

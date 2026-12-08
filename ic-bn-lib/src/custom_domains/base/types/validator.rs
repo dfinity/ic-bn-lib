@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use candid::Principal;
 use fqdn::{FQDN, fqdn};
 use futures::{StreamExt, stream::FuturesUnordered};
-use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::proto::rr::{Name, Record, RecordType};
 use reqwest::{Method, Request, Url};
 use tracing::{Span, debug, info, instrument};
 
@@ -18,7 +18,7 @@ use crate::{
     dns::{
         Options as DnsOptions, is_error_negative_lookup,
         resolvers::Resolves,
-        resolvers::{Resolver, SingleResolver},
+        resolvers::{Resolver, SingleResolver, cname_chain},
     },
     http::{
         Error as HttpError, ReqwestClient, body::buffer_body, client::Client, client::ClientOptions,
@@ -116,6 +116,9 @@ impl Validator {
         }
 
         dns_opts.opts.cache_size = 0;
+        // Keep the CNAME chains in the answers, so that records at an alias's target
+        // can be tied to the queried name (see `owned_records()`)
+        dns_opts.opts.preserve_intermediates = true;
         let resolver = Resolver::new(dns_opts).context("unable to create Resolver")?;
 
         let http_opts = ClientOptions::default();
@@ -291,8 +294,9 @@ impl Validator {
 
         match self.resolver.resolve(RecordType::TXT, &hostname).await {
             Ok(v) => {
-                // If there are records - check that all of them belong to the delegation domain
-                for rr in v {
+                // If there are records - check that all of them belong to the delegation domain.
+                // Skip the rest of the answer (e.g. the CNAME chain, RRSIGs from DNSSEC).
+                for rr in v.into_iter().filter(|x| x.record_type() == RecordType::TXT) {
                     let name = rr.name.to_lowercase().to_ascii();
                     debug!("got RR: '{name}'");
 
@@ -346,11 +350,12 @@ impl Validator {
                 }
             })?;
 
-        // Validate expected CNAME record exists
+        // Validate expected CNAME record exists. Only the one at the queried name delegates it,
+        // so skip CNAMEs at other owners and non-CNAME records (e.g. RRSIG from DNSSEC).
+        let src = dns_name(&cname_src)?;
         records
             .iter()
-            // Filter out non-CNAME records (e.g. RRSIG from DNSSEC)
-            .filter(|&x| x.data.record_type() == RecordType::CNAME)
+            .filter(|&x| x.data.record_type() == RecordType::CNAME && x.name == src)
             .any(|rr| {
                 let cname_dst = rr.data.to_string();
                 debug!("got CNAME dst: '{cname_dst}'");
@@ -388,11 +393,9 @@ impl Validator {
                 }
             })?;
 
-        // Filter out non-TXT records (e.g. RRSIG from DNSSEC)
-        let records = records
-            .into_iter()
-            .filter(|x| x.data.record_type() == RecordType::TXT)
-            .collect::<Vec<_>>();
+        // Only TXT records at the queried name, or at a name its CNAMEs lead to, are the domain's.
+        // Filter out the others and non-TXT records (e.g. RRSIG from DNSSEC).
+        let records = owned_records(&records, &format!("{hostname}."), RecordType::TXT)?;
 
         // Make sure there's exactly one record
         if records.is_empty() {
@@ -416,6 +419,28 @@ impl Validator {
             id: canister_id,
         })
     }
+}
+
+/// Parses the given name to compare the records' owners with it
+fn dns_name(name: &str) -> Result<Name, ValidationError> {
+    Ok(Name::from_utf8(name).context(format!("unable to parse '{name}' as DNS name"))?)
+}
+
+/// Returns the records of the given type owned by `name`, or by a name reached from it
+/// by following the CNAMEs among `records`
+fn owned_records<'a>(
+    records: &'a [Record],
+    name: &str,
+    record_type: RecordType,
+) -> Result<Vec<&'a Record>, ValidationError> {
+    let name = [dns_name(name)?];
+    let chain =
+        cname_chain(records, &name).context(format!("unable to follow CNAMEs from {}", name[0]))?;
+
+    Ok(records
+        .iter()
+        .filter(|x| x.record_type() == record_type && chain.contains(&x.name))
+        .collect())
 }
 
 #[cfg(test)]
@@ -673,6 +698,32 @@ mod test {
         assert!(matches!(err, ValidationError::UnexpectedError(_)));
     }
 
+    #[tokio::test]
+    async fn cname_delegation_ignores_cnames_at_other_owners() {
+        // The expected target, but from names other than the queried one
+        let resolver = MockResolver::new(|_, _| {
+            Ok(vec![
+                cname_record(
+                    "_acme-challenge.evil.com.",
+                    "_acme-challenge.example.com.icp2.io.",
+                ),
+                cname_record(
+                    "_acme-challenge.example.com.icp2.io.",
+                    "_acme-challenge.example.com.icp2.io.",
+                ),
+                cname_record("_acme-challenge.example.com.", "somewhere-else.com."),
+            ])
+        });
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+
+        let err = validator
+            .validate_cname_delegation(&fqdn!("example.com"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ValidationError::MissingDnsCname { .. }));
+    }
+
     // ---- validate_no_txt_challenge ----
 
     #[tokio::test]
@@ -751,6 +802,23 @@ mod test {
             .unwrap_err();
 
         assert!(matches!(err, ValidationError::UnexpectedError(_)));
+    }
+
+    #[tokio::test]
+    async fn no_txt_challenge_ignores_cname_chain() {
+        // The validator's resolver keeps the CNAME chain in the answer
+        let resolver = MockResolver::new(|_, _| {
+            Ok(vec![
+                cname_record("_acme-challenge.id.ai.", "_acme-challenge.id.ai.icp2.io."),
+                txt_record("_acme-challenge.id.ai.icp2.io.", "foobar2"),
+            ])
+        });
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+
+        validator
+            .validate_no_txt_challenge(&fqdn!("id.ai"))
+            .await
+            .unwrap();
     }
 
     // ---- validate_canister_mapping ----
@@ -885,6 +953,61 @@ mod test {
             .unwrap_err();
 
         assert!(matches!(err, ValidationError::UnexpectedError(_)));
+    }
+
+    #[tokio::test]
+    async fn canister_mapping_ignores_records_at_other_owners() {
+        // An alias of the queried name from elsewhere, and a record there
+        let injected = vec![
+            cname_record("_canister-id.evil.com.", "_canister-id.example.com."),
+            txt_record("_canister-id.evil.com.", "aaaaa-aa"),
+        ];
+
+        let records = [
+            vec![txt_record(
+                "_canister-id.example.com.",
+                "qoctq-giaaa-aaaaa-aaaea-cai",
+            )],
+            injected.clone(),
+        ]
+        .concat();
+        let resolver = MockResolver::new(move |_, _| Ok(records.clone()));
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+        let canister_id = validator
+            .validate_canister_mapping(&fqdn!("example.com"))
+            .await
+            .unwrap();
+        assert_eq!(canister_id, principal!("qoctq-giaaa-aaaaa-aaaea-cai"));
+
+        // Records only at other owners don't supply the canister ID
+        let resolver = MockResolver::new(move |_, _| Ok(injected.clone()));
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+        let err = validator
+            .validate_canister_mapping(&fqdn!("example.com"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::MissingDnsTxtCanisterId { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn canister_mapping_follows_cname_from_queried_name() {
+        let resolver = MockResolver::new(|_, _| {
+            Ok(vec![
+                cname_record("_canister-id.example.com.", "_canister-id.other.com."),
+                txt_record("_canister-id.other.com.", "qoctq-giaaa-aaaaa-aaaea-cai"),
+            ])
+        });
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+
+        let canister_id = validator
+            .validate_canister_mapping(&fqdn!("example.com"))
+            .await
+            .unwrap();
+
+        assert_eq!(canister_id, principal!("qoctq-giaaa-aaaaa-aaaea-cai"));
     }
 
     // ---- validate_no_canister_id_record (exercised via validate_deletion) ----
@@ -1433,6 +1556,23 @@ mod test {
                 txt_challenge.unwrap();
                 assert_eq!(mapping.unwrap(), principal!("qoctq-giaaa-aaaaa-aaaea-cai"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_dns_with_cname_chains_kept() {
+        // Like the validator's own resolver, keep the CNAME chains in the answers
+        let mut resolver = forged_dnssec_resolver(false).await;
+        resolver.set_enforce_dnssec(false);
+        resolver.set_strip_intermediates(false);
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver));
+
+        // The ACME challenge's CNAME chain in the same answer, or followed with a second query
+        for domain in [fqdn!("example.com"), fqdn!("split.example.com")] {
+            validator.validate_cname_delegation(&domain).await.unwrap();
+            validator.validate_no_txt_challenge(&domain).await.unwrap();
+            let canister_id = validator.validate_canister_mapping(&domain).await.unwrap();
+            assert_eq!(canister_id, principal!("qoctq-giaaa-aaaaa-aaaea-cai"));
         }
     }
 

@@ -425,6 +425,9 @@ pub(crate) mod test {
     /// - `www.example.com.`: signed CNAME to `example.com.`
     /// - `forged.example.com.` A/AAAA: only an unsigned CNAME to `example.com.` (`Bogus`)
     /// - `unsigned.test.` A/AAAA: unsigned, delegation provably without DS (`Insecure`)
+    /// - `injected.example.com.` A/AAAA/TXT: signed, along with an unsigned CNAME to it from
+    ///   `unsigned.test.` and a record of the same type there (`Insecure`)
+    /// - `foreign.example.com.` TXT: only a record at `unsigned.test.` (`Insecure`)
     pub async fn signed_dnssec_resolver() -> resolvers::Resolver {
         use std::{
             collections::HashMap,
@@ -510,6 +513,17 @@ pub(crate) mod test {
             "forged.example.com.",
             RData::CNAME(CNAME(Name::from_ascii("example.com.").unwrap())),
         );
+        // Records at the provably unsigned `unsigned.test.` that an attacker appends to the
+        // signed answers for `injected.example.com.`: an alias to the queried name and data there
+        let injected = |rdata: RData| {
+            vec![
+                rr(
+                    "unsigned.test.",
+                    RData::CNAME(CNAME(Name::from_ascii("injected.example.com.").unwrap())),
+                ),
+                rr("unsigned.test.", rdata),
+            ]
+        };
         // Proves that `unsigned.test.` is a delegation (NS) without DS
         let nsec = sign(vec![rr(
             "unsigned.test.",
@@ -562,6 +576,61 @@ pub(crate) mod test {
             (
                 ("www.example.com.", RecordType::AAAA),
                 ([cname, aaaa].concat(), vec![]),
+            ),
+            (
+                ("injected.example.com.", RecordType::A),
+                (
+                    [
+                        sign(vec![rr(
+                            "injected.example.com.",
+                            RData::A(A::new(127, 0, 0, 1)),
+                        )]),
+                        injected(RData::A(A::new(10, 0, 0, 1))),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+            ),
+            (
+                ("injected.example.com.", RecordType::AAAA),
+                (
+                    [
+                        sign(vec![rr(
+                            "injected.example.com.",
+                            RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                        )]),
+                        injected(RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 2))),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+            ),
+            (
+                ("injected.example.com.", RecordType::TXT),
+                (
+                    [
+                        sign(vec![rr(
+                            "injected.example.com.",
+                            RData::TXT(
+                                TXT::try_from("qoctq-giaaa-aaaaa-aaaea-cai".to_string()).unwrap(),
+                            ),
+                        )]),
+                        injected(RData::TXT(TXT::try_from("aaaaa-aa".to_string()).unwrap())),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+            ),
+            // Only a record at another (provably unsigned) owner
+            (
+                ("foreign.example.com.", RecordType::TXT),
+                (
+                    vec![rr(
+                        "unsigned.test.",
+                        RData::TXT(TXT::try_from("aaaaa-aa".to_string()).unwrap()),
+                    )],
+                    vec![],
+                ),
             ),
             (
                 ("unsigned.test.", RecordType::A),
@@ -642,7 +711,7 @@ pub(crate) mod test {
         let builder = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
             .with_trust_anchor(Arc::new(trust_anchors));
 
-        resolvers::Resolver::build(builder, opts).unwrap()
+        resolvers::Resolver::build(builder, opts, vec![]).unwrap()
     }
 
     #[tokio::test]
