@@ -431,7 +431,8 @@ impl Worker {
 
         info!("Shutting down");
         self.shutdown_revocation_tasks().await;
-        // An issuance interrupted by the shutdown unsets its challenges in the background
+        // An issuance interrupted by the shutdown unsets its challenges in the background.
+        // With the ACME client of this crate, that ends within twice its cleanup timeout.
         self.acme_client.wait_for_cleanup().await;
         info!("Shutdown complete");
     }
