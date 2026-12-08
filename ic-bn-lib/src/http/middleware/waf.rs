@@ -565,26 +565,29 @@ impl<'a, T> Target<'a, T> {
 
     /// Query as received (empty if there's none), the decoded query as is and normalized
     /// (like `paths` does it, so encoded twice is decoded for the unreserved characters),
-    /// and decoded with `+` as a space, like the form parsers do it.
+    /// and the same with `+` as a space, like the form parsers do it.
     /// All of them are required: the backends could decode the query in any of these ways.
     fn queries(&self) -> &Spellings<'a> {
         self.queries.get_or_init(|| {
             let query = self.req.uri().query().unwrap_or_default();
             let mut required = vec![Cow::Borrowed(query)];
 
-            if query.contains('%') {
-                let decoded =
-                    String::from_utf8_lossy(&percent_decode(query.as_bytes())).into_owned();
+            // Decoded as is and normalized
+            let mut push_decoded = |v: &str| {
+                let decoded = String::from_utf8_lossy(&percent_decode(v.as_bytes())).into_owned();
                 if let Cow::Owned(v) = decode_unreserved(&decoded) {
                     required.push(Cow::Owned(v));
                 }
                 required.push(Cow::Owned(decoded));
+            };
+
+            if query.contains('%') {
+                push_decoded(query);
             }
 
             // Replaced before decoding, since an encoded `+` (`%2B`) isn't a space
             if query.contains('+') {
-                let decoded = percent_decode(query.replace('+', " ").as_bytes());
-                required.push(Cow::Owned(String::from_utf8_lossy(&decoded).into_owned()));
+                push_decoded(&query.replace('+', " "));
             }
 
             Spellings {
@@ -669,7 +672,7 @@ pub struct RequestMatcher {
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub path: Option<Regex>,
     /// Matched against the query string without the leading `?`: as received, fully decoded
-    /// (e.g. `%3D` to `=`) as is and normalized like the path, and decoded with `+` as a space.
+    /// (e.g. `%3D` to `=`) as is and normalized like the path, and the same with `+` as a space.
     /// See `Target` for how these combine. Requests without a query are matched as an empty
     /// string.
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -3201,6 +3204,19 @@ mod test {
             ("query: (^|&)q=foo\\+bar(&|$)", "q=foo+bar", true),
             ("query: (^|&)q=foo\\+bar(&|$)", "q=foo%2bbar", true),
             ("query: (^|&)q=foo\\+bar(&|$)", "q=foo%20bar", false),
+            // With `+` as a space and encoded twice, like the path is matched
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+%2562ar", true),
+            (
+                "query: (^|&)q=foo bar(&|$)",
+                "q=%2566oo+%2562%2561%2572",
+                true,
+            ),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+%2562az", false),
+            // The legacy path with the query
+            ("path: ^/foo\\?q=foo bar$", "q=foo+bar", true),
+            ("path: ^/foo\\?q=foo bar$", "q=foo+%2562ar", true),
+            ("path: ^/foo\\?q=foo bar$", "q=%2566oo+%2562ar", true),
+            ("path: ^/foo\\?q=foo bar$", "q=foo+%2562az", false),
         ] {
             let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
             let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
@@ -3296,6 +3312,15 @@ mod test {
             ("query: '^id=[^&]*$'", "/?id=x%26admin%3D1", false),
             ("query: '^q=[^ ]*$'", "/?q=a%2Bb", true),
             ("query: '^q=[^ ]*$'", "/?q=a+b", false),
+            // With `+` as a space and encoded twice: exempted only if every spelling matches,
+            // including the one with `+` as a space normalized (`q=foo bar`)
+            (
+                "query: '^q=foo[+ ](?:%2562|%62|b)ar$'",
+                "/?q=foo+%2562ar",
+                true,
+            ),
+            ("query: '^q=foo(?:\\+.*| %.*)$'", "/?q=foo+%2562ar", false),
+            ("query: '^q=[^ ]*$'", "/?q=foo+%2562ar", false),
             // The legacy path with the query
             ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=1", true),
             ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=%31", false),
