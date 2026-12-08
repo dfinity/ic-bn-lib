@@ -187,9 +187,10 @@ fn canister_ranges(
     cert: &Certificate,
     subnet_id: &Principal,
 ) -> Result<Vec<CanisterRange>, AgentError> {
+    // `InvalidCborData` holds serde_cbor's error type, which `custom` builds without naming it
     let parse = |v: &[u8]| {
-        serde_cbor::from_slice::<Vec<(Principal, Principal)>>(v)
-            .map_err(AgentError::InvalidCborData)
+        serde_cbor_2::from_slice::<Vec<(Principal, Principal)>>(v)
+            .map_err(|e| AgentError::InvalidCborData(serde::de::Error::custom(e)))
     };
 
     // The flat list is a single leaf, so it's either there in full or not at all.
@@ -327,8 +328,8 @@ mod test {
             certificate: Vec<u8>,
         }
 
-        serde_cbor::to_vec(&ReadStateResponse {
-            certificate: serde_cbor::to_vec(cert).unwrap(),
+        serde_cbor_2::to_vec(&ReadStateResponse {
+            certificate: serde_cbor_2::to_vec(cert).unwrap(),
         })
         .unwrap()
     }
@@ -398,7 +399,7 @@ mod test {
             (b"type".to_vec(), leaf(b"application".to_vec())),
         ]);
 
-        let ranges_cbor = serde_cbor::to_vec(&vec![(range_start, range_end)]).unwrap();
+        let ranges_cbor = serde_cbor_2::to_vec(&vec![(range_start, range_end)]).unwrap();
         let shard_tree = tree_of(vec![(b"shard".to_vec(), leaf(ranges_cbor))]);
 
         let tree = tree_of(vec![
@@ -459,7 +460,7 @@ mod test {
         };
 
         let ranges_tree = |range: (Principal, Principal)| {
-            let ranges_cbor = serde_cbor::to_vec(&vec![range]).unwrap();
+            let ranges_cbor = serde_cbor_2::to_vec(&vec![range]).unwrap();
             tree_of(vec![(b"shard".to_vec(), leaf(ranges_cbor))])
         };
 
@@ -675,7 +676,7 @@ mod test {
 
         // Shards are labeled by the first canister ID they contain
         let shard_leaf =
-            |ranges: &[(Principal, Principal)]| leaf(serde_cbor::to_vec(&ranges).unwrap());
+            |ranges: &[(Principal, Principal)]| leaf(serde_cbor_2::to_vec(&ranges).unwrap());
         let shard = |ranges: &[(Principal, Principal)]| {
             label(ranges[0].0.as_slice().to_vec(), shard_leaf(ranges))
         };
@@ -691,7 +692,7 @@ mod test {
             if let Some(r) = legacy_ranges {
                 inner.push((
                     b"canister_ranges".to_vec(),
-                    leaf(serde_cbor::to_vec(&r).unwrap()),
+                    leaf(serde_cbor_2::to_vec(&r).unwrap()),
                 ));
             }
 

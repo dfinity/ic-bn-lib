@@ -22,7 +22,7 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use serde::{Deserialize, Serialize};
-use serde_cbor::{from_slice, to_vec};
+use serde_cbor_2::{from_slice, to_vec};
 use strum::{EnumIter, IntoEnumIterator, IntoStaticStr};
 
 use crate::{
