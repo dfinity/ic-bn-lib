@@ -24,7 +24,7 @@ use mail_auth::{
 };
 use tokio::{
     sync::Semaphore,
-    time::{Instant as TokioInstant, timeout_at},
+    time::{Instant as TokioInstant, timeout, timeout_at},
 };
 
 use crate::smtp::inbound::headers::header_block_len;
@@ -117,10 +117,15 @@ pub fn base32(data: &[u8]) -> String {
 /// with the same result for the signature as if it had made the lookup itself.
 /// The ones that don't finish by the deadline are left out, so the verification
 /// gives their signatures a temporary error and still verifies the others.
+///
+/// `client_limit` is how many slots the client has (`client_slots`' permits):
+/// a lookup may take only as long as lets every lookup of the message get a turn
+/// by the deadline, even if all the earlier ones hold their slots that long.
 pub async fn prefetch(
     authenticator: &MessageAuthenticator,
     lookups: Vec<Lookup>,
     client_slots: &Semaphore,
+    client_limit: usize,
     slots: &Semaphore,
     deadline: TokioInstant,
 ) -> Prefetched {
@@ -134,23 +139,34 @@ pub async fn prefetch(
         })
         .collect::<Vec<_>>();
 
+    // The lookups get the client's slots in turns of `client_limit`
+    let turns = lookups.len().div_ceil(client_limit.max(1)).max(1);
+    let lookup_timeout = deadline.saturating_duration_since(TokioInstant::now())
+        / u32::try_from(turns).unwrap_or(u32::MAX);
+
     let concurrency = lookups.len().max(1);
     let mut lookups = stream::iter(lookups)
         .map(|(name, kind)| async move {
             let _client_slot = client_slots.acquire().await.ok()?;
             let _slot = slots.acquire().await.ok()?;
 
-            let record = match kind {
-                Kind::Key => authenticator
-                    .txt_lookup::<DomainKey>(name.as_ref(), None::<&NoCache>)
-                    .await
-                    .map(TxtRecord::DomainKey),
+            let lookup = async {
+                match kind {
+                    Kind::Key => authenticator
+                        .txt_lookup::<DomainKey>(name.as_ref(), None::<&NoCache>)
+                        .await
+                        .map(TxtRecord::DomainKey),
 
-                Kind::Atps => authenticator
-                    .txt_lookup::<AtpsRecord>(name.as_ref(), None::<&NoCache>)
-                    .await
-                    .map(TxtRecord::Atps),
+                    Kind::Atps => authenticator
+                        .txt_lookup::<AtpsRecord>(name.as_ref(), None::<&NoCache>)
+                        .await
+                        .map(TxtRecord::Atps),
+                }
             };
+
+            let record = timeout(lookup_timeout, lookup)
+                .await
+                .unwrap_or_else(|_| Err(not_in_time()));
 
             // As `TxtRecord::Error`, a failure is the answer to a lookup of any kind
             Some((name, record.unwrap_or_else(TxtRecord::Error)))
@@ -163,6 +179,12 @@ pub async fn prefetch(
     }
 
     Prefetched(records)
+}
+
+/// Error of a lookup that wasn't made in time: a temporary one, like a
+/// resolver timeout
+fn not_in_time() -> Error {
+    Error::Dns(DnsError::Resolver("not looked up in time".into()))
 }
 
 /// Parses the message & verifies its DKIM signatures with the prefetched records only.
@@ -199,11 +221,12 @@ impl ResolverCache<Box<str>, TxtRecord> for Prefetched {
         Box<str>: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        Some(self.0.get(name).cloned().unwrap_or_else(|| {
-            TxtRecord::Error(Error::Dns(DnsError::Resolver(
-                "not looked up in time".into(),
-            )))
-        }))
+        Some(
+            self.0
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| TxtRecord::Error(not_in_time())),
+        )
     }
 
     fn remove<Q>(&self, _name: &Q) -> Option<TxtRecord>

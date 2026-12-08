@@ -738,11 +738,7 @@ impl<S: AsyncReadWrite> Session<S> {
             .checked_add(timeout)
             // Only an absurd timeout would overflow, a day is as good as forever then
             .unwrap_or_else(|| now + Duration::from_secs(86400));
-        // A third of the time is kept for verifying whatever the lookups came up
-        // with: the slow ones only fail their own signatures
-        let lookups_deadline = now
-            .checked_add(timeout - timeout / 3)
-            .map_or(deadline, |x| x.min(deadline));
+        let client_lookups = self.cfg.verify_dkim_client_lookups.permits;
 
         timeout_at(deadline, async move {
             let lookups = run_with_permit(&permits, {
@@ -751,10 +747,18 @@ impl<S: AsyncReadWrite> Session<S> {
             })
             .await?;
 
+            // Only now, the permit may have taken a while: a third of the time left
+            // is kept for verifying whatever the lookups come up with, the slow ones
+            // only fail their own signatures
+            let now = TokioInstant::now();
+            let left = deadline.saturating_duration_since(now);
+            let lookups_deadline = now + (left - left / 3);
+
             let records = dkim::prefetch(
                 &authenticator,
                 lookups,
                 &client_lookup_slots,
+                client_lookups,
                 &lookup_slots,
                 lookups_deadline,
             )
@@ -1617,5 +1621,82 @@ mod test {
             Capture::take(&out),
             "451 4.7.20 DKIM validation temporary failure.\r\n"
         );
+    }
+
+    /// Stalled lookups, more of them than the client has slots, don't keep the
+    /// others of the message from being made: each one has its own time limit,
+    /// so that all of them get a turn by the deadline
+    #[tokio::test]
+    async fn test_stalled_lookups_dont_take_the_client_slots_for_good() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let mut dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+
+        // Bogus signatures (the body hashes don't match) whose keys never come,
+        // all of them before the good one
+        let mut msg = sign(&good, MSG);
+        let cfg = verify_config();
+        let slots = cfg.verify_dkim_client_lookups.permits;
+        for i in 0..=slots {
+            dns = dns.answer(
+                &format!("s{i}._domainkey.example.net"),
+                RecordType::TXT,
+                dns::Answer::Drop,
+            );
+            msg = format!(
+                "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.net; \
+                 s=s{i}; h=from; bh=AAAA; b=AAAA\r\n{msg}"
+            );
+        }
+        let dns = dns.spawn().await;
+
+        let mut cfg = cfg;
+        cfg.verify_dkim = true;
+        cfg.authenticator = slow_authenticator(&dns);
+        cfg.verify_dkim_timeout = Duration::from_millis(1500);
+        let (mut session, out) = new_session(cfg);
+
+        let start = Instant::now();
+        assert!(verify(&mut session, msg).await.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(Capture::take(&out), "");
+    }
+
+    /// The time for the lookups is what's left after waiting for the permit to
+    /// parse the header block, less what's kept for verifying
+    #[tokio::test]
+    async fn test_lookups_get_the_time_left_after_the_permit() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let dns = dns::FakeDns::new()
+            .txt("good._domainkey.example.com", &good_key)
+            .spawn()
+            .await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+        cfg.verify_dkim_timeout = Duration::from_millis(1500);
+        cfg.set_verify_dkim_concurrency(1);
+        let held = cfg
+            .verify_dkim_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let (mut session, out) = new_session(cfg);
+
+        let verification =
+            tokio::spawn(async move { (verify(&mut session, sign(&good, MSG)).await, out) });
+
+        // Past two thirds of the time, the lookups are still made
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        drop(held);
+
+        let (res, out) = verification.await.unwrap();
+        assert!(res.is_none(), "{res:?}");
+        assert_eq!(Capture::take(&out), "");
     }
 }

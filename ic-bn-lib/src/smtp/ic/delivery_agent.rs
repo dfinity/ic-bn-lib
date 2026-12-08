@@ -1445,6 +1445,10 @@ impl IcSmtpDeliveryAgent {
         };
         let too_big =
             |envelope: &Envelope| est(envelope).is_ok_and(|n| n > self.upload_cfg.max_ingress_size);
+        // A canister that recently stalled an upload is refused what needs one
+        let stalled = |smtp: Principal, envelope: &Envelope| {
+            too_big(envelope) && self.stalled_canisters.contains(smtp)
+        };
 
         // Envelope and capabilities for each destination.
         let mut prepared = Vec::with_capacity(mapping.len());
@@ -1454,10 +1458,9 @@ impl IcSmtpDeliveryAgent {
                 to: dest.rcpts.iter().map(Into::into).collect(),
             };
 
-            // A canister that recently stalled an upload is refused what needs one,
-            // without asking for its capabilities: if that failed, it would be taken
-            // for a canister that can't take the message at all.
-            let caps = if too_big(&envelope) && self.stalled_canisters.contains(dest.smtp) {
+            // Without asking for its capabilities: if that failed, it would be taken
+            // for a canister that can't take the message at all
+            let caps = if stalled(dest.smtp, &envelope) {
                 None
             } else {
                 Some(self.capabilities(dest.smtp).await)
@@ -1495,10 +1498,12 @@ impl IcSmtpDeliveryAgent {
             .into_iter()
             .map(|(dest, envelope, caps)| {
                 let route = match caps {
-                    Some(caps) => {
+                    // Checked again: it could have stalled an upload while the
+                    // capabilities were looked up, & those then taken for legacy ones
+                    Some(caps) if !stalled(dest.smtp, &envelope) => {
                         self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est)
                     }
-                    None => Route::Reject(stalled_error(dest.smtp)),
+                    _ => Route::Reject(stalled_error(dest.smtp)),
                 };
                 (dest, envelope, route)
             })
@@ -2371,6 +2376,10 @@ mod tests {
         caps_calls: AtomicUsize,
         /// Capability queries fail
         caps_fail: AtomicBool,
+        /// Capability queries wait for `caps_release` after `caps_started`
+        caps_hold: bool,
+        caps_started: tokio::sync::Notify,
+        caps_release: tokio::sync::Notify,
     }
 
     /// Counts a chunk upload call as in flight until dropped (finished or cancelled)
@@ -2459,6 +2468,11 @@ mod tests {
             _canister_id: Principal,
         ) -> Result<SmtpCapabilities, IcSmtpDeliveryAgentError> {
             self.caps_calls.fetch_add(1, Ordering::SeqCst);
+            if self.caps_hold {
+                self.caps_started.notify_one();
+                self.caps_release.notified().await;
+            }
+
             if self.caps_fail.load(Ordering::SeqCst) {
                 return Err(IcSmtpDeliveryAgentError::Agent(
                     AgentError::InvalidReplicaStatus,
@@ -4386,5 +4400,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exec.single_shot.lock().unwrap().len(), 1);
+    }
+
+    /// Also when its penalty starts while the capabilities are being looked up
+    #[tokio::test]
+    async fn test_canister_stalled_during_capability_lookup_is_refused() {
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            caps_fail: AtomicBool::new(true),
+            caps_hold: true,
+            ..Default::default()
+        });
+        let agent = Arc::new(create_chunking_agent(exec.clone(), test_upload_cfg()));
+        let canister_id = principal!(STALLING);
+
+        let delivery = {
+            let agent = agent.clone();
+            tokio::spawn(async move {
+                agent
+                    .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+                    .await
+            })
+        };
+
+        // Another upload stalls meanwhile, the capability lookup then fails
+        exec.caps_started.notified().await;
+        agent.stalled_canisters.insert(canister_id);
+        exec.caps_release.notify_one();
+
+        let err = delivery.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.contains("did not answer an upload call in time")),
+            "{err:?}"
+        );
+        assert_eq!(exec.caps_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
     }
 }
