@@ -764,4 +764,42 @@ mod test {
         let data = agent.fetch_subnet_data(&subnet_id).await.unwrap();
         assert_eq!(data.ranges, expected);
     }
+
+    #[tokio::test]
+    async fn fetch_subnet_data_reports_unreadable_ranges_as_invalid_cbor() {
+        let subnet_id = Principal::from_slice(&[0x03; 10]);
+
+        // A CBOR map where a list of ranges is expected, and a byte that starts no CBOR value
+        for (ranges, msg) in [
+            (vec![0xa0], "invalid type: map, expected a sequence"),
+            (vec![0xff], "unexpected code at offset 1"),
+        ] {
+            let state = tree_of(vec![
+                (
+                    b"subnet".to_vec(),
+                    tree_of(vec![(
+                        subnet_id.as_slice().to_vec(),
+                        tree_of(vec![
+                            (b"canister_ranges".to_vec(), leaf(ranges.clone())),
+                            (b"node".to_vec(), empty()),
+                            (b"public_key".to_vec(), leaf(vec![9, 9, 9])),
+                            (b"type".to_vec(), leaf(b"system".to_vec())),
+                        ]),
+                    )]),
+                ),
+                (b"time".to_vec(), leaf(leb128(now_ns()))),
+            ]);
+            let agent = agent_serving(state.clone(), state).await;
+            let err = agent.fetch_subnet_data(&subnet_id).await.unwrap_err();
+            assert!(
+                matches!(err, AgentError::InvalidCborData(_)),
+                "{ranges:?}: {err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid CBOR data, could not deserialize: {msg}"),
+                "{ranges:?}"
+            );
+        }
+    }
 }

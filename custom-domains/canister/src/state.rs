@@ -1590,6 +1590,247 @@ mod tests {
         assert_eq!(entry.created_at, 1000);
     }
 
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Asserts that `value` is stored as the bytes in `hex`, by `into_bytes` (which the maps
+    /// use) and by `to_bytes`, and that these are read back as `value`. The bytes are the ones
+    /// that serde_cbor 0.11 wrote, so that changing the CBOR codec can't make the stored entries
+    /// unreadable, after an upgrade or a rollback.
+    #[track_caller]
+    fn assert_stored_as<T>(value: &T, hex: &str)
+    where
+        T: Storable + Clone + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(to_hex(&value.clone().into_bytes()), hex, "{value:?}");
+        assert_eq!(to_hex(&value.to_bytes()), hex, "{value:?}");
+        assert_eq!(&T::from_bytes(Cow::Owned(from_hex(hex))), value, "{hex}");
+    }
+
+    /// Same as `assert_stored_as`, for the values stored within an entry
+    #[track_caller]
+    fn assert_encoded_as<T>(value: &T, hex: &str)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(to_hex(&to_vec(value).unwrap()), hex, "{value:?}");
+        assert_eq!(&from_slice::<T>(&from_hex(hex)).unwrap(), value, "{hex}");
+    }
+
+    #[test]
+    fn test_stored_bytes_of_tasks() {
+        for (kind, hex) in [
+            (TaskKind::Issue, "654973737565"),
+            (TaskKind::Renew, "6552656e6577"),
+            (TaskKind::Update, "66557064617465"),
+            (TaskKind::Delete, "6644656c657465"),
+        ] {
+            assert_encoded_as(&kind, hex);
+        }
+
+        for (reason, hex) in [
+            (
+                TaskFailReason::ValidationFailed("no TXT record".into()),
+                "a17056616c69646174696f6e4661696c65646d6e6f20545854207265636f7264".to_string(),
+            ),
+            (
+                TaskFailReason::Timeout { duration_secs: 30 },
+                "a16754696d656f7574a16d6475726174696f6e5f73656373181e".to_string(),
+            ),
+            (
+                TaskFailReason::RateLimited,
+                "6b526174654c696d69746564".to_string(),
+            ),
+            // Longer than 4 KiB
+            (
+                TaskFailReason::GenericFailure("a".repeat(5000)),
+                format!(
+                    "a16e47656e657269634661696c757265791388{}",
+                    "61".repeat(5000)
+                ),
+            ),
+        ] {
+            assert_encoded_as(&reason, &hex);
+        }
+    }
+
+    #[test]
+    fn test_stored_bytes_of_domain_entry() {
+        assert_stored_as(
+            &DomainEntry::default(),
+            concat!(
+                "b1647461736bf66e6c6173745f6661696c5f74696d65f6736c6173745f6661696c7572655f726561",
+                "736f6ef66e6661696c757265735f636f756e74007819726174655f6c696d69745f6661696c757265",
+                "735f636f756e74006b63616e69737465725f6964f66a637265617465645f6174006874616b656e5f",
+                "6174f66f7461736b5f637265617465645f6174f66a6e6f745f6265666f7265f6696e6f745f616674",
+                "6572f66877696c6463617264f4716279706173735f76616c69646174696f6ef4707265706c616365",
+                "645f72656e6577616cf66c6c6173745f7461736b5f6964007363616e69737465725f6368616e6765",
+                "645f6174f67576616c6964617465645f63616e69737465725f6964f6",
+            ),
+        );
+
+        // Every field set, with integers at the bounds of their encoded sizes, and principals
+        // of the shortest and the longest length (0 and 29 bytes)
+        let entry = DomainEntry {
+            task: Some(TaskKind::Delete),
+            last_fail_time: Some(23),
+            last_failure_reason: Some(TaskFailReason::RateLimited),
+            failures_count: 24,
+            rate_limit_failures_count: u32::MAX,
+            canister_id: Some(Principal::management_canister()),
+            created_at: 255,
+            taken_at: Some(256),
+            task_created_at: Some(65535),
+            not_before: Some(65536),
+            not_after: Some(u32::MAX as u64 + 1),
+            wildcard: true,
+            bypass_validation: true,
+            replaced_renewal: Some(RetryState {
+                task_created_at: Some(u64::MAX),
+                last_fail_time: None,
+                last_failure_reason: Some(TaskFailReason::Timeout { duration_secs: 30 }),
+                failures_count: 0,
+                rate_limit_failures_count: 1,
+            }),
+            last_task_id: u64::MAX,
+            canister_changed_at: Some(1_700_000_000),
+            validated_canister_id: Some(Principal::from_slice(&[0xab; 29])),
+        };
+        assert_stored_as(
+            &entry,
+            concat!(
+                "b1647461736b6644656c6574656e6c6173745f6661696c5f74696d6517736c6173745f6661696c75",
+                "72655f726561736f6e6b526174654c696d697465646e6661696c757265735f636f756e7418187819",
+                "726174655f6c696d69745f6661696c757265735f636f756e741affffffff6b63616e69737465725f",
+                "6964406a637265617465645f617418ff6874616b656e5f61741901006f7461736b5f637265617465",
+                "645f617419ffff6a6e6f745f6265666f72651a00010000696e6f745f61667465721b000000010000",
+                "00006877696c6463617264f5716279706173735f76616c69646174696f6ef5707265706c61636564",
+                "5f72656e6577616ca56f7461736b5f637265617465645f61741bffffffffffffffff6e6c6173745f",
+                "6661696c5f74696d65f6736c6173745f6661696c7572655f726561736f6ea16754696d656f7574a1",
+                "6d6475726174696f6e5f73656373181e6e6661696c757265735f636f756e74007819726174655f6c",
+                "696d69745f6661696c757265735f636f756e74016c6c6173745f7461736b5f69641bffffffffffff",
+                "ffff7363616e69737465725f6368616e6765645f61741a6553f1007576616c6964617465645f6361",
+                "6e69737465725f6964581dababababababababababababababababababababababababababababab",
+            ),
+        );
+    }
+
+    /// `DomainEntry` as of 25c336e, which `test_upgrade_from_heap_only_version` upgrades from
+    /// (see `LEGACY_CANISTER_COMMIT` in `run_tests.sh`), without the fields added since
+    #[derive(Serialize)]
+    struct DomainEntryAt25c336e {
+        task: Option<TaskKind>,
+        last_fail_time: Option<UtcTimestamp>,
+        last_failure_reason: Option<TaskFailReason>,
+        failures_count: u32,
+        rate_limit_failures_count: u32,
+        canister_id: Option<Principal>,
+        created_at: UtcTimestamp,
+        taken_at: Option<UtcTimestamp>,
+        task_created_at: Option<UtcTimestamp>,
+        not_before: Option<UtcTimestamp>,
+        not_after: Option<UtcTimestamp>,
+        wildcard: bool,
+        bypass_validation: bool,
+    }
+
+    #[test]
+    fn test_stored_bytes_of_old_domain_entry() {
+        let old = DomainEntryAt25c336e {
+            task: Some(TaskKind::Renew),
+            last_fail_time: Some(1000),
+            last_failure_reason: Some(TaskFailReason::ValidationFailed("no TXT record".into())),
+            failures_count: 2,
+            rate_limit_failures_count: 1,
+            canister_id: Some(Principal::from_slice(&[0x04])),
+            created_at: 900,
+            taken_at: None,
+            task_created_at: Some(950),
+            not_before: Some(800),
+            not_after: Some(90_000),
+            wildcard: true,
+            bypass_validation: false,
+        };
+        let hex = concat!(
+            "ad647461736b6552656e65776e6c6173745f6661696c5f74696d651903e8736c6173745f6661696c",
+            "7572655f726561736f6ea17056616c69646174696f6e4661696c65646d6e6f20545854207265636f",
+            "72646e6661696c757265735f636f756e74027819726174655f6c696d69745f6661696c757265735f",
+            "636f756e74016b63616e69737465725f696441046a637265617465645f61741903846874616b656e",
+            "5f6174f66f7461736b5f637265617465645f61741903b66a6e6f745f6265666f7265190320696e6f",
+            "745f61667465721a00015f906877696c6463617264f5716279706173735f76616c69646174696f6e",
+            "f4",
+        );
+
+        // As that version stored it
+        assert_eq!(to_hex(&to_vec(&old).unwrap()), hex);
+        // Read with the defaults of the fields added since
+        assert_eq!(
+            DomainEntry::from_bytes(Cow::Owned(from_hex(hex))),
+            DomainEntry {
+                task: Some(TaskKind::Renew),
+                last_fail_time: Some(1000),
+                last_failure_reason: Some(TaskFailReason::ValidationFailed("no TXT record".into())),
+                failures_count: 2,
+                rate_limit_failures_count: 1,
+                canister_id: Some(Principal::from_slice(&[0x04])),
+                created_at: 900,
+                taken_at: None,
+                task_created_at: Some(950),
+                not_before: Some(800),
+                not_after: Some(90_000),
+                wildcard: true,
+                bypass_validation: false,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_stored_bytes_of_certificate_entry() {
+        assert_stored_as(
+            &CertificateEntry::default(),
+            "a268656e635f63657274806c656e635f707269765f6b657980",
+        );
+
+        // Every byte value. Each one is a CBOR integer: in one byte below 24, else in two.
+        let every_byte: String = (0..=255u8)
+            .map(|b| {
+                if b < 24 {
+                    format!("{b:02x}")
+                } else {
+                    format!("18{b:02x}")
+                }
+            })
+            .collect();
+        assert_stored_as(
+            &CertificateEntry {
+                enc_cert: (0..=255).collect(),
+                enc_priv_key: vec![],
+            },
+            &format!("a268656e635f63657274990100{every_byte}6c656e635f707269765f6b657980"),
+        );
+
+        // Longer than 4 KiB
+        assert_stored_as(
+            &CertificateEntry {
+                enc_cert: vec![],
+                enc_priv_key: vec![0x42; 5000],
+            },
+            &format!(
+                "a268656e635f63657274806c656e635f707269765f6b6579991388{}",
+                "1842".repeat(5000)
+            ),
+        );
+    }
+
     fn create_test_empty_state() -> CanisterState {
         let memory_manager = MemoryManager::init(DefaultMemoryImpl::default());
         let domains_memory = memory_manager.get(MemoryId::new(0));
