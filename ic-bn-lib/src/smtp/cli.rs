@@ -196,6 +196,18 @@ pub struct SmtpServerCli {
     #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
     pub smtp_server_verify_dkim_timeout: Duration,
 
+    /// How many DKIM DNS lookups may be in flight at once, across all SMTP sessions.
+    /// The sender picks the names and so how long they take: this keeps them from
+    /// taking over the resolver.
+    #[clap(env, long, default_value = "256")]
+    pub smtp_server_verify_dkim_max_lookups: usize,
+
+    /// How many DKIM DNS lookups a single SMTP client (an IPv4 address or an IPv6 /64)
+    /// may have in flight at once, across all of its sessions. Should be lower than
+    /// the global one, so that a client can't take all of them.
+    #[clap(env, long, default_value = "8")]
+    pub smtp_server_verify_dkim_max_client_lookups: usize,
+
     /// Setting this enables logging of SMTP sessions/messages/errors to Vector using native protocol.
     /// The rest of the options are used from LOG_VECTOR_* parameters.
     #[clap(env, long)]
@@ -230,6 +242,15 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
             ));
         }
 
+        if v.smtp_server_verify_dkim_max_lookups == 0
+            || v.smtp_server_verify_dkim_max_client_lookups == 0
+        {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_max_lookups` and \
+                 `smtp_server_verify_dkim_max_client_lookups` must be at least 1"
+            ));
+        }
+
         let mut cfg = Self::new(hostname, v.smtp_server_max_message_size as usize);
         cfg.greeting_delay = Some(v.smtp_server_greeting_delay);
 
@@ -252,6 +273,10 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
         cfg.verify_dkim_strict = v.smtp_server_verify_dkim_strict;
         cfg.verify_dkim_max_signatures = v.smtp_server_verify_dkim_max_signatures;
         cfg.verify_dkim_timeout = v.smtp_server_verify_dkim_timeout;
+        cfg.set_verify_dkim_lookups(
+            v.smtp_server_verify_dkim_max_lookups,
+            v.smtp_server_verify_dkim_max_client_lookups,
+        );
 
         Ok(cfg)
     }
@@ -767,6 +792,44 @@ mod test {
         let cli = parse(&["--smtp-server-ic-upload-stall-penalty", "0s"]);
         let cfg = IcSmtpUploadConfig::try_from(&cli).unwrap();
         assert_eq!(cfg.stall_penalty, Duration::ZERO);
+    }
+
+    /// The limits on DKIM lookups in flight
+    #[test]
+    fn test_dkim_lookup_limits_mapping() {
+        let base = [
+            "--smtp-server-hostname",
+            "mx",
+            "--smtp-server-listen",
+            "[::1]:25",
+        ];
+
+        let cli = parse(&base);
+        assert_eq!(cli.smtp_server_verify_dkim_max_lookups, 256);
+        assert_eq!(cli.smtp_server_verify_dkim_max_client_lookups, 8);
+        let cfg = SessionConfig::try_from(&cli).unwrap();
+        assert_eq!(cfg.verify_dkim_lookups.available_permits(), 256);
+        assert_eq!(cfg.verify_dkim_client_lookups.permits, 8);
+
+        let mut args = base.to_vec();
+        args.extend([
+            "--smtp-server-verify-dkim-max-lookups",
+            "20",
+            "--smtp-server-verify-dkim-max-client-lookups",
+            "3",
+        ]);
+        let cfg = SessionConfig::try_from(&parse(&args)).unwrap();
+        assert_eq!(cfg.verify_dkim_lookups.available_permits(), 20);
+        assert_eq!(cfg.verify_dkim_client_lookups.permits, 3);
+
+        for opt in [
+            "--smtp-server-verify-dkim-max-lookups",
+            "--smtp-server-verify-dkim-max-client-lookups",
+        ] {
+            let mut args = base.to_vec();
+            args.extend([opt, "0"]);
+            assert!(SessionConfig::try_from(&parse(&args)).is_err(), "{opt}");
+        }
     }
 
     /// A call timeout that isn't below the delivery one doesn't bound anything

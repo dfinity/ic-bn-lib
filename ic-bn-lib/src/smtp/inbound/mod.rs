@@ -36,9 +36,9 @@ use uuid::Uuid;
 use crate::{
     network::{AsyncReadWrite, TlsInfo},
     smtp::{
-        DeliversMail, DummyDeliveryAgent, DummyRecipientResolver, EmailMessage, MessageError,
-        Metrics, ProtocolError, ReceivesSmtpNotifications, ResolvesRecipient, SessionCounters,
-        SessionMeta, address::EmailAddress,
+        DeliversMail, DummyDeliveryAgent, DummyRecipientResolver, EmailMessage, KeyedPermits,
+        MessageError, Metrics, ProtocolError, ReceivesSmtpNotifications, ResolvesRecipient,
+        SessionCounters, SessionMeta, address::EmailAddress,
     },
 };
 
@@ -153,6 +153,11 @@ pub struct SessionConfig {
     /// hashing, public-key operations) run at once by all sessions sharing this
     /// config. The DNS lookups are made without a permit.
     verify_dkim_permits: Arc<Semaphore>,
+    /// Limits on how many DKIM lookups are in flight at once: by all sessions sharing
+    /// this config, and by those of each client (IPv4 address or IPv6 /64).
+    /// The sender picks the names, so it decides how long they take.
+    pub(crate) verify_dkim_lookups: Arc<Semaphore>,
+    pub(crate) verify_dkim_client_lookups: Arc<KeyedPermits<IpAddr>>,
     pub greeting_delay: Option<Duration>,
 
     pub timeout: Duration,
@@ -209,6 +214,8 @@ impl SessionConfig {
             verify_dkim_permits: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |x| x.get()),
             )),
+            verify_dkim_lookups: Arc::new(Semaphore::new(256)),
+            verify_dkim_client_lookups: Arc::new(KeyedPermits::new(8)),
 
             greeting_delay: None,
             timeout: Duration::from_secs(30),
@@ -231,6 +238,14 @@ impl SessionConfig {
     /// many as there are CPUs.
     pub fn set_verify_dkim_concurrency(&mut self, n: usize) {
         self.verify_dkim_permits = Arc::new(Semaphore::new(n.max(1)));
+    }
+
+    /// Sets how many DKIM lookups may be in flight at once: by all sessions sharing
+    /// this config (256 by default), and by those of each client (8 by default).
+    /// The latter should be lower, so that a client can't take all of them.
+    pub fn set_verify_dkim_lookups(&mut self, max: usize, max_per_client: usize) {
+        self.verify_dkim_lookups = Arc::new(Semaphore::new(max.max(1)));
+        self.verify_dkim_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
     }
 
     /// Generates all required HELO/EHLO bodies in advance

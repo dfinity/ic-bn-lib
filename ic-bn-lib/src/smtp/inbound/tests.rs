@@ -1228,27 +1228,22 @@ async fn test_delivery_error_text_cannot_inject_replies() {
 /// `max_failed_messages` of them, whatever they're refused for
 #[tokio::test]
 async fn test_max_failed_messages() {
-    use crate::smtp::inbound::mail_from::test::dns::{Answer, FakeDns};
-    use hickory_proto::rr::RecordType;
+    use crate::smtp::inbound::mail_from::test::dns::FakeDns;
 
     // The body hash doesn't match, so the signature fails
     let signed = "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; \
                   s=sel; h=from; bh=AAAA; b=AAAA\r\nFrom: a@b.c\r\n\r\nhi";
     let dns = FakeDns::new().spawn().await;
-    // Its key lookup never gets an answer
-    let stalling_dns = FakeDns::new()
-        .answer("sel._domainkey.example.com", RecordType::TXT, Answer::Drop)
-        .spawn()
-        .await;
 
     let dkim = |cfg: &mut SessionConfig| {
         cfg.skip_verification = false;
         cfg.verify_dkim = true;
         cfg.authenticator = dns.authenticator.clone();
     };
+    // There's no capacity to verify it in time
     let dkim_timeout = |cfg: &mut SessionConfig| {
         dkim(cfg);
-        cfg.authenticator = stalling_dns.authenticator.clone();
+        cfg.verify_dkim_permits = Arc::new(Semaphore::new(0));
         cfg.verify_dkim_timeout = Duration::from_millis(100);
     };
     let delivery = |cfg: &mut SessionConfig| {

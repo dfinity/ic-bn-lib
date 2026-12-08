@@ -5,21 +5,26 @@
 //! The lookups are made first, on their own, & the verification itself
 //! (parsing, hashing, public-key operations) is then answered from their
 //! results only: it never waits on the network, so whatever limits it limits
-//! CPU work only.
+//! CPU work only. The lookups have limits of their own, and a deadline that
+//! leaves time for verifying whatever they came up with.
 
 use std::{
     borrow::Borrow,
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet},
     hash::Hash,
     time::Instant,
 };
 
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt, stream};
 use mail_auth::{
     AuthenticatedMessage, DkimResult, DnsCache, DnsError, Error, MessageAuthenticator, NoCache,
     Parameters, ResolverCache, TxtRecord,
     dkim::{AtpsRecord, DomainKey, Signature, VerifySignature},
     dns::ToFqdn,
+};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant as TokioInstant, timeout_at},
 };
 
 use crate::smtp::inbound::headers::header_block_len;
@@ -105,33 +110,56 @@ pub fn base32(data: &[u8]) -> String {
     out
 }
 
-/// Makes the lookups one at a time, like the verifier itself does.
+/// Makes the lookups, all at once as far as the limits on the lookups in flight
+/// allow: the client's own, then the global one.
 ///
-/// The outcome is kept whatever it is, so that the verification ends up with the
-/// same result for the signature as if it had made the lookup itself.
-pub async fn prefetch(authenticator: &MessageAuthenticator, lookups: Vec<Lookup>) -> Prefetched {
-    let mut records = HashMap::with_capacity(lookups.len());
+/// The outcome of each is kept whatever it is, so that the verification ends up
+/// with the same result for the signature as if it had made the lookup itself.
+/// The ones that don't finish by the deadline are left out, so the verification
+/// gives their signatures a temporary error and still verifies the others.
+pub async fn prefetch(
+    authenticator: &MessageAuthenticator,
+    lookups: Vec<Lookup>,
+    client_slots: &Semaphore,
+    slots: &Semaphore,
+    deadline: TokioInstant,
+) -> Prefetched {
+    // Each name once, keyed the same way as the verifier's lookups are
+    let mut names = HashSet::with_capacity(lookups.len());
+    let lookups = lookups
+        .into_iter()
+        .filter_map(|Lookup { name, kind }| {
+            let name = Box::<str>::from(name.to_fqdn());
+            names.insert(name.clone()).then_some((name, kind))
+        })
+        .collect::<Vec<_>>();
 
-    for Lookup { name, kind } in lookups {
-        // Keyed the same way as the verifier's lookups are
-        let Entry::Vacant(entry) = records.entry(Box::<str>::from(name.to_fqdn())) else {
-            continue;
-        };
+    let concurrency = lookups.len().max(1);
+    let mut lookups = stream::iter(lookups)
+        .map(|(name, kind)| async move {
+            let _client_slot = client_slots.acquire().await.ok()?;
+            let _slot = slots.acquire().await.ok()?;
 
-        let record = match kind {
-            Kind::Key => authenticator
-                .txt_lookup::<DomainKey>(entry.key().as_ref(), None::<&NoCache>)
-                .await
-                .map(TxtRecord::DomainKey),
+            let record = match kind {
+                Kind::Key => authenticator
+                    .txt_lookup::<DomainKey>(name.as_ref(), None::<&NoCache>)
+                    .await
+                    .map(TxtRecord::DomainKey),
 
-            Kind::Atps => authenticator
-                .txt_lookup::<AtpsRecord>(entry.key().as_ref(), None::<&NoCache>)
-                .await
-                .map(TxtRecord::Atps),
-        };
+                Kind::Atps => authenticator
+                    .txt_lookup::<AtpsRecord>(name.as_ref(), None::<&NoCache>)
+                    .await
+                    .map(TxtRecord::Atps),
+            };
 
-        // As `TxtRecord::Error`, a failure is the answer to a lookup of any kind
-        entry.insert(record.unwrap_or_else(TxtRecord::Error));
+            // As `TxtRecord::Error`, a failure is the answer to a lookup of any kind
+            Some((name, record.unwrap_or_else(TxtRecord::Error)))
+        })
+        .buffer_unordered(concurrency);
+
+    let mut records = HashMap::with_capacity(names.len());
+    while let Ok(Some(v)) = timeout_at(deadline, lookups.next()).await {
+        records.extend(v);
     }
 
     Prefetched(records)
@@ -161,7 +189,7 @@ pub fn verify(
 /// Records looked up for verifying a message, by their name.
 ///
 /// Used as the verifier's DNS cache, which answers every lookup:
-/// names that weren't prefetched get a temporary error.
+/// names that weren't prefetched (in time) get a temporary error.
 #[derive(Default)]
 pub struct Prefetched(HashMap<Box<str>, TxtRecord>);
 
@@ -173,7 +201,7 @@ impl ResolverCache<Box<str>, TxtRecord> for Prefetched {
     {
         Some(self.0.get(name).cloned().unwrap_or_else(|| {
             TxtRecord::Error(Error::Dns(DnsError::Resolver(
-                "not looked up beforehand".into(),
+                "not looked up in time".into(),
             )))
         }))
     }

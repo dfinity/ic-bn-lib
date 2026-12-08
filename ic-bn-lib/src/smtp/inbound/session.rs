@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     network::AsyncReadWrite,
     smtp::{
-        DeliveryError, EmailMessage, MessageError, ProtocolError,
+        DeliveryError, EmailMessage, MessageError, ProtocolError, client_key,
         inbound::{
             MAX_REPLY_LEN, Session, SessionError, SessionResult, SessionState, SessionUpgrade,
             dkim, headers::HeaderStats, request_str,
@@ -715,22 +715,34 @@ impl<S: AsyncReadWrite> Session<S> {
     /// Parses the message & verifies its DKIM signatures.
     ///
     /// The DNS lookups are of names from the message, so the sender decides how
-    /// long they take: they are made first, by the session itself. Then the
-    /// parsing & verifying, which hash the message, run on a blocking thread (the
-    /// async workers may be shared with other services, e.g. HTTP) with the
-    /// lookup results only. The permits limit how many of those run at once, they
-    /// are never held while waiting on the network. The whole thing has a
-    /// deadline that also respects the session TTL.
+    /// long they take: they are made first, by the session itself, within limits
+    /// of their own (globally & per client). Then the parsing & verifying, which
+    /// hash the message, run on a blocking thread (the async workers may be shared
+    /// with other services, e.g. HTTP) with the lookup results only. The permits
+    /// limit how many of those run at once, they are never held while waiting on
+    /// the network. The whole thing has a deadline that also respects the session
+    /// TTL.
     async fn run_dkim_verification(&self, body: Bytes) -> Result<Vec<DkimResult>, &'static str> {
         let permits = self.cfg.verify_dkim_permits.clone();
         let authenticator = self.cfg.authenticator.clone();
+        let lookup_slots = self.cfg.verify_dkim_lookups.clone();
+        let client_lookup_slots = self
+            .cfg
+            .verify_dkim_client_lookups
+            .semaphore(client_key(self.remote_ip));
 
         // One deadline for everything: waiting for the permits, the lookups, parsing & verifying
         let timeout = self.cfg.verify_dkim_timeout.min(self.ttl_left());
-        let deadline = TokioInstant::now()
+        let now = TokioInstant::now();
+        let deadline = now
             .checked_add(timeout)
             // Only an absurd timeout would overflow, a day is as good as forever then
-            .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86400));
+            .unwrap_or_else(|| now + Duration::from_secs(86400));
+        // A third of the time is kept for verifying whatever the lookups came up
+        // with: the slow ones only fail their own signatures
+        let lookups_deadline = now
+            .checked_add(timeout - timeout / 3)
+            .map_or(deadline, |x| x.min(deadline));
 
         timeout_at(deadline, async move {
             let lookups = run_with_permit(&permits, {
@@ -739,7 +751,14 @@ impl<S: AsyncReadWrite> Session<S> {
             })
             .await?;
 
-            let records = dkim::prefetch(&authenticator, lookups).await;
+            let records = dkim::prefetch(
+                &authenticator,
+                lookups,
+                &client_lookup_slots,
+                &lookup_slots,
+                lookups_deadline,
+            )
+            .await;
 
             run_with_permit(&permits, move || {
                 dkim::verify(&authenticator, &body, &records)
@@ -902,8 +921,11 @@ mod test {
 
     use base64::Engine;
     use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::TXT};
+    use hickory_resolver::config::{
+        ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+    };
     use mail_auth::{
-        AuthenticatedMessage,
+        AuthenticatedMessage, MessageAuthenticator,
         crypto::{Ed25519Key, HashAlgorithm},
         dkim::DkimSigner,
         headers::HeaderWriter,
@@ -918,7 +940,7 @@ mod test {
         smtp::inbound::{
             SessionConfig,
             dkim::base32,
-            mail_from::test::{Capture, dns, new_session, test_config},
+            mail_from::test::{Capture, dns, new_session, new_session_ip, test_config},
         },
     };
 
@@ -1169,9 +1191,10 @@ mod test {
         let permits = cfg.verify_dkim_permits.clone();
         let (mut session, out) = new_session(cfg);
 
+        // The lookups that didn't finish in time are temporary failures
         let res = verify(&mut session, body).await;
         assert!(
-            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v == "verification timed out"),
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.ends_with("not looked up in time")),
             "{res:?}"
         );
         assert_eq!(
@@ -1371,8 +1394,9 @@ mod test {
         assert_eq!(permits.available_permits(), 1);
         assert!(stuck.iter().all(|x| !x.is_finished()));
 
+        // Another client: the lookups of each client are limited too
         let start = Instant::now();
-        let (mut session, out) = new_session(cfg.clone());
+        let (mut session, out) = new_session_ip(cfg.clone(), "10.0.0.1".parse().unwrap());
         assert!(verify(&mut session, sign(&good, MSG)).await.is_none());
         assert!(verify(&mut session, MSG).await.is_none());
         assert!(
@@ -1421,6 +1445,177 @@ mod test {
         assert_eq!(
             session.run_dkim_verification(msg.into()).await,
             Err("verification needs a lookup that was not made beforehand")
+        );
+    }
+
+    /// An authenticator for the fake DNS server that waits long for its answers
+    fn slow_authenticator(dns: &dns::RunningDns) -> Arc<MessageAuthenticator> {
+        let mut connection = ConnectionConfig::udp();
+        connection.port = dns.addr.port();
+        let name_server = NameServerConfig::new(dns.addr.ip(), true, vec![connection]);
+
+        let mut opts = ResolverOpts::default();
+        opts.use_hosts_file = ResolveHosts::Never;
+        opts.try_tcp_on_error = false;
+        opts.validate = false;
+        opts.timeout = Duration::from_secs(30);
+        opts.attempts = 1;
+
+        Arc::new(
+            MessageAuthenticator::new(
+                ResolverConfig::from_parts(None, vec![], vec![name_server]),
+                opts,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A signature whose key lookup takes long doesn't take the others down with it:
+    /// the lookups are cut short in time to verify what they came up with
+    #[tokio::test]
+    async fn test_slow_lookup_doesnt_fail_other_signatures() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let (slow, _) = dkim_key("example.net", "slow");
+        let dns = dns::FakeDns::new()
+            .txt("good._domainkey.example.com", &good_key)
+            .answer(
+                "slow._domainkey.example.net",
+                RecordType::TXT,
+                dns::Answer::Drop,
+            )
+            .spawn()
+            .await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = slow_authenticator(&dns);
+        cfg.verify_dkim_timeout = Duration::from_secs(1);
+
+        // A bogus signature (body hash doesn't match) & a valid one whose key
+        // isn't to be had, each before a good one
+        let bogus = "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.net; \
+                     s=slow; h=from; bh=AAAA; b=AAAA\r\n"
+            .to_string()
+            + &sign(&good, MSG);
+        let valid = sign(&slow, &sign(&good, MSG));
+
+        for msg in [&bogus, &valid] {
+            let (mut session, out) = new_session(cfg.clone());
+            let start = Instant::now();
+            assert!(verify(&mut session, msg.clone()).await.is_none(), "{msg}");
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(Capture::take(&out), "");
+        }
+
+        // The one that wasn't looked up in time is a temporary failure,
+        // which fails the message in strict mode
+        cfg.verify_dkim_strict = true;
+        let (mut session, out) = new_session(cfg);
+        let res = verify(&mut session, valid).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.ends_with("not looked up in time")),
+            "{res:?}"
+        );
+        assert_eq!(
+            Capture::take(&out),
+            "451 4.7.20 DKIM validation temporary failure.\r\n"
+        );
+    }
+
+    /// The lookups in flight are limited for each client too, so one with many
+    /// sessions can't take all of them: other clients' lookups are still made
+    #[tokio::test]
+    async fn test_one_client_cant_take_all_lookup_slots() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let mut dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+
+        // None of these lookups gets an answer
+        let mut stalling = MSG.to_string();
+        for i in 0..8 {
+            let (signer, _) = dkim_key("example.com", &format!("s{i}"));
+            dns = dns.answer(
+                &format!("s{i}._domainkey.example.com"),
+                RecordType::TXT,
+                dns::Answer::Drop,
+            );
+            stalling = sign(&signer, &stalling);
+        }
+        let dns = dns.spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = slow_authenticator(&dns);
+        cfg.verify_dkim_timeout = Duration::from_secs(10);
+        cfg.set_verify_dkim_lookups(4, 2);
+        let slots = cfg.verify_dkim_lookups.clone();
+
+        // Many sessions of one client, from two addresses of its IPv6 /64
+        let stuck = (0..6)
+            .map(|i| {
+                let ip = if i % 2 == 0 {
+                    "2001:db8::1"
+                } else {
+                    "2001:db8::2"
+                };
+                let (mut session, _) = new_session_ip(cfg.clone(), ip.parse().unwrap());
+                let msg = stalling.clone();
+                tokio::spawn(async move { verify(&mut session, msg).await })
+            })
+            .collect::<Vec<_>>();
+
+        // It has only its own share of the lookups in flight
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(slots.available_permits(), 2);
+
+        let start = Instant::now();
+        let (mut session, out) = new_session(cfg.clone());
+        assert!(verify(&mut session, sign(&good, MSG)).await.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(Capture::take(&out), "");
+        assert_eq!(slots.available_permits(), 2);
+
+        for v in stuck {
+            v.abort();
+        }
+    }
+
+    /// Waiting for a lookup slot counts against the verification deadline, and
+    /// leaves time for verifying: lookups not made are temporary failures
+    #[tokio::test]
+    async fn test_waiting_for_a_lookup_slot_is_bounded() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let dns = dns::FakeDns::new()
+            .txt("good._domainkey.example.com", &good_key)
+            .spawn()
+            .await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+        cfg.verify_dkim_timeout = Duration::from_millis(300);
+        cfg.set_verify_dkim_lookups(1, 1);
+        let _slot = cfg
+            .verify_dkim_lookups
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let (mut session, out) = new_session(cfg);
+
+        let start = Instant::now();
+        let res = verify(&mut session, sign(&good, MSG)).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.ends_with("not looked up in time")),
+            "{res:?}"
+        );
+        assert_eq!(
+            Capture::take(&out),
+            "451 4.7.20 DKIM validation temporary failure.\r\n"
         );
     }
 }

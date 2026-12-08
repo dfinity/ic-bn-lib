@@ -2,11 +2,10 @@
 
 use std::{
     fmt::Display,
-    hash::Hash,
     net::IpAddr,
     str::FromStr,
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -23,7 +22,7 @@ use show_option::ShowOption as _;
 use strum::IntoStaticStr;
 use tokio::{
     runtime::Handle,
-    sync::{OnceCell, OwnedSemaphorePermit, Semaphore},
+    sync::{OnceCell, Semaphore},
 };
 use tokio_util::time::FutureExt;
 use tracing::{debug, info, warn};
@@ -32,11 +31,12 @@ use url::Url;
 use crate::{
     BoolYesNo,
     custom_domains::LooksUpCustomDomain,
-    http::{Client, body::buffer_body, middleware::rate_limiter::ip_rate_limit_key},
+    http::{Client, body::buffer_body},
     smtp::{
-        DeliversMail, DeliveryError, EmailMessage, RecipientPolicy, RecipientResolveError,
-        ResolvesRecipient, SessionMeta,
+        DeliversMail, DeliveryError, EmailMessage, KeyedPermits, RecipientPolicy,
+        RecipientResolveError, ResolvesRecipient, SessionMeta,
         address::EmailAddress,
+        client_key,
         ic::{
             DestCanister, ExecutesIcSmtpRequest, IcSmtpRequestExecutor, MAX_PARSED_HEADERS,
             Metrics, ParsedEmail, ReceivesIcSmtpNotifications,
@@ -66,6 +66,8 @@ const SMTP_CANISTER_ID_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CANISTER_TEXT_MAX_LEN: usize = 128;
 /// How much of an error (which may embed canister text) is logged
 const LOG_TEXT_MAX_LEN: usize = 512;
+/// How many stalled canisters are remembered when the agent's caches are disabled
+const STALLED_CANISTERS_CAPACITY: u64 = 10_000;
 
 /// Unit of the single-shot request budget, in bytes
 const BUDGET_UNIT: usize = 1024;
@@ -159,68 +161,11 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Limits how many uploads (or bytes of single-shot requests) can be in flight
-/// for each key: a destination canister or an SMTP client.
-///
-/// A semaphore lives as long as somebody holds or waits for one of its permits
-/// (they keep a strong reference), the map only keeps weak ones. So a key
-/// gets a fresh semaphore only when nobody holds a permit for it.
-#[derive(Debug)]
-struct KeyedPermits<K> {
-    permits: usize,
-    semaphores: Mutex<AHashMap<K, Weak<Semaphore>>>,
-}
-
 /// Permits of each destination canister
 type CanisterPermits = KeyedPermits<Principal>;
 
 /// Permits of each SMTP client, see `client_key()`
 type ClientPermits = KeyedPermits<IpAddr>;
-
-impl<K: Copy + Eq + Hash> KeyedPermits<K> {
-    fn new(permits: usize) -> Self {
-        Self {
-            permits: permits.max(1),
-            semaphores: Mutex::default(),
-        }
-    }
-
-    fn semaphore(&self, key: K) -> Arc<Semaphore> {
-        let mut semaphores = self
-            .semaphores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-
-        if let Some(v) = semaphores.get(&key).and_then(Weak::upgrade) {
-            return v;
-        }
-
-        // Drop the entries of the keys nobody uploads for anymore before
-        // the map has to grow. This keeps it at most ~2x the live entries.
-        if semaphores.len() >= semaphores.capacity() {
-            semaphores.retain(|_, v| v.strong_count() > 0);
-        }
-
-        let semaphore = Arc::new(Semaphore::new(self.permits));
-        semaphores.insert(key, Arc::downgrade(&semaphore));
-        semaphore
-    }
-
-    async fn acquire(&self, key: K) -> Option<OwnedSemaphorePermit> {
-        self.acquire_many(key, 1).await
-    }
-
-    async fn acquire_many(&self, key: K, n: u32) -> Option<OwnedSemaphorePermit> {
-        self.semaphore(key).acquire_many_owned(n).await.ok()
-    }
-}
-
-/// The SMTP client that the upload permits are shared by: its IPv4 address or
-/// IPv6 /64, which a single client usually controls whole. It picks the
-/// destinations, so they can't tell clients apart.
-const fn client_key(remote_ip: IpAddr) -> IpAddr {
-    ip_rate_limit_key(remote_ip)
-}
 
 /// Canisters that recently let an upload call run into the call timeout.
 ///
@@ -235,6 +180,13 @@ struct StalledCanisters {
 
 impl StalledCanisters {
     fn new(penalty: Duration, capacity: u64) -> Self {
+        // Disabling the other caches (zero capacity) must not disable the penalty
+        let capacity = if capacity == 0 {
+            STALLED_CANISTERS_CAPACITY
+        } else {
+            capacity
+        };
+
         Self {
             cache: Cache::builder()
                 .time_to_live(penalty.max(Duration::from_millis(1)))
@@ -878,11 +830,7 @@ impl IcSmtpDeliveryAgent {
         let mut attempt = 0usize;
 
         // A canister that stalls is not given another full-length call
-        let stalled = || {
-            ChunkFailure::give_up(DeliveryError::Temporary(format!(
-                "canister {canister_id} recently did not answer an upload call in time"
-            )))
-        };
+        let stalled = || ChunkFailure::give_up(stalled_error(canister_id));
 
         loop {
             if self.stalled_canisters.contains(canister_id) {
@@ -1335,6 +1283,13 @@ impl Route {
     }
 }
 
+/// Why a canister is refused chunked uploads, see `StalledCanisters`
+fn stalled_error(canister_id: Principal) -> DeliveryError {
+    DeliveryError::Temporary(format!(
+        "canister {canister_id} recently did not answer an upload call in time"
+    ))
+}
+
 /// Maps a transport-level error from a delivery call to an SMTP outcome
 fn map_delivery_error(canister_id: Principal, e: &IcSmtpDeliveryAgentError) -> DeliveryError {
     if is_missing_method(e) {
@@ -1485,6 +1440,12 @@ impl IcSmtpDeliveryAgent {
         // Size of the raw message: headers + body
         raw_size: u64,
     ) -> Vec<(Destination, Envelope, Route)> {
+        let est = |envelope: &Envelope| {
+            single_shot_encoded_len(&parsed.headers, envelope, message_id, parsed.body.len())
+        };
+        let too_big =
+            |envelope: &Envelope| est(envelope).is_ok_and(|n| n > self.upload_cfg.max_ingress_size);
+
         // Envelope and capabilities for each destination.
         let mut prepared = Vec::with_capacity(mapping.len());
         for dest in mapping.values() {
@@ -1493,18 +1454,22 @@ impl IcSmtpDeliveryAgent {
                 to: dest.rcpts.iter().map(Into::into).collect(),
             };
 
-            let caps = self.capabilities(dest.smtp).await;
+            // A canister that recently stalled an upload is refused what needs one,
+            // without asking for its capabilities: if that failed, it would be taken
+            // for a canister that can't take the message at all.
+            let caps = if too_big(&envelope) && self.stalled_canisters.contains(dest.smtp) {
+                None
+            } else {
+                Some(self.capabilities(dest.smtp).await)
+            };
+
             prepared.push((dest.clone(), envelope, caps));
         }
 
-        let est = |envelope: &Envelope| {
-            single_shot_encoded_len(&parsed.headers, envelope, message_id, parsed.body.len())
-        };
-
-        // Everything that doesn't fit a single call needs a chunking plan
+        // Everything else that doesn't fit a single call needs a chunking plan
         let needs_chunking = prepared
             .iter()
-            .filter(|(_, env, _)| est(env).is_ok_and(|n| n > self.upload_cfg.max_ingress_size))
+            .filter(|(_, env, caps)| caps.is_some() && too_big(env))
             .map(|(_, env, _)| env)
             .collect::<Vec<_>>();
 
@@ -1529,8 +1494,12 @@ impl IcSmtpDeliveryAgent {
         prepared
             .into_iter()
             .map(|(dest, envelope, caps)| {
-                let route =
-                    self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est);
+                let route = match caps {
+                    Some(caps) => {
+                        self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est)
+                    }
+                    None => Route::Reject(stalled_error(dest.smtp)),
+                };
                 (dest, envelope, route)
             })
             .collect()
@@ -2398,6 +2367,10 @@ mod tests {
         stall_more: Vec<Principal>,
         /// Aborts never get an answer
         stall_abort: bool,
+        /// Capability queries seen
+        caps_calls: AtomicUsize,
+        /// Capability queries fail
+        caps_fail: AtomicBool,
     }
 
     /// Counts a chunk upload call as in flight until dropped (finished or cancelled)
@@ -2485,6 +2458,13 @@ mod tests {
             &self,
             _canister_id: Principal,
         ) -> Result<SmtpCapabilities, IcSmtpDeliveryAgentError> {
+            self.caps_calls.fetch_add(1, Ordering::SeqCst);
+            if self.caps_fail.load(Ordering::SeqCst) {
+                return Err(IcSmtpDeliveryAgentError::Agent(
+                    AgentError::InvalidReplicaStatus,
+                ));
+            }
+
             Ok(self.caps.clone())
         }
 
@@ -4341,5 +4321,70 @@ mod tests {
         assert_ne!(key("2001:db8::1"), key("2001:db8:0:1::1"));
         assert_ne!(key("10.0.0.1"), key("10.0.0.2"));
         assert_eq!(key("::ffff:10.0.0.1"), key("10.0.0.1"));
+    }
+
+    /// The canisters are penalized also when the agent's caches are disabled
+    #[tokio::test]
+    async fn test_stall_penalty_without_caches() {
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = IcSmtpDeliveryAgent::new(
+            exec,
+            Arc::new(TestDomainResolver(HashMap::default())),
+            Arc::new(TestHttpClient(
+                HashMap::default(),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            )),
+            "icp0.io",
+            Duration::from_secs(10),
+            0,
+            Metrics::new(&Registry::new()),
+            None,
+        );
+
+        let canister_id = principal!(STALLING);
+        let check = |agent: &IcSmtpDeliveryAgent| {
+            agent.stalled_canisters.insert(canister_id);
+            agent.stalled_canisters.cache.run_pending_tasks();
+            assert!(agent.stalled_canisters.contains(canister_id));
+        };
+
+        check(&agent);
+        check(&agent.with_upload_config(test_upload_cfg()));
+    }
+
+    /// A message that needs chunking is refused for a canister that recently stalled
+    /// before its capabilities are asked for. Had that failed, the canister would be
+    /// taken for one without chunking & the message bounced. Messages that fit a
+    /// single call are delivered as usual.
+    #[tokio::test]
+    async fn test_stalled_canister_is_refused_before_its_capabilities() {
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), test_upload_cfg());
+        let canister_id = principal!(STALLING);
+
+        agent.stalled_canisters.insert(canister_id);
+        exec.caps_fail.store(true, Ordering::SeqCst);
+
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.contains("did not answer an upload call in time")),
+            "{err:?}"
+        );
+        assert_eq!(exec.caps_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
+
+        agent
+            .deliver_mail(test_meta(), Arc::new(big_message(1000)))
+            .await
+            .unwrap();
+        assert_eq!(exec.single_shot.lock().unwrap().len(), 1);
     }
 }
