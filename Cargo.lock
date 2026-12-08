@@ -1950,9 +1950,9 @@ dependencies = [
 
 [[package]]
 name = "fqdn"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "886ac788f62d16d6b0f26b2fa762b34ef16ebfb4b624c2c15fbcadc9173c0f72"
+checksum = "4aa5ba3993e4a2d22f339272cba0864062d81b527ded4d66ae660e78f346dcd5"
 dependencies = [
  "punycode",
 ]
