@@ -18,7 +18,7 @@ use http::{
     Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{
         ACCEPT_ENCODING, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, IF_MATCH, IF_MODIFIED_SINCE,
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, HOST, IF_MATCH, IF_MODIFIED_SINCE,
         IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, ORIGIN, PROXY_AUTHORIZATION, RANGE,
         SET_COOKIE, VARY,
     },
@@ -45,7 +45,7 @@ use super::{body::buffer_body, extract_authority};
 use crate::{
     http::{
         Error as HttpError,
-        headers::{X_CACHE_TTL, set_header},
+        headers::{X_CACHE_TTL, X_FORWARDED_HOST, set_header},
     },
     tasks::Run,
 };
@@ -1269,8 +1269,54 @@ fn hash_field(hash: &mut Sha1, field: &[u8]) {
     hash.update(field);
 }
 
+/// Feeds the count of the values followed by the values into the hash,
+/// so that no values & a single empty value differ
+fn hash_values<I>(hash: &mut Sha1, values: I)
+where
+    I: IntoIterator + Copy,
+    I::Item: AsRef<[u8]>,
+{
+    hash.update((values.into_iter().count() as u64).to_le_bytes());
+    for v in values {
+        hash_field(hash, v.as_ref());
+    }
+}
+
+/// Feeds the hosts that the request names into the hash, as received: each `X-Forwarded-Host`
+/// and `Host` value, and the URI authority (with the port or whatever follows `:`).
+///
+/// The request is routed by just one of them, reduced to the host (see `extract_authority`),
+/// but they all reach the backend, which might build the response for any of them
+/// (e.g. absolute links). So only the requests that name the same hosts can share the key.
+///
+/// The URI authority stands for `Host` in HTTP/2 (`:authority`) and in the absolute-form
+/// requests, so it's taken as the `Host` value if there's no other one (no `Host`, or a single
+/// one that is the same). This way the regular requests for a host share the key regardless
+/// of the HTTP version.
+fn hash_hosts<T>(hash: &mut Sha1, request: &Request<T>) {
+    hash_values(hash, &request.headers().get_all(X_FORWARDED_HOST));
+
+    let hosts = request.headers().get_all(HOST);
+    let authority = request.uri().authority().map(|x| x.as_str().as_bytes());
+
+    let mut values = hosts.iter().map(HeaderValue::as_bytes);
+    let authority_is_host =
+        authority.is_some_and(|a| values.next().is_none_or(|x| x == a) && values.next().is_none());
+
+    if authority_is_host {
+        hash_values(hash, authority);
+        hash_values(hash, None::<&[u8]>);
+    } else {
+        hash_values(hash, &hosts);
+        hash_values(hash, authority);
+    }
+}
+
 /// Key extractor that is keyed by method, authority, path & query and the values of
 /// `Range`, `If-Range`, `Accept-Encoding`, `Origin` and CORS preflight request headers.
+///
+/// Also by all the hosts that the request names (see `hash_hosts`), not just the one
+/// that it's routed by.
 #[derive(Clone, Debug)]
 pub struct KeyExtractorUriRange;
 
@@ -1297,12 +1343,10 @@ impl KeyExtractor for KeyExtractorUriRange {
         // Each header is represented by the count of its values followed by the values,
         // so that the absent header & a header with an empty value differ.
         for name in &KEY_HEADERS {
-            let values = request.headers().get_all(name);
-            hash.update((values.iter().count() as u64).to_le_bytes());
-            for v in values {
-                hash_field(&mut hash, v.as_bytes());
-            }
+            hash_values(&mut hash, &request.headers().get_all(name));
         }
+
+        hash_hosts(&mut hash, request);
 
         Ok(hash.finalize().into())
     }
@@ -1709,6 +1753,33 @@ mod tests {
         ([(CONTENT_RANGE, "bytes 0-4/10")], "01234")
     }
 
+    /// Lists the hosts that the backend gets, as a backend building links from them would see
+    /// them: the `Host` values (or the URI authority without them, which stands for `Host` then)
+    /// and the `X-Forwarded-Host` values
+    fn backend_hosts<T>(request: &Request<T>) -> String {
+        let values = |name| {
+            request
+                .headers()
+                .get_all(name)
+                .iter()
+                .map(|x| String::from_utf8_lossy(x.as_bytes()).into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let mut hosts = values(HOST);
+        if hosts.is_empty()
+            && let Some(v) = request.uri().authority()
+        {
+            hosts.push(v.to_string());
+        }
+
+        format!("host={hosts:?} xfh={:?}", values(X_FORWARDED_HOST))
+    }
+
+    async fn handler_hosts(request: Request<Body>) -> String {
+        backend_hosts(&request)
+    }
+
     /// Sends a GET request with given headers, returns the response status, cache status & body
     async fn dispatch_with_headers(
         router: &mut Router,
@@ -1965,6 +2036,137 @@ mod tests {
         assert_ne!(
             key(&[(&ACCEPT_ENCODING, "foo"), (&ORIGIN, "")]),
             key(&[(&ACCEPT_ENCODING, ""), (&ORIGIN, "foo")]),
+        );
+    }
+
+    #[test]
+    fn test_key_extractor_uri_range_hosts() {
+        let x = KeyExtractorUriRange;
+
+        // Computes the key of a request for the given URI with given headers
+        let key_bytes = |uri: &'static str, headers: &[(&HeaderName, &[u8])]| {
+            let mut req = Request::new("foo");
+            *req.uri_mut() = Uri::from_static(uri);
+            for &(k, v) in headers {
+                req.headers_mut()
+                    .append(k, HeaderValue::from_bytes(v).unwrap());
+            }
+            x.extract(&req).unwrap()
+        };
+        let key = |uri: &'static str, headers: &[(&HeaderName, &'static str)]| {
+            let headers = headers
+                .iter()
+                .map(|&(k, v)| (k, v.as_bytes()))
+                .collect::<Vec<_>>();
+            key_bytes(uri, &headers)
+        };
+
+        // A regular HTTP/1.1 request
+        let plain = key("/foo", &[(&HOST, "example.com")]);
+
+        // The URI authority stands for `Host`, so the regular HTTP/2 (`:authority` w/o `Host`)
+        // and absolute-form requests share the key with it
+        assert_eq!(key("http://example.com/foo", &[]), plain);
+        assert_eq!(key("https://example.com/foo", &[]), plain);
+        assert_eq!(
+            key("http://example.com/foo", &[(&HOST, "example.com")]),
+            plain
+        );
+
+        // The requests that are routed to the same host, but name the other hosts to the backend
+        // (or the same one differently), don't share the key with it
+        let mismatched = [
+            // `X-Forwarded-Host` takes precedence over `Host`
+            key(
+                "/foo",
+                &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "evil.com")],
+            ),
+            // As well as `:authority` or the absolute-form URI
+            key("http://example.com/foo", &[(&HOST, "evil.com")]),
+            key("http://example.com/foo", &[(&HOST, "example.com:443")]),
+            // Only the first value is routed by
+            key("/foo", &[(&HOST, "example.com"), (&HOST, "evil.com")]),
+            key("/foo", &[(&HOST, "example.com"), (&HOST, "example.com")]),
+            key(
+                "http://example.com/foo",
+                &[(&HOST, "example.com"), (&HOST, "example.com")],
+            ),
+            key(
+                "/foo",
+                &[
+                    (&X_FORWARDED_HOST, "example.com"),
+                    (&X_FORWARDED_HOST, "evil.com"),
+                    (&HOST, "example.com"),
+                ],
+            ),
+            // Whatever follows `:` is dropped when routing
+            key("/foo", &[(&HOST, "example.com:evil")]),
+            key("/foo", &[(&HOST, "example.com:443")]),
+            key("/foo", &[(&HOST, "example.com:")]),
+            key("http://example.com:8443/foo", &[]),
+            // And so is the userinfo of the URI authority
+            key("http://evil@example.com/foo", &[]),
+            // Even the same host in `X-Forwarded-Host` reaches the backend as an extra header
+            key(
+                "/foo",
+                &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "example.com")],
+            ),
+            key("/foo", &[(&X_FORWARDED_HOST, "example.com")]),
+            // Absent & empty `Host` differ
+            key("/foo", &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "")]),
+            key("http://example.com/foo", &[(&HOST, "")]),
+        ];
+
+        let mut keys = HashSet::from([plain]);
+        for (i, v) in mismatched.iter().enumerate() {
+            assert_ne!(*v, plain, "{i}");
+            keys.insert(*v);
+        }
+        // They don't share the key with each other either
+        assert_eq!(keys.len(), mismatched.len() + 1);
+
+        // Values can't move between `X-Forwarded-Host`, `Host` & the URI authority
+        assert_ne!(
+            key(
+                "/foo",
+                &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "evil.com")]
+            ),
+            key(
+                "/foo",
+                &[
+                    (&X_FORWARDED_HOST, "example.com"),
+                    (&X_FORWARDED_HOST, "evil.com")
+                ]
+            ),
+        );
+        assert_ne!(
+            key("http://example.com/foo", &[(&HOST, "evil.com")]),
+            key("/foo", &[(&HOST, "example.com"), (&HOST, "evil.com")]),
+        );
+
+        // The same inputs give the same key, also the ones that aren't valid UTF-8
+        assert_eq!(
+            key(
+                "/foo",
+                &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "evil.com")]
+            ),
+            key(
+                "/foo",
+                &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "evil.com")]
+            ),
+        );
+        let invalid = [
+            (&X_FORWARDED_HOST, &b"example.com"[..]),
+            (&HOST, &b"\xffevil.com"[..]),
+        ];
+        assert_eq!(key_bytes("/foo", &invalid), key_bytes("/foo", &invalid));
+        assert_ne!(
+            key_bytes("/foo", &invalid),
+            key("/foo", &[(&X_FORWARDED_HOST, "example.com")])
+        );
+        assert_ne!(
+            key_bytes("/foo", &[(&HOST, b"example.com"), (&HOST, b"\xffevil.com")]),
+            plain
         );
     }
 
@@ -3089,6 +3291,112 @@ mod tests {
 
         cache.housekeep();
         assert_eq!(cache.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_cache_host_inputs() {
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorUriRange).build().unwrap());
+
+        let mut app = Router::new()
+            .route("/hosts", get(handler_hosts))
+            .layer(from_fn_with_state(Arc::clone(&cache), middleware));
+
+        /// Sends a request for the URI with given headers, returns its cache status.
+        /// Checks that it got the response built for the hosts it names to the backend,
+        /// whether it was served from the cache or not.
+        async fn send(
+            app: &mut Router,
+            uri: &'static str,
+            headers: &[(HeaderName, &'static str)],
+        ) -> CacheStatus {
+            let mut req = Request::get(uri).body(Body::empty()).unwrap();
+            for (k, v) in headers {
+                req.headers_mut().append(k, HeaderValue::from_static(v));
+            }
+            let expected = backend_hosts(&req);
+
+            let result = app.call(req).await.unwrap();
+            assert_eq!(result.status(), StatusCode::OK);
+            let status = result.extensions().get::<CacheStatus>().cloned().unwrap();
+            let body = to_bytes(result.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(body, expected, "{uri} {headers:?}");
+
+            status
+        }
+
+        // The regular HTTP/1.1 & HTTP/2 (`:authority` w/o `Host`) requests
+        let h1: (&str, &[(HeaderName, &str)]) = ("/hosts", &[(HOST, "example.com")]);
+        let h2: (&str, &[(HeaderName, &str)]) = ("http://example.com/hosts", &[]);
+
+        // The requests that are routed to the same host & path,
+        // but name another host (or the same one differently) to the backend
+        let mismatched: [(&str, &[(HeaderName, &str)]); 7] = [
+            (
+                "/hosts",
+                &[(X_FORWARDED_HOST, "example.com"), (HOST, "evil.com")],
+            ),
+            ("http://example.com/hosts", &[(HOST, "evil.com")]),
+            ("/hosts", &[(HOST, "example.com:evil")]),
+            ("/hosts", &[(HOST, "example.com:8443")]),
+            ("/hosts", &[(HOST, "example.com"), (HOST, "evil.com")]),
+            (
+                "/hosts",
+                &[
+                    (X_FORWARDED_HOST, "example.com"),
+                    (X_FORWARDED_HOST, "evil.com"),
+                    (HOST, "example.com"),
+                ],
+            ),
+            (
+                "/hosts",
+                &[(X_FORWARDED_HOST, "example.com"), (HOST, "example.com")],
+            ),
+        ];
+
+        for (uri, headers) in mismatched {
+            cache.clear();
+
+            // The mismatched request doesn't fill the entry of the regular ones...
+            assert!(matches!(
+                send(&mut app, uri, headers).await,
+                CacheStatus::Miss(_)
+            ));
+            assert!(matches!(
+                send(&mut app, h1.0, h1.1).await,
+                CacheStatus::Miss(_)
+            ));
+
+            // ... nor is it served from it, but from its own one
+            assert!(matches!(
+                send(&mut app, uri, headers).await,
+                CacheStatus::Hit(_)
+            ));
+
+            // The regular requests still hit, regardless of the HTTP version
+            assert!(matches!(
+                send(&mut app, h1.0, h1.1).await,
+                CacheStatus::Hit(_)
+            ));
+            assert!(matches!(
+                send(&mut app, h2.0, h2.1).await,
+                CacheStatus::Hit(_)
+            ));
+        }
+
+        // All of them mixed: the entry of each one is filled with the response built
+        // for the hosts it names, & served only to the requests that name the same
+        cache.clear();
+        for round in 0..2 {
+            for (uri, headers) in [h1, h2].into_iter().chain(mismatched) {
+                let status = send(&mut app, uri, headers).await;
+                if round > 0 {
+                    assert!(matches!(status, CacheStatus::Hit(_)), "{uri} {headers:?}");
+                }
+            }
+        }
+
+        cache.housekeep();
+        assert_eq!(cache.len(), 1 + mismatched.len() as u64);
     }
 
     #[tokio::test]
