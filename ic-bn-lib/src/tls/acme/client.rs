@@ -104,7 +104,9 @@ pub struct Opts {
     /// Limit for a whole issuance, except for the cleanup of its challenge tokens
     pub issue_timeout: Duration,
     /// Limit for unsetting the challenge tokens of an issuance, which can go on in the background
-    /// after `issue()` returns. A token still being set is given that long to finish beforehand.
+    /// after `issue()` returns. Waiting beforehand for tokens still being set and for the
+    /// removals of other issuances of the same identifiers is given that long as well, so the
+    /// cleanup ends within twice this.
     pub cleanup_timeout: Duration,
     /// How long `issue()` waits for the cleanup before leaving it to the background
     pub cleanup_wait: Duration,
@@ -243,7 +245,9 @@ impl ClientBuilder {
 
     /// Set the limit for unsetting the challenge tokens of an issuance, which can go on in the
     /// background after `issue()` returns. It should cover the whole removal with the DNS
-    /// provider (e.g. lookups, pagination & deletion). Default is 3min.
+    /// provider (e.g. lookups, pagination & deletion). Waiting for other issuances' removals
+    /// of the same identifiers gets as long, so the cleanup ends within twice this.
+    /// Default is 3min.
     pub const fn with_cleanup_timeout(mut self, cleanup_timeout: Duration) -> Self {
         self.opts.cleanup_timeout = cleanup_timeout;
         self
@@ -336,7 +340,8 @@ impl UnsetLocks {
 ///
 /// The caller can drop the issuance future at any await point, e.g. on its own timeout,
 /// which would skip a cleanup that runs as part of it and leave the challenges (e.g. DNS TXT
-/// records) behind. So the tokens are unset in a task of their own, bounded by `timeout`.
+/// records) behind. So the tokens are unset in a task of their own, which ends within twice
+/// `timeout`: once to wait for writes in flight & other removals, once to unset the tokens.
 /// `Drop` can't `.await`, so if the issuance is dropped before `cleanup()`, it spawns the task.
 ///
 /// Tokens are set in tasks of their own as well, and the cleanup waits for them: dropping a
@@ -350,6 +355,9 @@ struct ChallengeTokens {
     tokens: Vec<(String, String)>,
     /// Tokens being set
     sets: TaskTracker,
+    /// Runtime that the tokens are set on, to spawn the cleanup on if this is dropped outside
+    /// of a runtime context: e.g. after `Runtime::block_on()` that polled the issuance returned
+    runtime: Option<Handle>,
 }
 
 impl ChallengeTokens {
@@ -368,6 +376,7 @@ impl ChallengeTokens {
             span,
             tokens: vec![],
             sets: TaskTracker::new(),
+            runtime: None,
         }
     }
 
@@ -375,6 +384,7 @@ impl ChallengeTokens {
     /// If this future is dropped, setting goes on, bounded by `timeout`.
     async fn set(&mut self, id: String, token: String) -> Result<(), anyhow::Error> {
         let runtime = Handle::try_current().context("no async runtime")?;
+        self.runtime.get_or_insert_with(|| runtime.clone());
         // Recorded first: once the write is sent, it may land however the issuance ends
         self.tokens.push((id.clone(), token.clone()));
 
@@ -402,8 +412,9 @@ impl ChallengeTokens {
         let tokens = mem::take(&mut self.tokens);
         let ids = tokens.iter().map(|x| &x.0).join(", ");
 
-        // This can run in `drop()`, possibly outside of a runtime, where spawning would panic
-        let Ok(runtime) = Handle::try_current() else {
+        // This can run in `drop()`, possibly outside of a runtime context, where spawning
+        // would panic. Then there's the runtime that the tokens were set on.
+        let Some(runtime) = Handle::try_current().ok().or_else(|| self.runtime.clone()) else {
             warn!("ACME: no async runtime, unable to unset the challenge tokens for '{ids}'");
             return None;
         };
@@ -413,14 +424,24 @@ impl ChallengeTokens {
         let timeout = self.timeout;
         let sets = self.sets.clone();
         let cleanup = async move {
+            // Waiting before the removal has a budget of its own, so that it doesn't eat into
+            // that of the removal
+            let queue_deadline = tokio::time::Instant::now() + timeout;
+
             // Let the writes in flight finish first, however they end: one landing after its
-            // unset would stay behind. They're bounded by `timeout` too.
+            // unset would stay behind. They're bounded by `timeout` from their earlier start.
             sets.close();
             sets.wait().await;
 
-            unset_tokens(token_manager.as_ref(), &unset_locks, &tokens, timeout)
-                .await
-                .inspect_err(|_| warn!("ACME: unable to unset the challenge tokens for '{ids}'"))
+            unset_tokens(
+                token_manager.as_ref(),
+                &unset_locks,
+                &tokens,
+                queue_deadline,
+                timeout,
+            )
+            .await
+            .inspect_err(|_| warn!("ACME: unable to unset the challenge tokens for '{ids}'"))
         };
 
         Some(
@@ -467,7 +488,8 @@ impl Drop for ChallengeTokens {
     }
 }
 
-/// Unsets the challenge tokens within `timeout`.
+/// Unsets the challenge tokens within `timeout`, after waiting until `queue_deadline` at most
+/// for other issuances to unset theirs.
 ///
 /// Tokens of different identifiers are unset concurrently, so that a slow one doesn't keep
 /// the others from being attempted. Those of the same identifier (e.g. `example.com` &
@@ -481,21 +503,22 @@ async fn unset_tokens(
     token_manager: &dyn TokenManager,
     unset_locks: &UnsetLocks,
     tokens: &[(String, String)],
+    queue_deadline: tokio::time::Instant,
     timeout: Duration,
 ) -> Result<(), Error> {
     debug!("Cleaning up the authorization tokens");
-    let deadline = tokio::time::Instant::now() + timeout;
 
     let by_id = tokens.iter().into_group_map_by(|x| &x.0);
     let errors = join_all(by_id.into_iter().map(|(id, tokens)| async move {
-        // Waiting for the removals of other issuances counts against our time: one that
-        // doesn't answer mustn't hold this one up beyond its timeout.
+        // The removals of another issuance may take all of their time, so waiting for them
+        // is bounded separately: one not answering doesn't hold this one up indefinitely,
+        // nor leave it without time for its own removals.
         let lock = unset_locks.get(id);
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Ok(_guard) = tokio::time::timeout(left, lock.lock()).await else {
+        let Ok(_guard) = tokio::time::timeout_at(queue_deadline, lock.lock()).await else {
             warn!("Unable to unset the tokens for '{id}': other removals for it took too long");
             return vec![anyhow!("timed out waiting for other removals for '{id}'")];
         };
+        let deadline = tokio::time::Instant::now() + timeout;
 
         let mut errors = vec![];
         for (i, (_, token)) in tokens.iter().enumerate() {
@@ -1341,6 +1364,81 @@ pub(super) mod test {
             1,
         )
         .await;
+    }
+
+    /// An issuance polled inside `Runtime::block_on()` & dropped after it returned has no
+    /// runtime context when it's dropped. Its tokens must still be unset, on its runtime.
+    #[test]
+    fn test_issuance_dropped_outside_of_runtime_context_unsets_tokens() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let stuck = Arc::new(Notify::new());
+        let tm = Arc::new(MockTokenManager::new(2, stuck.clone()));
+        let ca = MockCa::new(Stall::OrderReady, stuck.clone());
+        let cli = runtime.block_on(mock_client(ca, tm.clone(), |b| b));
+
+        let mut issue = cli.issue(names(), None);
+        runtime.block_on(async {
+            tokio::select! {
+                res = &mut issue => panic!("issuance must get stuck: {:?}", res.err()),
+                () = stuck.notified() => {},
+            }
+        });
+
+        assert!(Handle::try_current().is_err());
+        drop(issue);
+
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), cli.wait_for_cleanup())
+                .await
+                .expect("the cleanup must end");
+        });
+        assert_eq!(tm.set.lock().unwrap().len(), 2);
+        assert_eq!(sorted(&tm.unset), sorted(&tm.set));
+        assert!(tm.records.lock().unwrap().is_empty());
+    }
+
+    /// The cleanup of an earlier issuance for the same identifier can hold the lock for most
+    /// of its time. A later cleanup that waited for it must still get all of its own time.
+    #[tokio::test]
+    async fn test_cleanup_waiting_for_an_earlier_one_still_gets_its_time() {
+        const CLEANUP_TIMEOUT: Duration = Duration::from_millis(1000);
+
+        let stuck = Arc::new(Notify::new());
+        // Unsetting takes most of the cleanup timeout
+        let tm = Arc::new(
+            MockTokenManager::new(2, stuck.clone()).with_unset_delay(CLEANUP_TIMEOUT * 7 / 10),
+        );
+        // One token per order. The issuances get stuck after setting it, and time out.
+        let ca = MockCa::new(Stall::OrderReady, stuck).with_names(vec!["foo.test".into()]);
+        let cli = mock_client(ca, tm.clone(), |b| {
+            b.with_issue_timeout(Duration::from_millis(500))
+                .with_cleanup_wait(Duration::from_millis(100))
+                .with_cleanup_timeout(CLEANUP_TIMEOUT)
+        })
+        .await;
+
+        // The cleanup of the 2nd issuance starts while the 1st one's is unsetting
+        let issue = async |delay| {
+            tokio::time::sleep(delay).await;
+            cli.issue(vec!["foo.test".into()], None).await.err()
+        };
+        let errors: [_; 2] =
+            tokio::join!(issue(Duration::ZERO), issue(Duration::from_millis(100))).into();
+        for err in errors {
+            let err = err.expect("issuance must fail");
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), cli.wait_for_cleanup())
+            .await
+            .expect("the cleanups must end");
+        assert_eq!(tm.set.lock().unwrap().len(), 2);
+        assert_eq!(sorted(&tm.unset), sorted(&tm.set));
+        assert!(tm.records.lock().unwrap().is_empty());
     }
 
     #[test]

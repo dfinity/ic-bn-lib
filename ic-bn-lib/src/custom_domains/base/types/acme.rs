@@ -26,6 +26,8 @@ const DEFAULT_CLEANUP_WAIT: Duration = Duration::from_secs(40);
 // The cleanup goes on in the background after the wait. A Cloudflare deletion is a zone lookup,
 // listing the records page by page and a DELETE, each up to 20s. The 2 tokens of a wildcard
 // domain are deleted one after the other with half of the time each: this allows for 2 pages.
+// Waiting beforehand for an earlier cleanup of the same domain gets as long again, so a cleanup
+// ends within 6min of its start.
 const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Configuration for ACME client setup and certificate operations.
@@ -49,7 +51,8 @@ pub struct AcmeClientConfig {
     /// Timeout for a whole issuance, except for the cleanup of its challenge tokens
     pub issue_timeout: Duration,
     /// Timeout for unsetting the challenge tokens of an issuance, which can go on in the
-    /// background after the issuance returns
+    /// background after the issuance returns. Waiting for an earlier cleanup of the same
+    /// domain gets as long beforehand, so a cleanup ends within twice this.
     pub cleanup_timeout: Duration,
     /// How long the issuance waits for the cleanup before leaving it to the background
     pub cleanup_wait: Duration,
@@ -126,7 +129,8 @@ impl AcmeClientConfig {
     }
 
     /// Sets the timeout for unsetting the challenge tokens of an issuance, which can go on
-    /// in the background. It should cover the whole deletion with Cloudflare.
+    /// in the background. It should cover the whole deletion with Cloudflare. Waiting for
+    /// an earlier cleanup of the same domain gets as long beforehand.
     pub const fn with_cleanup_timeout(mut self, timeout: Duration) -> Self {
         self.cleanup_timeout = timeout;
         self
@@ -336,7 +340,9 @@ mod test {
 
     /// The cleanup must have time for whole Cloudflare deletions, even if every request takes
     /// as long as it may: a zone lookup, a few pages of records, and the DELETE. The tokens of
-    /// a domain & its wildcard are deleted one after the other.
+    /// a domain & its wildcard are deleted one after the other. That's after waiting for an
+    /// earlier cleanup of the same domain, which can take all of its time: the wait is bounded
+    /// separately, so the deletions still get all of theirs.
     #[test]
     fn default_cleanup_covers_a_slow_paginated_cloudflare_deletion() {
         use crate::tls::acme::dns::cloudflare::TIMEOUT;
@@ -347,6 +353,11 @@ mod test {
         let pages = 2;
         let deletion = TIMEOUT * (1 + pages + 1);
         assert!(cfg.cleanup_timeout >= deletion * 2, "{deletion:?}");
+
+        // Waiting for the earlier cleanup, then deleting: what a shutdown may wait for
+        let earlier_cleanup = cfg.cleanup_timeout;
+        let worst_case = earlier_cleanup + cfg.cleanup_timeout;
+        assert_eq!(worst_case, Duration::from_secs(6 * 60));
     }
 
     #[test]
