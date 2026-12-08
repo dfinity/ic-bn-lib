@@ -370,7 +370,7 @@ mod test {
             proto::rr::{Record as DnsRecord, RecordType},
         },
         tls::acme::{
-            AcmeCertificateClient,
+            AcmeCertificateClient, TokenManager,
             client::test::{MockCa, Stall, mock_client, names},
             dns::{
                 TokenManagerDns,
@@ -1115,6 +1115,87 @@ mod test {
             .expect("the cleanup must end");
         assert_eq!(env.state.lock().unwrap().delete_calls.len(), 1);
         assert_eq!(records(), others);
+    }
+
+    /// Sets & unsets ACME challenge tokens with Cloudflare, and takes them as verified.
+    /// Unsetting the 2nd token that was set starts `skew` later, like a slower request would.
+    struct SkewedTokens {
+        tokens: TokenManagerDns,
+        set: Mutex<Vec<String>>,
+        skew: Duration,
+    }
+
+    #[async_trait]
+    impl TokenManager for SkewedTokens {
+        async fn set(&self, id: &str, token: &str) -> Result<(), Error> {
+            self.set.lock().unwrap().push(token.into());
+            self.tokens.set(id, token).await
+        }
+
+        async fn unset(&self, id: &str, token: &str) -> Result<(), Error> {
+            let second = self.set.lock().unwrap().get(1).is_some_and(|x| x == token);
+            if second {
+                tokio::time::sleep(self.skew).await;
+            }
+
+            self.tokens.unset(id, token).await
+        }
+
+        async fn verify(&self, _id: &str, _token: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// The tokens of a domain & of its wildcard share a record name. Removing one while
+    /// the records of that name are listed page by page for the other mustn't make it missed.
+    #[tokio::test]
+    async fn acme_cleanup_removes_tokens_sharing_a_paginated_name() {
+        const DELAY: Duration = Duration::from_millis(300);
+
+        let env = setup().await;
+        let (zone_id, other) = {
+            let mut state = env.state.lock().unwrap();
+            let zone_id = state.add_zone("deleg.test");
+            // Followed by both tokens, the 2nd one alone on the 2nd page
+            let other = state.add_record(
+                &zone_id,
+                "_acme-challenge.foo.test.deleg.test",
+                "TXT",
+                "other",
+            );
+            state.delay = DELAY;
+            drop(state);
+            (zone_id, other)
+        };
+
+        let token_manager = Arc::new(SkewedTokens {
+            tokens: TokenManagerDns::new(
+                Arc::new(NoRecords),
+                Arc::new(env.client),
+                Some("deleg.test".into()),
+            ),
+            set: Mutex::default(),
+            // Removing the 1st token takes 4 requests: zone lookup, 2 pages & the DELETE.
+            // Removing the 2nd one at the same time, skewed like this, would read its 1st page
+            // before that DELETE and its 2nd page after it, when it moved to the 1st page.
+            skew: DELAY * 3 / 2,
+        });
+        let ca = MockCa::new(Stall::Never, Arc::default());
+        let cli = mock_client(ca, token_manager, |b| {
+            b.with_cleanup_wait(Duration::from_secs(10))
+        })
+        .await;
+
+        let res = cli.issue(names(), None).await;
+        assert!(res.is_ok(), "{:?}", res.err());
+
+        let (deletes, records) = {
+            let state = env.state.lock().unwrap();
+            let records = state.records[&zone_id].iter().map(|x| x.id.clone());
+            (state.delete_calls.len(), records.collect::<Vec<_>>())
+        };
+        assert_eq!(deletes, 2);
+        assert_eq!(records, vec![other]);
     }
 
     /// End-to-end lifecycle through the public `DnsManager` trait: create a TXT record,

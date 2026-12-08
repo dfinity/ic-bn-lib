@@ -24,7 +24,8 @@ const DEFAULT_POLL_TOKEN_TIMEOUT: Duration = Duration::from_secs(140);
 const DEFAULT_ISSUE_TIMEOUT: Duration = Duration::from_secs(240);
 const DEFAULT_CLEANUP_WAIT: Duration = Duration::from_secs(40);
 // The cleanup goes on in the background after the wait. A Cloudflare deletion is a zone lookup,
-// listing the records page by page and a DELETE, each up to 20s: this allows for 7 pages.
+// listing the records page by page and a DELETE, each up to 20s. The 2 tokens of a wildcard
+// domain are deleted one after the other with half of the time each: this allows for 2 pages.
 const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Configuration for ACME client setup and certificate operations.
@@ -333,8 +334,9 @@ mod test {
         assert!(cfg.issue_timeout > cfg.poll_token_timeout);
     }
 
-    /// The cleanup must have time for a whole Cloudflare deletion, even if every request takes
-    /// as long as it may: a zone lookup, a few pages of records, and the DELETE.
+    /// The cleanup must have time for whole Cloudflare deletions, even if every request takes
+    /// as long as it may: a zone lookup, a few pages of records, and the DELETE. The tokens of
+    /// a domain & its wildcard are deleted one after the other.
     #[test]
     fn default_cleanup_covers_a_slow_paginated_cloudflare_deletion() {
         use crate::tls::acme::dns::cloudflare::TIMEOUT;
@@ -344,7 +346,7 @@ mod test {
 
         let pages = 2;
         let deletion = TIMEOUT * (1 + pages + 1);
-        assert!(cfg.cleanup_timeout >= deletion, "{deletion:?}");
+        assert!(cfg.cleanup_timeout >= deletion * 2, "{deletion:?}");
     }
 
     #[test]

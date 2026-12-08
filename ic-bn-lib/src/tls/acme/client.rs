@@ -378,17 +378,9 @@ impl ChallengeTokens {
             sets.close();
             sets.wait().await;
 
-            tokio::time::timeout(timeout, unset_tokens(token_manager.as_ref(), &tokens))
+            unset_tokens(token_manager.as_ref(), &tokens, timeout)
                 .await
-                .unwrap_or_else(|_| {
-                    warn!(
-                        "ACME: unable to unset the challenge tokens for '{ids}' within {timeout:?}"
-                    );
-
-                    Err(Error::UnableToUnsetChallengeToken(vec![anyhow!(
-                        "timed out after {timeout:?}"
-                    )]))
-                })
+                .inspect_err(|_| warn!("ACME: unable to unset the challenge tokens for '{ids}'"))
         };
 
         Some(
@@ -435,26 +427,46 @@ impl Drop for ChallengeTokens {
     }
 }
 
-/// Unsets the challenge tokens.
-/// It's done concurrently, so that a slow one doesn't keep the others from being attempted.
+/// Unsets the challenge tokens within `timeout`.
+///
+/// Tokens of different identifiers are unset concurrently, so that a slow one doesn't keep
+/// the others from being attempted. Those of the same identifier (e.g. `example.com` &
+/// `*.example.com`) are unset one by one: they share a record name, and removing one while
+/// the records of that name are being listed page by page for another can shift the other
+/// onto a page that was read already, so that it's missed. Each of them gets a fair share
+/// of the time left, so that one not answering doesn't keep the rest from being attempted.
 #[instrument(level = "debug", skip_all, fields(ids = %tokens.iter().map(|x| &x.0).join(", ")))]
 async fn unset_tokens(
     token_manager: &dyn TokenManager,
     tokens: &[(String, String)],
+    timeout: Duration,
 ) -> Result<(), Error> {
     debug!("Cleaning up the authorization tokens");
+    let deadline = tokio::time::Instant::now() + timeout;
 
-    let errors = join_all(tokens.iter().map(|(id, token)| async move {
-        debug!("Unsetting token for '{id}' : {token}");
+    let by_id = tokens.iter().into_group_map_by(|x| &x.0);
+    let errors = join_all(by_id.into_values().map(|tokens| async move {
+        let mut errors = vec![];
+        for (i, (id, token)) in tokens.iter().enumerate() {
+            debug!("Unsetting token for '{id}' : {token}");
 
-        token_manager
-            .unset(id, token)
-            .await
-            .inspect_err(|e| warn!("Unable to unset token '{token}' for '{id}': {e:#}"))
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let share = left / (tokens.len() - i) as u32;
+            let result = tokio::time::timeout(share, token_manager.unset(id, token))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {share:?}")));
+
+            if let Err(e) = result {
+                warn!("Unable to unset token '{token}' for '{id}': {e:#}");
+                errors.push(e);
+            }
+        }
+
+        errors
     }))
     .await
     .into_iter()
-    .filter_map(Result::err)
+    .flatten()
     .collect::<Vec<_>>();
 
     if errors.is_empty() {
@@ -749,7 +761,7 @@ pub(super) mod test {
 
     use super::*;
 
-    const CA: &str = "http://ca.test";
+    pub const CA: &str = "http://ca.test";
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n";
 
     pub fn names() -> Vec<String> {
@@ -890,9 +902,9 @@ pub(super) mod test {
         }
     }
 
-    type Tokens = Mutex<Vec<(String, String)>>;
+    pub type Tokens = Mutex<Vec<(String, String)>>;
 
-    fn sorted(tokens: &Tokens) -> Vec<(String, String)> {
+    pub fn sorted(tokens: &Tokens) -> Vec<(String, String)> {
         tokens.lock().unwrap().iter().cloned().sorted().collect()
     }
 
@@ -901,7 +913,7 @@ pub(super) mod test {
 
     /// Token manager that records the calls, and which tokens landed with the provider.
     /// Only the first `visible` tokens that get set pass the verification.
-    struct MockTokenManager {
+    pub struct MockTokenManager {
         visible: usize,
         /// Setting waits for a permit before the token lands
         set_gate: Semaphore,
@@ -909,17 +921,17 @@ pub(super) mod test {
         unset_gate: Semaphore,
         unset_delay: Duration,
         stuck: Arc<Notify>,
-        set: Tokens,
+        pub set: Tokens,
         unset_started: Tokens,
-        unset: Tokens,
+        pub unset: Tokens,
         /// Tokens that landed with the provider
         landed: Tokens,
         /// Tokens that landed with the provider, and weren't unset since
-        records: Tokens,
+        pub records: Tokens,
     }
 
     impl MockTokenManager {
-        fn new(visible: usize, stuck: Arc<Notify>) -> Self {
+        pub fn new(visible: usize, stuck: Arc<Notify>) -> Self {
             Self {
                 visible,
                 set_gate: Semaphore::new(GATE_OPEN),
@@ -946,7 +958,7 @@ pub(super) mod test {
             self
         }
 
-        const fn with_unset_delay(mut self, delay: Duration) -> Self {
+        pub const fn with_unset_delay(mut self, delay: Duration) -> Self {
             self.unset_delay = delay;
             self
         }
