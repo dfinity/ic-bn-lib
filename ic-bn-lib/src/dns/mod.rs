@@ -307,6 +307,14 @@ pub(crate) mod test {
     /// - AAAA `target6.example.com.` -> ::1
     /// - anything else (NS, DS, DNSKEY...) -> empty NOERROR
     pub async fn forged_dnssec_resolver(validate: bool) -> resolvers::Resolver {
+        forged_dnssec_resolver_with_search(validate, &[]).await
+    }
+
+    /// Same as `forged_dnssec_resolver()`, with relative names also looked up under `search`
+    pub async fn forged_dnssec_resolver_with_search(
+        validate: bool,
+        search: &[&str],
+    ) -> resolvers::Resolver {
         use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, TXT};
 
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -413,6 +421,9 @@ pub(crate) mod test {
         let mut opts = Options::simple(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
         opts.opts.validate = validate;
         opts.opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        for x in search {
+            opts.cfg.add_search(Name::from_ascii(x).unwrap());
+        }
         resolvers::Resolver::new(opts).unwrap()
     }
 

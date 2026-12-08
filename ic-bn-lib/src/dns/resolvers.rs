@@ -193,6 +193,11 @@ impl Resolver {
     /// each with its own chain. When Hickory serves the target from its cache instead, the CNAMEs
     /// are missing, so neither the link nor its proof can be checked, and the lookup fails.
     ///
+    /// A relative name is looked up under each search domain in turn, and the answer is for one
+    /// of them: the one whose chain leads to the lookup's query. As the query comes from the
+    /// response, records at the other names mean that it may not be the one Hickory sent, so
+    /// the answer is rejected rather than trusting the query to pick between them.
+    ///
     /// The records of the types that `answers_query` matches are the answer to the query, and the
     /// lookup fails without any. With `strip` only these are returned, the way Hickory does
     /// without `preserve_intermediates`.
@@ -203,8 +208,29 @@ impl Resolver {
         answers_query: impl Fn(RecordType) -> bool,
         strip: bool,
     ) -> Result<Vec<Record>, NetError> {
-        let anchors = self.requested_names(name);
-        let chain = cname_chain(lookup.answers(), &anchors)?;
+        let names = self.requested_names(name);
+        let cnames = Cnames::new(lookup.answers())?;
+
+        let chain = if let [anchor] = names.as_slice() {
+            cnames.chain([anchor])
+        } else {
+            // A relative name: anchor on the single name it was looked up as, see above
+            let query = lookup.query().name();
+            let mut chains = names
+                .iter()
+                .map(|x| cnames.chain([x]))
+                .filter(|x| x.contains(query));
+            let chain = chains.next().unwrap_or_default();
+
+            let other_names = |r: &Record| names.contains(&r.name) && !chain.contains(&r.name);
+            if chains.next().is_some() || lookup.answers().iter().any(other_names) {
+                return Err(NetError::Msg(format!(
+                    "unable to tell which name {name} was looked up as"
+                )));
+            }
+
+            chain
+        };
 
         let records: Vec<_> = lookup
             .answers()
@@ -250,47 +276,62 @@ impl Resolver {
     }
 }
 
-/// Returns the names reached from `anchors` by following the CNAMEs among `records` forward,
-/// the anchors included.
+/// The CNAME targets of an answer by owner.
 ///
 /// The records come from upstream, and a hostile answer may hold thousands of CNAMEs, e.g.
 /// many targets for one name or a long chain. So answers with more than `MAX_CNAMES` of them
-/// are rejected, and the walk takes linear time.
+/// are rejected, and the chains are walked in linear time.
+struct Cnames<'a>(HashMap<&'a DnsName, Vec<&'a DnsName>>);
+
+impl<'a> Cnames<'a> {
+    fn new(records: &'a [Record]) -> Result<Self, NetError> {
+        let cnames = records.iter().filter_map(|r| match &r.data {
+            RData::CNAME(CNAME(target)) => Some((r, target)),
+            _ => None,
+        });
+
+        // A name has a single CNAME in one answer, but the merged A and AAAA answers may have two
+        let mut targets = HashMap::<_, Vec<_>>::new();
+        for (i, (r, target)) in cnames.enumerate() {
+            if i == MAX_CNAMES {
+                return Err(NetError::Msg(format!(
+                    "answer has more than {MAX_CNAMES} CNAME records"
+                )));
+            }
+
+            if r.dns_class == DNSClass::IN {
+                targets.entry(&r.name).or_default().push(target);
+            }
+        }
+
+        Ok(Self(targets))
+    }
+
+    /// Returns the names reached from `anchors` by following the CNAMEs forward,
+    /// the anchors included
+    fn chain(&self, anchors: impl IntoIterator<Item = &'a DnsName>) -> HashSet<&'a DnsName> {
+        // Every name is expanded once, so loops end and each CNAME is followed at most once
+        let mut chain: HashSet<_> = anchors.into_iter().collect();
+        let mut queue: Vec<_> = chain.iter().copied().collect();
+        while let Some(name) = queue.pop() {
+            for &target in self.0.get(name).into_iter().flatten() {
+                if chain.insert(target) {
+                    queue.push(target);
+                }
+            }
+        }
+
+        chain
+    }
+}
+
+/// Returns the names reached from `anchors` by following the CNAMEs among `records` forward,
+/// the anchors included. Answers with more than `MAX_CNAMES` CNAMEs are rejected.
 pub(crate) fn cname_chain<'a>(
     records: &'a [Record],
     anchors: &'a [DnsName],
 ) -> Result<HashSet<&'a DnsName>, NetError> {
-    let cnames = records.iter().filter_map(|r| match &r.data {
-        RData::CNAME(CNAME(target)) => Some((r, target)),
-        _ => None,
-    });
-
-    // A name has a single CNAME in one answer, but the merged A and AAAA answers may have two
-    let mut targets = HashMap::<_, Vec<_>>::new();
-    for (i, (r, target)) in cnames.enumerate() {
-        if i == MAX_CNAMES {
-            return Err(NetError::Msg(format!(
-                "answer has more than {MAX_CNAMES} CNAME records"
-            )));
-        }
-
-        if r.dns_class == DNSClass::IN {
-            targets.entry(&r.name).or_default().push(target);
-        }
-    }
-
-    // Every name is expanded once, so loops end and each CNAME is followed at most once
-    let mut chain: HashSet<_> = anchors.iter().collect();
-    let mut queue: Vec<_> = chain.iter().copied().collect();
-    while let Some(name) = queue.pop() {
-        for &target in targets.get(name).into_iter().flatten() {
-            if chain.insert(target) {
-                queue.push(target);
-            }
-        }
-    }
-
-    Ok(chain)
+    Ok(Cnames::new(records)?.chain(anchors))
 }
 
 impl Default for Resolver {
@@ -624,7 +665,9 @@ mod test {
 
     use crate::dns::{
         Protocol, is_error_negative_lookup,
-        test::{forged_dnssec_resolver, signed_dnssec_resolver},
+        test::{
+            forged_dnssec_resolver, forged_dnssec_resolver_with_search, signed_dnssec_resolver,
+        },
     };
 
     use super::*;
@@ -961,7 +1004,7 @@ mod test {
                 .collect()
         }
 
-        let mut resolver = forged_dnssec_resolver(true).await;
+        let resolver = forged_dnssec_resolver(true).await;
         let n = |x: &str| DnsName::from_ascii(x).unwrap();
         let cname = |owner: &str, target: &str| {
             Record::from_rdata(n(owner), 300, RData::CNAME(CNAME(n(target))))
@@ -1089,26 +1132,123 @@ mod test {
                 .owned_records(&l, "www.example.com.", is_a, true)
                 .is_err()
         );
+    }
 
-        // Relative names may be answered under a search domain, but not anywhere else
+    #[tokio::test]
+    async fn test_owned_records_relative_names() {
+        let n = |x: &str| DnsName::from_ascii(x).unwrap();
+        let mut resolver = forged_dnssec_resolver(true).await;
         resolver.3 = vec![n("corp.test."), n("example.com.")].into();
-        let l = lookup(
+        let cname = |owner: &str, target: &str| {
+            Record::from_rdata(n(owner), 300, RData::CNAME(CNAME(n(target))))
+        };
+        let a =
+            |owner: &str| Record::from_rdata(n(owner), 300, RData::A(Ipv4Addr::LOCALHOST.into()));
+        let is_a = |x| x == RecordType::A;
+        // `www` is looked up as `www.corp.test.`, `www.example.com.` and `www.`
+        let owned = |query: &str, answers: Vec<Record>| {
+            let l = lookup(query, answers);
+            resolver
+                .owned_records(&l, "www", is_a, true)
+                .map(|x| x.into_iter().map(|x| x.name.to_ascii()).collect::<Vec<_>>())
+        };
+        let rejected = |res: Result<Vec<String>, NetError>| {
+            let err = res.unwrap_err();
+            assert!(!is_error_negative_lookup(&err), "{err:?}");
+        };
+
+        // Only the name it was looked up as anchors the chain, records elsewhere are dropped
+        let res = owned(
+            "www.example.com.",
+            vec![a("www.example.com."), a("www.other.test.")],
+        );
+        assert_eq!(res.unwrap(), vec!["www.example.com."]);
+        let res = owned(
+            "www.corp.test.",
+            vec![a("www.corp.test."), a("www.other.test.")],
+        );
+        assert_eq!(res.unwrap(), vec!["www.corp.test."]);
+
+        // Records at another name it may be looked up as, without a CNAME leading there from the
+        // one queried, or with one from there to it. The lookup's query comes from the response,
+        // so it doesn't get to pick the one to keep: the answer is rejected.
+        rejected(owned(
+            "www.example.com.",
+            vec![a("www.example.com."), a("www.corp.test.")],
+        ));
+        rejected(owned(
             "www.example.com.",
             vec![
-                a("www.example.com.", [127, 0, 0, 1]),
-                a("www.corp.test.", [127, 0, 0, 2]),
-                a("www.other.test.", [127, 0, 0, 3]),
+                cname("www.corp.test.", "www.example.com."),
+                a("www.corp.test."),
+                a("www.example.com."),
+            ],
+        ));
+        rejected(owned("www.corp.test.", vec![a("www.example.com.")]));
+
+        // A CNAME from the name queried to another one it may be looked up as is followed
+        let res = owned(
+            "www.example.com.",
+            vec![
+                cname("www.example.com.", "www.corp.test."),
+                a("www.corp.test."),
             ],
         );
-        assert_eq!(
-            owned(&resolver, &l, "www", is_a, true),
-            vec![
-                pair("www.example.com.", RecordType::A),
-                pair("www.corp.test.", RecordType::A),
-            ]
+        assert_eq!(res.unwrap(), vec!["www.corp.test."]);
+
+        // The chain's target was queried separately, so the lookup's query names it: anchor on
+        // the one name whose chain leads there
+        let res = owned(
+            "a.cdn.test.",
+            vec![cname("www.example.com.", "a.cdn.test."), a("a.cdn.test.")],
         );
+        assert_eq!(res.unwrap(), vec!["a.cdn.test."]);
+        rejected(owned(
+            "a.cdn.test.",
+            vec![
+                cname("www.example.com.", "a.cdn.test."),
+                cname("www.corp.test.", "a.cdn.test."),
+                a("a.cdn.test."),
+            ],
+        ));
+        rejected(owned("a.cdn.test.", vec![a("a.cdn.test.")]));
+
         // Fully qualified names are looked up as they are
+        let l = lookup("www.example.com.", vec![a("www.example.com.")]);
         assert!(resolver.owned_records(&l, "www.", is_a, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_relative_name_follow_up() {
+        // `alias` is looked up as `alias.example.com.` first. Its A chain comes in one answer,
+        // with an unrelated record, its AAAA chain is followed with a second query.
+        let mut resolver =
+            forged_dnssec_resolver_with_search(false, &["example.com.", "other.test."]).await;
+        let addrs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        ];
+
+        let res = Resolve::resolve(&resolver, Name::from_str("alias").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.collect::<Vec<_>>(), addrs);
+        let res = resolver
+            .call(HyperName::from_str("alias").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.collect::<Vec<_>>(), addrs);
+
+        for (record_type, owner) in [
+            (RecordType::A, "target.example.com."),
+            (RecordType::AAAA, "target6.example.com."),
+        ] {
+            let res = Resolves::resolve(&resolver, record_type, "alias")
+                .await
+                .unwrap();
+            let res: Vec<_> = res.into_iter().map(|x| x.name.to_ascii()).collect();
+            assert_eq!(res, vec![owner], "{record_type}");
+        }
     }
 
     #[tokio::test]
