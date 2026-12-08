@@ -19,6 +19,14 @@ use crate::{
 
 const DEFAULT_POLL_ORDER_TIMEOUT: Duration = Duration::from_secs(140);
 const DEFAULT_POLL_TOKEN_TIMEOUT: Duration = Duration::from_secs(140);
+// With the worker's default 60s validation timeout, issuance including the wait for the cleanup
+// ends within 340s: before the worker's default 6min task timeout cuts it short.
+const DEFAULT_ISSUE_TIMEOUT: Duration = Duration::from_secs(240);
+const DEFAULT_CLEANUP_WAIT: Duration = Duration::from_secs(40);
+// The cleanup goes on in the background after the wait. A Cloudflare deletion is a zone lookup,
+// listing the records page by page and a DELETE, each up to 20s. The 2 tokens of a wildcard
+// domain are deleted one after the other with half of the time each: this allows for 2 pages.
+const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Configuration for ACME client setup and certificate operations.
 pub struct AcmeClientConfig {
@@ -38,6 +46,13 @@ pub struct AcmeClientConfig {
     pub poll_order_timeout: Duration,
     /// Timeout for token polling, which verifies the dns record is correct
     pub poll_token_timeout: Duration,
+    /// Timeout for a whole issuance, except for the cleanup of its challenge tokens
+    pub issue_timeout: Duration,
+    /// Timeout for unsetting the challenge tokens of an issuance, which can go on in the
+    /// background after the issuance returns
+    pub cleanup_timeout: Duration,
+    /// How long the issuance waits for the cleanup before leaving it to the background
+    pub cleanup_wait: Duration,
     /// DNS options
     pub dns_options: DnsOptions,
 }
@@ -54,6 +69,9 @@ impl AcmeClientConfig {
             insecure_tls: false,
             poll_order_timeout: DEFAULT_POLL_ORDER_TIMEOUT,
             poll_token_timeout: DEFAULT_POLL_TOKEN_TIMEOUT,
+            issue_timeout: DEFAULT_ISSUE_TIMEOUT,
+            cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
+            cleanup_wait: DEFAULT_CLEANUP_WAIT,
             dns_options: DnsOptions::default(),
         }
     }
@@ -97,6 +115,26 @@ impl AcmeClientConfig {
     /// Sets the timeout for DNS token verification polling.
     pub const fn with_poll_token_timeout(mut self, timeout: Duration) -> Self {
         self.poll_token_timeout = timeout;
+        self
+    }
+
+    /// Sets the timeout for a whole issuance, except for the cleanup of its challenge tokens.
+    /// With the cleanup wait & validation timeout it must fit under the worker's task timeout.
+    pub const fn with_issue_timeout(mut self, timeout: Duration) -> Self {
+        self.issue_timeout = timeout;
+        self
+    }
+
+    /// Sets the timeout for unsetting the challenge tokens of an issuance, which can go on
+    /// in the background. It should cover the whole deletion with Cloudflare.
+    pub const fn with_cleanup_timeout(mut self, timeout: Duration) -> Self {
+        self.cleanup_timeout = timeout;
+        self
+    }
+
+    /// Sets how long the issuance waits for the cleanup before leaving it to the background.
+    pub const fn with_cleanup_wait(mut self, wait: Duration) -> Self {
+        self.cleanup_wait = wait;
         self
     }
 
@@ -151,6 +189,9 @@ impl AcmeClientConfig {
         let client = builder
             .with_order_timeout(self.poll_order_timeout)
             .with_token_timeout(self.poll_token_timeout)
+            .with_issue_timeout(self.issue_timeout)
+            .with_cleanup_timeout(self.cleanup_timeout)
+            .with_cleanup_wait(self.cleanup_wait)
             .build()
             .await
             .context("unable to build ACME client")?;
@@ -268,6 +309,63 @@ mod test {
             .with_insecure_tls(true)
             .with_insecure_tls(false);
         assert!(!cfg.insecure_tls);
+    }
+
+    /// The worker cuts a task short at its task timeout, possibly while the challenges are set
+    /// up. By default, validation and issuance including the wait for the cleanup must end
+    /// before that.
+    #[test]
+    fn default_issuance_ends_before_the_worker_task_timeout() {
+        use crate::custom_domains::base::types::worker::WorkerConfig;
+
+        let cfg = AcmeClientConfig::new("t".to_string());
+        assert_eq!(cfg.issue_timeout, DEFAULT_ISSUE_TIMEOUT);
+        assert_eq!(cfg.cleanup_wait, DEFAULT_CLEANUP_WAIT);
+
+        let worker = WorkerConfig::default();
+        let budget = worker.validation_timeout + cfg.issue_timeout + cfg.cleanup_wait;
+        assert!(
+            budget < worker.task_timeout,
+            "{budget:?} >= {:?}",
+            worker.task_timeout
+        );
+
+        // A slow but working issuance must still fit: one full wait for a DNS token at least
+        assert!(cfg.issue_timeout > cfg.poll_token_timeout);
+    }
+
+    /// The cleanup must have time for whole Cloudflare deletions, even if every request takes
+    /// as long as it may: a zone lookup, a few pages of records, and the DELETE. The tokens of
+    /// a domain & its wildcard are deleted one after the other.
+    #[test]
+    fn default_cleanup_covers_a_slow_paginated_cloudflare_deletion() {
+        use crate::tls::acme::dns::cloudflare::TIMEOUT;
+
+        let cfg = AcmeClientConfig::new("t".to_string());
+        assert_eq!(cfg.cleanup_timeout, DEFAULT_CLEANUP_TIMEOUT);
+
+        let pages = 2;
+        let deletion = TIMEOUT * (1 + pages + 1);
+        assert!(cfg.cleanup_timeout >= deletion * 2, "{deletion:?}");
+    }
+
+    #[test]
+    fn issuance_timeout_setters_are_independent() {
+        let cfg = AcmeClientConfig::new("t".to_string()).with_issue_timeout(Duration::from_secs(3));
+        assert_eq!(cfg.issue_timeout, Duration::from_secs(3));
+        assert_eq!(cfg.cleanup_timeout, DEFAULT_CLEANUP_TIMEOUT);
+        assert_eq!(cfg.cleanup_wait, DEFAULT_CLEANUP_WAIT);
+
+        let cfg =
+            AcmeClientConfig::new("t".to_string()).with_cleanup_timeout(Duration::from_secs(4));
+        assert_eq!(cfg.cleanup_timeout, Duration::from_secs(4));
+        assert_eq!(cfg.issue_timeout, DEFAULT_ISSUE_TIMEOUT);
+        assert_eq!(cfg.cleanup_wait, DEFAULT_CLEANUP_WAIT);
+
+        let cfg = AcmeClientConfig::new("t".to_string()).with_cleanup_wait(Duration::from_secs(5));
+        assert_eq!(cfg.cleanup_wait, Duration::from_secs(5));
+        assert_eq!(cfg.issue_timeout, DEFAULT_ISSUE_TIMEOUT);
+        assert_eq!(cfg.cleanup_timeout, DEFAULT_CLEANUP_TIMEOUT);
     }
 
     #[test]

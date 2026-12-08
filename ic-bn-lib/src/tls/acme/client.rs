@@ -1,8 +1,15 @@
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    mem,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError, Weak},
+    time::Duration,
+};
 
-use anyhow::Context;
+use ahash::AHashMap;
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::join_all;
 use http::Request;
 use hyper_util::client::legacy::{Client as HyperClient, connect::HttpConnector};
 use instant_acme::{
@@ -14,8 +21,9 @@ use instant_acme::{
 use itertools::Itertools;
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use rustls::ClientConfig;
-use tokio::sync::Mutex;
-use tracing::{debug, instrument, warn};
+use tokio::{runtime::Handle, task::JoinHandle};
+use tokio_util::task::TaskTracker;
+use tracing::{Instrument, Span, debug, info, instrument, warn};
 
 use crate::{
     RetryError,
@@ -93,6 +101,13 @@ pub struct Opts {
     pub url: AcmeUrl,
     pub order_timeout: Duration,
     pub token_timeout: Duration,
+    /// Limit for a whole issuance, except for the cleanup of its challenge tokens
+    pub issue_timeout: Duration,
+    /// Limit for unsetting the challenge tokens of an issuance, which can go on in the background
+    /// after `issue()` returns. A token still being set is given that long to finish beforehand.
+    pub cleanup_timeout: Duration,
+    /// How long `issue()` waits for the cleanup before leaving it to the background
+    pub cleanup_wait: Duration,
 }
 
 impl Default for Opts {
@@ -102,6 +117,10 @@ impl Default for Opts {
             url: AcmeUrl::LetsEncryptStaging,
             order_timeout: Duration::from_secs(60),
             token_timeout: Duration::from_secs(60),
+            // Leaves room for the per-step limits above with two authorizations (wildcard)
+            issue_timeout: Duration::from_secs(5 * 60),
+            cleanup_timeout: Duration::from_secs(3 * 60),
+            cleanup_wait: Duration::from_secs(60),
         }
     }
 }
@@ -214,6 +233,29 @@ impl ClientBuilder {
         self
     }
 
+    /// Set the limit for a whole issuance, except for the cleanup of its challenge tokens.
+    /// Together with the cleanup wait it should fit under any deadline that the caller
+    /// imposes on `issue()`. Default is 5min.
+    pub const fn with_issue_timeout(mut self, issue_timeout: Duration) -> Self {
+        self.opts.issue_timeout = issue_timeout;
+        self
+    }
+
+    /// Set the limit for unsetting the challenge tokens of an issuance, which can go on in the
+    /// background after `issue()` returns. It should cover the whole removal with the DNS
+    /// provider (e.g. lookups, pagination & deletion). Default is 3min.
+    pub const fn with_cleanup_timeout(mut self, cleanup_timeout: Duration) -> Self {
+        self.opts.cleanup_timeout = cleanup_timeout;
+        self
+    }
+
+    /// Set how long `issue()` waits for the cleanup of the challenge tokens before leaving it
+    /// to the background. Default is 60s.
+    pub const fn with_cleanup_wait(mut self, cleanup_wait: Duration) -> Self {
+        self.opts.cleanup_wait = cleanup_wait;
+        self
+    }
+
     /// Set the ACME URL.
     /// Default is LetsEncrypt Staging.
     pub fn with_acme_url(mut self, url: AcmeUrl) -> Self {
@@ -249,6 +291,240 @@ impl AcmeCertificateClient for Client {
             .await
             .map_err(|e| Error::Generic(e.into()))
     }
+
+    /// Waits for the cleanups of the challenge tokens that run in the background,
+    /// e.g. because the issuance they belong to was cancelled.
+    async fn wait_for_cleanup(&self) {
+        // `wait()` only returns for a closed tracker. It still tracks tasks spawned later,
+        // so the client stays usable.
+        self.cleanups.close();
+        self.cleanups.wait().await;
+    }
+}
+
+/// Locks of the identifiers whose challenge tokens are being unset, across all issuances of
+/// a client: tokens of the same identifier share a record name, see `unset_tokens`. A cleanup
+/// can go on in the background while that of a later issuance for the same identifier starts.
+/// This only coordinates the issuances within this process, not between separate instances.
+///
+/// A lock lives as long as somebody holds or waits for it (they keep a strong reference),
+/// the map only keeps weak ones.
+#[derive(Default)]
+struct UnsetLocks(Mutex<AHashMap<String, Weak<tokio::sync::Mutex<()>>>>);
+
+impl UnsetLocks {
+    fn get(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(v) = locks.get(id).and_then(Weak::upgrade) {
+            return v;
+        }
+
+        // Drop the entries of the identifiers nobody unsets anymore before the map has to
+        // grow. This keeps it at most ~2x the live entries.
+        if locks.len() >= locks.capacity() {
+            locks.retain(|_, v| v.strong_count() > 0);
+        }
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+/// Challenge tokens set during one issuance, which have to be unset however it ends.
+///
+/// The caller can drop the issuance future at any await point, e.g. on its own timeout,
+/// which would skip a cleanup that runs as part of it and leave the challenges (e.g. DNS TXT
+/// records) behind. So the tokens are unset in a task of their own, bounded by `timeout`.
+/// `Drop` can't `.await`, so if the issuance is dropped before `cleanup()`, it spawns the task.
+///
+/// Tokens are set in tasks of their own as well, and the cleanup waits for them: dropping a
+/// write in flight wouldn't stop it from landing, possibly after its unset found nothing.
+struct ChallengeTokens {
+    token_manager: Arc<dyn TokenManager>,
+    tracker: TaskTracker,
+    unset_locks: Arc<UnsetLocks>,
+    timeout: Duration,
+    span: Span,
+    tokens: Vec<(String, String)>,
+    /// Tokens being set
+    sets: TaskTracker,
+}
+
+impl ChallengeTokens {
+    fn new(
+        token_manager: Arc<dyn TokenManager>,
+        tracker: TaskTracker,
+        unset_locks: Arc<UnsetLocks>,
+        timeout: Duration,
+        span: Span,
+    ) -> Self {
+        Self {
+            token_manager,
+            tracker,
+            unset_locks,
+            timeout,
+            span,
+            tokens: vec![],
+            sets: TaskTracker::new(),
+        }
+    }
+
+    /// Sets the token, and records it to be unset.
+    /// If this future is dropped, setting goes on, bounded by `timeout`.
+    async fn set(&mut self, id: String, token: String) -> Result<(), anyhow::Error> {
+        let runtime = Handle::try_current().context("no async runtime")?;
+        // Recorded first: once the write is sent, it may land however the issuance ends
+        self.tokens.push((id.clone(), token.clone()));
+
+        let token_manager = self.token_manager.clone();
+        let timeout = self.timeout;
+        let set = async move {
+            tokio::time::timeout(timeout, token_manager.set(&id, &token))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {timeout:?}")))
+        };
+
+        self.sets
+            .spawn_on(set.in_current_span(), &runtime)
+            .await
+            .unwrap_or_else(|e| Err(anyhow!("set task failed: {e}")))
+    }
+
+    /// Spawns the unsetting of all recorded tokens, so that each is unset only once.
+    /// Returns `None` if there are no tokens, or no runtime to spawn on.
+    fn spawn_cleanup(&mut self) -> Option<JoinHandle<Result<(), Error>>> {
+        if self.tokens.is_empty() {
+            return None;
+        }
+
+        let tokens = mem::take(&mut self.tokens);
+        let ids = tokens.iter().map(|x| &x.0).join(", ");
+
+        // This can run in `drop()`, possibly outside of a runtime, where spawning would panic
+        let Ok(runtime) = Handle::try_current() else {
+            warn!("ACME: no async runtime, unable to unset the challenge tokens for '{ids}'");
+            return None;
+        };
+
+        let token_manager = self.token_manager.clone();
+        let unset_locks = self.unset_locks.clone();
+        let timeout = self.timeout;
+        let sets = self.sets.clone();
+        let cleanup = async move {
+            // Let the writes in flight finish first, however they end: one landing after its
+            // unset would stay behind. They're bounded by `timeout` too.
+            sets.close();
+            sets.wait().await;
+
+            unset_tokens(token_manager.as_ref(), &unset_locks, &tokens, timeout)
+                .await
+                .inspect_err(|_| warn!("ACME: unable to unset the challenge tokens for '{ids}'"))
+        };
+
+        Some(
+            self.tracker
+                .spawn_on(cleanup.instrument(self.span.clone()), &runtime),
+        )
+    }
+
+    /// Unsets all recorded tokens, waiting for that up to `wait`.
+    /// Afterwards, or if this future is dropped, the unsetting goes on in the background.
+    async fn cleanup(mut self, wait: Duration) -> Result<(), Error> {
+        if self.tokens.is_empty() {
+            return Ok(());
+        }
+
+        let Some(task) = self.spawn_cleanup() else {
+            return Err(Error::UnableToUnsetChallengeToken(vec![anyhow!(
+                "no async runtime"
+            )]));
+        };
+
+        tokio::time::timeout(wait, task).await.map_or_else(
+            |_| {
+                info!("ACME: unsetting the challenge tokens goes on in the background");
+                Ok(())
+            },
+            |v| {
+                v.unwrap_or_else(|e| {
+                    Err(Error::UnableToUnsetChallengeToken(vec![anyhow!(
+                        "cleanup task failed: {e}"
+                    )]))
+                })
+            },
+        )
+    }
+}
+
+impl Drop for ChallengeTokens {
+    fn drop(&mut self) {
+        if !self.tokens.is_empty() {
+            warn!("ACME: issuance was cancelled, unsetting its challenge tokens in the background");
+            let _ = self.spawn_cleanup();
+        }
+    }
+}
+
+/// Unsets the challenge tokens within `timeout`.
+///
+/// Tokens of different identifiers are unset concurrently, so that a slow one doesn't keep
+/// the others from being attempted. Those of the same identifier (e.g. `example.com` &
+/// `*.example.com`) are unset one by one, also with respect to other issuances (see
+/// `UnsetLocks`): they share a record name, and removing one while the records of that name
+/// are being listed page by page for another can shift the other onto a page that was read
+/// already, so that it's missed. Each of them gets a fair share of the time left, so that
+/// one not answering doesn't keep the rest from being attempted.
+#[instrument(level = "debug", skip_all, fields(ids = %tokens.iter().map(|x| &x.0).join(", ")))]
+async fn unset_tokens(
+    token_manager: &dyn TokenManager,
+    unset_locks: &UnsetLocks,
+    tokens: &[(String, String)],
+    timeout: Duration,
+) -> Result<(), Error> {
+    debug!("Cleaning up the authorization tokens");
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let by_id = tokens.iter().into_group_map_by(|x| &x.0);
+    let errors = join_all(by_id.into_iter().map(|(id, tokens)| async move {
+        // Waiting for the removals of other issuances counts against our time: one that
+        // doesn't answer mustn't hold this one up beyond its timeout.
+        let lock = unset_locks.get(id);
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(_guard) = tokio::time::timeout(left, lock.lock()).await else {
+            warn!("Unable to unset the tokens for '{id}': other removals for it took too long");
+            return vec![anyhow!("timed out waiting for other removals for '{id}'")];
+        };
+
+        let mut errors = vec![];
+        for (i, (_, token)) in tokens.iter().enumerate() {
+            debug!("Unsetting token for '{id}' : {token}");
+
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let share = left / (tokens.len() - i) as u32;
+            let result = tokio::time::timeout(share, token_manager.unset(id, token))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {share:?}")));
+
+            if let Err(e) = result {
+                warn!("Unable to unset token '{token}' for '{id}': {e:#}");
+                errors.push(e);
+            }
+        }
+
+        errors
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::UnableToUnsetChallengeToken(errors))
+    }
 }
 
 /// Generic ACME client that is using TokenManager to set a challenge token
@@ -257,6 +533,12 @@ pub struct Client {
     opts: Opts,
     account: Account,
     token_manager: Arc<dyn TokenManager>,
+    /// Cleanups of challenge tokens, which may outlive their issuance
+    #[new(default)]
+    cleanups: TaskTracker,
+    /// Lets the cleanups of different issuances unset the tokens of an identifier one by one
+    #[new(default)]
+    unset_locks: Arc<UnsetLocks>,
 }
 
 impl Client {
@@ -333,12 +615,13 @@ impl Client {
         id: String,
         token: String,
         mut challenge: ChallengeHandle<'_>,
+        challenge_tokens: &mut ChallengeTokens,
     ) -> Result<(), Error> {
         debug!("Got id '{id}' and token '{token}', setting it");
 
         // Set token on the identifier
-        self.token_manager
-            .set(&id, &token)
+        challenge_tokens
+            .set(id.clone(), token.clone())
             .await
             .map_err(Error::UnableToSetChallengeToken)?;
 
@@ -361,13 +644,11 @@ impl Client {
 
     /// Iterates over authorizations in the order and tries to fulfill them.
     #[instrument(level = "debug", skip_all)]
-    #[allow(clippy::significant_drop_tightening)]
     async fn process_authorizations(
         &self,
         order: &mut Order,
-        challenge_tokens: Arc<Mutex<Vec<(String, String)>>>,
+        challenge_tokens: &mut ChallengeTokens,
     ) -> Result<(), Error> {
-        let mut challenge_tokens = challenge_tokens.lock().await;
         let mut authorizations = order.authorizations();
 
         while let Some(authz) = authorizations.next().await {
@@ -378,40 +659,19 @@ impl Client {
                 continue;
             };
 
-            challenge_tokens.push((id.clone(), token.clone()));
-            self.process_challenge(id, token, challenge).await?;
+            self.process_challenge(id, token, challenge, challenge_tokens)
+                .await?;
         }
 
         Ok(())
     }
 
-    /// Cleans up the tokens after issuance using authorization IDs
-    #[instrument(level = "debug", skip_all, fields(ids = %challenge_tokens.iter().map(|x| &x.0).join(", ")))]
-    async fn cleanup(&self, challenge_tokens: &[(String, String)]) -> Result<(), Error> {
-        debug!("Cleaning up the authorization tokens");
-
-        let mut errors = vec![];
-        for (id, token) in challenge_tokens {
-            debug!("Unsetting token for '{id}' : {token}");
-
-            if let Err(e) = self.token_manager.unset(id, token).await {
-                warn!("Unable to unset token '{token}' for '{id}': {e:#}");
-                errors.push(e);
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::UnableToUnsetChallengeToken(errors))
-        }
-    }
-
-    #[instrument(level = "debug", skip_all)]
-    async fn issue_inner(
+    /// Creates the order, fulfills its challenges and retrieves the certificate
+    async fn issue_order(
         &self,
         names: &[String],
         private_key: Option<Vec<u8>>,
+        challenge_tokens: &mut ChallengeTokens,
     ) -> Result<AcmeCert, Error> {
         // Prepare order identifiers
         let ids = names
@@ -429,76 +689,97 @@ impl Client {
             order.state().status
         );
 
-        let challenge_tokens = Arc::new(Mutex::new(vec![]));
-        let challenge_tokens_clone = challenge_tokens.clone();
+        // Process authorizations and fulfill their challenges
+        self.process_authorizations(&mut order, challenge_tokens)
+            .await?;
 
-        // From this point on, challenges may get set up (DNS-01 TXT record /
-        // ALPN response), so no matter how issuance finishes we must attempt
-        // to clean them up below - otherwise a mid-issuance failure (order
-        // timeout, CSR/finalize failure, cert-poll timeout) leaves a dangling
-        // challenge behind until, if ever, a later `issue()` call for the
+        debug!("Authorizations processed, waiting for the order to reach Ready state");
+
+        let retry_policy = RetryPolicy::new().timeout(self.opts.order_timeout);
+
+        // Wait until the order reaches Ready state or becomes invalid
+        order
+            .poll_ready(&retry_policy)
+            .await
+            .map_err(Error::OrderUnableToReachReadyStatus)?;
+
+        debug!("Order reached Ready state, creating CSR");
+
+        // Prepare the signing request
+        let mut params =
+            CertificateParams::new(names).map_err(Error::UnableToGenerateCertificateParams)?;
+        params.distinguished_name = DistinguishedName::new();
+
+        // Parse or create the private key
+        let key_pair = if let Some(v) = private_key {
+            KeyPair::from_pem(&String::from_utf8_lossy(&v))
+                .map_err(Error::UnableToParsePrivateKey)?
+        } else {
+            KeyPair::generate().map_err(Error::UnableToGeneratePrivateKey)?
+        };
+
+        let csr = params
+            .serialize_request(&key_pair)
+            .map_err(Error::UnableToCreateCSR)?;
+
+        // Issue the certificate
+        debug!("Finalizing the order");
+        order
+            .finalize_csr(csr.der())
+            .await
+            .map_err(Error::UnableToFinalizeOrder)?;
+
+        debug!("Order is finalized, polling for the certificate");
+
+        // Retrieve the certificate.
+        // It polls until the order is Valid, Invalid or times out.
+        let cert = order
+            .poll_certificate(&retry_policy)
+            .await
+            .map_err(Error::UnableToGetCertificate)?;
+
+        Ok(AcmeCert {
+            cert: cert.as_bytes().to_vec(),
+            key: key_pair.serialize_pem().as_bytes().to_vec(),
+        })
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn issue_inner(
+        &self,
+        names: &[String],
+        private_key: Option<Vec<u8>>,
+    ) -> Result<AcmeCert, Error> {
+        // Once challenges get set up (DNS-01 TXT record / ALPN response), they must be cleaned
+        // up however issuance ends - on error, or when the caller drops this future. Otherwise
+        // a dangling challenge stays behind until, if ever, a later `issue()` call for the
         // exact same domain set happens to clean it up first.
-        let result: Result<AcmeCert, Error> = async move {
-            // Process authorizations and fulfill their challenges
-            self.process_authorizations(&mut order, challenge_tokens_clone)
-                .await?;
+        let mut challenge_tokens = ChallengeTokens::new(
+            self.token_manager.clone(),
+            self.cleanups.clone(),
+            self.unset_locks.clone(),
+            self.opts.cleanup_timeout,
+            Span::current(),
+        );
 
-            debug!("Authorizations processed, waiting for the order to reach Ready state");
-
-            let retry_policy = RetryPolicy::new().timeout(self.opts.order_timeout);
-
-            // Wait until the order reaches Ready state or becomes invalid
-            order
-                .poll_ready(&retry_policy)
-                .await
-                .map_err(Error::OrderUnableToReachReadyStatus)?;
-
-            debug!("Order reached Ready state, creating CSR");
-
-            // Prepare the signing request
-            let mut params =
-                CertificateParams::new(names).map_err(Error::UnableToGenerateCertificateParams)?;
-            params.distinguished_name = DistinguishedName::new();
-
-            // Parse or create the private key
-            let key_pair = if let Some(v) = private_key {
-                KeyPair::from_pem(&String::from_utf8_lossy(&v))
-                    .map_err(Error::UnableToParsePrivateKey)?
-            } else {
-                KeyPair::generate().map_err(Error::UnableToGeneratePrivateKey)?
-            };
-
-            let csr = params
-                .serialize_request(&key_pair)
-                .map_err(Error::UnableToCreateCSR)?;
-
-            // Issue the certificate
-            debug!("Finalizing the order");
-            order
-                .finalize_csr(csr.der())
-                .await
-                .map_err(Error::UnableToFinalizeOrder)?;
-
-            debug!("Order is finalized, polling for the certificate");
-
-            // Retrieve the certificate.
-            // It polls until the order is Valid, Invalid or times out.
-            let cert = order
-                .poll_certificate(&retry_policy)
-                .await
-                .map_err(Error::UnableToGetCertificate)?;
-
-            Ok(AcmeCert {
-                cert: cert.as_bytes().to_vec(),
-                key: key_pair.serialize_pem().as_bytes().to_vec(),
-            })
-        }
-        .await;
+        // The steps have limits of their own, but there may be many of them. Bound the whole
+        // issuance, so that with the (bounded) wait for the cleanup it ends before the caller's
+        // deadline: the caller would cut it short, possibly while the challenges are still set
+        // up. The cleanup itself may need longer, so whatever is left of it goes on afterwards.
+        let result = tokio::time::timeout(
+            self.opts.issue_timeout,
+            self.issue_order(names, private_key, &mut challenge_tokens),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::Generic(anyhow!(
+                "issuance timed out after {:?}",
+                self.opts.issue_timeout
+            )))
+        });
 
         debug!("Cleaning up the challenge tokens");
-        let challenge_tokens = challenge_tokens.lock().await.drain(..).collect::<Vec<_>>();
-
-        if let Err(e) = self.cleanup(&challenge_tokens).await {
+        if let Err(e) = challenge_tokens.cleanup(self.opts.cleanup_wait).await {
             warn!("Unable to clean up ACME challenge tokens: {e:#}");
 
             // Only surface the cleanup error if issuance itself succeeded -
@@ -514,8 +795,19 @@ impl Client {
 }
 
 #[cfg(test)]
-mod test {
+pub(super) mod test {
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
+
+    use http::{StatusCode, header::LOCATION};
     use instant_acme::{Problem, RevocationReason};
+    use serde_json::json;
+    use tokio::sync::{Notify, Semaphore};
 
     use crate::{
         tests::pebble::{Env, dns::TokenManagerPebble},
@@ -523,6 +815,549 @@ mod test {
     };
 
     use super::*;
+
+    pub const CA: &str = "http://ca.test";
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n";
+
+    pub fn names() -> Vec<String> {
+        // Two authorizations, like a wildcard custom domain
+        vec!["foo.test".into(), "*.foo.test".into()]
+    }
+
+    /// Where the mock CA stops answering
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Stall {
+        Never,
+        /// Polling the order until it's ready
+        OrderReady,
+        Finalize,
+        /// Downloading the certificate
+        Certificate,
+    }
+
+    /// Mock ACME CA that serves orders for `names` (by default `names()`), each with tokens of
+    /// its own, and stops answering at `stall`. `stuck` is notified once it does.
+    pub struct MockCa {
+        stall: Stall,
+        stuck: Arc<Notify>,
+        names: Vec<String>,
+        orders: AtomicUsize,
+        finalized: AtomicBool,
+    }
+
+    impl MockCa {
+        pub fn new(stall: Stall, stuck: Arc<Notify>) -> Self {
+            Self {
+                stall,
+                stuck,
+                names: names(),
+                orders: AtomicUsize::new(0),
+                finalized: AtomicBool::new(false),
+            }
+        }
+
+        pub fn with_names(mut self, names: Vec<String>) -> Self {
+            self.names = names;
+            self
+        }
+
+        /// Order `n`, whose authorizations are numbered on from those of the previous ones
+        fn order(&self, n: usize, status: &str) -> String {
+            let count = self.names.len();
+
+            json!({
+                "status": status,
+                "authorizations": (n * count..(n + 1) * count)
+                    .map(|i| format!("{CA}/authz/{i}"))
+                    .collect::<Vec<_>>(),
+                "finalize": format!("{CA}/finalize/{n}"),
+                "certificate": (status == "valid").then(|| format!("{CA}/cert")),
+            })
+            .to_string()
+        }
+
+        /// Returns the status, location & body to answer with, `None` to never answer
+        fn respond(&self, path: &str) -> Option<(StatusCode, Option<String>, String)> {
+            let ok = |body: String| Some((StatusCode::OK, None, body));
+
+            match path {
+                "/dir" => ok(json!({
+                    "newNonce": format!("{CA}/nonce"),
+                    "newAccount": format!("{CA}/account"),
+                    "newOrder": format!("{CA}/order"),
+                })
+                .to_string()),
+                "/nonce" => ok(String::new()),
+                "/account" => Some((
+                    StatusCode::CREATED,
+                    Some(format!("{CA}/account/1")),
+                    "{}".into(),
+                )),
+                "/order" => {
+                    let n = self.orders.fetch_add(1, Ordering::SeqCst);
+                    Some((
+                        StatusCode::CREATED,
+                        Some(format!("{CA}/order/{n}")),
+                        self.order(n, "pending"),
+                    ))
+                }
+                "/cert" => {
+                    (self.stall != Stall::Certificate).then(|| (StatusCode::OK, None, CERT.into()))
+                }
+                _ => {
+                    if let Some(n) = path.strip_prefix("/order/") {
+                        let n = n.parse().unwrap();
+
+                        return if self.finalized.load(Ordering::SeqCst) {
+                            ok(self.order(n, "valid"))
+                        } else if self.stall == Stall::OrderReady {
+                            None
+                        } else {
+                            ok(self.order(n, "ready"))
+                        };
+                    }
+
+                    if let Some(n) = path.strip_prefix("/finalize/") {
+                        let n = n.parse().unwrap();
+
+                        return (self.stall != Stall::Finalize).then(|| {
+                            self.finalized.store(true, Ordering::SeqCst);
+                            (StatusCode::OK, None, self.order(n, "processing"))
+                        });
+                    }
+
+                    if let Some(i) = path.strip_prefix("/authz/") {
+                        let i = i.parse::<usize>().unwrap();
+                        let name = &self.names[i % self.names.len()];
+
+                        return ok(json!({
+                            "status": "pending",
+                            "identifier": {"type": "dns", "value": name.trim_start_matches("*.")},
+                            "wildcard": name.starts_with("*."),
+                            "challenges": [{
+                                "type": "dns-01",
+                                "url": format!("{CA}/chall/{i}"),
+                                "token": format!("token-{i}"),
+                                "status": "pending",
+                            }],
+                        })
+                        .to_string());
+                    }
+
+                    if path.starts_with("/chall/") {
+                        return ok(json!({
+                            "type": "dns-01",
+                            "url": format!("{CA}{path}"),
+                            "token": "token",
+                            "status": "processing",
+                        })
+                        .to_string());
+                    }
+
+                    panic!("unexpected request to {path}");
+                }
+            }
+        }
+    }
+
+    impl AcmeHttpClientTrait for MockCa {
+        fn request(
+            &self,
+            req: Request<BodyWrapper<Bytes>>,
+        ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, AcmeError>> + Send>> {
+            let Some((status, location, body)) = self.respond(req.uri().path()) else {
+                self.stuck.notify_one();
+                return Box::pin(std::future::pending());
+            };
+
+            let mut rsp = http::Response::builder()
+                .status(status)
+                .header("Replay-Nonce", "nonce");
+            if let Some(v) = location {
+                rsp = rsp.header(LOCATION, v);
+            }
+
+            let rsp = BytesResponse::from(rsp.body(body).unwrap());
+            Box::pin(async move { Ok(rsp) })
+        }
+    }
+
+    pub type Tokens = Mutex<Vec<(String, String)>>;
+
+    pub fn sorted(tokens: &Tokens) -> Vec<(String, String)> {
+        tokens.lock().unwrap().iter().cloned().sorted().collect()
+    }
+
+    /// Permits that let all setting or unsetting through
+    const GATE_OPEN: usize = 1000;
+
+    /// Token manager that records the calls, and which tokens landed with the provider.
+    /// Only the first `visible` tokens that get set pass the verification.
+    pub struct MockTokenManager {
+        visible: usize,
+        /// Setting waits for a permit before the token lands
+        set_gate: Semaphore,
+        /// Unsetting waits for a permit
+        unset_gate: Semaphore,
+        unset_delay: Duration,
+        stuck: Arc<Notify>,
+        pub set: Tokens,
+        unset_started: Tokens,
+        pub unset: Tokens,
+        /// Tokens that landed with the provider
+        landed: Tokens,
+        /// Tokens that landed with the provider, and weren't unset since
+        pub records: Tokens,
+    }
+
+    impl MockTokenManager {
+        pub fn new(visible: usize, stuck: Arc<Notify>) -> Self {
+            Self {
+                visible,
+                set_gate: Semaphore::new(GATE_OPEN),
+                unset_gate: Semaphore::new(GATE_OPEN),
+                unset_delay: Duration::ZERO,
+                stuck,
+                set: Mutex::default(),
+                unset_started: Mutex::default(),
+                unset: Mutex::default(),
+                landed: Mutex::default(),
+                records: Mutex::default(),
+            }
+        }
+
+        /// Setting doesn't finish until `set_gate` gets permits
+        fn with_set_gate_closed(mut self) -> Self {
+            self.set_gate = Semaphore::new(0);
+            self
+        }
+
+        /// Unsetting doesn't finish until `unset_gate` gets permits
+        fn with_unset_gate_closed(mut self) -> Self {
+            self.unset_gate = Semaphore::new(0);
+            self
+        }
+
+        pub const fn with_unset_delay(mut self, delay: Duration) -> Self {
+            self.unset_delay = delay;
+            self
+        }
+
+        async fn pass(&self, gate: &Semaphore) -> Result<(), anyhow::Error> {
+            if gate.available_permits() == 0 {
+                self.stuck.notify_one();
+            }
+
+            let _permit = gate.acquire().await?;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl TokenManager for MockTokenManager {
+        async fn set(&self, id: &str, token: &str) -> Result<(), anyhow::Error> {
+            self.set.lock().unwrap().push((id.into(), token.into()));
+            self.pass(&self.set_gate).await?;
+            self.landed.lock().unwrap().push((id.into(), token.into()));
+            self.records.lock().unwrap().push((id.into(), token.into()));
+            Ok(())
+        }
+
+        async fn unset(&self, id: &str, token: &str) -> Result<(), anyhow::Error> {
+            self.unset_started
+                .lock()
+                .unwrap()
+                .push((id.into(), token.into()));
+            self.pass(&self.unset_gate).await?;
+            tokio::time::sleep(self.unset_delay).await;
+
+            // Like a DNS provider, succeeds if there's nothing to remove (yet)
+            self.records
+                .lock()
+                .unwrap()
+                .retain(|x| (x.0.as_str(), x.1.as_str()) != (id, token));
+            self.unset.lock().unwrap().push((id.into(), token.into()));
+            Ok(())
+        }
+
+        async fn verify(&self, _id: &str, token: &str) -> Result<(), anyhow::Error> {
+            let pos = self.set.lock().unwrap().iter().position(|x| x.1 == token);
+            if pos.is_some_and(|i| i < self.visible) {
+                return Ok(());
+            }
+
+            self.stuck.notify_one();
+            Err(anyhow!("TXT record is not visible yet"))
+        }
+    }
+
+    /// Creates a client for the mock CA, with the default limits unless `configure` changes them
+    pub async fn mock_client(
+        ca: MockCa,
+        token_manager: Arc<dyn TokenManager>,
+        configure: impl FnOnce(ClientBuilder) -> ClientBuilder,
+    ) -> Client {
+        let builder = ClientBuilder::new(Box::new(ca))
+            .with_acme_url(AcmeUrl::Custom(format!("{CA}/dir").parse().unwrap()))
+            .with_token_manager(token_manager);
+
+        let (builder, _) = configure(builder)
+            .create_account("foo@bar.com")
+            .await
+            .unwrap();
+
+        builder.build().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_issue_unsets_every_token_once() {
+        let stuck = Arc::new(Notify::new());
+        let tm = Arc::new(MockTokenManager::new(2, stuck.clone()));
+        let ca = MockCa::new(Stall::Never, stuck);
+        let cli = mock_client(ca, tm.clone(), |b| b).await;
+
+        let cert = cli.issue(names(), None).await.unwrap();
+        assert_eq!(cert.cert, CERT.as_bytes());
+
+        // Nothing is left to be unset in the background on the normal path
+        cli.wait_for_cleanup().await;
+        assert_eq!(tm.set.lock().unwrap().len(), 2);
+        assert_eq!(sorted(&tm.unset_started), sorted(&tm.set));
+        assert_eq!(sorted(&tm.unset), sorted(&tm.set));
+        assert!(tm.records.lock().unwrap().is_empty());
+    }
+
+    /// A caller wraps `issue()` in a timeout shorter than the client's own limits, while the
+    /// token never becomes visible. The token that was set must be unset nevertheless.
+    #[tokio::test]
+    async fn test_issue_unsets_token_when_caller_times_out_during_token_polling() {
+        let stuck = Arc::new(Notify::new());
+        let tm = Arc::new(MockTokenManager::new(0, stuck.clone()));
+        let ca = MockCa::new(Stall::Never, stuck);
+        let cli = mock_client(ca, tm.clone(), |b| b).await;
+
+        let res = tokio::time::timeout(Duration::from_secs(3), cli.issue(names(), None)).await;
+        assert!(res.is_err(), "the caller's timeout must fire first");
+
+        tokio::time::timeout(Duration::from_secs(5), cli.wait_for_cleanup())
+            .await
+            .expect("the cleanup must end");
+        assert_eq!(tm.set.lock().unwrap().len(), 1);
+        assert_eq!(sorted(&tm.unset), sorted(&tm.set));
+        assert!(tm.records.lock().unwrap().is_empty());
+    }
+
+    /// Drops `issue()` once it gets stuck, as a caller's timeout or a `select!` would.
+    /// Then checks that every token that was set gets unset, once, and none is left behind.
+    async fn assert_cancelled_issuance_unsets_tokens(
+        stall: Stall,
+        token_manager: impl FnOnce(Arc<Notify>) -> MockTokenManager,
+        expected_set: usize,
+    ) -> Arc<MockTokenManager> {
+        let stuck = Arc::new(Notify::new());
+        let tm = Arc::new(token_manager(stuck.clone()));
+        let ca = MockCa::new(stall, stuck.clone());
+        let cli = mock_client(ca, tm.clone(), |b| b).await;
+
+        tokio::select! {
+            res = cli.issue(names(), None) => panic!("issuance must get stuck: {:?}", res.err()),
+            () = stuck.notified() => {},
+        }
+
+        // Let the cleanup get going before the writes & removals held back by the test go
+        // through: a token that lands only then must be removed all the same.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tm.set_gate.add_permits(GATE_OPEN);
+        tm.unset_gate.add_permits(GATE_OPEN);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The cleanup could have ended before a write held back lands
+            while tm.landed.lock().unwrap().len() < tm.set.lock().unwrap().len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cli.wait_for_cleanup().await;
+        })
+        .await
+        .expect("the writes & the cleanup must end");
+
+        assert_eq!(tm.set.lock().unwrap().len(), expected_set);
+        assert_eq!(sorted(&tm.unset_started), sorted(&tm.set));
+        assert_eq!(sorted(&tm.unset), sorted(&tm.set));
+        assert!(tm.records.lock().unwrap().is_empty());
+        tm
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_issuance_unsets_tokens_during_token_polling() {
+        // The 1st token becomes visible, the 2nd one never does
+        assert_cancelled_issuance_unsets_tokens(Stall::Never, |s| MockTokenManager::new(1, s), 2)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_issuance_unsets_token_that_lands_after_cleanup_started() {
+        // The caller gives up while the DNS provider is creating the record, which lands only
+        // after the cleanup started: an unset that ran right away would find nothing to remove.
+        assert_cancelled_issuance_unsets_tokens(
+            Stall::Never,
+            |s| MockTokenManager::new(2, s).with_set_gate_closed(),
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_issuance_unsets_tokens_during_order_polling() {
+        assert_cancelled_issuance_unsets_tokens(
+            Stall::OrderReady,
+            |s| MockTokenManager::new(2, s),
+            2,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_issuance_unsets_tokens_during_finalization() {
+        assert_cancelled_issuance_unsets_tokens(
+            Stall::Finalize,
+            |s| MockTokenManager::new(2, s),
+            2,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_issuance_unsets_tokens_during_certificate_polling() {
+        assert_cancelled_issuance_unsets_tokens(
+            Stall::Certificate,
+            |s| MockTokenManager::new(2, s),
+            2,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_issuance_unsets_tokens_during_cleanup() {
+        // The certificate is issued, and the caller gives up while the tokens are being unset
+        let tm = assert_cancelled_issuance_unsets_tokens(
+            Stall::Never,
+            |s| MockTokenManager::new(2, s).with_unset_gate_closed(),
+            2,
+        )
+        .await;
+
+        // The unsetting wasn't restarted when the issuance was dropped
+        assert_eq!(tm.unset_started.lock().unwrap().len(), 2);
+    }
+
+    /// A slow cleanup must not hold back the result beyond the cleanup wait: it finishes
+    /// in the background instead.
+    #[tokio::test]
+    async fn test_issue_leaves_slow_cleanup_to_the_background() {
+        const CLEANUP_WAIT: Duration = Duration::from_millis(100);
+
+        let stuck = Arc::new(Notify::new());
+        let tm = Arc::new(
+            MockTokenManager::new(2, stuck.clone()).with_unset_delay(Duration::from_secs(1)),
+        );
+        let ca = MockCa::new(Stall::Never, stuck);
+        let cli = mock_client(ca, tm.clone(), |b| {
+            b.with_cleanup_wait(CLEANUP_WAIT)
+                .with_cleanup_timeout(Duration::from_secs(10))
+        })
+        .await;
+
+        let cert = cli.issue(names(), None).await.unwrap();
+        assert_eq!(cert.cert, CERT.as_bytes());
+        // Returned while the tokens were still being unset
+        assert_eq!(tm.records.lock().unwrap().len(), 2);
+        assert!(tm.unset.lock().unwrap().is_empty());
+
+        tokio::time::timeout(Duration::from_secs(5), cli.wait_for_cleanup())
+            .await
+            .expect("the cleanup must end");
+        assert_eq!(sorted(&tm.unset), sorted(&tm.set));
+        assert!(tm.records.lock().unwrap().is_empty());
+    }
+
+    /// With a CA or DNS provider that never answers, `issue()` must end on its own, after
+    /// starting the cleanup, within its issue timeout & cleanup wait: before the caller's
+    /// deadline. The cleanup must end on its own, too.
+    async fn assert_issuance_ends_on_its_own(
+        stall: Stall,
+        token_manager: impl FnOnce(Arc<Notify>) -> MockTokenManager,
+        expected_set: usize,
+    ) {
+        const ISSUE_TIMEOUT: Duration = Duration::from_millis(1000);
+        const CLEANUP_WAIT: Duration = Duration::from_millis(500);
+        const CLEANUP_TIMEOUT: Duration = Duration::from_millis(1000);
+        // Stands for the worker's task timeout
+        const CALLER_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let stuck = Arc::new(Notify::new());
+        // Unsetting never answers either
+        let tm = Arc::new(token_manager(stuck.clone()).with_unset_gate_closed());
+        let ca = MockCa::new(stall, stuck);
+        let cli = mock_client(ca, tm.clone(), |b| {
+            b.with_issue_timeout(ISSUE_TIMEOUT)
+                .with_cleanup_wait(CLEANUP_WAIT)
+                .with_cleanup_timeout(CLEANUP_TIMEOUT)
+        })
+        .await;
+
+        let start = Instant::now();
+        let err = tokio::time::timeout(CALLER_TIMEOUT, cli.issue(names(), None))
+            .await
+            .expect("issue() must end on its own")
+            .err()
+            .expect("issue() must fail");
+        let elapsed = start.elapsed();
+
+        assert!(err.to_string().contains("timed out"), "{err}");
+        // It waited for the cleanup, up to the limit
+        assert!(elapsed >= ISSUE_TIMEOUT + CLEANUP_WAIT, "{elapsed:?}");
+        assert!(elapsed < CALLER_TIMEOUT, "{elapsed:?}");
+
+        // A write in flight gets up to the cleanup timeout, and so does the unsetting
+        tokio::time::timeout(Duration::from_secs(3), cli.wait_for_cleanup())
+            .await
+            .expect("no cleanup must be left running");
+        assert_eq!(tm.set.lock().unwrap().len(), expected_set);
+        assert_eq!(sorted(&tm.unset_started), sorted(&tm.set));
+        assert!(tm.unset.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_issue_ends_on_its_own_when_ca_never_answers() {
+        assert_issuance_ends_on_its_own(Stall::OrderReady, |s| MockTokenManager::new(2, s), 2)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_ends_on_its_own_when_dns_provider_never_answers() {
+        assert_issuance_ends_on_its_own(
+            Stall::Never,
+            |s| MockTokenManager::new(2, s).with_set_gate_closed(),
+            1,
+        )
+        .await;
+    }
+
+    #[test]
+    fn test_dropping_tokens_outside_of_runtime_does_not_panic() {
+        let tm = Arc::new(MockTokenManager::new(0, Arc::new(Notify::new())));
+        let mut tokens = ChallengeTokens::new(
+            tm.clone(),
+            TaskTracker::new(),
+            Arc::default(),
+            Duration::from_secs(1),
+            Span::none(),
+        );
+        tokens.tokens.push(("foo.test".into(), "token".into()));
+
+        drop(tokens);
+        assert!(tm.unset_started.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn test_http_client_timeout() {
