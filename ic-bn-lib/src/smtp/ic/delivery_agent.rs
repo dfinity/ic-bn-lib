@@ -1275,18 +1275,9 @@ impl IcSmtpDeliveryAgent {
 
         // Body is a view into the session buffer, so cloning is cheap.
         let parsed = Arc::new(
-            parse_email_bytes(&message.body)
+            parse_email_bytes(&message.body, self.upload_cfg.max_headers)
                 .map_err(|e| DeliveryError::Permanent(format!("message parsing failed: {e:#}")))?,
         );
-
-        // The session limits the header fields too, but counts them differently
-        if parsed.headers.len() > self.upload_cfg.max_headers {
-            return Err(DeliveryError::Permanent(format!(
-                "too many header fields ({}, max {})",
-                parsed.headers.len(),
-                self.upload_cfg.max_headers
-            )));
-        }
 
         // A single message can be (potentially) destined for several canisters/domains.
         // So we build a map (smtp canister) -> (recipients), keyed by the canister
@@ -3339,23 +3330,33 @@ mod tests {
         };
         let agent = create_chunking_agent(exec.clone(), cfg);
 
-        // A colon-less line ends the session's count, the parser skips it
-        let message = |n| EmailMessage {
-            body: ("From: a@b.c\r\nX\r\n".to_string() + &"a:\r\n".repeat(n) + "\r\nbody").into(),
-            ..big_message(0)
+        // A colon-less line ends the session's count, the parser skips it.
+        // Fields with values that aren't UTF-8 count too, though they're dropped.
+        let message = |n, field: &[u8]| {
+            let mut body = b"From: a@b.c\r\nX\r\n".to_vec();
+            body.extend(field.repeat(n));
+            body.extend_from_slice(b"\r\nbody");
+            EmailMessage {
+                body: body.into(),
+                ..big_message(0)
+            }
         };
 
-        agent
-            .deliver_mail(test_meta(), Arc::new(message(9)))
-            .await
-            .unwrap();
+        for field in [&b"a:\r\n"[..], b"a:\xff\r\n"] {
+            agent
+                .deliver_mail(test_meta(), Arc::new(message(9, field)))
+                .await
+                .unwrap();
 
-        let res = agent.deliver_mail(test_meta(), Arc::new(message(10))).await;
-        assert!(
-            matches!(&res, Err(DeliveryError::Permanent(e)) if e.contains("too many header fields (11, max 10)")),
-            "{res:?}"
-        );
-        assert_eq!(exec.single_shot.lock().unwrap().len(), 1);
+            let res = agent
+                .deliver_mail(test_meta(), Arc::new(message(10, field)))
+                .await;
+            assert!(
+                matches!(&res, Err(DeliveryError::Permanent(e)) if e.contains("too many header fields (11, max 10)")),
+                "{res:?}"
+            );
+        }
+        assert_eq!(exec.single_shot.lock().unwrap().len(), 2);
     }
 
     /// A chunk waiting for an upload permit isn't built yet, so the waiting
