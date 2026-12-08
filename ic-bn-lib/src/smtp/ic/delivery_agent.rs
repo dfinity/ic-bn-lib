@@ -1167,6 +1167,7 @@ impl IcSmtpDeliveryAgent {
         // Check which method should we use to send the message
         let res = match route {
             Route::Reject(e) => Err(e),
+            Route::Stalled => Err(stalled_error(dest.smtp)),
 
             Route::SingleShot(encoded_len) => {
                 self.send_single_shot(dest.smtp, envelope, &parsed, message_id, encoded_len)
@@ -1271,6 +1272,10 @@ enum Route {
     Chunked(Arc<UploadPlan>),
     /// Cannot be delivered - no canister call will be made at all
     Reject(DeliveryError),
+    /// Needs chunking, but the canister recently stalled an upload: rejected
+    /// temporarily, see `StalledCanisters`. Known before anything is sent, so
+    /// the message is sent to no destination at all then.
+    Stalled,
 }
 
 impl Route {
@@ -1278,7 +1283,7 @@ impl Route {
         match self {
             Self::SingleShot(_) => "single_shot",
             Self::Chunked(_) => "chunked",
-            Self::Reject(_) => "rejected",
+            Self::Reject(_) | Self::Stalled => "rejected",
         }
     }
 }
@@ -1407,6 +1412,22 @@ impl IcSmtpDeliveryAgent {
             )
             .await;
 
+        // A destination refused for a stalled upload makes the sender retry the
+        // whole message, until the penalty is over: so it's sent to none of them,
+        // or each retry would deliver it to the others once more. Only the
+        // refused ones go on, for their metrics & notifications.
+        let destinations = if destinations
+            .iter()
+            .any(|(_, _, route)| matches!(route, Route::Stalled))
+        {
+            destinations
+                .into_iter()
+                .filter(|(_, _, route)| matches!(route, Route::Stalled))
+                .collect()
+        } else {
+            destinations
+        };
+
         let meta = Arc::new(meta);
 
         // Deliver the message to all relevant canisters concurrently
@@ -1469,6 +1490,18 @@ impl IcSmtpDeliveryAgent {
             prepared.push((dest.clone(), envelope, caps));
         }
 
+        // Decided once & for all here, after the capabilities were looked up (it could
+        // have stalled an upload meanwhile, & its capabilities then taken for legacy
+        // ones) & before the plan is sized: refused ones aren't part of it, so that
+        // e.g. their envelopes don't decide the chunk size for the others
+        let prepared = prepared
+            .into_iter()
+            .map(|(dest, envelope, caps)| {
+                let caps = caps.filter(|_| !stalled(dest.smtp, &envelope));
+                (dest, envelope, caps)
+            })
+            .collect::<Vec<_>>();
+
         // Everything else that doesn't fit a single call needs a chunking plan
         let needs_chunking = prepared
             .iter()
@@ -1497,14 +1530,9 @@ impl IcSmtpDeliveryAgent {
         prepared
             .into_iter()
             .map(|(dest, envelope, caps)| {
-                let route = match caps {
-                    // Checked again: it could have stalled an upload while the
-                    // capabilities were looked up, & those then taken for legacy ones
-                    Some(caps) if !stalled(dest.smtp, &envelope) => {
-                        self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est)
-                    }
-                    _ => Route::Reject(stalled_error(dest.smtp)),
-                };
+                let route = caps.map_or(Route::Stalled, |caps| {
+                    self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est)
+                });
                 (dest, envelope, route)
             })
             .collect()
@@ -2376,8 +2404,8 @@ mod tests {
         caps_calls: AtomicUsize,
         /// Capability queries fail
         caps_fail: AtomicBool,
-        /// Capability queries wait for `caps_release` after `caps_started`
-        caps_hold: bool,
+        /// Capability queries of this canister wait for `caps_release` after `caps_started`
+        caps_hold: Option<Principal>,
         caps_started: tokio::sync::Notify,
         caps_release: tokio::sync::Notify,
     }
@@ -2465,10 +2493,10 @@ mod tests {
 
         async fn canister_capabilities(
             &self,
-            _canister_id: Principal,
+            canister_id: Principal,
         ) -> Result<SmtpCapabilities, IcSmtpDeliveryAgentError> {
             self.caps_calls.fetch_add(1, Ordering::SeqCst);
-            if self.caps_hold {
+            if self.caps_hold == Some(canister_id) {
                 self.caps_started.notify_one();
                 self.caps_release.notified().await;
             }
@@ -4408,7 +4436,7 @@ mod tests {
         let exec = Arc::new(ChunkingExecutor {
             caps: ChunkingExecutor::chunking_caps(),
             caps_fail: AtomicBool::new(true),
-            caps_hold: true,
+            caps_hold: Some(principal!(STALLING)),
             ..Default::default()
         });
         let agent = Arc::new(create_chunking_agent(exec.clone(), test_upload_cfg()));
@@ -4435,5 +4463,133 @@ mod tests {
         );
         assert_eq!(exec.caps_calls.load(Ordering::SeqCst), 1);
         assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A message for a canister refused for a stalled upload and for a healthy one
+    /// is sent to neither: the sender retries it whole, so the healthy one would get
+    /// it again each time. Messages that fit a single call still go to both.
+    #[tokio::test]
+    async fn test_stalled_destination_holds_back_the_others() {
+        let exec = Arc::new(ChunkingExecutor::with_caps(
+            ChunkingExecutor::chunking_caps(),
+        ));
+        let agent = create_chunking_agent(exec.clone(), test_upload_cfg());
+        agent.stalled_canisters.insert(principal!(STALLING));
+
+        let message = |body_len| EmailMessage {
+            rcpt_to: vec![
+                email!("jane.doe@foo.bar"),
+                email!("b@gjxif-ryaaa-aaaad-ae4ka-cai.icp0.io"),
+            ],
+            ..big_message(body_len)
+        };
+
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(message(300_000)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.contains("did not answer an upload call in time")),
+            "{err:?}"
+        );
+        assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.commit_calls.load(Ordering::SeqCst), 0);
+        assert!(exec.delivered.lock().unwrap().is_empty());
+        assert!(exec.single_shot.lock().unwrap().is_empty());
+
+        agent
+            .deliver_mail(test_meta(), Arc::new(message(1000)))
+            .await
+            .unwrap();
+        assert_eq!(exec.single_shot.lock().unwrap().len(), 2);
+    }
+
+    /// A destination refused for a stalled upload isn't part of the chunking plan,
+    /// also when the penalty starts while its capabilities are looked up: its wider
+    /// envelope would leave too little room in the chunks for the others
+    #[tokio::test]
+    async fn test_stalled_destination_is_left_out_of_the_plan() {
+        let stalling = principal!(STALLING);
+        let healthy = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            caps_hold: Some(stalling),
+            ..Default::default()
+        });
+        let cfg = test_upload_cfg();
+        let agent = create_chunking_agent(exec.clone(), cfg.clone());
+
+        // A header block that leaves just enough room in the chunks
+        let mut raw = "From: a@b.c\r\nSubject: x\r\n".to_string();
+        for i in 0..20 {
+            raw += &format!("X-Pad-{i}: {}\r\n", "x".repeat(10_750));
+        }
+        raw += "\r\n";
+        raw += &"b".repeat(100_000);
+        let raw = bytes::Bytes::from(raw);
+        let parsed = parse_email_bytes(&raw, cfg.max_headers).unwrap();
+
+        let from = email!("john@doe.com");
+        let destination = |smtp, rcpts| Destination {
+            smtp,
+            origins: vec![DestCanister {
+                smtp,
+                orig: smtp,
+                custom_domain: false,
+            }],
+            rcpts,
+        };
+        let wide = (0..300)
+            .map(|i| email!(&format!("r{i}-{}@{stalling}.icp0.io", "x".repeat(40))))
+            .collect();
+        let mapping = AHashMap::from_iter([
+            (stalling, destination(stalling, wide)),
+            (
+                healthy,
+                destination(healthy, vec![email!(&format!("a@{healthy}.icp0.io"))]),
+            ),
+        ]);
+
+        // The premise: only the healthy one's envelope leaves enough room
+        let envelope = |v: &Destination| Envelope {
+            from: from.clone().into(),
+            to: v.rcpts.iter().map(Into::into).collect(),
+        };
+        let (narrow, wide) = (envelope(&mapping[&healthy]), envelope(&mapping[&stalling]));
+        let plan = |envelopes: &[&Envelope]| {
+            plan_chunks(
+                &parsed.headers,
+                envelopes,
+                "mid",
+                &parsed.body,
+                cfg.max_ingress_size,
+                cfg.chunk_size,
+            )
+        };
+        assert!(plan(&[&narrow]).is_ok());
+        assert!(matches!(
+            plan(&[&narrow, &wide]),
+            Err(UploadPlanError::HeadersTooLarge { .. })
+        ));
+
+        // It stalls an upload while its capabilities are looked up
+        let penalize = async {
+            exec.caps_started.notified().await;
+            agent.stalled_canisters.insert(stalling);
+            exec.caps_release.notify_one();
+        };
+        let (routes, ()) = tokio::join!(
+            agent.plan_destinations(&mapping, &parsed, "mid", &from, raw.len() as u64),
+            penalize
+        );
+
+        assert_eq!(routes.len(), 2);
+        for (dest, _, route) in routes {
+            if dest.smtp == healthy {
+                assert!(matches!(route, Route::Chunked(_)), "{route:?}");
+            } else {
+                assert!(matches!(route, Route::Stalled), "{route:?}");
+            }
+        }
     }
 }
