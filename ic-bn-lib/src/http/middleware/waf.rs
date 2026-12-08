@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cell::OnceCell,
-    fmt,
+    fmt, iter,
     net::IpAddr,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
@@ -473,6 +473,12 @@ fn legacy_host<T>(req: &Request<T>) -> &str {
 /// on the host. More is unusual and would make matching expensive, so it's rejected.
 const MAX_NAMED_HOSTS: usize = 16;
 
+/// Maximum bytes in the spellings of the request's path & query that the rules could match
+/// (see `Ruleset::exceeds_spelling_budget`), more is rejected rather than matched in fewer
+/// spellings. Fits any URI up to 7 KiB however it's encoded, and any URI without `%` and `+`
+/// (`http` takes up to 64 KiB), while a short encoded one can't make matching expensive.
+const MAX_SPELLING_BYTES: usize = 512 * 1024;
+
 /// Returns the hosts that the request names, as received: the elements of each
 /// `X-Forwarded-Host` value, each `Host` value and the URI authority.
 ///
@@ -536,13 +542,31 @@ struct Spellings<'a> {
 /// the legacy spellings, no rule restricts less or exempts more, and the other spellings
 /// close the bypasses through the different spellings of the same host or path.
 ///
-/// Computed lazily and once per request, so that the rules share them.
+/// Computed lazily and once per request, so that the rules share them. Except the paths with
+/// the query, which are put together while matching (see `match_paths_with_query`).
 struct Target<'a, T> {
     req: &'a Request<T>,
     hosts: OnceCell<Spellings<'a>>,
     paths: OnceCell<Spellings<'a>>,
     queries: OnceCell<Spellings<'a>>,
-    paths_with_query: OnceCell<Spellings<'a>>,
+}
+
+/// Upper bound of the number of `Target::paths` of the path
+fn max_paths(path: &str) -> usize {
+    if path.contains('%') { 4 } else { 2 }
+}
+
+/// Upper bound of the number of `Target::queries` of the query
+fn max_queries(query: &str) -> usize {
+    // Each decoded as is and normalized
+    let decoded = if has_encoded(query.as_bytes(), b"&=") {
+        6
+    } else {
+        2
+    };
+
+    1 + usize::from(query.contains('%')) * (1 + decoded)
+        + usize::from(query.contains('+')) * decoded
 }
 
 impl<'a, T> Target<'a, T> {
@@ -552,7 +576,6 @@ impl<'a, T> Target<'a, T> {
             hosts: OnceCell::new(),
             paths: OnceCell::new(),
             queries: OnceCell::new(),
-            paths_with_query: OnceCell::new(),
         }
     }
 
@@ -668,26 +691,36 @@ impl<'a, T> Target<'a, T> {
         })
     }
 
-    /// Same as `paths`, and each of them with each of `queries`
-    fn paths_with_query(&self) -> &Spellings<'a> {
-        self.paths_with_query.get_or_init(|| {
-            let paths = &self.paths().required;
-            if self.req.uri().query().is_none() {
-                return Spellings {
-                    required: paths.clone(),
-                    other: vec![],
-                };
-            }
+    /// Matches the regex like `Match::spellings` against the required spellings that are
+    /// each of `paths`, and each of them with each of `queries` if there's a query.
+    /// These are put together one at a time in the same buffer, and only until the outcome is
+    /// known, since there can be as many as the paths times the queries.
+    fn match_paths_with_query(&self, re: &Regex) -> Match {
+        let queries = self.req.uri().query().map(|_| &self.queries().required);
+        let (mut any, mut all) = (false, true);
+        let mut buf = String::new();
 
-            let with_query = paths
-                .iter()
-                .cartesian_product(&self.queries().required)
-                .map(|(path, query)| Cow::Owned(format!("{path}?{query}")));
-            Spellings {
-                required: dedup(paths.iter().cloned().chain(with_query).collect()),
-                other: vec![],
+        for path in &self.paths().required {
+            let with_query = queries.into_iter().flatten().map(|query| {
+                buf.clear();
+                buf.push_str(path);
+                buf.push('?');
+                buf.push_str(query);
+                re.is_match(&buf)
+            });
+
+            for matched in iter::once(re.is_match(path)).chain(with_query) {
+                any |= matched;
+                all &= matched;
+
+                // Some match and some don't, which can't change
+                if any && !all {
+                    return Match::Partial;
+                }
             }
-        })
+        }
+
+        if all { Match::Full } else { Match::No }
     }
 }
 
@@ -737,9 +770,10 @@ pub struct RequestMatcher {
     /// Unless there's a `query` matcher, also against each of these with each spelling of
     /// the query (see `query`), see `Target` for how these combine. E.g. `^/health$` doesn't
     /// exempt `/health?x`: add a `query` matcher to match the path alone, like `^$` (no query)
-    /// or `.*` (any).
+    /// or `.*` (any). Write the query part of such a rule like for `query`.
     /// Requests whose target isn't an absolute path (see `is_valid_request_target`)
-    /// are rejected if any rule matches on the path or the host.
+    /// are rejected if any rule matches on the path or the host, and the ones with too many
+    /// bytes in all the spellings (see `MAX_SPELLING_BYTES`) if any matches on the path or query.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub path: Option<Regex>,
     /// Matched against the query string without the leading `?`: as received, fully decoded
@@ -748,6 +782,12 @@ pub struct RequestMatcher {
     /// Each as is and normalized like the path, and the decoded ones also with `+` as a space.
     /// See `Target` for how these combine. Requests without a query are matched as an empty
     /// string.
+    ///
+    /// Write the rules for the query as the form parsers see it, like `id=x%26y&debug=1=2`:
+    /// the names & values decoded, with an `=` in a value as is, and an `&` in a name or value
+    /// (or an `=` in a name) as `%26` (`%3D`). A rule that expects some fields encoded and
+    /// others decoded (e.g. `%3D` in one value and `=` in another) can't be matched
+    /// consistently, since a client can encode each field either way.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub query: Option<Regex>,
     #[serde_as(as = "Option<Vec<DisplayFromStr>>")]
@@ -807,12 +847,12 @@ impl RequestMatcher {
 
         // Check if path matches
         if let Some(v) = &self.path {
-            let paths = if self.query.is_none() {
-                target.paths_with_query()
+            let matched = if self.query.is_none() {
+                target.match_paths_with_query(v)
             } else {
-                target.paths()
+                Match::spellings(v, target.paths())
             };
-            result = result.min(Match::spellings(v, paths));
+            result = result.min(matched);
             if result == Match::No {
                 return result;
             }
@@ -1300,6 +1340,39 @@ impl Ruleset {
         self.request_matchers().any(|x| x.host.is_some())
     }
 
+    /// Returns `true` if the spellings of the request's path & query (see `Target`) that a rule
+    /// could match have more than `MAX_SPELLING_BYTES`, if any of the rules matches on them.
+    /// Estimated from above without computing them: each spelling has at most as many bytes
+    /// as the path or the query as received.
+    fn exceeds_spelling_budget<B>(&self, req: &Request<B>) -> bool {
+        let (path, query) = (req.uri().path(), req.uri().query());
+        let (n_paths, n_queries) = (max_paths(path), query.map_or(1, max_queries));
+
+        // The rules on the path with a query matcher, on the query, and on the path without one,
+        // which is matched with each query too (see `RequestMatcher::matches`)
+        let paths = n_paths * path.len();
+        let queries = n_queries * query.map_or(0, str::len);
+        let paths_with_query =
+            paths + query.map_or(0, |x| n_paths * n_queries * (path.len() + 1 + x.len()));
+
+        // Then it doesn't matter which of them the rules match
+        if paths + queries + paths_with_query <= MAX_SPELLING_BYTES {
+            return false;
+        }
+
+        let (mut has_paths, mut has_queries, mut has_paths_with_query) = (false, false, false);
+        for v in self.request_matchers() {
+            has_paths |= v.path.is_some() && v.query.is_some();
+            has_queries |= v.query.is_some();
+            has_paths_with_query |= v.path.is_some() && v.query.is_none();
+        }
+
+        usize::from(has_paths) * paths
+            + usize::from(has_queries) * queries
+            + usize::from(has_paths_with_query) * paths_with_query
+            > MAX_SPELLING_BYTES
+    }
+
     /// Evaluate given request against ruleset
     fn evaluate_request<B>(&self, req: &Request<B>) -> Decision {
         // Paths with dot-segments can't be matched unambiguously: the router and the backends
@@ -1319,6 +1392,11 @@ impl Ruleset {
         // Each of these is matched, see `Target`
         if named_hosts(req).nth(MAX_NAMED_HOSTS).is_some() && self.has_host_rules() {
             return Decision::Block(StatusCode::BAD_REQUEST);
+        }
+
+        // Each of these too, so too many bytes in them are rejected
+        if self.exceeds_spelling_budget(req) {
+            return Decision::Block(StatusCode::URI_TOO_LONG);
         }
 
         let Some(v) = &self.requests else {
@@ -3170,6 +3248,173 @@ mod test {
         let ruleset =
             parse_ruleset(b"requests:\n- match:\n    path: ^/admin$\n  action: block\n").unwrap();
         assert_eq!(ruleset.evaluate_request(&req(1000)), Decision::Pass);
+    }
+
+    #[test]
+    fn test_spelling_budget() {
+        // Every spelling of the query differs (see `max_queries`)
+        let encoded = "a%3Db=%2561%26%3Dx+y&";
+        // 42 KB, in 14 spellings
+        let oversized = encoded.repeat(2000);
+        // 10 KB in 4 spellings, with a 1.5 KB query in 14
+        let (path, query) = (
+            format!("/{}", "a%2561%2F/".repeat(1000)),
+            "x=%2561+%26%3d&".repeat(100),
+        );
+
+        // (rule, path & query, whether it's rejected)
+        for (matcher, uri, rejected) in [
+            ("query: ^admin", format!("/?{oversized}"), true),
+            ("path: ^/admin", format!("/?{oversized}"), true),
+            (
+                "path: ^/admin\n    query: ^admin",
+                format!("/?{oversized}"),
+                true,
+            ),
+            // Without rules on the path or the query
+            ("host: ^admin", format!("/?{oversized}"), false),
+            ("methods: [POST]", format!("/?{oversized}"), false),
+            // Only the rules on the path without a query matcher match each path with the query
+            ("path: ^/admin", format!("{path}?{query}"), true),
+            ("query: ^admin", format!("{path}?{query}"), false),
+            (
+                "path: ^/admin\n    query: ^admin",
+                format!("{path}?{query}"),
+                false,
+            ),
+            // A long query without encodings, or a shorter one with all of them
+            (
+                "path: ^/admin",
+                format!("/foo?{}", "k=v&".repeat(15000)),
+                false,
+            ),
+            (
+                "query: ^admin",
+                format!("/foo?{}", "k=v&".repeat(15000)),
+                false,
+            ),
+            (
+                "path: ^/admin",
+                format!("/%66oo?{}", encoded.repeat(300)),
+                false,
+            ),
+        ] {
+            let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                let req = request_with_query(version, &uri);
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    if rejected {
+                        Decision::Block(StatusCode::URI_TOO_LONG)
+                    } else {
+                        Decision::Pass
+                    },
+                    "{matcher} {version:?} {}",
+                    uri.len()
+                );
+            }
+        }
+
+        // 7 KiB however it's encoded, with rules on each of the spellings
+        let ruleset = parse_ruleset(
+            b"requests:
+- match:
+    path: ^/admin
+  action: block
+- match:
+    query: ^admin
+  action: block
+- match:
+    path: ^/admin
+    query: ^admin
+  action: block
+",
+        )
+        .unwrap();
+        let uri = format!("/%66oo?{}", encoded.repeat(341));
+        assert_eq!(uri.len(), 7 * 1024);
+        let req = request_with_query(Version::HTTP_11, &uri);
+        assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
+    }
+
+    #[test]
+    fn test_max_spellings() {
+        // The estimates of `Ruleset::exceeds_spelling_budget` are upper bounds
+        for query in [
+            "",
+            "a=b",
+            "a=%62",
+            "a=b+c",
+            "a=%62+c",
+            "a%3Db=%2561%26%3Dx+y",
+            "k=a%3Db&%2564ebug=1%3d2",
+            "x=%FF%E2%82+%26",
+            "%%%2+%2B+",
+        ] {
+            let req = Request::builder()
+                .uri(format!("/?{query}"))
+                .body(())
+                .unwrap();
+            let target = Target::new(&req);
+            let v = &target.queries().required;
+            assert!(v.len() <= max_queries(query), "{query}: {v:?}");
+            assert!(v.iter().all(|x| x.len() <= query.len()), "{query}: {v:?}");
+        }
+
+        for path in [
+            "/",
+            "/a//b",
+            "/a/./b/..",
+            "/%61",
+            "/a%2Fb/%2e%2E/c",
+            "/%FF%E2%82",
+            "/%2561",
+        ] {
+            let req = Request::builder().uri(path).body(()).unwrap();
+            let target = Target::new(&req);
+            let v = &target.paths().required;
+            assert!(v.len() <= max_paths(path), "{path}: {v:?}");
+            assert!(v.iter().all(|x| x.len() <= path.len()), "{path}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn test_match_paths_with_query() {
+        // Same as matching each path, and each with each query, like `Match::spellings` does it
+        for uri in [
+            "/admin",
+            "/admin?",
+            "/admin?x=1",
+            "//admin?%61=1",
+            "/%61dmin?a%3Db=%2561%26%3Dx+y",
+            "/public?admin",
+        ] {
+            let req = Request::builder().uri(uri).body(()).unwrap();
+            let target = Target::new(&req);
+
+            let paths = &target.paths().required;
+            let mut required = paths.clone();
+            if req.uri().query().is_some() {
+                for (path, query) in paths.iter().cartesian_product(&target.queries().required) {
+                    required.push(Cow::Owned(format!("{path}?{query}")));
+                }
+            }
+            let spellings = Spellings {
+                required,
+                other: vec![],
+            };
+
+            for re in ["^/admin", "^/admin$", "admin", "=1", "^$", ".*", "a b", "x"] {
+                let re = Regex::new(re).unwrap();
+                assert_eq!(
+                    target.match_paths_with_query(&re),
+                    Match::spellings(&re, &spellings),
+                    "{uri} {re}"
+                );
+            }
+        }
     }
 
     #[test]
