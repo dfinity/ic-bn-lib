@@ -368,8 +368,14 @@ fn percent_decode(b: &[u8]) -> Vec<u8> {
 
 /// Same as `percent_decode`, but leaves the escapes of the given bytes as they are
 fn percent_decode_except(b: &[u8], keep: &[u8]) -> Vec<u8> {
-    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
     let mut decoded = Vec::with_capacity(b.len());
+    percent_decode_into(&mut decoded, b, keep);
+    decoded
+}
+
+/// Same as `percent_decode_except`, but appends to the given buffer
+fn percent_decode_into(decoded: &mut Vec<u8>, b: &[u8], keep: &[u8]) {
+    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
 
     let mut i = 0;
     while i < b.len() {
@@ -390,6 +396,31 @@ fn percent_decode_except(b: &[u8], keep: &[u8]) -> Vec<u8> {
 
         decoded.push(b[i]);
         i += 1;
+    }
+}
+
+/// Decodes the query like the form parsers see it: they split it into the fields on `&`,
+/// each field into the name & value on the first `=`, and decode those. So the encoded `&` and
+/// `=` in the names and the encoded `&` in the values are left as they are, since they'd be
+/// taken for separators otherwise, while an `=` in a value is unambiguous.
+fn form_decode(query: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(query.len());
+
+    for (i, field) in query.split(|x| *x == b'&').enumerate() {
+        if i > 0 {
+            decoded.push(b'&');
+        }
+
+        let (name, value) = field
+            .iter()
+            .position(|x| *x == b'=')
+            .map_or((field, None), |i| (&field[..i], Some(&field[i + 1..])));
+
+        percent_decode_into(&mut decoded, name, b"&=");
+        if let Some(v) = value {
+            decoded.push(b'=');
+            percent_decode_into(&mut decoded, v, b"&");
+        }
     }
 
     decoded
@@ -583,12 +614,14 @@ impl<'a, T> Target<'a, T> {
         })
     }
 
-    /// Query as received (empty if there's none), the decoded query as is and normalized
-    /// (like `paths` does it, so encoded twice is decoded for the unreserved characters),
-    /// and the same with `+` as a space, like the form parsers do it. Each decoded fully, and
-    /// also without the encoded separators (`&` and `=`) if there are any: the form parsers
-    /// split the query before decoding the names & values, so these are data for them.
-    /// All of them are required: the backends could decode the query in any of these ways.
+    /// Query (empty if there's none) as received, and decoded: fully, like the form parsers see
+    /// it (see `form_decode`), and all but the encoded separators (`&` and `=`), the last two
+    /// only if there are any. The latter keeps an encoded `=` in a value, which the form parsers
+    /// decode, for the rules that expect it encoded (like `k=[^=&]*&`). The decoded ones also
+    /// with `+` as a space, like the form parsers do it. Each of them as is and normalized
+    /// (see `decode_unreserved`), like `paths` does it: so the hex case doesn't matter, and
+    /// encoded twice is decoded for the unreserved characters. All of them are required:
+    /// the backends could decode the query in any of these ways.
     fn queries(&self) -> &Spellings<'a> {
         const SEPARATORS: &[u8] = b"&=";
 
@@ -597,11 +630,17 @@ impl<'a, T> Target<'a, T> {
             let mut required = vec![Cow::Borrowed(query)];
             let has_separators = has_encoded(query.as_bytes(), SEPARATORS);
 
+            if let Cow::Owned(v) = decode_unreserved(query) {
+                required.push(Cow::Owned(v));
+            }
+
             // Decoded as is and normalized
             let mut push_decoded = |v: &str| {
+                let v = v.as_bytes();
                 let decoded = [
-                    Some(percent_decode(v.as_bytes())),
-                    has_separators.then(|| percent_decode_except(v.as_bytes(), SEPARATORS)),
+                    Some(percent_decode(v)),
+                    has_separators.then(|| form_decode(v)),
+                    has_separators.then(|| percent_decode_except(v, SEPARATORS)),
                 ];
 
                 for v in decoded.into_iter().flatten() {
@@ -704,8 +743,9 @@ pub struct RequestMatcher {
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub path: Option<Regex>,
     /// Matched against the query string without the leading `?`: as received, fully decoded
-    /// (e.g. `%3D` to `=`) as is and normalized like the path, and the same with `+` as a space.
-    /// Each also decoded except the encoded `&` and `=`, which the form parsers take for data.
+    /// (e.g. `%3D` to `=`), decoded like the form parsers see it (the encoded `&` and `=` that
+    /// they take for data are left as they are), and decoded except all the encoded `&` and `=`.
+    /// Each as is and normalized like the path, and the decoded ones also with `+` as a space.
     /// See `Target` for how these combine. Requests without a query are matched as an empty
     /// string.
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -3292,6 +3332,56 @@ mod test {
                 "q=a%26b&%64ebug=1+2",
                 true,
             ),
+            // Mixed: the form parsers take an encoded `&` for data, and `=` in a value too
+            (
+                "query: '^id=[^&]*&debug=1=2$'",
+                "id=x%26y&%64ebug=1%3D2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1=2$'",
+                "%69d=x%26y&%2564ebug=1%3d2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1=2$'",
+                "id=x%26y%26%64ebug=1%3D2",
+                false,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1=2 3$'",
+                "id=x%26y&%64ebug=1%3D2+3",
+                true,
+            ),
+            // ... but an `=` in a name for a separator
+            (
+                "query: '^a%3Db=x=y&debug=1$'",
+                "a%3Db=x%3Dy&%64ebug=1",
+                true,
+            ),
+            // Only all but the encoded separators decoded, and normalized, has `k=a%3Db&debug=1`
+            ("query: '^k=[^=&]*&debug=1$'", "k=a%3Db&%2564ebug=1", true),
+            // The hex case doesn't matter for the rules with encoded characters
+            ("query: ^q=a%2Fb$", "q=a%2fb", true),
+            ("query: ^q=a%2Fb$", "q=%61%2fb", true),
+            ("query: ^q=a%2Fb$", "q=a%2fc", false),
+            // The legacy path with the query
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1=2$'",
+                "id=x%26y&%64ebug=1%3D2",
+                true,
+            ),
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1=2$'",
+                "id=x%26y%26%64ebug=1%3D2",
+                false,
+            ),
+            (
+                "path: '^/foo\\?a%3Db=x=y&debug=1$'",
+                "a%3Db=x%3Dy&%64ebug=1",
+                true,
+            ),
+            ("path: ^/foo\\?q=a%2Fb$", "q=a%2fb", true),
         ] {
             let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
             let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
@@ -3401,9 +3491,17 @@ mod test {
             ("query: .*", "/?id=x%26y&%64ebug=1%2F2", true),
             ("query: '^id=x(?:%26|&)y$'", "/?id=x%26y", true),
             ("query: '^a=(?:&1|%26%31)$'", "/?a=%26%31", false),
+            // ... and the one the form parsers see (`a=%26=`)
+            ("query: '^a=(?:%26%3D|&=|%26=)$'", "/?a=%26%3D", true),
+            ("query: '^a=(?:%26%3D|&=)$'", "/?a=%26%3D", false),
+            // ... and the normalized one (`q=a%2Fb`)
+            ("query: '(?i)^q=(?:a%2fb|a/b)$'", "/?q=a%2fb", true),
+            ("query: '^q=(?:a%2fb|a/b)$'", "/?q=a%2fb", false),
             // The legacy path with the query
             ("path: '^/a(?:\\?id=x(?:%26|&)y)?$'", "/a?id=x%26y", true),
             ("path: '^/a(?:\\?a=(?:&1|%26%31))?$'", "/a?a=%26%31", false),
+            ("path: '^/a(?:\\?a=(?:%26%3D|&=))?$'", "/a?a=%26%3D", false),
+            ("path: '^/a(?:\\?q=(?:a%2fb|a/b))?$'", "/a?q=a%2fb", false),
             ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=1", true),
             ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=%31", false),
             ("path: '^/admin(?:\\?id=[^&]*)?$'", "/admin?id=x", true),
