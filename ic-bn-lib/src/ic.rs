@@ -2,7 +2,11 @@ use ahash::{AHashMap, AHashSet};
 use async_trait::async_trait;
 use candid::Principal;
 use futures::StreamExt;
-use ic_agent::{Agent, AgentError, agent::SubnetType, hash_tree::SubtreeLookupResult};
+use ic_agent::{
+    Agent, AgentError, Certificate,
+    agent::SubnetType,
+    hash_tree::{HashTree, HashTreeNode, LookupResult, SubtreeLookupResult},
+};
 
 /// Represents a single canister range of a subnet.
 /// start & end are inclusive.
@@ -23,12 +27,14 @@ pub struct SubnetData {
 #[async_trait]
 pub trait AgentExt {
     /// Returns the list of all subnet IDs as reported by the NNS state tree.
+    /// Fails if the certificate doesn't show that the list is complete.
     async fn fetch_subnet_ids(
         &self,
         root_subnet_id: Principal,
     ) -> Result<AHashSet<Principal>, AgentError>;
 
-    /// Returns a [`SubnetData`] struct that contains the subnet type and its canister ranges
+    /// Returns a [`SubnetData`] struct that contains the subnet type and its canister ranges.
+    /// Fails if the certificate doesn't show that the ranges are complete.
     async fn fetch_subnet_data(&self, subnet_id: &Principal) -> Result<SubnetData, AgentError>;
 
     /// Fetches all subnet IDs & their data concurrently. Shortcut for `fetch_subnet_ids` + `fetch_subnet_data`.
@@ -63,15 +69,18 @@ impl AgentExt for Agent {
             ));
         };
 
-        // list_paths() returns one entry per leaf, so the same subnet ID appears
-        // multiple times (once per sub-key: "type", "public_key", "node/...",
-        // etc.).  The AHashSet deduplicates them.
-        let subnet_ids = subnet_tree
-            .list_paths()
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                Principal::try_from_slice(p[0].as_bytes()).map_err(|e| {
+        // Only the labels at this level matter: each one certifies a subnet. What's below
+        // them isn't needed here, and honest replicas prune parts of it anyway
+        // (`canister_ranges` of non-NNS subnets), so it's not checked.
+        let subnet_ids = labeled_entries(&subnet_tree)
+            .map_err(|e| {
+                AgentError::MessageError(format!(
+                    "Unable to list subnets in the NNS state tree: {e}"
+                ))
+            })?
+            .into_iter()
+            .map(|(id, _)| {
+                Principal::try_from_slice(id).map_err(|e| {
                     AgentError::MessageError(format!(
                         "Malformed subnet ID in the NNS state tree: {e:#}"
                     ))
@@ -83,25 +92,40 @@ impl AgentExt for Agent {
     }
 
     async fn fetch_subnet_data(&self, subnet_id: &Principal) -> Result<SubnetData, AgentError> {
-        let subnet = self
-            .fetch_subnet_by_id(subnet_id)
+        // Same request as `Agent::fetch_subnet_by_id()` makes, but parsed here since it lists
+        // the canister range shards with `list_paths()`, which skips the pruned ones.
+        let cert = self
+            .read_subnet_state_raw(
+                vec![
+                    vec!["canister_ranges".into(), subnet_id.as_slice().into()],
+                    vec!["subnet".into(), subnet_id.as_slice().into()],
+                ],
+                *subnet_id,
+            )
             .await
             .map_err(|e| AgentError::MessageError(format!("Failed to fetch subnet info: {e:#}")))?;
 
-        let ranges = subnet
-            .iter_canister_ranges()
-            .map(|r| CanisterRange {
-                start: *r.start(),
-                end: *r.end(),
-            })
-            .collect();
-
-        let Some(subnet_type) = subnet.subnet_type().cloned() else {
-            return Err(AgentError::MessageError("Missing subnet type".into()));
+        let type_path = [b"subnet".as_ref(), subnet_id.as_slice(), b"type"];
+        let subnet_type = match cert.tree.lookup_path(type_path) {
+            LookupResult::Found(v) => match std::str::from_utf8(v)? {
+                "system" => SubnetType::System,
+                "application" => SubnetType::Application,
+                "verified_application" => SubnetType::VerifiedApplication,
+                "cloud_engine" => SubnetType::CloudEngine,
+                other => SubnetType::Unknown(other.into()),
+            },
+            LookupResult::Absent => {
+                return Err(AgentError::MessageError("Missing subnet type".into()));
+            }
+            LookupResult::Unknown | LookupResult::Error => {
+                return Err(AgentError::MessageError(
+                    "Subnet type is not readable from the certificate".into(),
+                ));
+            }
         };
 
         Ok(SubnetData {
-            ranges,
+            ranges: canister_ranges(&cert, subnet_id)?,
             subnet_type,
         })
     }
@@ -127,6 +151,87 @@ impl AgentExt for Agent {
     }
 }
 
+type Node = HashTreeNode<Vec<u8>>;
+
+/// Returns the labeled entries of a map-like node of a certified tree (e.g. the subnets
+/// under `/subnet`), without descending into them.
+///
+/// Fails if any branch at this level is pruned: a responder can replace branches of a
+/// certified tree with their hashes without invalidating the signature, and the entries
+/// hidden that way can't be told apart from absent ones. `HashTree::list_paths()` just
+/// skips them.
+fn labeled_entries(tree: &HashTree<Vec<u8>>) -> Result<Vec<(&[u8], &Node)>, &'static str> {
+    let mut entries = vec![];
+    // Iterate rather than recurse: the tree's shape is up to whoever produced it
+    let mut stack: Vec<&Node> = vec![tree.as_ref()];
+
+    while let Some(node) = stack.pop() {
+        match node {
+            HashTreeNode::Empty() => {}
+            HashTreeNode::Fork(f) => {
+                // Right first, so that the entries come out in the tree order
+                stack.push(&f.1);
+                stack.push(&f.0);
+            }
+            HashTreeNode::Labeled(label, node) => entries.push((label.as_bytes(), &**node)),
+            HashTreeNode::Pruned(_) => return Err("some entries are pruned"),
+            HashTreeNode::Leaf(_) => return Err("unexpected leaf among the entries"),
+        }
+    }
+
+    Ok(entries)
+}
+
+/// Returns all canister ranges of the subnet from its certificate
+fn canister_ranges(
+    cert: &Certificate,
+    subnet_id: &Principal,
+) -> Result<Vec<CanisterRange>, AgentError> {
+    let parse = |v: &[u8]| {
+        serde_cbor::from_slice::<Vec<(Principal, Principal)>>(v)
+            .map_err(AgentError::InvalidCborData)
+    };
+
+    // The flat list is a single leaf, so it's either there in full or not at all.
+    // V3 replicas only keep it for the NNS subnet, the others need the sharded one.
+    let flat_path = [b"subnet".as_ref(), subnet_id.as_slice(), b"canister_ranges"];
+    let shards_path = [b"canister_ranges".as_ref(), subnet_id.as_slice()];
+
+    let mut ranges = if let LookupResult::Found(v) = cert.tree.lookup_path(flat_path) {
+        parse(v)?
+    } else {
+        let SubtreeLookupResult::Found(shards) = cert.tree.lookup_subtree(shards_path) else {
+            return Err(AgentError::MessageError(
+                "Canister ranges not found in the certificate".into(),
+            ));
+        };
+
+        let shards = labeled_entries(&shards).map_err(|e| {
+            AgentError::MessageError(format!("Unable to list canister range shards: {e}"))
+        })?;
+
+        let mut ranges = vec![];
+        for (_, shard) in shards {
+            // A shard with pruned contents hides its ranges just as well
+            let HashTreeNode::Leaf(v) = shard else {
+                return Err(AgentError::MessageError(
+                    "Canister range shard is pruned or malformed".into(),
+                ));
+            };
+            ranges.extend(parse(v)?);
+        }
+        ranges
+    };
+
+    // Same order as `Agent::fetch_subnet_by_id()` returns them in
+    ranges.sort_unstable();
+
+    Ok(ranges
+        .into_iter()
+        .map(|(start, end)| CanisterRange { start, end })
+        .collect())
+}
+
 /// Default value of replica's ingress size
 pub const DEFAULT_MAX_INGRESS_MESSAGE_SIZE: usize = 2 * 1024 * 1024; // 2_097_152
 
@@ -146,7 +251,7 @@ mod test {
     use ic_agent::{
         Certificate,
         export::serde_bytes,
-        hash_tree::{HashTree, empty, fork, label, leaf},
+        hash_tree::{HashTree, empty, fork, label, leaf, pruned},
     };
     use ic_verify_bls_signature::PrivateKey;
     use tokio::net::TcpListener;
@@ -409,5 +514,254 @@ mod test {
                 }],
             }
         );
+    }
+
+    fn now_ns() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    /// Returns an `Agent` that gets `served` in response to every request, under a
+    /// certificate signed for `full`. That's what a responder can do with a genuine
+    /// certificate: prune branches of it, which keeps the root hash and so the signature.
+    async fn agent_serving(full: Tree, served: Tree) -> Agent {
+        assert_eq!(
+            served.digest(),
+            full.digest(),
+            "the served tree must be a pruned view of the signed one"
+        );
+
+        let (root_key, mut cert) = certify(full);
+        cert.tree = served;
+        let url = spawn_fake_replica(read_state_response_body(&cert)).await;
+
+        let agent = Agent::builder().with_url(&url).build().unwrap();
+        agent.set_root_key(root_key);
+        agent
+    }
+
+    /// `/subnet/<id>` contents, with `canister_ranges` pruned as V3 replicas do for
+    /// non-NNS subnets if `prune_ranges` is set.
+    fn subnet_inner(subnet_type: &str, prune_ranges: bool) -> Tree {
+        let ranges = label(b"canister_ranges".to_vec(), leaf(vec![0x80]));
+        let ranges = if prune_ranges {
+            pruned(ranges.digest())
+        } else {
+            ranges
+        };
+
+        fork(
+            fork(
+                fork(ranges, label(b"node".to_vec(), empty())),
+                label(b"public_key".to_vec(), leaf(vec![9, 9, 9])),
+            ),
+            label(b"type".to_vec(), leaf(subnet_type.as_bytes().to_vec())),
+        )
+    }
+
+    #[tokio::test]
+    async fn fetch_subnet_ids_returns_all_subnets() {
+        let root_subnet_id = Principal::from_slice(&[0xaa; 10]);
+        let ids = [0x01, 0x02, 0x03].map(|x| Principal::from_slice(&[x; 10]));
+        let now = now_ns();
+
+        let state = |subnets: [Tree; 3]| {
+            let [a, b, c] = subnets;
+            tree_of(vec![
+                (b"subnet".to_vec(), fork(fork(a, b), c)),
+                (b"time".to_vec(), leaf(leb128(now))),
+            ])
+        };
+        let subnet = |i: usize, inner: Tree| label(ids[i].as_slice().to_vec(), inner);
+
+        let full = state([
+            subnet(0, subnet_inner("system", false)),
+            subnet(1, subnet_inner("application", false)),
+            subnet(2, subnet_inner("cloud_engine", false)),
+        ]);
+
+        let served = [
+            ("unpruned", full.clone()),
+            (
+                // What an honest V3 replica returns for /subnet
+                "canister ranges pruned",
+                state([
+                    subnet(0, subnet_inner("system", false)),
+                    subnet(1, subnet_inner("application", true)),
+                    subnet(2, subnet_inner("cloud_engine", true)),
+                ]),
+            ),
+            (
+                // The label alone certifies that the subnet exists
+                "a subnet's contents pruned",
+                state([
+                    subnet(0, subnet_inner("system", false)),
+                    subnet(1, pruned(subnet_inner("application", false).digest())),
+                    subnet(2, subnet_inner("cloud_engine", false)),
+                ]),
+            ),
+        ];
+
+        for (name, served) in served {
+            let agent = agent_serving(full.clone(), served).await;
+            let res = agent.fetch_subnet_ids(root_subnet_id).await.unwrap();
+            assert_eq!(res, AHashSet::from_iter(ids), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_subnet_ids_rejects_pruned_subnets() {
+        let root_subnet_id = Principal::from_slice(&[0xaa; 10]);
+        let ids = [0x01, 0x02, 0x03].map(|x| Principal::from_slice(&[x; 10]));
+        let now = now_ns();
+
+        let state = |subnets: Tree| {
+            tree_of(vec![
+                (b"subnet".to_vec(), subnets),
+                (b"time".to_vec(), leaf(leb128(now))),
+            ])
+        };
+
+        let subnet = |i: usize, subnet_type: &str| {
+            label(ids[i].as_slice().to_vec(), subnet_inner(subnet_type, i > 0))
+        };
+        let a = subnet(0, "system");
+        let b = subnet(1, "application");
+        let c = subnet(2, "cloud_engine");
+
+        let full = state(fork(fork(a.clone(), b.clone()), c.clone()));
+
+        let served = [
+            (
+                "one subnet pruned",
+                state(fork(fork(a.clone(), pruned(b.digest())), c.clone())),
+            ),
+            (
+                "a fork of two subnets pruned",
+                state(fork(pruned(fork(a.clone(), b.clone()).digest()), c.clone())),
+            ),
+            (
+                "the whole list pruned",
+                state(pruned(fork(fork(a.clone(), b.clone()), c.clone()).digest())),
+            ),
+        ];
+
+        for (name, served) in served {
+            let agent = agent_serving(full.clone(), served).await;
+
+            // Failing for any other reason (e.g. the signature) would prove nothing
+            let err = agent.fetch_subnet_ids(root_subnet_id).await.unwrap_err();
+            assert!(err.to_string().contains("pruned"), "{name}: {err}");
+
+            let res = agent.fetch_all_subnets_data(root_subnet_id, None).await;
+            let err = res.unwrap_err();
+            assert!(err.to_string().contains("pruned"), "{name}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_subnet_data_requires_all_range_shards() {
+        let subnet_id = Principal::from_slice(&[0x03; 10]);
+        let range = |a: u8, b: u8| {
+            (
+                Principal::from_slice(&[a; 10]),
+                Principal::from_slice(&[b; 10]),
+            )
+        };
+        let ranges = [range(0x00, 0x0f), range(0x20, 0x2f), range(0x40, 0x4f)];
+        let now = now_ns();
+
+        // Shards are labeled by the first canister ID they contain
+        let shard_leaf =
+            |ranges: &[(Principal, Principal)]| leaf(serde_cbor::to_vec(&ranges).unwrap());
+        let shard = |ranges: &[(Principal, Principal)]| {
+            label(ranges[0].0.as_slice().to_vec(), shard_leaf(ranges))
+        };
+        let shard_1 = shard(&ranges[..2]);
+        let shard_2 = shard(&ranges[2..]);
+
+        let state = |shards: Tree, legacy_ranges: Option<&[(Principal, Principal)]>| {
+            let mut inner = vec![
+                (b"node".to_vec(), empty()),
+                (b"public_key".to_vec(), leaf(vec![9, 9, 9])),
+                (b"type".to_vec(), leaf(b"system".to_vec())),
+            ];
+            if let Some(r) = legacy_ranges {
+                inner.push((
+                    b"canister_ranges".to_vec(),
+                    leaf(serde_cbor::to_vec(&r).unwrap()),
+                ));
+            }
+
+            tree_of(vec![
+                (
+                    b"canister_ranges".to_vec(),
+                    tree_of(vec![(subnet_id.as_slice().to_vec(), shards)]),
+                ),
+                (
+                    b"subnet".to_vec(),
+                    tree_of(vec![(subnet_id.as_slice().to_vec(), tree_of(inner))]),
+                ),
+                (b"time".to_vec(), leaf(leb128(now))),
+            ])
+        };
+
+        let expected = ranges
+            .iter()
+            .map(|&(start, end)| CanisterRange { start, end })
+            .collect::<Vec<_>>();
+
+        // Sharded ranges: all shards are needed
+        let full = state(fork(shard_1.clone(), shard_2.clone()), None);
+        let agent = agent_serving(full.clone(), full.clone()).await;
+        let data = agent.fetch_subnet_data(&subnet_id).await.unwrap();
+        assert_eq!(data.subnet_type, SubnetType::System);
+        assert_eq!(data.ranges, expected);
+
+        let served = [
+            (
+                "one shard pruned",
+                state(fork(shard_1.clone(), pruned(shard_2.digest())), None),
+            ),
+            (
+                "a shard's contents pruned",
+                state(
+                    fork(
+                        shard_1.clone(),
+                        label(
+                            ranges[2].0.as_slice().to_vec(),
+                            pruned(shard_leaf(&ranges[2..]).digest()),
+                        ),
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "all shards pruned",
+                state(
+                    pruned(fork(shard_1.clone(), shard_2.clone()).digest()),
+                    None,
+                ),
+            ),
+        ];
+
+        for (name, served) in served {
+            let agent = agent_serving(full.clone(), served).await;
+            let err = agent.fetch_subnet_data(&subnet_id).await.unwrap_err();
+            assert!(err.to_string().contains("pruned"), "{name}: {err}");
+        }
+
+        // The flat list (kept by V3 replicas for the NNS subnet only) can't be partially
+        // pruned, so it's used as is when present
+        let full = state(fork(shard_1.clone(), shard_2.clone()), Some(&ranges[..]));
+        let served = state(
+            pruned(fork(shard_1.clone(), shard_2.clone()).digest()),
+            Some(&ranges[..]),
+        );
+        let agent = agent_serving(full, served).await;
+        let data = agent.fetch_subnet_data(&subnet_id).await.unwrap();
+        assert_eq!(data.ranges, expected);
     }
 }
