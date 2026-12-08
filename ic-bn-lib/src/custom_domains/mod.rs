@@ -107,10 +107,35 @@ pub trait LooksUpCustomDomain: Sync + Send + std::fmt::Debug {
 /// The body comes from an external endpoint, so it must be capped to bound memory usage.
 const MAX_RESPONSE_SIZE: usize = 32 * 1024 * 1024;
 
+/// Displays a URL with its user-info redacted: it may carry Basic-auth credentials,
+/// which must not end up in the logs
+struct RedactedUrl<'a>(&'a Url);
+
+impl fmt::Display for RedactedUrl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = self.0;
+        if url.username().is_empty() && url.password().is_none() {
+            return write!(f, "{url}");
+        }
+
+        // A URL that has user-info can have it changed, so these can't fail
+        let mut url = url.clone();
+        if !url.username().is_empty() {
+            let _ = url.set_username("***");
+        }
+        if url.password().is_some() {
+            let _ = url.set_password(Some("***"));
+        }
+
+        write!(f, "{url}")
+    }
+}
+
 /// Gets the body of the given URL
 async fn get_url_body(cli: &Arc<dyn Client>, url: &Url, timeout: Duration) -> Result<Bytes, Error> {
     let mut url = url.clone();
-    let auth_header = if url.username() != "" {
+    // A password alone counts too: left in the URL, it would show up in request errors
+    let auth_header = if !url.username().is_empty() || url.password().is_some() {
         let hdr = basic_auth(url.username(), url.password());
 
         // Clear the user/pass from the URL
@@ -199,7 +224,7 @@ pub struct GenericProvider {
 
 impl Debug for GenericProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GenericProvider({})", self.url)
+        write!(f, "GenericProvider({})", RedactedUrl(&self.url))
     }
 }
 
@@ -241,7 +266,7 @@ pub struct GenericProviderTimestamped {
 
 impl Debug for GenericProviderTimestamped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GenericProviderTimestamped({})", self.url)
+        write!(f, "GenericProviderTimestamped({})", RedactedUrl(&self.url))
     }
 }
 
@@ -401,7 +426,7 @@ impl GenericProviderDiff {
 
 impl Debug for GenericProviderDiff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GenericProviderDiff({})", self.url)
+        write!(f, "GenericProviderDiff({})", RedactedUrl(&self.url))
     }
 }
 
@@ -1108,5 +1133,209 @@ mod test {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("too big"), "{err:#}");
+    }
+
+    const USER: &str = "cred-user-1";
+    const PASS: &str = "cred-pass-2";
+
+    /// Serves the lists of all provider kinds. Checks that the credentials are sent
+    /// in the `Authorization` header only.
+    #[derive(Debug)]
+    struct MockClientAuth;
+
+    #[async_trait]
+    impl Client for MockClientAuth {
+        async fn execute(&self, r: reqwest::Request) -> Result<reqwest::Response, reqwest::Error> {
+            let url = r.url().as_str();
+            assert!(!url.contains(USER) && !url.contains(PASS), "{url}");
+            assert_eq!(
+                r.headers().get(AUTHORIZATION),
+                Some(&basic_auth(USER, Some(PASS)))
+            );
+
+            let body = match r.url().path() {
+                "/list" => json!({"foo.bar": "aaaaa-aa"}),
+                "/timestamped" => json!({"timestamp": 1, "url": "/list"}),
+                "/diff" => {
+                    json!({"timestamp": 10, "created": {"foo.bar": "aaaaa-aa"}, "deleted": []})
+                }
+                p => panic!("unexpected path {p}"),
+            };
+
+            Ok(HttpResponse::new(body.to_string()).into())
+        }
+    }
+
+    /// Collects the log output
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Credentials in a provider URL must not show up in its `Debug` output or its logs
+    #[tokio::test]
+    async fn test_providers_do_not_leak_url_credentials() {
+        use tracing::instrument::WithSubscriber;
+
+        let providers = || -> Vec<Box<dyn ProvidesCustomDomains>> {
+            let cli: Arc<dyn Client> = Arc::new(MockClientAuth);
+            let url = |path: &str| Url::parse(&format!("http://{USER}:{PASS}@foo{path}")).unwrap();
+            let timeout = Duration::from_secs(10);
+
+            vec![
+                Box::new(GenericProvider::new(
+                    cli.clone(),
+                    url("/list"),
+                    timeout,
+                    0,
+                    None,
+                )),
+                Box::new(GenericProviderTimestamped::new(
+                    cli.clone(),
+                    url("/timestamped"),
+                    timeout,
+                    0,
+                    None,
+                )),
+                Box::new(GenericProviderDiff::new(
+                    cli,
+                    url("/diff"),
+                    timeout,
+                    0,
+                    None,
+                    Duration::from_secs(300),
+                )),
+            ]
+        };
+
+        let run = async |providers: &[Box<dyn ProvidesCustomDomains>]| {
+            for prov in providers {
+                // Twice: e.g. the timestamped provider logs differently if the timestamp is
+                // unchanged, the diff one fetches a diff after the initial snapshot.
+                for _ in 0..2 {
+                    let domains = prov.get_custom_domains().await.unwrap();
+                    assert_eq!(
+                        domains,
+                        vec![CustomDomain::new(fqdn!("foo.bar"), principal!("aaaaa-aa"))]
+                    );
+                }
+            }
+        };
+
+        // Tracing caches whether a log callsite is enabled when it's first hit. Other tests hit
+        // these concurrently, which can race with the registration of the subscriber below and
+        // leave its logs out. So hit them first: the registration then updates the cache.
+        run(&providers()).await;
+
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+
+        let providers = providers();
+        run(&providers).with_subscriber(subscriber).await;
+
+        for prov in &providers {
+            let debug = format!("{prov:?}");
+            assert!(debug.contains("http://***:***@foo/"), "{debug}");
+            assert!(!debug.contains(USER) && !debug.contains(PASS), "{debug}");
+        }
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        // Logged on both the new & the unchanged timestamp
+        assert_eq!(
+            logs.matches("GenericProviderTimestamped(http://***:***@foo/timestamped)")
+                .count(),
+            2,
+            "{logs}"
+        );
+        assert!(!logs.contains(USER) && !logs.contains(PASS), "{logs}");
+    }
+
+    /// Credentials in a provider URL must not show up in the errors either, which can e.g.
+    /// carry the request URL
+    #[tokio::test]
+    async fn test_provider_errors_do_not_leak_url_credentials() {
+        // Nothing listens on the port, so requests fail
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let cli: Arc<dyn Client> = Arc::new(
+            crate::http::ReqwestClient::new(
+                crate::http::client::ClientOptions::default(),
+                None::<crate::dns::resolvers::SingleResolver>,
+            )
+            .unwrap(),
+        );
+        let timeout = Duration::from_secs(10);
+
+        // A password without a username, too
+        for userinfo in [format!("{USER}:{PASS}"), format!(":{PASS}")] {
+            let url = Url::parse(&format!("http://{userinfo}@{addr}/list")).unwrap();
+
+            let providers: Vec<Box<dyn ProvidesCustomDomains>> = vec![
+                Box::new(GenericProvider::new(
+                    cli.clone(),
+                    url.clone(),
+                    timeout,
+                    0,
+                    None,
+                )),
+                Box::new(GenericProviderTimestamped::new(
+                    cli.clone(),
+                    url.clone(),
+                    timeout,
+                    0,
+                    None,
+                )),
+                Box::new(GenericProviderDiff::new(
+                    cli.clone(),
+                    url,
+                    timeout,
+                    0,
+                    None,
+                    Duration::from_secs(300),
+                )),
+            ];
+
+            for prov in providers {
+                let err = prov.get_custom_domains().await.unwrap_err();
+                let msgs = format!("{prov:?} {err:#} {err:?}");
+
+                // The request URL is part of the error, without the user-info
+                assert!(msgs.contains(&format!("http://{addr}/list")), "{msgs}");
+                assert!(!msgs.contains(USER) && !msgs.contains(PASS), "{msgs}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_redacted_url() {
+        let redact = |url: &str| RedactedUrl(&Url::parse(url).unwrap()).to_string();
+
+        assert_eq!(redact("http://foo/bar"), "http://foo/bar");
+        assert_eq!(redact("http://user:pass@foo/bar"), "http://***:***@foo/bar");
+        assert_eq!(redact("http://user@foo/bar"), "http://***@foo/bar");
+        assert_eq!(redact("http://:pass@foo/bar"), "http://:***@foo/bar");
     }
 }

@@ -386,10 +386,18 @@ impl ResolvesServerCert for AcmeDns {
 #[async_trait]
 impl Run for AcmeDns {
     async fn run(&self, _: CancellationToken) -> Result<(), Error> {
-        self.refresh()
+        let result = self
+            .refresh()
             .await
             .context("unable to refresh")
-            .map(|_| ())
+            .map(|_| ());
+
+        // An issuance can leave removing its challenges to the background. Once this returns,
+        // the task may get stopped and the runtime shut down, which would abandon that. So wait
+        // for it: it's immediate unless a certificate was just issued.
+        self.client.wait_for_cleanup().await;
+
+        result
     }
 }
 
@@ -402,9 +410,60 @@ mod test {
 
     use super::*;
     use crate::{
+        tasks::TaskManager,
         tests::pebble::{Env, dns::TokenManagerPebble},
-        tls::{acme::client::HttpClient, extract_sans_der},
+        tls::{
+            acme::client::{
+                HttpClient,
+                test::{CA, MockCa, MockTokenManager, Stall, sorted},
+            },
+            extract_sans_der,
+        },
     };
+
+    /// A refresh can leave removing the challenges to the background, after the issuance
+    /// returned. Stopping the task right after must not abandon that.
+    #[tokio::test]
+    async fn test_acme_dns_stop_waits_for_challenge_cleanup() {
+        let dir = tempdir().unwrap();
+        // Removing a challenge takes longer than the issuance waits for it
+        let token_manager = Arc::new(
+            MockTokenManager::new(2, Arc::default()).with_unset_delay(Duration::from_secs(1)),
+        );
+        let builder = ClientBuilder::new(Box::new(MockCa::new(Stall::Never, Arc::default())))
+            .with_cleanup_wait(Duration::from_millis(100));
+
+        let opts = Opts {
+            acme_url: AcmeUrl::Custom(format!("{CA}/dir").parse().unwrap()),
+            path: dir.path().join("acme"),
+            domains: vec![fqdn!("foo.test")],
+            contact: "foo@bar.com".into(),
+            wildcard: true,
+            renew_before: Duration::from_secs(30),
+            account_credentials: None,
+            token_manager: token_manager.clone(),
+        };
+        let acme_dns = Arc::new(AcmeDns::new(opts, builder).await.unwrap());
+
+        let mut tasks = TaskManager::new();
+        tasks.add_interval("acme_dns", acme_dns, Duration::from_secs(3600));
+        tasks.start();
+
+        // Stop while the certificate is being issued
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while token_manager.set.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the certificate must be issued");
+        tokio::time::timeout(Duration::from_secs(10), tasks.stop())
+            .await
+            .expect("the task must stop");
+
+        assert_eq!(sorted(&token_manager.unset), sorted(&token_manager.set));
+        assert!(token_manager.records.lock().unwrap().is_empty());
+    }
 
     /// Test helpers shared across the `dns` module's submodules (e.g. `cloudflare`,
     /// `ic_dns_lb`) for mocking out DNS provider HTTP APIs.
@@ -445,6 +504,24 @@ mod test {
                 .pool_max_idle_per_host(0)
                 .build()
                 .unwrap()
+        }
+
+        /// Spawns a server that accepts connections, but never answers, and returns its base URL
+        pub async fn spawn_silent_server() -> Url {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            tokio::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    // Keep the connection open, but silent
+                    tokio::spawn(async move {
+                        let _s = s;
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+
+            format!("http://{addr}/").parse().unwrap()
         }
 
         /// Spawns `router` behind HTTPS on a random loopback port using the shared test

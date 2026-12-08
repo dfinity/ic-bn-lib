@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Context, Error, anyhow, bail};
 use async_trait::async_trait;
 use reqwest::{Client, Url};
@@ -7,6 +9,20 @@ use tracing::debug;
 use super::{DnsManager, Record};
 
 pub const DEFAULT_CLOUDFLARE_URL: &str = "https://api.cloudflare.com/";
+
+/// Limit for a single request of the default HTTP client: a stalled API call must fail
+/// on its own, so that the ACME challenges can still be cleaned up in time.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT_CONNECT: Duration = Duration::from_secs(10);
+
+/// Creates an HTTP client that bounds every request by `timeout`
+fn http_client(timeout: Duration) -> Result<Client, Error> {
+    Client::builder()
+        .connect_timeout(TIMEOUT_CONNECT.min(timeout))
+        .timeout(timeout)
+        .build()
+        .context("failed to initialize HTTP client")
+}
 
 #[derive(Deserialize)]
 struct ApiResponse<T> {
@@ -80,14 +96,11 @@ pub struct Cloudflare {
 impl Cloudflare {
     /// Create a new Cloudflare client with a default HTTP client
     pub fn new(base_url: Url, token: String) -> Result<Self, Error> {
-        let client = Client::builder()
-            .build()
-            .context("failed to initialize HTTP client")?;
-
-        Self::new_with_http_client(base_url, token, client)
+        Self::new_with_http_client(base_url, token, http_client(TIMEOUT)?)
     }
 
-    /// Create a new Cloudflare client with a provided HTTP client
+    /// Create a new Cloudflare client with a provided HTTP client.
+    /// The client should have a request timeout, otherwise a stalled API call hangs forever.
     pub fn new_with_http_client(
         base_url: Url,
         token: String,
@@ -337,6 +350,7 @@ mod test {
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
+        time::Instant,
     };
 
     use axum::{
@@ -349,8 +363,23 @@ mod test {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::tls::acme::dns::test::support::{
-        check_bearer_auth, insecure_http_client, install_crypto_provider, spawn_https_mock_server,
+    use crate::{
+        dns::resolvers::Resolves,
+        hickory_resolver::{
+            net::NetError,
+            proto::rr::{Record as DnsRecord, RecordType},
+        },
+        tls::acme::{
+            AcmeCertificateClient, TokenManager,
+            client::test::{MockCa, Stall, mock_client, names},
+            dns::{
+                TokenManagerDns,
+                test::support::{
+                    check_bearer_auth, insecure_http_client, install_crypto_provider,
+                    spawn_https_mock_server, spawn_silent_server,
+                },
+            },
+        },
     };
 
     const TOKEN: &str = "test-api-token";
@@ -375,6 +404,8 @@ mod test {
         fail_delete: bool,
         create_calls: Vec<(String, u32)>,
         delete_calls: Vec<String>,
+        /// How long every request takes
+        delay: Duration,
     }
 
     impl MockState {
@@ -388,6 +419,7 @@ mod test {
                 fail_delete: false,
                 create_calls: Vec::new(),
                 delete_calls: Vec::new(),
+                delay: Duration::ZERO,
             }
         }
 
@@ -428,6 +460,11 @@ mod test {
 
     type SharedState = Arc<Mutex<MockState>>;
 
+    async fn delay(state: &SharedState) {
+        let delay = state.lock().unwrap().delay;
+        tokio::time::sleep(delay).await;
+    }
+
     /// Cloudflare-shaped error envelope: HTTP status codes for auth/lookup failures follow
     /// https://developers.cloudflare.com/api/ (non-2xx), while application-level failures
     /// (e.g. record already exists) come back as HTTP 200 with `success: false`.
@@ -457,6 +494,8 @@ mod test {
         headers: HeaderMap,
         Query(params): Query<HashMap<String, String>>,
     ) -> Response {
+        delay(&state).await;
+
         let result: Vec<Value> = {
             let state = state.lock().unwrap();
             if !check_bearer_auth(&headers, &state.token) {
@@ -493,6 +532,8 @@ mod test {
         headers: HeaderMap,
         Query(params): Query<HashMap<String, String>>,
     ) -> Response {
+        delay(&state).await;
+
         let records: Vec<MockRecord> = {
             let state = state.lock().unwrap();
             if !check_bearer_auth(&headers, &state.token) {
@@ -577,6 +618,8 @@ mod test {
         headers: HeaderMap,
         Json(body): Json<CreateBody>,
     ) -> Response {
+        delay(&state).await;
+
         let id = {
             let mut state = state.lock().unwrap();
             if !check_bearer_auth(&headers, &state.token) {
@@ -590,7 +633,21 @@ mod test {
             }
 
             state.create_calls.push((body.content.clone(), body.ttl));
-            state.add_record(&zone_id, &body.name, &body.record_type, &body.content)
+
+            // Like Cloudflare, store a name relative to the zone as a full one
+            let zone = state
+                .zones
+                .iter()
+                .find(|(_, id)| **id == zone_id)
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default();
+            let name = if body.name == zone || body.name.ends_with(&format!(".{zone}")) {
+                body.name.clone()
+            } else {
+                format!("{}.{zone}", body.name)
+            };
+
+            state.add_record(&zone_id, &name, &body.record_type, &body.content)
         };
 
         Json(json!({
@@ -615,6 +672,8 @@ mod test {
         Path((zone_id, record_id)): Path<(String, String)>,
         headers: HeaderMap,
     ) -> Response {
+        delay(&state).await;
+
         {
             let mut state = state.lock().unwrap();
             if !check_bearer_auth(&headers, &state.token) {
@@ -942,6 +1001,281 @@ mod test {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("API error"), "{err}");
+    }
+
+    /// An API that never answers must not stall a create or a delete (i.e. an ACME challenge
+    /// cleanup) forever: the default HTTP client bounds every request.
+    #[tokio::test]
+    async fn requests_time_out_when_api_never_answers() {
+        let url = spawn_silent_server().await;
+        let client = Cloudflare::new_with_http_client(
+            url,
+            TOKEN.into(),
+            http_client(Duration::from_millis(200)).unwrap(),
+        )
+        .unwrap();
+
+        let create = client.create(
+            "example.com",
+            "_acme-challenge.example.com",
+            Record::Txt("x".into()),
+            60,
+        );
+        let err = tokio::time::timeout(Duration::from_secs(10), create)
+            .await
+            .expect("create must time out on its own")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("zones request failed"),
+            "{err:#}"
+        );
+
+        let record = Record::Txt("x".into());
+        let delete = client.delete("example.com", "_acme-challenge", &record);
+        tokio::time::timeout(Duration::from_secs(10), delete)
+            .await
+            .expect("delete must time out on its own")
+            .unwrap_err();
+    }
+
+    /// DNS resolver that finds nothing, so ACME challenge tokens never verify
+    struct NoRecords;
+
+    #[async_trait]
+    impl Resolves for NoRecords {
+        async fn resolve(&self, _: RecordType, _: &str) -> Result<Vec<DnsRecord>, NetError> {
+            Ok(vec![])
+        }
+
+        fn flush_cache(&self) {}
+    }
+
+    /// Removing an ACME challenge must finish even if Cloudflare is slow and the records span
+    /// several pages, without holding the issuance result back beyond the cleanup wait.
+    #[tokio::test]
+    async fn slow_paginated_acme_cleanup_finishes_in_the_background() {
+        const ISSUE_TIMEOUT: Duration = Duration::from_secs(1);
+        const CLEANUP_WAIT: Duration = Duration::from_millis(100);
+
+        let env = setup().await;
+        let (zone_id, others) = {
+            let mut state = env.state.lock().unwrap();
+            let zone_id = state.add_zone("deleg.test");
+            // Challenges of other issuances under the same name: with ours, 3 pages
+            let others = (0..4)
+                .map(|i| {
+                    state.add_record(
+                        &zone_id,
+                        "_acme-challenge.foo.test.deleg.test",
+                        "TXT",
+                        &format!("other-{i}"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // The deletion then takes 5 requests: zone lookup, 3 pages & the DELETE
+            state.delay = Duration::from_millis(250);
+            drop(state);
+            (zone_id, others)
+        };
+
+        let token_manager = Arc::new(TokenManagerDns::new(
+            Arc::new(NoRecords),
+            Arc::new(env.client),
+            Some("deleg.test".into()),
+        ));
+        let ca = MockCa::new(Stall::Never, Arc::default());
+        let cli = mock_client(ca, token_manager, |b| {
+            b.with_issue_timeout(ISSUE_TIMEOUT)
+                .with_cleanup_wait(CLEANUP_WAIT)
+                .with_cleanup_timeout(Duration::from_secs(10))
+        })
+        .await;
+
+        // The token never verifies, so the issuance times out with the challenge set up
+        let start = Instant::now();
+        let err = cli
+            .issue(names(), None)
+            .await
+            .err()
+            .expect("issuance must fail");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(start.elapsed() >= ISSUE_TIMEOUT + CLEANUP_WAIT);
+
+        // Returned while the challenge was still being removed
+        let records = || {
+            env.state.lock().unwrap().records[&zone_id]
+                .iter()
+                .map(|x| x.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(records().len(), others.len() + 1);
+
+        tokio::time::timeout(Duration::from_secs(10), cli.wait_for_cleanup())
+            .await
+            .expect("the cleanup must end");
+        assert_eq!(env.state.lock().unwrap().delete_calls.len(), 1);
+        assert_eq!(records(), others);
+    }
+
+    /// Sets & unsets ACME challenge tokens with Cloudflare, and takes them as verified.
+    /// Unsetting the 2nd token that was set starts `skew` later, like a slower request would.
+    struct SkewedTokens {
+        tokens: TokenManagerDns,
+        set: Mutex<Vec<String>>,
+        skew: Duration,
+    }
+
+    #[async_trait]
+    impl TokenManager for SkewedTokens {
+        async fn set(&self, id: &str, token: &str) -> Result<(), Error> {
+            self.set.lock().unwrap().push(token.into());
+            self.tokens.set(id, token).await
+        }
+
+        async fn unset(&self, id: &str, token: &str) -> Result<(), Error> {
+            let second = self.set.lock().unwrap().get(1).is_some_and(|x| x == token);
+            if second {
+                tokio::time::sleep(self.skew).await;
+            }
+
+            self.tokens.unset(id, token).await
+        }
+
+        async fn verify(&self, _id: &str, _token: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// The tokens of a domain & of its wildcard share a record name. Removing one while
+    /// the records of that name are listed page by page for the other mustn't make it missed.
+    #[tokio::test]
+    async fn acme_cleanup_removes_tokens_sharing_a_paginated_name() {
+        const DELAY: Duration = Duration::from_millis(300);
+
+        let env = setup().await;
+        let (zone_id, other) = {
+            let mut state = env.state.lock().unwrap();
+            let zone_id = state.add_zone("deleg.test");
+            // Followed by both tokens, the 2nd one alone on the 2nd page
+            let other = state.add_record(
+                &zone_id,
+                "_acme-challenge.foo.test.deleg.test",
+                "TXT",
+                "other",
+            );
+            state.delay = DELAY;
+            drop(state);
+            (zone_id, other)
+        };
+
+        let token_manager = Arc::new(SkewedTokens {
+            tokens: TokenManagerDns::new(
+                Arc::new(NoRecords),
+                Arc::new(env.client),
+                Some("deleg.test".into()),
+            ),
+            set: Mutex::default(),
+            // Removing the 1st token takes 4 requests: zone lookup, 2 pages & the DELETE.
+            // Removing the 2nd one at the same time, skewed like this, would read its 1st page
+            // before that DELETE and its 2nd page after it, when it moved to the 1st page.
+            skew: DELAY * 3 / 2,
+        });
+        let ca = MockCa::new(Stall::Never, Arc::default());
+        let cli = mock_client(ca, token_manager, |b| {
+            b.with_cleanup_wait(Duration::from_secs(10))
+        })
+        .await;
+
+        let res = cli.issue(names(), None).await;
+        assert!(res.is_ok(), "{:?}", res.err());
+
+        let (deletes, records) = {
+            let state = env.state.lock().unwrap();
+            let records = state.records[&zone_id].iter().map(|x| x.id.clone());
+            (state.delete_calls.len(), records.collect::<Vec<_>>())
+        };
+        assert_eq!(deletes, 2);
+        assert_eq!(records, vec![other]);
+    }
+
+    /// Two issuances for the same identifier, whose cleanups overlap: the 1st one's goes on in
+    /// the background when the 2nd one's starts. Removing a token while the records of their
+    /// shared name are listed page by page for the other one mustn't make that one missed.
+    #[tokio::test]
+    async fn acme_cleanups_of_overlapping_issuances_remove_both_tokens() {
+        const DELAY: Duration = Duration::from_millis(300);
+        const ISSUE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+        let env = setup().await;
+        let (zone_id, other) = {
+            let mut state = env.state.lock().unwrap();
+            let zone_id = state.add_zone("deleg.test");
+            // Followed by the tokens of both issuances, the 2nd one alone on the 2nd page
+            let other = state.add_record(
+                &zone_id,
+                "_acme-challenge.foo.test.deleg.test",
+                "TXT",
+                "other",
+            );
+            state.delay = DELAY;
+            drop(state);
+            (zone_id, other)
+        };
+
+        let token_manager = Arc::new(SkewedTokens {
+            tokens: TokenManagerDns::new(
+                Arc::new(NoRecords),
+                Arc::new(env.client),
+                Some("deleg.test".into()),
+            ),
+            set: Mutex::default(),
+            skew: Duration::ZERO,
+        });
+        // One token per order. The issuances get stuck after setting it, and time out.
+        let ca = MockCa::new(Stall::OrderReady, Arc::default()).with_names(vec!["foo.test".into()]);
+        let cli = mock_client(ca, token_manager, |b| {
+            b.with_issue_timeout(ISSUE_TIMEOUT)
+                .with_cleanup_wait(Duration::from_millis(100))
+                .with_cleanup_timeout(Duration::from_secs(10))
+        })
+        .await;
+
+        let records = || {
+            env.state.lock().unwrap().records[&zone_id]
+                .iter()
+                .map(|x| x.id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Removing the 1st token takes 4 requests: zone lookup, 2 pages & the DELETE.
+        // The cleanup of the 2nd issuance starts this much later, so that at the same time
+        // it would read its 1st page before that DELETE and its 2nd page after it.
+        let start_2nd = DELAY * 3 / 2;
+        let issue = async |delay| {
+            tokio::time::sleep(delay).await;
+            cli.issue(vec!["foo.test".into()], None).await.err()
+        };
+
+        let errors: [_; 2] = tokio::join!(
+            async {
+                let err = issue(Duration::ZERO).await;
+                // Returned with the removal still going on
+                assert_eq!(records().len(), 3);
+                err
+            },
+            issue(start_2nd),
+        )
+        .into();
+        for err in errors {
+            let err = err.expect("issuance must fail");
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), cli.wait_for_cleanup())
+            .await
+            .expect("the cleanups must end");
+        assert_eq!(env.state.lock().unwrap().delete_calls.len(), 2);
+        assert_eq!(records(), vec![other]);
     }
 
     /// End-to-end lifecycle through the public `DnsManager` trait: create a TXT record,
