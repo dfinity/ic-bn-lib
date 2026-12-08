@@ -363,6 +363,11 @@ pub fn has_dot_segments(path: &str) -> bool {
 
 /// Decodes all the percent-encoded bytes, leaves the malformed escapes as they are
 fn percent_decode(b: &[u8]) -> Vec<u8> {
+    percent_decode_except(b, &[])
+}
+
+/// Same as `percent_decode`, but leaves the escapes of the given bytes as they are
+fn percent_decode_except(b: &[u8], keep: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
     let mut decoded = Vec::with_capacity(b.len());
 
@@ -372,7 +377,13 @@ fn percent_decode(b: &[u8]) -> Vec<u8> {
             && i + 2 < b.len()
             && let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2]))
         {
-            decoded.push((hi << 4) | lo);
+            let v = (hi << 4) | lo;
+            if keep.contains(&v) {
+                decoded.extend_from_slice(&b[i..i + 3]);
+            } else {
+                decoded.push(v);
+            }
+
             i += 3;
             continue;
         }
@@ -382,6 +393,15 @@ fn percent_decode(b: &[u8]) -> Vec<u8> {
     }
 
     decoded
+}
+
+/// Returns `true` if any of the given bytes is percent-encoded in the value
+fn has_encoded(v: &[u8], bytes: &[u8]) -> bool {
+    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
+    v.windows(3).any(|x| match (x[0], hex(x[1]), hex(x[2])) {
+        (b'%', Some(hi), Some(lo)) => bytes.contains(&((hi << 4) | lo)),
+        _ => false,
+    })
 }
 
 /// Canonicalizes the host (without the port) like the domain resolution does it:
@@ -565,20 +585,32 @@ impl<'a, T> Target<'a, T> {
 
     /// Query as received (empty if there's none), the decoded query as is and normalized
     /// (like `paths` does it, so encoded twice is decoded for the unreserved characters),
-    /// and the same with `+` as a space, like the form parsers do it.
+    /// and the same with `+` as a space, like the form parsers do it. Each decoded fully, and
+    /// also without the encoded separators (`&` and `=`) if there are any: the form parsers
+    /// split the query before decoding the names & values, so these are data for them.
     /// All of them are required: the backends could decode the query in any of these ways.
     fn queries(&self) -> &Spellings<'a> {
+        const SEPARATORS: &[u8] = b"&=";
+
         self.queries.get_or_init(|| {
             let query = self.req.uri().query().unwrap_or_default();
             let mut required = vec![Cow::Borrowed(query)];
+            let has_separators = has_encoded(query.as_bytes(), SEPARATORS);
 
             // Decoded as is and normalized
             let mut push_decoded = |v: &str| {
-                let decoded = String::from_utf8_lossy(&percent_decode(v.as_bytes())).into_owned();
-                if let Cow::Owned(v) = decode_unreserved(&decoded) {
+                let decoded = [
+                    Some(percent_decode(v.as_bytes())),
+                    has_separators.then(|| percent_decode_except(v.as_bytes(), SEPARATORS)),
+                ];
+
+                for v in decoded.into_iter().flatten() {
+                    let v = String::from_utf8_lossy(&v).into_owned();
+                    if let Cow::Owned(x) = decode_unreserved(&v) {
+                        required.push(Cow::Owned(x));
+                    }
                     required.push(Cow::Owned(v));
                 }
-                required.push(Cow::Owned(decoded));
             };
 
             if query.contains('%') {
@@ -673,6 +705,7 @@ pub struct RequestMatcher {
     pub path: Option<Regex>,
     /// Matched against the query string without the leading `?`: as received, fully decoded
     /// (e.g. `%3D` to `=`) as is and normalized like the path, and the same with `+` as a space.
+    /// Each also decoded except the encoded `&` and `=`, which the form parsers take for data.
     /// See `Target` for how these combine. Requests without a query are matched as an empty
     /// string.
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -2198,8 +2231,9 @@ mod test {
                 h2_uri("*", Some("public.example.com")),
             ),
             (Version::HTTP_2, Method::POST, h2_uri("*", None)),
-            // Empty path
+            // Empty path, also with an extended `CONNECT` (it has a `:path`)
             (Version::HTTP_2, Method::GET, h2_uri("#admin", None)),
+            (Version::HTTP_2, Method::CONNECT, h2_uri("#admin", None)),
         ]
     }
 
@@ -3217,6 +3251,47 @@ mod test {
             ("path: ^/foo\\?q=foo bar$", "q=foo+%2562ar", true),
             ("path: ^/foo\\?q=foo bar$", "q=%2566oo+%2562ar", true),
             ("path: ^/foo\\?q=foo bar$", "q=foo+%2562az", false),
+            // Encoded separators are data for the form parsers, which split the query before
+            // decoding the names & values: `id` is `x&y` and `debug` is `1/2` here
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "id=x%26y&%64ebug=1%2F2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "%69d=x%26y&debug=%31%2f2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "id=x%26y&%2564ebug=1%2F2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "id=x%26y%26%64ebug=1%2F2",
+                false,
+            ),
+            ("query: '^k=[^=&]*&debug=1$'", "k=a%3Db&%64ebug=1", true),
+            ("query: '^k=[^=&]*&debug=1$'", "k=a%3Db%26debug=1", false),
+            ("query: '^q=[^&]*&debug=1 2$'", "q=a%26b&%64ebug=1+2", true),
+            // The legacy path with the query
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1/2$'",
+                "id=x%26y&%64ebug=1%2F2",
+                true,
+            ),
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1/2$'",
+                "id=x%26y%26%64ebug=1%2F2",
+                false,
+            ),
+            (
+                "path: '^/foo\\?q=[^&]*&debug=1 2$'",
+                "q=a%26b&%64ebug=1+2",
+                true,
+            ),
         ] {
             let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
             let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
@@ -3321,7 +3396,14 @@ mod test {
             ),
             ("query: '^q=foo(?:\\+.*| %.*)$'", "/?q=foo+%2562ar", false),
             ("query: '^q=[^ ]*$'", "/?q=foo+%2562ar", false),
+            // With encoded separators: every spelling has to match, including the one that
+            // keeps them encoded (`a=%261`)
+            ("query: .*", "/?id=x%26y&%64ebug=1%2F2", true),
+            ("query: '^id=x(?:%26|&)y$'", "/?id=x%26y", true),
+            ("query: '^a=(?:&1|%26%31)$'", "/?a=%26%31", false),
             // The legacy path with the query
+            ("path: '^/a(?:\\?id=x(?:%26|&)y)?$'", "/a?id=x%26y", true),
+            ("path: '^/a(?:\\?a=(?:&1|%26%31))?$'", "/a?a=%26%31", false),
             ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=1", true),
             ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=%31", false),
             ("path: '^/admin(?:\\?id=[^&]*)?$'", "/admin?id=x", true),

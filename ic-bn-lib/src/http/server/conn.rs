@@ -2560,8 +2560,8 @@ mod test {
     }
 
     /// Request targets that aren't absolute paths never reach the router, except `*` with
-    /// `OPTIONS` and none with `CONNECT`. A client can send any `:path`, but `http` & `hyper`
-    /// don't build such requests, so the frames are written by hand.
+    /// `OPTIONS` and only an authority with `CONNECT`. A client can send any `:path`, but
+    /// `http` & `hyper` don't build such requests, so the frames are written by hand.
     #[tokio::test]
     async fn test_conn_handle_h2c_rejects_invalid_request_targets() {
         // Frame types & flags (RFC 9113 section 6)
@@ -2608,6 +2608,17 @@ mod test {
                 vec![(":method", "CONNECT"), (":authority", "foo.bar:443")],
                 &[Outcome::Served],
             ),
+            // Extended CONNECT (e.g. WebSockets) has a path
+            (
+                vec![
+                    (":method", "CONNECT"),
+                    (":protocol", "websocket"),
+                    (":scheme", "https"),
+                    (":authority", "foo.bar"),
+                    (":path", "/chat"),
+                ],
+                &[Outcome::Served],
+            ),
             // `http` doesn't parse these as a path since 1.4.1, so `h2` resets the stream
             (
                 get("http://other.host/admin"),
@@ -2632,6 +2643,15 @@ mod test {
                 ],
                 &[Outcome::BadRequest],
             ),
+            (
+                vec![
+                    (":method", "CONNECT"),
+                    (":protocol", "websocket"),
+                    (":scheme", "https"),
+                    (":path", "#admin"),
+                ],
+                &[Outcome::BadRequest],
+            ),
         ];
 
         let hits = Arc::new(AtomicU32::new(0));
@@ -2639,7 +2659,9 @@ mod test {
             idle_timeout: Some(Duration::from_millis(200)),
             ..test_opts()
         };
-        let conn = make_conn(opts, &Registry::new(), redirect_router(hits.clone()), None);
+        let mut conn = make_conn(opts, &Registry::new(), redirect_router(hits.clone()), None);
+        // Like `Server::new` does it, needed for the extended CONNECT
+        conn.builder.http2().enable_connect_protocol();
 
         let (mut client, server) = tcp_pair().await;
         let hits2 = hits.clone();
@@ -2713,7 +2735,7 @@ mod test {
         .expect("h2c connection did not finish");
 
         res.unwrap();
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 
     /// Boundary case of `max_requests_per_conn`: with a limit of 1 the very first

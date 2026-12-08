@@ -86,18 +86,19 @@ pub const fn http_method(v: &Method) -> &'static str {
 /// Returns `true` if the routing & the middleware can handle the request target.
 ///
 /// That's an absolute path (origin-form, or absolute-form that hyper splits into the authority
-/// and the path), `*` with `OPTIONS` (asterisk-form), or no path with `CONNECT` (authority-form).
-/// The others would be routed & matched as a path that a backend doesn't get: e.g. `*` with
-/// any method, the authority-form with any method in HTTP/1, or an empty path in HTTP/2
-/// (a `:path` with only a fragment and no `:authority`). Also any other `:path` in HTTP/2,
-/// like `http://other-host/admin`, that a proxy would forward to an HTTP/1 backend as an
-/// absolute URI with another host & path: `http` doesn't parse those since 1.4.1, so `h2`
-/// resets their streams, but that's not something to rely on.
+/// and the path), `*` with `OPTIONS` (asterisk-form), or only an authority with `CONNECT`
+/// (authority-form). The others would be routed & matched as a path that a backend doesn't get:
+/// e.g. `*` with any method, the authority-form with any method in HTTP/1, or an empty path in
+/// HTTP/2 (a `:path` with only a fragment and no `:authority`, also with an extended `CONNECT`
+/// that has a `:path`). Also any other `:path` in HTTP/2, like `http://other-host/admin`, that
+/// a proxy would forward to an HTTP/1 backend as an absolute URI with another host & path:
+/// `http` doesn't parse those since 1.4.1, so `h2` resets their streams, but that's not
+/// something to rely on.
 pub fn is_valid_request_target<T>(request: &Request<T>) -> bool {
     match request.uri().path() {
         x if x.starts_with('/') => true,
         "*" => request.method() == Method::OPTIONS,
-        "" => request.method() == Method::CONNECT,
+        "" => request.method() == Method::CONNECT && request.uri().authority().is_some(),
         _ => false,
     }
 }
@@ -352,6 +353,12 @@ mod test {
             (&Method::POST, h2("*", false)),
             // Empty path
             (get, h2("#x", false)),
+            // Extended CONNECT (it has a `:path`) without an `:authority`, or no authority at all
+            (&Method::CONNECT, h2("#x", false)),
+            (
+                &Method::CONNECT,
+                Uri::from_parts(http::uri::Parts::default()).unwrap(),
+            ),
             (get, Uri::from_static("*")),
             // Authority-form
             (get, Uri::from_static("foo.bar:443")),
