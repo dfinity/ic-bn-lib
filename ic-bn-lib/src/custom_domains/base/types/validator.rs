@@ -451,7 +451,7 @@ mod test {
     use ::http::Response as HttpResponse;
 
     use crate::{
-        dns::test::{forged_dnssec_denial, forged_dnssec_resolver},
+        dns::test::{forged_dnssec_denial, forged_dnssec_resolver, signed_dnssec_resolver},
         hickory_resolver::{
             net::{NetError, NoRecords},
             proto::{
@@ -1576,6 +1576,78 @@ mod test {
             validator.validate_no_txt_challenge(&domain).await.unwrap();
             let canister_id = validator.validate_canister_mapping(&domain).await.unwrap();
             assert_eq!(canister_id, principal!("qoctq-giaaa-aaaaa-aaaea-cai"));
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_dns_delegated_without_records() {
+        /// Checks the domain's DNS when its `_acme-challenge` and `_canister-id` are delegated
+        /// by CNAMEs, and there are no TXT records at their targets
+        async fn check(
+            resolver: Resolver,
+            delegation_domain: FQDN,
+            domain: &FQDN,
+            check_delegation: bool,
+        ) {
+            let resolver = Arc::new(resolver);
+            let validator = Validator {
+                client: Arc::new(UnusedClient),
+                resolver: resolver.clone(),
+                delegation_domain,
+                validation_domains: vec![fqdn!("icp0.io")],
+            };
+
+            for name in ["_acme-challenge", "_canister-id"] {
+                let name = format!("{name}.{domain}.");
+                let err = resolver.resolve(RecordType::TXT, &name).await.unwrap_err();
+                assert!(is_error_negative_lookup(&err), "{name}: {err:?}");
+            }
+
+            if check_delegation {
+                validator.validate_cname_delegation(domain).await.unwrap();
+            }
+            validator.validate_no_txt_challenge(domain).await.unwrap();
+            let mapping = validator.validate_canister_mapping(domain).await;
+            assert!(
+                matches!(
+                    mapping,
+                    Err(ValidationError::MissingDnsTxtCanisterId { .. })
+                ),
+                "{mapping:?}"
+            );
+            validator.validate_deletion(domain).await.unwrap();
+        }
+
+        // Between challenges `_acme-challenge` points to a name without TXT records. The CNAME
+        // comes with the target's NODATA in the same answer, or alone and the target is looked
+        // up separately: NODATA or NXDOMAIN. Like an answer without the CNAME, this is no record
+        // rather than a failure to resolve, with the chain kept or not and the proofs enforced
+        // or not. Hickory doesn't validate the unsigned answers here, so with the proofs enforced
+        // the (positive) answer to the delegation's CNAME query is rejected.
+        for enforce in [true, false] {
+            for strip in [false, true] {
+                for domain in ["cname-nodata", "split-nodata", "split-nxdomain"] {
+                    let mut resolver = forged_dnssec_resolver(false).await;
+                    resolver.set_enforce_dnssec(enforce);
+                    resolver.set_strip_intermediates(strip);
+                    let domain = FQDN::from_ascii_str(&format!("{domain}.example.com")).unwrap();
+                    check(resolver, fqdn!("icp2.io"), &domain, !enforce).await;
+                }
+            }
+        }
+
+        // With signed CNAMEs to provably unsigned names, validated by Hickory. The targets
+        // have no TXT (NODATA, for `www` also in the CNAME's answer) or don't exist (NXDOMAIN).
+        for strip in [false, true] {
+            for (domain, delegation_domain) in [
+                (fqdn!("example.com"), fqdn!("unsigned.test")),
+                (fqdn!("www.example.com"), fqdn!("unsigned.test")),
+                (fqdn!("gone.example.com"), fqdn!("nxdomain.unsigned.test")),
+            ] {
+                let mut resolver = signed_dnssec_resolver().await;
+                resolver.set_strip_intermediates(strip);
+                check(resolver, delegation_domain, &domain, true).await;
+            }
         }
     }
 
