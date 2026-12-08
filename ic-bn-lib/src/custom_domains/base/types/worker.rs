@@ -46,6 +46,8 @@ pub const TASK_DURATION_BUCKETS: &[f64] = &[5.0, 30.0, 60.0, 90.0, 120.0, 180.0,
 /// How long to wait between polling attempts when no tasks are available.
 const DEFAULT_POLLING_INTERVAL_NO_TASKS: Duration = Duration::from_secs(20);
 /// Maximum time a worker is allowed to spend processing a single task.
+/// An issuance must end on its own before it, including the cleanup of its challenges,
+/// so it must exceed the validation timeout plus the ACME client's issue & cleanup timeouts.
 const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Maximum time a task may spend validating its domain. Validation waits on the registrant's
 /// DNS servers and canister, so it is bounded separately and much tighter than the whole task.
@@ -66,7 +68,8 @@ const CERT_REVOCATION_DELAY_AFTER_RENEWAL: Duration = Duration::from_secs(10 * 6
 pub struct WorkerConfig {
     /// How long to wait between polling attempts when no tasks are available
     pub polling_interval_no_tasks: Duration,
-    /// Maximum time a worker is allowed to spend processing a single task
+    /// Maximum time a worker is allowed to spend processing a single task.
+    /// Must exceed `validation_timeout` plus the ACME client's issue & cleanup timeouts.
     pub task_timeout: Duration,
     /// Maximum time allowed to attempt submitting the result of a completed task
     pub task_submit_timeout: Duration,
@@ -427,6 +430,8 @@ impl Worker {
 
         info!("Shutting down");
         self.shutdown_revocation_tasks().await;
+        // An issuance interrupted by the shutdown unsets its challenges in the background
+        self.acme_client.wait_for_cleanup().await;
         info!("Shutdown complete");
     }
 
@@ -1064,6 +1069,90 @@ mod tests {
         worker_handle.await.unwrap();
 
         // Assert: mocks are verified automatically
+    }
+
+    /// ACME client whose issuance never ends, and which cleans up in the background
+    #[derive(Default)]
+    struct MockAcmeClientWithCleanup {
+        issuing: tokio::sync::Notify,
+        cleaned_up: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl AcmeCertificateClient for MockAcmeClientWithCleanup {
+        async fn issue(
+            &self,
+            _names: Vec<String>,
+            _private_key: Option<Vec<u8>>,
+        ) -> Result<AcmeCert, AcmeError> {
+            self.issuing.notify_one();
+            std::future::pending().await
+        }
+
+        async fn revoke<'a>(&self, _request: &RevocationRequest<'a>) -> Result<(), AcmeError> {
+            Ok(())
+        }
+
+        async fn wait_for_cleanup(&self) {
+            sleep(Duration::from_millis(50)).await;
+            self.cleaned_up
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// An issuance interrupted by a shutdown cleans up its challenges in the background,
+    /// which the worker must not abandon.
+    #[tokio::test]
+    async fn test_worker_waits_for_acme_cleanup_on_shutdown() {
+        let mut repository = MockRepository::new();
+        repository.expect_fetch_next_task().times(1).returning(|| {
+            Box::pin(async {
+                Ok(Some(ScheduledTask::new(
+                    TaskKind::Issue,
+                    fqdn!("example.org"),
+                    123,
+                    None,
+                    false,
+                    Some(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")),
+                )))
+            })
+        });
+
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_limited()
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let acme_client = Arc::new(MockAcmeClientWithCleanup::default());
+        let token = CancellationToken::new();
+
+        let worker = Worker::new(
+            "test_worker".to_string(),
+            Arc::new(repository),
+            Arc::new(validator),
+            acme_client.clone(),
+            WorkerConfig::default(),
+            Arc::new(WorkerMetrics::new(&Registry::new())),
+            token.clone(),
+        );
+
+        let worker_handle = task::spawn(async move {
+            worker.run().await;
+        });
+
+        // Shut down while the issuance is in flight
+        acme_client.issuing.notified().await;
+        token.cancel();
+
+        tokio::time::timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .expect("the worker must stop")
+            .unwrap();
+        assert!(
+            acme_client
+                .cleaned_up
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 
     #[tokio::test]

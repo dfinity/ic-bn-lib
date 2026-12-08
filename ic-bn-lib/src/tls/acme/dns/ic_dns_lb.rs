@@ -16,6 +16,20 @@ const RETRIES: u32 = 5;
 /// so a node that always fails is given up on after `BACKOFF * n * (n - 1) / 2`.
 const BACKOFF: Duration = Duration::from_millis(250);
 
+/// Limit for a single request of the default HTTP client: a stalled call must fail on its own,
+/// so that the ACME challenges can still be cleaned up in time. Kept short since it's retried.
+const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT_CONNECT: Duration = Duration::from_secs(5);
+
+/// Creates an HTTP client that bounds every request by `timeout`
+fn http_client(timeout: Duration) -> Result<Client, Error> {
+    Client::builder()
+        .connect_timeout(TIMEOUT_CONNECT.min(timeout))
+        .timeout(timeout)
+        .build()
+        .context("failed to initialize HTTP client")
+}
+
 pub struct IcDnsLb {
     client: Client,
     base_urls: Vec<Url>,
@@ -27,14 +41,11 @@ pub struct IcDnsLb {
 impl IcDnsLb {
     /// Create a new IC-DNS-LB API client with a default HTTP client
     pub fn new(base_urls: Vec<Url>, token: String) -> Result<Self, Error> {
-        let client = Client::builder()
-            .build()
-            .context("failed to initialize HTTP client")?;
-
-        Self::new_with_http_client(base_urls, client, token)
+        Self::new_with_http_client(base_urls, http_client(TIMEOUT)?, token)
     }
 
-    /// Create a new IC-DNS-LB API client with a provided HTTP client
+    /// Create a new IC-DNS-LB API client with a provided HTTP client.
+    /// The client should have a request timeout, otherwise a stalled call hangs forever.
     pub fn new_with_http_client(
         base_urls: Vec<Url>,
         client: Client,
@@ -208,6 +219,7 @@ mod test {
     use super::*;
     use crate::tls::acme::dns::test::support::{
         check_bearer_auth, insecure_http_client, install_crypto_provider, spawn_https_mock_server,
+        spawn_silent_server,
     };
 
     const TOKEN: &str = "test-lb-token";
@@ -832,6 +844,39 @@ mod test {
             "expected at least {:?} of backoff, took {elapsed:?}",
             backoff * (1 + 2 + 3)
         );
+    }
+
+    /// A node that never answers must not stall a create or a delete (i.e. an ACME challenge
+    /// cleanup) forever: the default HTTP client bounds every request, retries included.
+    #[tokio::test]
+    async fn requests_time_out_when_a_node_never_answers() {
+        let url = spawn_silent_server().await;
+        let client = IcDnsLb::new_with_http_client(
+            vec![url],
+            http_client(Duration::from_millis(200)).unwrap(),
+            TOKEN.into(),
+        )
+        .unwrap()
+        .with_retry_policy(2, TEST_BACKOFF);
+
+        let create = client.create(
+            "example.com",
+            "_acme-challenge",
+            Record::Txt("x".into()),
+            60,
+        );
+        let err = tokio::time::timeout(Duration::from_secs(10), create)
+            .await
+            .expect("create must time out on its own")
+            .unwrap_err();
+        assert!(err.to_string().contains("unable to send request"), "{err}");
+
+        let record = Record::Txt("x".into());
+        let delete = client.delete("example.com", "_acme-challenge", &record);
+        tokio::time::timeout(Duration::from_secs(10), delete)
+            .await
+            .expect("delete must time out on its own")
+            .unwrap_err();
     }
 
     /// End-to-end lifecycle through the public `DnsManager` trait, fanned out across multiple

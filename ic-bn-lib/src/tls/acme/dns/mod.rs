@@ -447,6 +447,24 @@ mod test {
                 .unwrap()
         }
 
+        /// Spawns a server that accepts connections, but never answers, and returns its base URL
+        pub async fn spawn_silent_server() -> Url {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            tokio::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    // Keep the connection open, but silent
+                    tokio::spawn(async move {
+                        let _s = s;
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+
+            format!("http://{addr}/").parse().unwrap()
+        }
+
         /// Spawns `router` behind HTTPS on a random loopback port using the shared test
         /// certificate, and returns its base URL.
         pub async fn spawn_https_mock_server(router: Router) -> Url {

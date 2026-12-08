@@ -59,6 +59,11 @@ pub trait AcmeCertificateClient: Sync + Send {
 
     /// Revoke the certificate according to the provided request
     async fn revoke<'a>(&self, request: &RevocationRequest<'a>) -> Result<(), Error>;
+
+    /// Wait for the cleanups of the challenges that run in the background, e.g. because
+    /// the issuance they belong to was cancelled. Call it before shutting down, so that they
+    /// aren't abandoned. The client stays usable.
+    async fn wait_for_cleanup(&self) {}
 }
 
 /// Challenge type
