@@ -59,6 +59,9 @@ pub struct IcSmtpUploadConfig {
     pub delivery_timeout: Duration,
     /// How long to cache a canister's advertised capabilities.
     pub capabilities_cache_ttl: Duration,
+    /// Messages with more header fields than this (as parsed for delivery)
+    /// are refused.
+    pub max_headers: usize,
 }
 
 impl Default for IcSmtpUploadConfig {
@@ -73,6 +76,7 @@ impl Default for IcSmtpUploadConfig {
             call_timeout: Duration::from_secs(20),
             delivery_timeout: Duration::from_secs(90),
             capabilities_cache_ttl: Duration::from_secs(600),
+            max_headers: 1000,
         }
     }
 }

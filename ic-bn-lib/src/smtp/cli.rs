@@ -102,7 +102,7 @@ pub struct SmtpServerCli {
     #[clap(env, long, default_value = "2")]
     pub smtp_server_ic_upload_chunk_retries: usize,
 
-    /// Timeout for a single chunked upload call to a canister (chunk, commit etc).
+    /// Timeout for a single call delivering to a canister (single-shot, chunk, commit etc).
     /// Must be lower than the delivery timeout.
     #[clap(env, long, default_value = "20s", value_parser = parse_duration)]
     pub smtp_server_ic_upload_call_timeout: Duration,
@@ -162,8 +162,9 @@ pub struct SmtpServerCli {
     pub smtp_server_verify_dkim_strict: bool,
 
     /// Messages with more header fields than this are refused, whether
-    /// DKIM verification is enabled or not. IC delivery also refuses messages
-    /// with more than 10000 header lines, whatever this is set to.
+    /// DKIM verification is enabled or not. IC delivery applies it to the fields
+    /// as its parser sees them, and also refuses messages with more than 10000
+    /// header lines, whatever this is set to.
     #[clap(env, long, default_value = "1000")]
     pub smtp_server_max_headers: usize,
 
@@ -283,6 +284,7 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             call_timeout: v.smtp_server_ic_upload_call_timeout,
             delivery_timeout: v.smtp_server_ic_delivery_timeout,
             capabilities_cache_ttl: v.smtp_server_ic_capabilities_cache_ttl,
+            max_headers: v.smtp_server_max_headers,
         })
     }
 }

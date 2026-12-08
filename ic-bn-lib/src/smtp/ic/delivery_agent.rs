@@ -36,10 +36,10 @@ use crate::{
         ResolvesRecipient, SessionMeta,
         address::EmailAddress,
         ic::{
-            DestCanister, ExecutesIcSmtpRequest, IcSmtpRequestExecutor, Metrics, ParsedEmail,
-            ReceivesIcSmtpNotifications,
+            DestCanister, ExecutesIcSmtpRequest, IcSmtpRequestExecutor, MAX_PARSED_HEADERS,
+            Metrics, ParsedEmail, ReceivesIcSmtpNotifications,
             candid::{
-                Envelope, SmtpCapabilities, SmtpRequest, SmtpRequestError, SmtpResponse,
+                Envelope, Header, SmtpCapabilities, SmtpRequest, SmtpRequestError, SmtpResponse,
                 SmtpUploadChunk, SmtpUploadChunkResponse, SmtpUploadId, SmtpUploadStatusResponse,
             },
             is_ambiguous, is_missing_method, is_payload_too_large, is_rate_limited,
@@ -74,9 +74,26 @@ const fn budget_units(bytes: usize) -> usize {
     if units == 0 { 1 } else { units }
 }
 
+/// Memory allowance for one header record beyond its text: the struct and the
+/// two small allocations of its strings
+const HEADER_RECORD_SIZE: usize = size_of::<Header>() + 2 * 32;
+
+/// Memory a single-shot request takes while in flight: the owned request
+/// (header records, a copy of the body) and its encoded argument
+const fn single_shot_cost(encoded_len: usize, headers: usize) -> usize {
+    encoded_len
+        .saturating_mul(2)
+        .saturating_add(headers.saturating_mul(HEADER_RECORD_SIZE))
+}
+
+/// Budget units a single-shot request of the largest size takes
+const fn max_single_shot_units(cfg: &IcSmtpUploadConfig) -> usize {
+    budget_units(single_shot_cost(cfg.max_ingress_size, MAX_PARSED_HEADERS))
+}
+
 /// Single-shot request budget for `n` requests of the largest size
 fn single_shot_budget(cfg: &IcSmtpUploadConfig, n: usize) -> usize {
-    budget_units(cfg.max_ingress_size)
+    max_single_shot_units(cfg)
         .saturating_mul(n.max(1))
         .min(Semaphore::MAX_PERMITS)
 }
@@ -631,10 +648,14 @@ impl IcSmtpDeliveryAgent {
         canister_id: Principal,
         ic_smtp_request: SmtpRequest,
     ) -> Result<(), DeliveryError> {
+        // The canister decides when (if ever) it answers, and the call holds the
+        // single-shot budget meanwhile, so bound it as the upload calls are
         let ic_smtp_response = self
             .request_executor
             .canister_request(canister_id, ic_smtp_request, false)
+            .timeout(self.upload_cfg.call_timeout)
             .await
+            .unwrap_or(Err(IcSmtpDeliveryAgentError::Timeout))
             .map_err(|e| {
                 info!(
                     "{self}: {canister_id}: mail delivery call failed: {}",
@@ -669,7 +690,10 @@ impl IcSmtpDeliveryAgent {
         message_id: String,
         encoded_len: usize,
     ) -> Result<(), DeliveryError> {
-        let units = u32::try_from(budget_units(encoded_len)).unwrap_or(u32::MAX);
+        // Never more than the budget for one canister holds
+        let units = budget_units(single_shot_cost(encoded_len, parsed.headers.len()))
+            .min(max_single_shot_units(&self.upload_cfg));
+        let units = u32::try_from(units).unwrap_or(u32::MAX);
         let closed = || DeliveryError::Temporary("single-shot budget closed".into());
 
         // The canister's own share first, as with the upload permits
@@ -1254,6 +1278,15 @@ impl IcSmtpDeliveryAgent {
             parse_email_bytes(&message.body)
                 .map_err(|e| DeliveryError::Permanent(format!("message parsing failed: {e:#}")))?,
         );
+
+        // The session limits the header fields too, but counts them differently
+        if parsed.headers.len() > self.upload_cfg.max_headers {
+            return Err(DeliveryError::Permanent(format!(
+                "too many header fields ({}, max {})",
+                parsed.headers.len(),
+                self.upload_cfg.max_headers
+            )));
+        }
 
         // A single message can be (potentially) destined for several canisters/domains.
         // So we build a map (smtp canister) -> (recipients), keyed by the canister
@@ -2566,6 +2599,7 @@ mod tests {
             call_timeout: Duration::from_secs(10),
             delivery_timeout: Duration::from_secs(30),
             capabilities_cache_ttl: Duration::from_secs(600),
+            max_headers: 1000,
         }
     }
 
@@ -3203,8 +3237,10 @@ mod tests {
     async fn test_single_shot_requests_are_bounded_by_the_budget() {
         let cfg = IcSmtpUploadConfig {
             // Room for two requests of the largest size, one per canister
+            max_ingress_size: 2 * 1024 * 1024,
             global_concurrency: 2,
             canister_concurrency: 1,
+            call_timeout: Duration::from_secs(60),
             delivery_timeout: Duration::from_secs(120),
             ..test_upload_cfg()
         };
@@ -3224,7 +3260,7 @@ mod tests {
                 .iter()
                 .map(|p| email!(&format!("a@{p}.icp0.io")))
                 .collect(),
-            ..big_message(200_000)
+            ..big_message(1_900_000)
         };
 
         // One message to all the stalling canisters, a few more to one of them
@@ -3261,6 +3297,64 @@ mod tests {
         .await
         .expect("the budget must be free")
         .unwrap();
+        assert_eq!(exec.single_shot.lock().unwrap().len(), 1);
+    }
+
+    /// A stalled single-shot call gives up after the call timeout, so that it
+    /// doesn't hold the budget for the whole delivery
+    #[tokio::test]
+    async fn test_stalled_single_shot_call_times_out() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_millis(100),
+            delivery_timeout: Duration::from_secs(120),
+            ..test_upload_cfg()
+        };
+        let exec = Arc::new(ChunkingExecutor {
+            stall_single_shot: vec![principal!(STALLING)],
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            agent.deliver_mail(test_meta(), Arc::new(big_message(1000))),
+        )
+        .await
+        .expect("the call must time out");
+        assert!(
+            matches!(&res, Err(DeliveryError::Temporary(e)) if e.contains("timed out")),
+            "{res:?}"
+        );
+        assert_eq!(exec.in_flight(principal!(STALLING)), (0, 1));
+    }
+
+    /// The header fields are limited as the delivery's parser sees them, which
+    /// may be more than the session counted
+    #[tokio::test]
+    async fn test_too_many_header_fields_are_refused() {
+        let exec = Arc::new(ChunkingExecutor::default());
+        let cfg = IcSmtpUploadConfig {
+            max_headers: 10,
+            ..test_upload_cfg()
+        };
+        let agent = create_chunking_agent(exec.clone(), cfg);
+
+        // A colon-less line ends the session's count, the parser skips it
+        let message = |n| EmailMessage {
+            body: ("From: a@b.c\r\nX\r\n".to_string() + &"a:\r\n".repeat(n) + "\r\nbody").into(),
+            ..big_message(0)
+        };
+
+        agent
+            .deliver_mail(test_meta(), Arc::new(message(9)))
+            .await
+            .unwrap();
+
+        let res = agent.deliver_mail(test_meta(), Arc::new(message(10))).await;
+        assert!(
+            matches!(&res, Err(DeliveryError::Permanent(e)) if e.contains("too many header fields (11, max 10)")),
+            "{res:?}"
+        );
         assert_eq!(exec.single_shot.lock().unwrap().len(), 1);
     }
 

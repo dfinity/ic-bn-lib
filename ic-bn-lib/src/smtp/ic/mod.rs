@@ -500,7 +500,7 @@ impl ParsedEmail {
 }
 
 /// Most header lines a message to be delivered may have
-const MAX_PARSED_HEADERS: usize = 10_000;
+pub(crate) const MAX_PARSED_HEADERS: usize = 10_000;
 
 /// Upper bound of the number of header fields the parser can find in `raw`.
 ///
@@ -512,10 +512,11 @@ fn max_header_fields(raw: &[u8]) -> usize {
         if c != b'\n' {
             continue;
         }
-        if matches!(raw.get(i + 1..), Some([b'\n', ..] | [b'\r', b'\n', ..])) {
-            break;
+        match raw.get(i + 1..) {
+            // An empty line ends the header block, so does the end of the message
+            Some([] | [b'\n', ..] | [b'\r', b'\n', ..]) | None => break,
+            _ => lines += 1,
         }
-        lines += 1;
     }
     lines
 }
@@ -532,8 +533,9 @@ fn split_email(raw: &[u8]) -> Result<(Vec<Header>, usize), IcSmtpDeliveryAgentEr
         )));
     }
 
+    // Only the root header block: the MIME parts (and their headers) aren't needed
     let parsed = MessageParser::new()
-        .parse(raw)
+        .parse_headers(raw)
         // Make sure there's at least one standard header present
         .filter(|p| p.headers().iter().any(|h| !h.name().is_other()))
         .ok_or(IcSmtpDeliveryAgentError::Parser(
@@ -946,6 +948,41 @@ mod tests {
             );
         }
         assert_eq!(max_header_fields(b"A: b\r\nC: d\r\n\r\nE: f\r\n"), 2);
+
+        // A line ending at the end of the message doesn't start another line
+        assert_eq!(max_header_fields(b"A: b\n"), 1);
+        assert_eq!(max_header_fields(b"A: b\r\nC: d\r\n"), 2);
+        let raw = "From: a@b.c\r\n".to_string() + &"a:\r\n".repeat(MAX_PARSED_HEADERS - 1);
+        let r = parse_email_bytes(&Bytes::from(raw)).unwrap();
+        assert_eq!(r.headers.len(), MAX_PARSED_HEADERS);
+        assert!(r.body.is_empty());
+    }
+
+    /// Only the root header block is parsed: the headers of the MIME parts are
+    /// neither materialised nor counted, and the body is the same as with a full parse
+    #[test]
+    fn test_parts_are_not_parsed() {
+        let multipart = format!(
+            "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\n{}\r\npart\r\n--b--\r\n",
+            "a:\r\n".repeat(20_000)
+        );
+
+        let parsed = parse_email_bytes(&Bytes::from(multipart.clone())).unwrap();
+        assert_eq!(parsed.headers.len(), 2);
+        assert!(parsed.body.starts_with(b"--b\r\na:\r\n"));
+
+        for raw in [
+            multipart.as_bytes(),
+            b"From: a@b.c\r\nSubject: x\r\n\r\nbody\r\n",
+            b"From: a@b.c\nSubject: x\n\n",
+            b"From: a@b.c\r\nContent-Type: multipart/alternative; boundary=x\r\n\r\n\
+              --x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x--\r\n",
+        ] {
+            let full = MessageParser::new().parse(raw).unwrap();
+            let (_, body_offset) = split_email(raw).unwrap();
+            assert_eq!(body_offset, full.root_part().offset_body() as usize);
+        }
     }
 
     /// The zero-copy variant must actually share the buffer rather than copy it.
