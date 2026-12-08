@@ -121,6 +121,10 @@ pub struct SessionConfig {
     pub max_errors: usize,
     pub max_messages_per_session: usize,
     pub max_received_headers: usize,
+    /// A message with more header fields than this is refused.
+    /// Bounds the work & memory of handling (parsing, delivering) a message
+    /// made of very many tiny header fields.
+    pub max_headers: usize,
 
     pub verify_ehlo_hostname: bool,
     pub verify_sender_domain: bool,
@@ -181,6 +185,7 @@ impl SessionConfig {
             max_errors: 5,
             max_messages_per_session: 5,
             max_received_headers: 50,
+            max_headers: 1000,
 
             verify_ehlo_hostname: false,
             verify_reverse_ip: false,

@@ -561,6 +561,17 @@ impl<S: AsyncReadWrite> Session<S> {
             return Ok(Some(MessageError::ParsingFailed));
         }
 
+        // Before the 'Received' check: that refusal is temporary, this one isn't
+        if headers.fields > self.cfg.max_headers {
+            info!(
+                "{self}: {} -> {:?}: message verification failed: too many header fields ({}, max {})",
+                msg.mail_from, msg.rcpt_to, headers.fields, self.cfg.max_headers
+            );
+            self.reply("552", "5.3.4", "Too many header fields.")
+                .await?;
+            return Ok(Some(MessageError::TooManyHeaders));
+        }
+
         if headers.received > self.cfg.max_received_headers {
             info!(
                 "{self}: {} -> {:?}: message verification failed: too many 'Received' headers",
@@ -960,11 +971,40 @@ mod test {
         }
     }
 
+    /// Too many header fields are refused before delivery, with DKIM verification off too
+    #[tokio::test]
+    async fn test_verify_message_max_headers() {
+        let (mut session, out) = new_session(verify_config());
+
+        let body = "From: a@b.c\r\n".to_string() + &"a:\r\n".repeat(999) + "\r\nbody";
+        assert!(verify(&mut session, body).await.is_none());
+        assert_eq!(Capture::take(&out), "");
+
+        // A message of the maximum size made of minimal header fields
+        let body = "From: a@b.c\r\n".to_string() + &"a:\r\n".repeat(500_000) + "\r\nbody";
+        assert!(matches!(
+            verify(&mut session, body).await,
+            Some(MessageError::TooManyHeaders)
+        ));
+        assert_eq!(Capture::take(&out), "552 5.3.4 Too many header fields.\r\n");
+
+        // Permanently, also when there are too many 'Received' ones among them
+        let body = "Received: x\r\n".repeat(1001) + "\r\nbody";
+        assert!(matches!(
+            verify(&mut session, body).await,
+            Some(MessageError::TooManyHeaders)
+        ));
+        assert_eq!(Capture::take(&out), "552 5.3.4 Too many header fields.\r\n");
+    }
+
     /// With DKIM verification off nothing is done with the signatures at all,
     /// however many there are
     #[tokio::test]
     async fn test_verify_message_ignores_signatures_without_dkim() {
-        let (mut session, out) = new_session(verify_config());
+        let mut cfg = verify_config();
+        // Not what this test is about
+        cfg.max_headers = usize::MAX;
+        let (mut session, out) = new_session(cfg);
 
         let start = Instant::now();
         assert!(
@@ -986,6 +1026,8 @@ mod test {
     async fn test_verify_dkim_limits() {
         let mut cfg = verify_config();
         cfg.verify_dkim = true;
+        // So that the DKIM limit is the one that is hit
+        cfg.max_headers = usize::MAX;
         // Any verification that gets started times out
         cfg.verify_dkim_timeout = Duration::from_millis(50);
         let _permit = block_verification(&mut cfg).await;
