@@ -175,6 +175,8 @@ pub struct SessionCounters {
     pub bytes_tx: usize,
     pub commands: usize,
     pub messages_queued: usize,
+    /// Messages refused: failed verification or delivery, too big
+    pub messages_failed: usize,
     pub errors: usize,
 }
 
@@ -186,6 +188,7 @@ impl SessionCounters {
             bytes_tx: 0,
             commands: 0,
             messages_queued: 0,
+            messages_failed: 0,
             errors: 0,
         }
     }

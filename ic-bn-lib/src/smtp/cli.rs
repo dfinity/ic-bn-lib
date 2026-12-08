@@ -45,6 +45,11 @@ pub struct SmtpServerCli {
     #[clap(env, long, default_value = "5")]
     pub smtp_server_max_errors_per_session: usize,
 
+    /// Maximum number of messages refused (failed verification or delivery,
+    /// too big) per single SMTP session. Once reached, the session is closed.
+    #[clap(env, long, default_value = "3")]
+    pub smtp_server_max_failed_messages_per_session: usize,
+
     /// Maximum message size: the header block and the body together.
     /// `smtp_server_max_session_data` must be at least this value.
     #[clap(env, long, default_value = "1950KB", value_parser = parse_size)]
@@ -97,6 +102,19 @@ pub struct SmtpServerCli {
     /// that stalls its uploads can't take all of the upload capacity.
     #[clap(env, long, default_value = "4")]
     pub smtp_server_ic_upload_canister_concurrency: usize,
+
+    /// Ceiling on chunk uploads in flight (or waiting for the other limits) for
+    /// a single SMTP client - an IPv4 address or an IPv6 /64 - across all of its
+    /// sessions and destination canisters. Should be lower than the global one,
+    /// so that a client can't take all of the upload capacity with canisters
+    /// that stall its uploads.
+    #[clap(env, long, default_value = "4")]
+    pub smtp_server_ic_upload_client_concurrency: usize,
+
+    /// For how long a canister that let an upload call run into the call timeout
+    /// is refused chunked uploads. Zero disables it.
+    #[clap(env, long, default_value = "5m", value_parser = parse_duration)]
+    pub smtp_server_ic_upload_stall_penalty: Duration,
 
     /// How many times to retry a single chunk that failed transiently.
     #[clap(env, long, default_value = "2")]
@@ -209,6 +227,7 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
         cfg.greeting_delay = Some(v.smtp_server_greeting_delay);
 
         cfg.max_errors = v.smtp_server_max_errors_per_session;
+        cfg.max_failed_messages = v.smtp_server_max_failed_messages_per_session;
         cfg.max_messages_per_session = v.smtp_server_max_messages_per_session;
         cfg.max_recipients = v.smtp_server_max_recipients;
         cfg.max_session_data = v.smtp_server_max_session_data as usize;
@@ -249,6 +268,12 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             ));
         }
 
+        if v.smtp_server_ic_upload_client_concurrency == 0 {
+            return Err(anyhow!(
+                "`smtp_server_ic_upload_client_concurrency` must be at least 1"
+            ));
+        }
+
         if v.smtp_server_ic_upload_call_timeout >= v.smtp_server_ic_delivery_timeout {
             return Err(anyhow!(
                 "`smtp_server_ic_upload_call_timeout` ({:?}) must be lower than \
@@ -272,6 +297,8 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             max_inflight_bytes: v.smtp_server_ic_max_inflight_bytes as usize,
             global_concurrency: v.smtp_server_ic_upload_global_concurrency,
             canister_concurrency: v.smtp_server_ic_upload_canister_concurrency,
+            client_concurrency: v.smtp_server_ic_upload_client_concurrency,
+            stall_penalty: v.smtp_server_ic_upload_stall_penalty,
             chunk_retries: v.smtp_server_ic_upload_chunk_retries,
             call_timeout: v.smtp_server_ic_upload_call_timeout,
             delivery_timeout: v.smtp_server_ic_delivery_timeout,
@@ -673,6 +700,61 @@ mod test {
     fn test_zero_canister_concurrency_is_rejected() {
         let cli = parse(&["--smtp-server-ic-upload-canister-concurrency", "0"]);
         assert!(IcSmtpUploadConfig::try_from(&cli).is_err());
+    }
+
+    #[test]
+    fn test_zero_client_concurrency_is_rejected() {
+        let cli = parse(&["--smtp-server-ic-upload-client-concurrency", "0"]);
+        let err = IcSmtpUploadConfig::try_from(&cli).unwrap_err().to_string();
+        assert!(err.contains("client_concurrency"), "{err}");
+    }
+
+    /// The limits on what a single client or session can make the server do
+    #[test]
+    fn test_client_limits_mapping() {
+        let base = [
+            "--smtp-server-hostname",
+            "mx",
+            "--smtp-server-listen",
+            "[::1]:25",
+        ];
+
+        // Defaults
+        let cli = parse(&base);
+        assert_eq!(cli.smtp_server_max_failed_messages_per_session, 3);
+        assert_eq!(cli.smtp_server_ic_upload_client_concurrency, 4);
+        assert_eq!(
+            cli.smtp_server_ic_upload_stall_penalty,
+            Duration::from_secs(300)
+        );
+        let cfg = SessionConfig::try_from(&cli).unwrap();
+        assert_eq!(
+            cfg.max_failed_messages,
+            SessionConfig::new("mx", 1).max_failed_messages
+        );
+
+        let mut args = base.to_vec();
+        args.extend([
+            "--smtp-server-max-failed-messages-per-session",
+            "7",
+            "--smtp-server-ic-upload-client-concurrency",
+            "3",
+            "--smtp-server-ic-upload-stall-penalty",
+            "90s",
+        ]);
+        let cli = parse(&args);
+        assert_eq!(
+            SessionConfig::try_from(&cli).unwrap().max_failed_messages,
+            7
+        );
+        let cfg = IcSmtpUploadConfig::try_from(&cli).unwrap();
+        assert_eq!(cfg.client_concurrency, 3);
+        assert_eq!(cfg.stall_penalty, Duration::from_secs(90));
+
+        // The penalty can be turned off
+        let cli = parse(&["--smtp-server-ic-upload-stall-penalty", "0s"]);
+        let cfg = IcSmtpUploadConfig::try_from(&cli).unwrap();
+        assert_eq!(cfg.stall_penalty, Duration::ZERO);
     }
 
     /// A call timeout that isn't below the delivery one doesn't bound anything

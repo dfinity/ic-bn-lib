@@ -1,3 +1,4 @@
+mod dkim;
 pub mod ehlo;
 mod headers;
 pub mod mail_from;
@@ -73,6 +74,8 @@ pub enum SessionError {
     TtlExceeded(u64),
     #[error("Too many errors")]
     TooManyErrors,
+    #[error("Too many failed messages")]
+    TooManyFailedMessages,
     #[error("{0}")]
     Other(#[from] anyhow::Error),
 }
@@ -120,6 +123,9 @@ pub struct SessionConfig {
     pub max_session_data: usize,
     pub max_errors: usize,
     pub max_messages_per_session: usize,
+    /// How many messages a session can have refused (failed verification or
+    /// delivery, too big) before it is closed
+    pub max_failed_messages: usize,
     pub max_received_headers: usize,
 
     pub verify_ehlo_hostname: bool,
@@ -139,7 +145,9 @@ pub struct SessionConfig {
     /// How long verifying the DKIM signatures of one message may take.
     /// It is cut short by the session TTL too.
     pub verify_dkim_timeout: Duration,
-    /// Limits how many messages are DKIM-verified at once by all sessions sharing this config
+    /// Limits how many messages have their DKIM verification work (parsing,
+    /// hashing, public-key operations) run at once by all sessions sharing this
+    /// config. The DNS lookups are made without a permit.
     verify_dkim_permits: Arc<Semaphore>,
     pub greeting_delay: Option<Duration>,
 
@@ -180,6 +188,7 @@ impl SessionConfig {
             max_session_data: 50 * 1024 * 1024,
             max_errors: 5,
             max_messages_per_session: 5,
+            max_failed_messages: 3,
             max_received_headers: 50,
 
             verify_ehlo_hostname: false,
@@ -212,8 +221,9 @@ impl SessionConfig {
         }
     }
 
-    /// Sets how many messages may be DKIM-verified at once by all sessions sharing this config.
-    /// Verification runs on blocking threads, by default as many as there are CPUs.
+    /// Sets how many messages may have their DKIM verification work run at once by
+    /// all sessions sharing this config. It runs on blocking threads, by default as
+    /// many as there are CPUs.
     pub fn set_verify_dkim_concurrency(&mut self, n: usize) {
         self.verify_dkim_permits = Arc::new(Semaphore::new(n.max(1)));
     }

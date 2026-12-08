@@ -49,6 +49,17 @@ pub struct IcSmtpUploadConfig {
     /// so it must be lower than `global_concurrency` for other destinations to
     /// always get their share.
     pub canister_concurrency: usize,
+    /// Max chunk uploads in flight, or waiting for the canister's and the global
+    /// permits, for one SMTP client (an IPv4 address or an IPv6 /64), across all
+    /// of its sessions and destinations. A client can pick as many destinations
+    /// as it likes, so this must be lower than `global_concurrency` for other
+    /// clients to always get their share.
+    pub client_concurrency: usize,
+    /// For how long a canister that let an upload call (chunk, abort) run into
+    /// `call_timeout` is refused chunked uploads, and sent no aborts. Otherwise
+    /// canisters that stall could keep the upload capacity busy, one full-length
+    /// call after another. Zero disables it.
+    pub stall_penalty: Duration,
     /// Retries for one chunk that failed. Chunks are idempotent so retrying is safe.
     pub chunk_retries: usize,
     /// Timeout for a single upload call (chunk, commit, status, abort).
@@ -69,6 +80,8 @@ impl Default for IcSmtpUploadConfig {
             max_inflight_bytes: 2 * 1024 * 1024,
             global_concurrency: 16,
             canister_concurrency: 4,
+            client_concurrency: 4,
+            stall_penalty: Duration::from_secs(300),
             chunk_retries: 2,
             call_timeout: Duration::from_secs(20),
             delivery_timeout: Duration::from_secs(90),

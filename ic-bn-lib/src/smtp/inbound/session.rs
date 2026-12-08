@@ -8,15 +8,15 @@ use std::{
 
 use arrayvec::ArrayString;
 use bytes::Bytes;
-use mail_auth::{AuthenticatedMessage, DkimResult};
+use mail_auth::DkimResult;
 use smtp_proto::{
     Error as SmtpError, Request,
     request::receiver::{BdatReceiver, DataReceiver, DummyDataReceiver, DummyLineReceiver},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    runtime::Handle,
     select,
+    sync::Semaphore,
     time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, time::FutureExt};
@@ -29,7 +29,7 @@ use crate::{
         DeliveryError, EmailMessage, MessageError, ProtocolError,
         inbound::{
             MAX_REPLY_LEN, Session, SessionError, SessionResult, SessionState, SessionUpgrade,
-            headers::HeaderStats, request_str,
+            dkim, headers::HeaderStats, request_str,
         },
     },
     truncate,
@@ -146,6 +146,7 @@ impl<S: AsyncReadWrite> Session<S> {
             self.data.message.len(),
             self.cfg.max_message_size
         )));
+        self.counters.messages_failed += 1;
         self.reset_message();
         self.reply_message_too_big().await
     }
@@ -292,6 +293,16 @@ impl<S: AsyncReadWrite> Session<S> {
         if self.counters.errors > 0 && self.counters.errors >= self.cfg.max_errors {
             self.reply("452", "4.3.2", "Too many errors.").await?;
             return Err(SessionError::TooManyErrors);
+        }
+
+        // Verifying & delivering a message can be costly even when it fails,
+        // so a session gets to fail only a few of them
+        if self.counters.messages_failed > 0
+            && self.counters.messages_failed >= self.cfg.max_failed_messages
+        {
+            self.reply("421", "4.3.2", "Too many failed messages.")
+                .await?;
+            return Err(SessionError::TooManyFailedMessages);
         }
 
         Ok(())
@@ -692,15 +703,18 @@ impl<S: AsyncReadWrite> Session<S> {
 
     /// Parses the message & verifies its DKIM signatures.
     ///
-    /// Both hash the message, so this runs on a blocking thread: the async workers
-    /// may be shared with other services (e.g. HTTP). The number of messages being
-    /// verified at once is limited & the whole thing has a deadline that also
-    /// respects the session TTL.
+    /// The DNS lookups are of names from the message, so the sender decides how
+    /// long they take: they are made first, by the session itself. Then the
+    /// parsing & verifying, which hash the message, run on a blocking thread (the
+    /// async workers may be shared with other services, e.g. HTTP) with the
+    /// lookup results only. The permits limit how many of those run at once, they
+    /// are never held while waiting on the network. The whole thing has a
+    /// deadline that also respects the session TTL.
     async fn run_dkim_verification(&self, body: Bytes) -> Result<Vec<DkimResult>, &'static str> {
         let permits = self.cfg.verify_dkim_permits.clone();
         let authenticator = self.cfg.authenticator.clone();
 
-        // One deadline for everything: waiting for a permit, parsing & verifying
+        // One deadline for everything: waiting for the permits, the lookups, parsing & verifying
         let timeout = self.cfg.verify_dkim_timeout.min(self.ttl_left());
         let deadline = TokioInstant::now()
             .checked_add(timeout)
@@ -708,30 +722,18 @@ impl<S: AsyncReadWrite> Session<S> {
             .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86400));
 
         timeout_at(deadline, async move {
-            let permit = permits
-                .acquire_owned()
-                .await
-                .map_err(|_| "verifier is shut down")?;
-
-            let handle = Handle::current();
-            tokio::task::spawn_blocking(move || {
-                // Hold the permit until the verification is really over,
-                // even if nobody waits for its result anymore
-                let _permit = permit;
-
-                let message = AuthenticatedMessage::parse(&body).ok_or("message parsing failed")?;
-
-                // DNS lookups need the runtime, which is fine to block on from here.
-                // Dropping the waiting future above doesn't stop this task, so it gets
-                // the same deadline: the lookups (and the permit) must not outlive it.
-                let outputs = handle
-                    .block_on(timeout_at(deadline, authenticator.verify_dkim(&message)))
-                    .map_err(|_| "verification timed out")?;
-
-                Ok(outputs.into_iter().map(|x| x.result().clone()).collect())
+            let lookups = run_with_permit(&permits, {
+                let body = body.clone();
+                move || dkim::lookups(&body)
             })
-            .await
-            .map_err(|_| "verifier failed")?
+            .await?;
+
+            let records = dkim::prefetch(&authenticator, lookups).await;
+
+            run_with_permit(&permits, move || {
+                dkim::verify(&authenticator, &body, &records)
+            })
+            .await?
         })
         .await
         .map_err(|_| "verification timed out")?
@@ -754,6 +756,7 @@ impl<S: AsyncReadWrite> Session<S> {
         // Run configured verification steps on the message body
         if let Some(e) = self.verify_message(&msg).await? {
             self.notify_message(msg.clone(), Some(e), start.elapsed());
+            self.counters.messages_failed += 1;
             self.reset_message();
             return Ok(());
         }
@@ -776,6 +779,7 @@ impl<S: AsyncReadWrite> Session<S> {
                 Some(MessageError::DeliveryFailed(e.clone())),
                 start.elapsed(),
             );
+            self.counters.messages_failed += 1;
             self.reset_message();
 
             // Truncate the errors so that they don't overflow the reply buffer
@@ -859,12 +863,41 @@ impl<S: AsyncReadWrite> Session<S> {
     }
 }
 
+/// Runs CPU-bound verification work on a blocking thread once a permit is free.
+///
+/// The permit is held until the work is really over, even if nobody waits for
+/// its result anymore: the work never waits on anything, so that's soon.
+async fn run_with_permit<T: Send + 'static>(
+    permits: &Arc<Semaphore>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, &'static str> {
+    let permit = permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "verifier is shut down")?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|_| "verifier failed")
+}
+
 #[cfg(test)]
 mod test {
     use std::time::Duration;
 
     use base64::Engine;
-    use hickory_proto::rr::RecordType;
+    use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::TXT};
+    use mail_auth::{
+        AuthenticatedMessage,
+        crypto::{Ed25519Key, HashAlgorithm},
+        dkim::DkimSigner,
+        headers::HeaderWriter,
+        signer::Ready,
+    };
     use sha2::{Digest, Sha256};
     use tokio::sync::OwnedSemaphorePermit;
 
@@ -873,6 +906,7 @@ mod test {
         email,
         smtp::inbound::{
             SessionConfig,
+            dkim::base32,
             mail_from::test::{Capture, dns, new_session, test_config},
         },
     };
@@ -1146,6 +1180,205 @@ mod test {
         assert_eq!(
             Capture::take(&out),
             "550 5.7.20 DKIM validation failed.\r\n"
+        );
+    }
+
+    /// A new signing key for `<selector>._domainkey.<domain>` & its DNS record
+    fn dkim_key(domain: &str, selector: &str) -> (DkimSigner<Ed25519Key, Ready>, String) {
+        let key = Ed25519Key::from_pkcs8_der(&Ed25519Key::generate_pkcs8().unwrap()).unwrap();
+        let record = format!(
+            "v=DKIM1; k=ed25519; p={}",
+            base64::engine::general_purpose::STANDARD.encode(key.public_key())
+        );
+
+        let signer = DkimSigner::from_key(key)
+            .domain(domain)
+            .selector(selector)
+            .headers(["From", "Subject"]);
+
+        (signer, record)
+    }
+
+    fn sign(signer: &DkimSigner<Ed25519Key, Ready>, msg: &str) -> String {
+        format!("{}{msg}", signer.sign(msg.as_bytes()).unwrap().to_header())
+    }
+
+    const MSG: &str = "From: a@example.org\r\nSubject: hi\r\n\r\nhello\r\n";
+
+    /// The verification gets the same results as `mail-auth` making the lookups
+    /// itself, for all kinds of signatures and lookup outcomes
+    #[tokio::test]
+    async fn test_verify_dkim_results() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let (other, _) = dkim_key("example.com", "good");
+        let (missing, _) = dkim_key("example.com", "missing");
+        let (stalled, _) = dkim_key("example.com", "stalled");
+        let (bad_key, _) = dkim_key("example.com", "bad");
+        let (atps, atps_key) = dkim_key("example.net", "atps");
+        let atps = atps.atps("example.org");
+        let (atps_hashed, atps_hashed_key) = dkim_key("example.net", "atps2");
+        let atps_hashed = atps_hashed
+            .atps("example.org")
+            .atps_hash(HashAlgorithm::Sha256);
+        let (reporting, _) = dkim_key("example.com", "missing");
+        let reporting = reporting.reporting(true);
+
+        let dns = dns::FakeDns::new()
+            .txt("good._domainkey.example.com", &good_key)
+            .txt("atps._domainkey.example.net", &atps_key)
+            .txt("atps2._domainkey.example.net", &atps_hashed_key)
+            .txt("bad._domainkey.example.com", "v=DKIM1; k=foo; p=AAAA")
+            .answer(
+                "stalled._domainkey.example.com",
+                RecordType::TXT,
+                dns::Answer::ServFail,
+            )
+            .txt("example.net._atps.example.org", "v=ATPS1;")
+            .txt(
+                &format!(
+                    "{}._atps.example.org",
+                    base32(&Sha256::digest(b"example.net"))
+                ),
+                "v=ATPS1;",
+            )
+            .txt("_report._domainkey.example.com", "ra=dmarc; rp=100; rr=all")
+            .spawn()
+            .await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+        let (session, _) = new_session(cfg);
+
+        let tampered = sign(&good, MSG).replace("hello", "jello");
+        for (msg, expect) in [
+            (MSG.to_string(), vec![]),
+            (sign(&good, MSG), vec![DkimResult::Pass]),
+            (sign(&other, MSG), vec![]),
+            (tampered, vec![]),
+            (sign(&missing, MSG), vec![]),
+            (sign(&stalled, MSG), vec![]),
+            (sign(&bad_key, MSG), vec![]),
+            (sign(&atps, MSG), vec![DkimResult::Pass]),
+            (sign(&atps_hashed, MSG), vec![DkimResult::Pass]),
+            (
+                sign(&atps, &MSG.replace("example.org", "example.info")),
+                vec![],
+            ),
+            (sign(&reporting, MSG), vec![]),
+            (sign(&good, &sign(&missing, MSG)), vec![]),
+        ] {
+            let res = session.run_dkim_verification(msg.clone().into()).await;
+
+            let parsed = AuthenticatedMessage::parse(msg.as_bytes()).unwrap();
+            let theirs = session
+                .cfg
+                .authenticator
+                .verify_dkim(&parsed)
+                .await
+                .into_iter()
+                .map(|x| x.result().clone())
+                .collect::<Vec<_>>();
+
+            assert_eq!(res.as_ref(), Ok(&theirs), "{msg}");
+            // Some of them pin the expected outcome too, so that it's not a pair of failures
+            if !expect.is_empty() {
+                assert_eq!(theirs, expect, "{msg}");
+            }
+        }
+    }
+
+    /// The DNS lookups don't take a permit, so messages whose lookups never get an
+    /// answer, from more sessions than there are permits, don't hold up the
+    /// verification of other messages
+    #[tokio::test]
+    async fn test_stalled_lookups_dont_take_the_permits() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let mut dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+
+        // Every key lookup goes unanswered: 8 x 250ms of resolver timeouts
+        let mut stalling = MSG.to_string();
+        for i in 0..8 {
+            let (signer, _) = dkim_key("example.com", &format!("s{i}"));
+            dns = dns.answer(
+                &format!("s{i}._domainkey.example.com"),
+                RecordType::TXT,
+                dns::Answer::Drop,
+            );
+            stalling = sign(&signer, &stalling);
+        }
+        let dns = dns.spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+        cfg.verify_dkim_timeout = Duration::from_secs(10);
+        cfg.set_verify_dkim_concurrency(1);
+        let permits = cfg.verify_dkim_permits.clone();
+
+        let stuck = (0..4)
+            .map(|_| {
+                let (mut session, _) = new_session(cfg.clone());
+                let msg = stalling.clone();
+                tokio::spawn(async move { verify(&mut session, msg).await })
+            })
+            .collect::<Vec<_>>();
+
+        // All of them are waiting for their lookups, none for or with the permit
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(permits.available_permits(), 1);
+        assert!(stuck.iter().all(|x| !x.is_finished()));
+
+        let start = Instant::now();
+        let (mut session, out) = new_session(cfg.clone());
+        assert!(verify(&mut session, sign(&good, MSG)).await.is_none());
+        assert!(verify(&mut session, MSG).await.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(Capture::take(&out), "");
+
+        // They do end, with temporary errors
+        for v in stuck {
+            let res = v.await.unwrap();
+            assert!(
+                matches!(&res, Some(MessageError::DkimValidationFailed(_))),
+                "{res:?}"
+            );
+        }
+    }
+
+    /// A lookup that wasn't made beforehand isn't made with the permit held:
+    /// a key record whose name is also the one of a report record, that the
+    /// resolver doesn't keep
+    #[tokio::test]
+    async fn test_verify_dkim_never_waits_with_the_permit() {
+        let (signer, key) = dkim_key("example.com", "_report");
+        let signer = signer.reporting(true);
+
+        let name = "_report._domainkey.example.com";
+        let record = Record::from_rdata(
+            Name::from_utf8(name).unwrap(),
+            0,
+            RData::TXT(TXT::try_from(key).unwrap()),
+        );
+        let dns = dns::FakeDns::new()
+            .answer(name, RecordType::TXT, dns::Answer::Records(vec![record]))
+            .spawn()
+            .await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+        let (session, _) = new_session(cfg);
+
+        // Doesn't pass, so its report record is looked up too
+        let msg = sign(&signer, MSG).replace("hello", "jello");
+        assert_eq!(
+            session.run_dkim_verification(msg.into()).await,
+            Err("verification needs a lookup that was not made beforehand")
         );
     }
 }
