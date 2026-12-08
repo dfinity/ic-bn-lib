@@ -46,8 +46,9 @@ pub const TASK_DURATION_BUCKETS: &[f64] = &[5.0, 30.0, 60.0, 90.0, 120.0, 180.0,
 /// How long to wait between polling attempts when no tasks are available.
 const DEFAULT_POLLING_INTERVAL_NO_TASKS: Duration = Duration::from_secs(20);
 /// Maximum time a worker is allowed to spend processing a single task.
-/// An issuance must end on its own before it, including the cleanup of its challenges,
-/// so it must exceed the validation timeout plus the ACME client's issue & cleanup timeouts.
+/// An issuance must end on its own before it, including the wait for the cleanup of its
+/// challenges, so it must exceed the validation timeout plus the ACME client's issue timeout
+/// & cleanup wait.
 const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Maximum time a task may spend validating its domain. Validation waits on the registrant's
 /// DNS servers and canister, so it is bounded separately and much tighter than the whole task.
@@ -69,7 +70,7 @@ pub struct WorkerConfig {
     /// How long to wait between polling attempts when no tasks are available
     pub polling_interval_no_tasks: Duration,
     /// Maximum time a worker is allowed to spend processing a single task.
-    /// Must exceed `validation_timeout` plus the ACME client's issue & cleanup timeouts.
+    /// Must exceed `validation_timeout` plus the ACME client's issue timeout & cleanup wait.
     pub task_timeout: Duration,
     /// Maximum time allowed to attempt submitting the result of a completed task
     pub task_submit_timeout: Duration,

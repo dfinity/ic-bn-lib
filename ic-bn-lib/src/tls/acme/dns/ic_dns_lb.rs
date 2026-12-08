@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Error, anyhow, bail};
 use async_trait::async_trait;
+use futures::future::join_all;
 use http::StatusCode;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,8 @@ impl DnsManager for IcDnsLb {
     ) -> Result<(), Error> {
         let Record::Txt(challenge) = record;
 
+        // Node by node, stopping at the first failure: it fails the issuance anyway, and the
+        // nodes that weren't contacted have nothing to clean up
         for url in &self.base_urls {
             let mut url = url.clone();
 
@@ -166,9 +169,10 @@ impl DnsManager for IcDnsLb {
     async fn delete(&self, zone: &str, _name: &str, record: &Record) -> Result<(), Error> {
         let Record::Txt(challenge) = record;
 
-        // Try to remove records from all nodes even if some fail
-        let mut errors = vec![];
-        for url in &self.base_urls {
+        // Try to remove records from all nodes even if some fail. Concurrently: a node that
+        // doesn't answer takes a while to give up on, which mustn't use up the time that
+        // the cleanup has for the other nodes.
+        let errors = join_all(self.base_urls.iter().map(|url| {
             let mut url = url.clone();
 
             // Strip trailing slash if exists & add path
@@ -179,18 +183,17 @@ impl DnsManager for IcDnsLb {
                 zone,
             ]);
 
-            if let Err(e) = self
-                .post(
-                    url,
-                    AcmeChallengeRequest {
-                        challenge: challenge.clone(),
-                    },
-                )
-                .await
-            {
-                errors.push(e.to_string());
-            }
-        }
+            self.post(
+                url,
+                AcmeChallengeRequest {
+                    challenge: challenge.clone(),
+                },
+            )
+        }))
+        .await
+        .into_iter()
+        .filter_map(|x| x.err().map(|e| e.to_string()))
+        .collect::<Vec<_>>();
 
         if errors.is_empty() {
             Ok(())
@@ -877,6 +880,50 @@ mod test {
             .await
             .expect("delete must time out on its own")
             .unwrap_err();
+    }
+
+    /// Nodes that never answer take a while to give up on (every attempt has to time out).
+    /// That mustn't use up the cleanup's time before a healthy node later in the list is
+    /// contacted, which would keep its challenge.
+    #[tokio::test]
+    async fn delete_reaches_a_healthy_node_behind_stalled_ones() {
+        const REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
+
+        let (_, nodes) = setup(1).await;
+        let base_urls = vec![
+            spawn_silent_server().await,
+            spawn_silent_server().await,
+            nodes[0].base_url.clone(),
+        ];
+
+        // Like `insecure_http_client()`, but with a timeout
+        let http_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .pool_max_idle_per_host(0)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .unwrap();
+        let client = IcDnsLb::new_with_http_client(base_urls, http_client, TOKEN.into())
+            .unwrap()
+            .with_retry_policy(RETRIES, TEST_BACKOFF);
+
+        // Less than it takes to give up on a single stalled node
+        let cleanup_timeout = REQUEST_TIMEOUT * RETRIES - REQUEST_TIMEOUT;
+        let record = Record::Txt("the-token".into());
+        let delete = client.delete("example.com", "_acme-challenge", &record);
+        let _ = tokio::time::timeout(cleanup_timeout, delete).await;
+
+        assert_eq!(
+            nodes[0].state.lock().unwrap().unset_calls,
+            vec![("example.com".to_string(), "the-token".to_string())]
+        );
+
+        // Without a deadline, the stalled nodes are reported once given up on
+        let err = client
+            .delete("example.com", "_acme-challenge", &record)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string().matches("unable to send request").count(), 2);
     }
 
     /// End-to-end lifecycle through the public `DnsManager` trait, fanned out across multiple
