@@ -1198,6 +1198,86 @@ mod test {
         assert_eq!(records, vec![other]);
     }
 
+    /// Two issuances for the same identifier, whose cleanups overlap: the 1st one's goes on in
+    /// the background when the 2nd one's starts. Removing a token while the records of their
+    /// shared name are listed page by page for the other one mustn't make that one missed.
+    #[tokio::test]
+    async fn acme_cleanups_of_overlapping_issuances_remove_both_tokens() {
+        const DELAY: Duration = Duration::from_millis(300);
+        const ISSUE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+        let env = setup().await;
+        let (zone_id, other) = {
+            let mut state = env.state.lock().unwrap();
+            let zone_id = state.add_zone("deleg.test");
+            // Followed by the tokens of both issuances, the 2nd one alone on the 2nd page
+            let other = state.add_record(
+                &zone_id,
+                "_acme-challenge.foo.test.deleg.test",
+                "TXT",
+                "other",
+            );
+            state.delay = DELAY;
+            drop(state);
+            (zone_id, other)
+        };
+
+        let token_manager = Arc::new(SkewedTokens {
+            tokens: TokenManagerDns::new(
+                Arc::new(NoRecords),
+                Arc::new(env.client),
+                Some("deleg.test".into()),
+            ),
+            set: Mutex::default(),
+            skew: Duration::ZERO,
+        });
+        // One token per order. The issuances get stuck after setting it, and time out.
+        let ca = MockCa::new(Stall::OrderReady, Arc::default()).with_names(vec!["foo.test".into()]);
+        let cli = mock_client(ca, token_manager, |b| {
+            b.with_issue_timeout(ISSUE_TIMEOUT)
+                .with_cleanup_wait(Duration::from_millis(100))
+                .with_cleanup_timeout(Duration::from_secs(10))
+        })
+        .await;
+
+        let records = || {
+            env.state.lock().unwrap().records[&zone_id]
+                .iter()
+                .map(|x| x.id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Removing the 1st token takes 4 requests: zone lookup, 2 pages & the DELETE.
+        // The cleanup of the 2nd issuance starts this much later, so that at the same time
+        // it would read its 1st page before that DELETE and its 2nd page after it.
+        let start_2nd = DELAY * 3 / 2;
+        let issue = async |delay| {
+            tokio::time::sleep(delay).await;
+            cli.issue(vec!["foo.test".into()], None).await.err()
+        };
+
+        let errors: [_; 2] = tokio::join!(
+            async {
+                let err = issue(Duration::ZERO).await;
+                // Returned with the removal still going on
+                assert_eq!(records().len(), 3);
+                err
+            },
+            issue(start_2nd),
+        )
+        .into();
+        for err in errors {
+            let err = err.expect("issuance must fail");
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), cli.wait_for_cleanup())
+            .await
+            .expect("the cleanups must end");
+        assert_eq!(env.state.lock().unwrap().delete_calls.len(), 2);
+        assert_eq!(records(), vec![other]);
+    }
+
     /// End-to-end lifecycle through the public `DnsManager` trait: create a TXT record,
     /// confirm it's visible, delete it, confirm it's gone.
     #[tokio::test]

@@ -1,5 +1,11 @@
-use std::{mem, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    mem,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError, Weak},
+    time::Duration,
+};
 
+use ahash::AHashMap;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -296,6 +302,36 @@ impl AcmeCertificateClient for Client {
     }
 }
 
+/// Locks of the identifiers whose challenge tokens are being unset, across all issuances of
+/// a client: tokens of the same identifier share a record name, see `unset_tokens`. A cleanup
+/// can go on in the background while that of a later issuance for the same identifier starts.
+/// This only coordinates the issuances within this process, not between separate instances.
+///
+/// A lock lives as long as somebody holds or waits for it (they keep a strong reference),
+/// the map only keeps weak ones.
+#[derive(Default)]
+struct UnsetLocks(Mutex<AHashMap<String, Weak<tokio::sync::Mutex<()>>>>);
+
+impl UnsetLocks {
+    fn get(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(v) = locks.get(id).and_then(Weak::upgrade) {
+            return v;
+        }
+
+        // Drop the entries of the identifiers nobody unsets anymore before the map has to
+        // grow. This keeps it at most ~2x the live entries.
+        if locks.len() >= locks.capacity() {
+            locks.retain(|_, v| v.strong_count() > 0);
+        }
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
 /// Challenge tokens set during one issuance, which have to be unset however it ends.
 ///
 /// The caller can drop the issuance future at any await point, e.g. on its own timeout,
@@ -308,6 +344,7 @@ impl AcmeCertificateClient for Client {
 struct ChallengeTokens {
     token_manager: Arc<dyn TokenManager>,
     tracker: TaskTracker,
+    unset_locks: Arc<UnsetLocks>,
     timeout: Duration,
     span: Span,
     tokens: Vec<(String, String)>,
@@ -319,12 +356,14 @@ impl ChallengeTokens {
     fn new(
         token_manager: Arc<dyn TokenManager>,
         tracker: TaskTracker,
+        unset_locks: Arc<UnsetLocks>,
         timeout: Duration,
         span: Span,
     ) -> Self {
         Self {
             token_manager,
             tracker,
+            unset_locks,
             timeout,
             span,
             tokens: vec![],
@@ -370,6 +409,7 @@ impl ChallengeTokens {
         };
 
         let token_manager = self.token_manager.clone();
+        let unset_locks = self.unset_locks.clone();
         let timeout = self.timeout;
         let sets = self.sets.clone();
         let cleanup = async move {
@@ -378,7 +418,7 @@ impl ChallengeTokens {
             sets.close();
             sets.wait().await;
 
-            unset_tokens(token_manager.as_ref(), &tokens, timeout)
+            unset_tokens(token_manager.as_ref(), &unset_locks, &tokens, timeout)
                 .await
                 .inspect_err(|_| warn!("ACME: unable to unset the challenge tokens for '{ids}'"))
         };
@@ -431,13 +471,15 @@ impl Drop for ChallengeTokens {
 ///
 /// Tokens of different identifiers are unset concurrently, so that a slow one doesn't keep
 /// the others from being attempted. Those of the same identifier (e.g. `example.com` &
-/// `*.example.com`) are unset one by one: they share a record name, and removing one while
-/// the records of that name are being listed page by page for another can shift the other
-/// onto a page that was read already, so that it's missed. Each of them gets a fair share
-/// of the time left, so that one not answering doesn't keep the rest from being attempted.
+/// `*.example.com`) are unset one by one, also with respect to other issuances (see
+/// `UnsetLocks`): they share a record name, and removing one while the records of that name
+/// are being listed page by page for another can shift the other onto a page that was read
+/// already, so that it's missed. Each of them gets a fair share of the time left, so that
+/// one not answering doesn't keep the rest from being attempted.
 #[instrument(level = "debug", skip_all, fields(ids = %tokens.iter().map(|x| &x.0).join(", ")))]
 async fn unset_tokens(
     token_manager: &dyn TokenManager,
+    unset_locks: &UnsetLocks,
     tokens: &[(String, String)],
     timeout: Duration,
 ) -> Result<(), Error> {
@@ -445,9 +487,18 @@ async fn unset_tokens(
     let deadline = tokio::time::Instant::now() + timeout;
 
     let by_id = tokens.iter().into_group_map_by(|x| &x.0);
-    let errors = join_all(by_id.into_values().map(|tokens| async move {
+    let errors = join_all(by_id.into_iter().map(|(id, tokens)| async move {
+        // Waiting for the removals of other issuances counts against our time: one that
+        // doesn't answer mustn't hold this one up beyond its timeout.
+        let lock = unset_locks.get(id);
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(_guard) = tokio::time::timeout(left, lock.lock()).await else {
+            warn!("Unable to unset the tokens for '{id}': other removals for it took too long");
+            return vec![anyhow!("timed out waiting for other removals for '{id}'")];
+        };
+
         let mut errors = vec![];
-        for (i, (id, token)) in tokens.iter().enumerate() {
+        for (i, (_, token)) in tokens.iter().enumerate() {
             debug!("Unsetting token for '{id}' : {token}");
 
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -485,6 +536,9 @@ pub struct Client {
     /// Cleanups of challenge tokens, which may outlive their issuance
     #[new(default)]
     cleanups: TaskTracker,
+    /// Lets the cleanups of different issuances unset the tokens of an identifier one by one
+    #[new(default)]
+    unset_locks: Arc<UnsetLocks>,
 }
 
 impl Client {
@@ -703,6 +757,7 @@ impl Client {
         let mut challenge_tokens = ChallengeTokens::new(
             self.token_manager.clone(),
             self.cleanups.clone(),
+            self.unset_locks.clone(),
             self.opts.cleanup_timeout,
             Span::current(),
         );
@@ -744,7 +799,7 @@ pub(super) mod test {
     use std::{
         sync::{
             Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Instant,
     };
@@ -780,11 +835,13 @@ pub(super) mod test {
         Certificate,
     }
 
-    /// Mock ACME CA that serves one order for `names()`, and stops answering at `stall`.
-    /// `stuck` is notified once it does.
+    /// Mock ACME CA that serves orders for `names` (by default `names()`), each with tokens of
+    /// its own, and stops answering at `stall`. `stuck` is notified once it does.
     pub struct MockCa {
         stall: Stall,
         stuck: Arc<Notify>,
+        names: Vec<String>,
+        orders: AtomicUsize,
         finalized: AtomicBool,
     }
 
@@ -793,17 +850,27 @@ pub(super) mod test {
             Self {
                 stall,
                 stuck,
+                names: names(),
+                orders: AtomicUsize::new(0),
                 finalized: AtomicBool::new(false),
             }
         }
 
-        fn order(status: &str) -> String {
+        pub fn with_names(mut self, names: Vec<String>) -> Self {
+            self.names = names;
+            self
+        }
+
+        /// Order `n`, whose authorizations are numbered on from those of the previous ones
+        fn order(&self, n: usize, status: &str) -> String {
+            let count = self.names.len();
+
             json!({
                 "status": status,
-                "authorizations": (0..names().len())
+                "authorizations": (n * count..(n + 1) * count)
                     .map(|i| format!("{CA}/authz/{i}"))
                     .collect::<Vec<_>>(),
-                "finalize": format!("{CA}/finalize"),
+                "finalize": format!("{CA}/finalize/{n}"),
                 "certificate": (status == "valid").then(|| format!("{CA}/cert")),
             })
             .to_string()
@@ -826,30 +893,43 @@ pub(super) mod test {
                     Some(format!("{CA}/account/1")),
                     "{}".into(),
                 )),
-                "/order" => Some((
-                    StatusCode::CREATED,
-                    Some(format!("{CA}/order/1")),
-                    Self::order("pending"),
-                )),
-                "/order/1" => {
-                    if self.finalized.load(Ordering::SeqCst) {
-                        ok(Self::order("valid"))
-                    } else if self.stall == Stall::OrderReady {
-                        None
-                    } else {
-                        ok(Self::order("ready"))
-                    }
+                "/order" => {
+                    let n = self.orders.fetch_add(1, Ordering::SeqCst);
+                    Some((
+                        StatusCode::CREATED,
+                        Some(format!("{CA}/order/{n}")),
+                        self.order(n, "pending"),
+                    ))
                 }
-                "/finalize" => (self.stall != Stall::Finalize).then(|| {
-                    self.finalized.store(true, Ordering::SeqCst);
-                    (StatusCode::OK, None, Self::order("processing"))
-                }),
                 "/cert" => {
                     (self.stall != Stall::Certificate).then(|| (StatusCode::OK, None, CERT.into()))
                 }
                 _ => {
+                    if let Some(n) = path.strip_prefix("/order/") {
+                        let n = n.parse().unwrap();
+
+                        return if self.finalized.load(Ordering::SeqCst) {
+                            ok(self.order(n, "valid"))
+                        } else if self.stall == Stall::OrderReady {
+                            None
+                        } else {
+                            ok(self.order(n, "ready"))
+                        };
+                    }
+
+                    if let Some(n) = path.strip_prefix("/finalize/") {
+                        let n = n.parse().unwrap();
+
+                        return (self.stall != Stall::Finalize).then(|| {
+                            self.finalized.store(true, Ordering::SeqCst);
+                            (StatusCode::OK, None, self.order(n, "processing"))
+                        });
+                    }
+
                     if let Some(i) = path.strip_prefix("/authz/") {
-                        let name = &names()[i.parse::<usize>().unwrap()];
+                        let i = i.parse::<usize>().unwrap();
+                        let name = &self.names[i % self.names.len()];
+
                         return ok(json!({
                             "status": "pending",
                             "identifier": {"type": "dns", "value": name.trim_start_matches("*.")},
@@ -1269,6 +1349,7 @@ pub(super) mod test {
         let mut tokens = ChallengeTokens::new(
             tm.clone(),
             TaskTracker::new(),
+            Arc::default(),
             Duration::from_secs(1),
             Span::none(),
         );
