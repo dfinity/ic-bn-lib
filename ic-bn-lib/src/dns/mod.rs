@@ -299,6 +299,9 @@ pub(crate) mod test {
     ///
     /// - CNAME `N` -> `N.icp2.io.`
     /// - TXT `_acme-challenge.split.example.com.` -> only CNAME `N.icp2.io.`
+    /// - TXT `N` with a `cname-nodata`, `split-nodata` or `split-nxdomain` label (e.g.
+    ///   `_acme-challenge.split-nodata.example.com.`) -> CNAME `N.icp2.io.` without TXT:
+    ///   with the target's NODATA in the same answer, or alone and then NODATA or NXDOMAIN
     /// - TXT `_acme-challenge.*` -> CNAME `N.icp2.io.` + TXT there
     /// - TXT `N` -> canister ID
     /// - A `N` -> 127.0.0.1
@@ -307,6 +310,14 @@ pub(crate) mod test {
     /// - AAAA `target6.example.com.` -> ::1
     /// - anything else (NS, DS, DNSKEY...) -> empty NOERROR
     pub async fn forged_dnssec_resolver(validate: bool) -> resolvers::Resolver {
+        forged_dnssec_resolver_with_search(validate, &[]).await
+    }
+
+    /// Same as `forged_dnssec_resolver()`, with relative names also looked up under `search`
+    pub async fn forged_dnssec_resolver_with_search(
+        validate: bool,
+        search: &[&str],
+    ) -> resolvers::Resolver {
         use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, TXT};
 
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -336,6 +347,16 @@ pub(crate) mod test {
                 let txt = |n: Name, v: &str| {
                     Record::from_rdata(n, 300, RData::TXT(TXT::try_from(v.to_string()).unwrap()))
                 };
+                let label = |x: &str| name.iter().any(|l| l == x.as_bytes());
+                let delegated = ["cname-nodata", "split-nodata", "split-nxdomain"]
+                    .into_iter()
+                    .any(label);
+                let zone = Name::from_ascii("icp2.io.").unwrap();
+                let soa = Record::from_rdata(
+                    zone.clone(),
+                    300,
+                    RData::SOA(SOA::new(zone.clone(), zone, 1, 3600, 600, 86400, 300)),
+                );
 
                 match query.query_type() {
                     RecordType::CNAME => response.answers.push(Record::from_rdata(
@@ -343,6 +364,22 @@ pub(crate) mod test {
                         300,
                         RData::CNAME(CNAME(target)),
                     )),
+                    RecordType::TXT if delegated && name.to_ascii().ends_with("icp2.io.") => {
+                        if label("split-nxdomain") {
+                            response.metadata.response_code = ResponseCode::NXDomain;
+                        }
+                        response.authorities.push(soa);
+                    }
+                    RecordType::TXT if delegated => {
+                        response.answers.push(Record::from_rdata(
+                            name.clone(),
+                            300,
+                            RData::CNAME(CNAME(target)),
+                        ));
+                        if label("cname-nodata") {
+                            response.authorities.push(soa);
+                        }
+                    }
                     RecordType::TXT if name.to_ascii() == "_acme-challenge.split.example.com." => {
                         response.answers.push(Record::from_rdata(
                             name,
@@ -413,6 +450,9 @@ pub(crate) mod test {
         let mut opts = Options::simple(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
         opts.opts.validate = validate;
         opts.opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        for x in search {
+            opts.cfg.add_search(Name::from_ascii(x).unwrap());
+        }
         resolvers::Resolver::new(opts).unwrap()
     }
 
@@ -425,6 +465,14 @@ pub(crate) mod test {
     /// - `www.example.com.`: signed CNAME to `example.com.`
     /// - `forged.example.com.` A/AAAA: only an unsigned CNAME to `example.com.` (`Bogus`)
     /// - `unsigned.test.` A/AAAA: unsigned, delegation provably without DS (`Insecure`)
+    /// - `injected.example.com.` A/AAAA/TXT: signed, along with an unsigned CNAME to it from
+    ///   `unsigned.test.` and a record of the same type there (`Insecure`)
+    /// - `foreign.example.com.` TXT: only a record at `unsigned.test.` (`Insecure`)
+    /// - `_acme-challenge` and `_canister-id` of `example.com.`, `www.example.com.` and
+    ///   `gone.example.com.` CNAME/TXT: signed CNAME `N` -> `N.unsigned.test.` (`gone`:
+    ///   `N.nxdomain.unsigned.test.`) without TXT there. The TXT answers have only the CNAME,
+    ///   `www`'s along with the target's NODATA.
+    /// - anything under `nxdomain.unsigned.test.`: NXDOMAIN
     pub async fn signed_dnssec_resolver() -> resolvers::Resolver {
         use std::{
             collections::HashMap,
@@ -510,6 +558,55 @@ pub(crate) mod test {
             "forged.example.com.",
             RData::CNAME(CNAME(Name::from_ascii("example.com.").unwrap())),
         );
+        // Records at the provably unsigned `unsigned.test.` that an attacker appends to the
+        // signed answers for `injected.example.com.`: an alias to the queried name and data there
+        let injected = |rdata: RData| {
+            vec![
+                rr(
+                    "unsigned.test.",
+                    RData::CNAME(CNAME(Name::from_ascii("injected.example.com.").unwrap())),
+                ),
+                rr("unsigned.test.", rdata),
+            ]
+        };
+        // Signed CNAMEs to provably unsigned names without TXT:
+        // (domain, the targets' zone, whether the TXT answer has the target's NODATA)
+        let delegations = [
+            ("example.com.", "unsigned.test.", false),
+            ("www.example.com.", "unsigned.test.", true),
+            ("gone.example.com.", "nxdomain.unsigned.test.", false),
+        ];
+        let unsigned_soa = rr(
+            "unsigned.test.",
+            RData::SOA(SOA::new(
+                Name::from_ascii("unsigned.test.").unwrap(),
+                Name::from_ascii("unsigned.test.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                300,
+            )),
+        );
+        let delegations = delegations
+            .into_iter()
+            .flat_map(|(domain, zone, nodata)| {
+                ["_acme-challenge", "_canister-id"].map(|x| (format!("{x}.{domain}"), zone, nodata))
+            })
+            .flat_map(|(name, zone, nodata)| {
+                let target = Name::from_ascii(format!("{name}{zone}")).unwrap();
+                let cname = sign(vec![rr(&name, RData::CNAME(CNAME(target)))]);
+                let authorities = if nodata {
+                    vec![unsigned_soa.clone()]
+                } else {
+                    vec![]
+                };
+                let name = Name::from_ascii(&name).unwrap();
+                [
+                    ((name.clone(), RecordType::CNAME), (cname.clone(), vec![])),
+                    ((name, RecordType::TXT), (cname, authorities)),
+                ]
+            });
         // Proves that `unsigned.test.` is a delegation (NS) without DS
         let nsec = sign(vec![rr(
             "unsigned.test.",
@@ -564,6 +661,61 @@ pub(crate) mod test {
                 ([cname, aaaa].concat(), vec![]),
             ),
             (
+                ("injected.example.com.", RecordType::A),
+                (
+                    [
+                        sign(vec![rr(
+                            "injected.example.com.",
+                            RData::A(A::new(127, 0, 0, 1)),
+                        )]),
+                        injected(RData::A(A::new(10, 0, 0, 1))),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+            ),
+            (
+                ("injected.example.com.", RecordType::AAAA),
+                (
+                    [
+                        sign(vec![rr(
+                            "injected.example.com.",
+                            RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                        )]),
+                        injected(RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 2))),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+            ),
+            (
+                ("injected.example.com.", RecordType::TXT),
+                (
+                    [
+                        sign(vec![rr(
+                            "injected.example.com.",
+                            RData::TXT(
+                                TXT::try_from("qoctq-giaaa-aaaaa-aaaea-cai".to_string()).unwrap(),
+                            ),
+                        )]),
+                        injected(RData::TXT(TXT::try_from("aaaaa-aa".to_string()).unwrap())),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+            ),
+            // Only a record at another (provably unsigned) owner
+            (
+                ("foreign.example.com.", RecordType::TXT),
+                (
+                    vec![rr(
+                        "unsigned.test.",
+                        RData::TXT(TXT::try_from("aaaaa-aa".to_string()).unwrap()),
+                    )],
+                    vec![],
+                ),
+            ),
+            (
                 ("unsigned.test.", RecordType::A),
                 (
                     vec![rr("unsigned.test.", RData::A(A::new(127, 0, 0, 1)))],
@@ -598,6 +750,7 @@ pub(crate) mod test {
         let zone: HashMap<_, _> = zone
             .into_iter()
             .map(|((name, rtype), v)| ((Name::from_ascii(name).unwrap(), rtype), v))
+            .chain(delegations)
             .collect();
 
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -627,6 +780,10 @@ pub(crate) mod test {
                     response.answers = answers.clone();
                     response.authorities = authorities.clone();
                 } else {
+                    let nxdomain = Name::from_ascii("nxdomain.unsigned.test.").unwrap();
+                    if nxdomain.zone_of(query.name()) {
+                        response.metadata.response_code = ResponseCode::NXDomain;
+                    }
                     response.authorities = soa.clone();
                 }
 
@@ -642,7 +799,7 @@ pub(crate) mod test {
         let builder = TokioResolver::builder_with_config(o.cfg, TokioRuntimeProvider::default())
             .with_trust_anchor(Arc::new(trust_anchors));
 
-        resolvers::Resolver::build(builder, opts).unwrap()
+        resolvers::Resolver::build(builder, opts, vec![]).unwrap()
     }
 
     #[tokio::test]
