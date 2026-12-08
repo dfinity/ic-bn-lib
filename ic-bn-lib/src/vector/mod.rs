@@ -136,7 +136,6 @@ mod test {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use chrono::{DateTime, Utc};
     use serde_json::json;
     use vrl::value::ValueRegex;
 
@@ -409,23 +408,28 @@ mod test {
 
     #[test]
     fn test_encode_value_timestamp_edges() {
+        // (timestamp text, seconds, nanos). chrono's `FromStr` takes RFC 3339, and also the
+        // signed years outside 0 to 9999 that its earliest and latest timestamps need. The
+        // timestamp's type is inferred from `Value::Timestamp`, so that chrono isn't a dependency
+        // of our own.
         let cases = [
-            DateTime::from_timestamp(0, 999_999_999).unwrap(),
-            DateTime::from_timestamp(-1, 999_999_999).unwrap(),
-            DateTime::from_timestamp(i32::MAX as i64 + 1, 1).unwrap(),
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MAX_UTC,
+            ("1970-01-01T00:00:00.999999999Z", 0, 999_999_999),
+            ("1969-12-31T23:59:59.999999999Z", -1, 999_999_999),
+            ("2038-01-19T03:14:08.000000001Z", i32::MAX as i64 + 1, 1),
+            // The earliest and the latest that chrono supports (`MIN_UTC` and `MAX_UTC`)
+            ("-262143-01-01T00:00:00Z", -8_334_601_228_800, 0),
+            (
+                "+262142-12-31T23:59:59.999999999Z",
+                8_210_266_876_799,
+                999_999_999,
+            ),
         ];
 
-        for ts in cases {
-            let Kind::Timestamp(got) = kind(Value::Timestamp(ts)) else {
-                panic!("{ts} wasn't encoded as a timestamp");
-            };
-            assert!((0..1_000_000_000).contains(&got.nanos), "{ts}: {got:?}");
+        for (text, seconds, nanos) in cases {
             assert_eq!(
-                DateTime::from_timestamp(got.seconds, got.nanos as u32),
-                Some(ts),
-                "{ts} can't be restored from {got:?}"
+                kind(Value::Timestamp(text.parse().unwrap())),
+                Kind::Timestamp(prost_types::Timestamp { seconds, nanos }),
+                "{text}"
             );
         }
     }

@@ -38,7 +38,6 @@ candid_parser = "0.4.2"
 # "zeroize" is opt-in since 0.11 and `Ticketer`'s ZeroizeOnDrop needs it. "rand_core" provides
 # `aead::Generate` for key and nonce generation even with aead 0.6.0.
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize", "rand_core"] }
-chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive", "string", "env"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 derive-new = "0.7.0"
@@ -155,6 +154,7 @@ tar = { version = "0.4.46" }
 tempfile = "3.27.0"
 # pocket-ic 16.x pins thiserror to =2.0.18, so this can't go higher until pocket-ic does
 thiserror = "2.0.18"
+time = { version = "0.3.55", features = ["formatting", "macros"] }
 tracing-subscriber = "0.3.23"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = [

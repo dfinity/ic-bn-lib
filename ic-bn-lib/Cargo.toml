@@ -27,7 +27,7 @@ acme = [
 acme-dns = ["acme"]
 acme-alpn = ["acme", "dep:rustls-acme"]
 clients-hyper = ["dep:hyper-rustls"]
-custom-domains = ["acme-dns"]
+custom-domains = ["acme-dns", "dep:time"]
 custom-domains-openapi = [
     "custom-domains",
     "dep:utoipa",
@@ -59,7 +59,6 @@ axum-extra = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 candid = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 chacha20poly1305 = { workspace = true }
 derive-new = { workspace = true }
@@ -121,6 +120,7 @@ systemstat = { workspace = true }
 tar = { workspace = true, optional = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+time = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
