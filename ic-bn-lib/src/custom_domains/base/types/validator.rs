@@ -374,12 +374,15 @@ impl Validator {
     /// that exactly one record exists containing a valid canister Principal.
     async fn validate_canister_mapping(&self, domain: &FQDN) -> Result<Principal, ValidationError> {
         let hostname = format!("_canister-id.{domain}");
-        debug!("checking canister ID mapping, resolving '{hostname}'");
+        // Fully qualified, so that it's not looked up under the search domains:
+        // the records must be owned by this very name (see below)
+        let fqdn = format!("{hostname}.");
+        debug!("checking canister ID mapping, resolving '{fqdn}'");
 
         // Resolve TXT record
         let records = self
             .resolver
-            .resolve(RecordType::TXT, &hostname)
+            .resolve(RecordType::TXT, &fqdn)
             .await
             .map_err(|err| {
                 if is_error_negative_lookup(&err) {
@@ -395,7 +398,7 @@ impl Validator {
 
         // Only TXT records at the queried name, or at a name its CNAMEs lead to, are the domain's.
         // Filter out the others and non-TXT records (e.g. RRSIG from DNSSEC).
-        let records = owned_records(&records, &format!("{hostname}."), RecordType::TXT)?;
+        let records = owned_records(&records, &fqdn, RecordType::TXT)?;
 
         // Make sure there's exactly one record
         if records.is_empty() {
@@ -827,7 +830,7 @@ mod test {
     async fn canister_mapping_succeeds_with_single_valid_record() {
         let resolver = MockResolver::new(|record_type, name| {
             assert_eq!(record_type, RecordType::TXT);
-            assert_eq!(name, "_canister-id.example.com");
+            assert_eq!(name, "_canister-id.example.com.");
             Ok(vec![txt_record(
                 "_canister-id.example.com.",
                 "qoctq-giaaa-aaaaa-aaaea-cai",
@@ -1503,7 +1506,7 @@ mod test {
             (RecordType::TXT, "_acme-challenge.example.com.") => {
                 Err(negative_lookup_error(name, record_type))
             }
-            (RecordType::TXT, "_canister-id.example.com") => Ok(vec![txt_record(
+            (RecordType::TXT, "_canister-id.example.com.") => Ok(vec![txt_record(
                 "_canister-id.example.com.",
                 "qoctq-giaaa-aaaaa-aaaea-cai",
             )]),
