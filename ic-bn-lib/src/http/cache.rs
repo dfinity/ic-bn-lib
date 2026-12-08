@@ -1290,18 +1290,26 @@ where
 /// (e.g. absolute links). So only the requests that name the same hosts can share the key.
 ///
 /// The URI authority stands for `Host` in HTTP/2 (`:authority`) and in the absolute-form
-/// requests, so it's taken as the `Host` value if there's no other one (no `Host`, or a single
-/// one that is the same). This way the regular requests for a host share the key regardless
-/// of the HTTP version.
-fn hash_hosts<T>(hash: &mut Sha1, request: &Request<T>) {
+/// requests, so it's taken as the `Host` value if it's the same as the single `Host`.
+/// Without `Host`, the gateways fill in the host that the request is routed by
+/// (`routed_host`), which might be canonicalized (e.g. ic-gateway lowercases it and strips
+/// the trailing dot). So then it's taken as the `Host` value only if it's that host in either
+/// form, otherwise it could share the key with a request whose backend gets another `Host`.
+/// This way the regular requests for a host share the key regardless of the HTTP version.
+fn hash_hosts<T>(hash: &mut Sha1, request: &Request<T>, routed_host: &[u8]) {
     hash_values(hash, &request.headers().get_all(X_FORWARDED_HOST));
 
     let hosts = request.headers().get_all(HOST);
     let authority = request.uri().authority().map(|x| x.as_str().as_bytes());
 
     let mut values = hosts.iter().map(HeaderValue::as_bytes);
-    let authority_is_host =
-        authority.is_some_and(|a| values.next().is_none_or(|x| x == a) && values.next().is_none());
+    let authority_is_host = authority.is_some_and(|a| match (values.next(), values.next()) {
+        (Some(x), None) => x == a,
+        (None, _) => {
+            a == routed_host && !a.ends_with(b".") && !a.iter().any(u8::is_ascii_uppercase)
+        }
+        _ => false,
+    });
 
     if authority_is_host {
         hash_values(hash, authority);
@@ -1346,7 +1354,7 @@ impl KeyExtractor for KeyExtractorUriRange {
             hash_values(&mut hash, &request.headers().get_all(name));
         }
 
-        hash_hosts(&mut hash, request);
+        hash_hosts(&mut hash, request, authority);
 
         Ok(hash.finalize().into())
     }
@@ -1754,8 +1762,9 @@ mod tests {
     }
 
     /// Lists the hosts that the backend gets, as a backend building links from them would see
-    /// them: the `Host` values (or the URI authority without them, which stands for `Host` then)
-    /// and the `X-Forwarded-Host` values
+    /// them: the `Host` values and the `X-Forwarded-Host` values.
+    /// Without `Host`, the host that the request is routed by is filled in, canonicalized
+    /// the way ic-gateway does it (lowercase, no trailing dot).
     fn backend_hosts<T>(request: &Request<T>) -> String {
         let values = |name| {
             request
@@ -1768,9 +1777,9 @@ mod tests {
 
         let mut hosts = values(HOST);
         if hosts.is_empty()
-            && let Some(v) = request.uri().authority()
+            && let Some(v) = extract_authority(request)
         {
-            hosts.push(v.to_string());
+            hosts.push(v.strip_suffix('.').unwrap_or(v).to_ascii_lowercase());
         }
 
         format!("host={hosts:?} xfh={:?}", values(X_FORWARDED_HOST))
@@ -2084,6 +2093,8 @@ mod tests {
             // As well as `:authority` or the absolute-form URI
             key("http://example.com/foo", &[(&HOST, "evil.com")]),
             key("http://example.com/foo", &[(&HOST, "example.com:443")]),
+            // Without `Host` the backend gets the routed host, not the URI authority
+            key("http://evil.com/foo", &[(&X_FORWARDED_HOST, "example.com")]),
             // Only the first value is routed by
             key("/foo", &[(&HOST, "example.com"), (&HOST, "evil.com")]),
             key("/foo", &[(&HOST, "example.com"), (&HOST, "example.com")]),
@@ -2142,6 +2153,51 @@ mod tests {
         assert_ne!(
             key("http://example.com/foo", &[(&HOST, "evil.com")]),
             key("/foo", &[(&HOST, "example.com"), (&HOST, "evil.com")]),
+        );
+
+        // Behind a proxy that sets `X-Forwarded-Host` (e.g. ic-http-lb) the URI authority might
+        // not be the routed host. Without `Host` the backend gets the routed host instead,
+        // so it doesn't share the key with the same request that has the authority as `Host`.
+        let routed = key("http://evil.com/foo", &[(&X_FORWARDED_HOST, "example.com")]);
+        let forwarded = key(
+            "http://evil.com/foo",
+            &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "evil.com")],
+        );
+        assert_ne!(routed, forwarded);
+        // The latter gives the backend the same hosts as the HTTP/1.1 request with that `Host`
+        assert_eq!(
+            forwarded,
+            key(
+                "/foo",
+                &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "evil.com")]
+            )
+        );
+        // And the authority that is the routed host is still taken as `Host` without one
+        assert_eq!(
+            key(
+                "http://example.com/foo",
+                &[(&X_FORWARDED_HOST, "example.com")]
+            ),
+            key(
+                "/foo",
+                &[(&X_FORWARDED_HOST, "example.com"), (&HOST, "example.com")]
+            )
+        );
+
+        // The routed host might be filled in canonicalized (lowercase, no trailing dot),
+        // so a URI authority that isn't canonical isn't taken as `Host` without one
+        assert_ne!(
+            key("http://Example.com/foo", &[]),
+            key("/foo", &[(&HOST, "Example.com")])
+        );
+        assert_ne!(
+            key("http://example.com./foo", &[]),
+            key("/foo", &[(&HOST, "example.com.")])
+        );
+        // Unless it's the `Host` as well
+        assert_eq!(
+            key("http://Example.com/foo", &[(&HOST, "Example.com")]),
+            key("/foo", &[(&HOST, "Example.com")])
         );
 
         // The same inputs give the same key, also the ones that aren't valid UTF-8
@@ -3397,6 +3453,45 @@ mod tests {
 
         cache.housekeep();
         assert_eq!(cache.len(), 1 + mismatched.len() as u64);
+
+        // The pairs of requests that are routed to the same host, with the same URI authority,
+        // one without `Host` (so the routed host is filled in, canonicalized), the other with
+        // the authority as `Host`. Neither fills the entry that the other is served from.
+        type Req<'a> = (&'static str, &'a [(HeaderName, &'static str)]);
+        let pairs: [(Req, Req); 3] = [
+            // Behind a proxy that sets `X-Forwarded-Host`, e.g. ic-http-lb
+            (
+                (
+                    "http://evil.com/hosts",
+                    &[(X_FORWARDED_HOST, "example.com")],
+                ),
+                (
+                    "http://evil.com/hosts",
+                    &[(X_FORWARDED_HOST, "example.com"), (HOST, "evil.com")],
+                ),
+            ),
+            (
+                ("http://Example.com/hosts", &[]),
+                ("http://Example.com/hosts", &[(HOST, "Example.com")]),
+            ),
+            (
+                ("http://example.com./hosts", &[]),
+                ("http://example.com./hosts", &[(HOST, "example.com.")]),
+            ),
+        ];
+
+        for (a, b) in pairs.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]) {
+            cache.clear();
+
+            for (uri, headers) in [a, b] {
+                let status = send(&mut app, uri, headers).await;
+                assert!(matches!(status, CacheStatus::Miss(_)), "{uri} {headers:?}");
+            }
+            for (uri, headers) in [a, b] {
+                let status = send(&mut app, uri, headers).await;
+                assert!(matches!(status, CacheStatus::Hit(_)), "{uri} {headers:?}");
+            }
+        }
     }
 
     #[tokio::test]
