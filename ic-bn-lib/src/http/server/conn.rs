@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use crate::{
     http::{
-        Error,
+        Error, is_valid_request_target,
         server::{
             ProxyProtocolMode, ProxyProtocolStream, RequestState, ServerOptions, YEAR,
             metrics::Metrics, proxy_protocol::ProxyHeader,
@@ -614,8 +614,15 @@ impl Conn {
                     requests_inflight.dec();
                 }
 
-                // Execute the request
-                let result = router.call(request).await.map(|x| {
+                // Execute the request, unless the routing and the middleware would take its
+                // target for a path that a backend doesn't get (see `is_valid_request_target`)
+                let result = if is_valid_request_target(&request) {
+                    router.call(request).await
+                } else {
+                    Ok((StatusCode::BAD_REQUEST, "Invalid request target").into_response())
+                };
+
+                let result = result.map(|x| {
                     // Move the guard into the body so that the end is notified when it's dropped
                     let (parts, body) = limit_response_headers(x).into_parts();
                     let body = ResponseBody::new(body.map_frame(move |x| {
@@ -2454,6 +2461,259 @@ mod test {
         res.unwrap();
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(!body.starts_with(b"full"));
+    }
+
+    /// Router that counts the requests reaching it and redirects them to HTTPS,
+    /// which builds the `Location` from the request's path
+    fn redirect_router(hits: Arc<AtomicU32>) -> Router {
+        Router::new().fallback(move |req: Request| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async move { crate::http::redirect_to_https(req).await.into_response() }
+        })
+    }
+
+    /// Request targets that aren't absolute paths never reach the router, except the
+    /// asterisk-form with `OPTIONS` and the authority-form with `CONNECT`
+    #[tokio::test]
+    async fn test_conn_handle_h1_rejects_invalid_request_targets() {
+        // (method, request target, whether it reaches the router)
+        for (method, target, allowed) in [
+            ("GET", "/foo", true),
+            // Absolute-form: hyper splits it into the authority and the path
+            ("GET", "http://foo.bar/foo", true),
+            ("GET", "http://foo.bar", true),
+            ("OPTIONS", "*", true),
+            ("CONNECT", "foo.bar:443", true),
+            ("GET", "*", false),
+            ("POST", "*", false),
+            // Authority-form
+            ("GET", "foo.bar:443", false),
+            ("GET", "admin", false),
+            // hyper doesn't parse these
+            ("GET", "@other.host/admin", false),
+            ("GET", "http:/admin", false),
+        ] {
+            let hits = Arc::new(AtomicU32::new(0));
+            let conn = make_conn(
+                test_opts(),
+                &Registry::new(),
+                redirect_router(hits.clone()),
+                None,
+            );
+            let (mut client, server) = tcp_pair().await;
+            let req = format!(
+                "{method} {target} HTTP/1.1\r\nHost: foo.bar\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+
+            let (res, resp) = timeout(Duration::from_secs(10), async {
+                tokio::join!(conn.handle(Box::new(server)), async move {
+                    client.write_all(req.as_bytes()).await.unwrap();
+                    let mut resp = vec![];
+                    let _ = client.read_to_end(&mut resp).await;
+                    String::from_utf8_lossy(&resp).to_lowercase()
+                })
+            })
+            .await
+            .expect("connection handling timed out");
+
+            if allowed {
+                res.unwrap();
+                assert!(
+                    resp.starts_with("http/1.1 308 "),
+                    "{method} {target}: {resp}"
+                );
+                assert_eq!(hits.load(Ordering::SeqCst), 1, "{method} {target}");
+            } else {
+                assert!(
+                    resp.starts_with("http/1.1 400 "),
+                    "{method} {target}: {resp}"
+                );
+                assert!(!resp.contains("location:"), "{method} {target}: {resp}");
+                assert_eq!(hits.load(Ordering::SeqCst), 0, "{method} {target}");
+            }
+        }
+    }
+
+    async fn h2_write_frame(
+        stream: &mut TcpStream,
+        typ: u8,
+        flags: u8,
+        id: u32,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let mut buf = u32::try_from(payload.len()).unwrap().to_be_bytes()[1..].to_vec();
+        buf.extend_from_slice(&[typ, flags]);
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(payload);
+        stream.write_all(&buf).await
+    }
+
+    /// Reads an HTTP/2 frame: type, flags, stream ID & payload. `None` if the connection is closed.
+    async fn h2_read_frame(stream: &mut TcpStream) -> Option<(u8, u8, u32, Vec<u8>)> {
+        let mut head = [0u8; 9];
+        stream.read_exact(&mut head).await.ok()?;
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7FFF_FFFF;
+        let mut payload = vec![0; len];
+        stream.read_exact(&mut payload).await.ok()?;
+        Some((head[3], head[4], id, payload))
+    }
+
+    /// Request targets that aren't absolute paths never reach the router, except `*` with
+    /// `OPTIONS` and none with `CONNECT`. A client can send any `:path`, but `http` & `hyper`
+    /// don't build such requests, so the frames are written by hand.
+    #[tokio::test]
+    async fn test_conn_handle_h2c_rejects_invalid_request_targets() {
+        // Frame types & flags (RFC 9113 section 6)
+        const HEADERS: u8 = 0x1;
+        const RST_STREAM: u8 = 0x3;
+        const SETTINGS: u8 = 0x4;
+        const PING: u8 = 0x6;
+        const ACK: u8 = 0x1;
+        const END_STREAM_AND_HEADERS: u8 = 0x5;
+        // `:status: 400` from the HPACK static table (RFC 7541 appendix A)
+        const STATUS_400: u8 = 0x80 | 12;
+
+        #[derive(Debug, PartialEq)]
+        enum Outcome {
+            Served,
+            BadRequest,
+            Reset,
+        }
+
+        /// Pseudo-headers & the possible outcomes
+        type Case = (Vec<(&'static str, &'static str)>, &'static [Outcome]);
+
+        let get = |path| {
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "foo.bar"),
+                (":path", path),
+            ]
+        };
+
+        let cases: Vec<Case> = vec![
+            (get("/foo"), &[Outcome::Served]),
+            (
+                vec![
+                    (":method", "OPTIONS"),
+                    (":scheme", "https"),
+                    (":authority", "foo.bar"),
+                    (":path", "*"),
+                ],
+                &[Outcome::Served],
+            ),
+            (
+                vec![(":method", "CONNECT"), (":authority", "foo.bar:443")],
+                &[Outcome::Served],
+            ),
+            // `http` doesn't parse these as a path since 1.4.1, so `h2` resets the stream
+            (
+                get("http://other.host/admin"),
+                &[Outcome::Reset, Outcome::BadRequest],
+            ),
+            (
+                get("https://other.host"),
+                &[Outcome::Reset, Outcome::BadRequest],
+            ),
+            (
+                get("@other.host/admin"),
+                &[Outcome::Reset, Outcome::BadRequest],
+            ),
+            (get("admin"), &[Outcome::Reset, Outcome::BadRequest]),
+            (get("*"), &[Outcome::BadRequest]),
+            // Only a fragment and no `:authority` makes an empty path
+            (
+                vec![
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":path", "#admin"),
+                ],
+                &[Outcome::BadRequest],
+            ),
+        ];
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let opts = ServerOptions {
+            idle_timeout: Some(Duration::from_millis(200)),
+            ..test_opts()
+        };
+        let conn = make_conn(opts, &Registry::new(), redirect_router(hits.clone()), None);
+
+        let (mut client, server) = tcp_pair().await;
+        let hits2 = hits.clone();
+
+        let (res, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(conn.handle(Box::new(server)), async move {
+                client
+                    .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                    .await
+                    .unwrap();
+                h2_write_frame(&mut client, SETTINGS, 0, 0, &[])
+                    .await
+                    .unwrap();
+
+                for (i, (headers, expected)) in cases.iter().enumerate() {
+                    // Literal header fields without indexing, with new names (RFC 7541 6.2.2)
+                    let mut block = vec![];
+                    for (name, value) in headers {
+                        block.push(0);
+                        for v in [name, value] {
+                            // 7-bit length prefix, no Huffman coding
+                            block.push(u8::try_from(v.len()).ok().filter(|x| *x < 127).unwrap());
+                            block.extend_from_slice(v.as_bytes());
+                        }
+                    }
+
+                    let id = u32::try_from(2 * i + 1).unwrap();
+                    let before = hits2.load(Ordering::SeqCst);
+                    h2_write_frame(&mut client, HEADERS, END_STREAM_AND_HEADERS, id, &block)
+                        .await
+                        .unwrap();
+
+                    // Wait for the response or the reset of the stream
+                    let outcome = loop {
+                        let (typ, flags, stream, payload) =
+                            h2_read_frame(&mut client).await.expect("connection closed");
+                        match typ {
+                            SETTINGS | PING if flags & ACK == 0 => {
+                                let payload = if typ == PING { &payload[..] } else { &[] };
+                                h2_write_frame(&mut client, typ, ACK, 0, payload)
+                                    .await
+                                    .unwrap();
+                            }
+                            HEADERS if stream == id && payload[0] == STATUS_400 => {
+                                break Outcome::BadRequest;
+                            }
+                            HEADERS if stream == id => break Outcome::Served,
+                            RST_STREAM if stream == id => break Outcome::Reset,
+                            _ => {}
+                        }
+                    };
+
+                    assert!(expected.contains(&outcome), "{headers:?}: {outcome:?}");
+                    let reached = hits2.load(Ordering::SeqCst) - before;
+                    assert_eq!(
+                        reached,
+                        u32::from(outcome == Outcome::Served),
+                        "{headers:?}"
+                    );
+                }
+
+                // The idle timer closes the connection: its graceful shutdown waits for a PING ACK
+                while let Some((typ, flags, _, payload)) = h2_read_frame(&mut client).await {
+                    if typ == PING && flags & ACK == 0 {
+                        let _ = h2_write_frame(&mut client, PING, ACK, 0, &payload).await;
+                    }
+                }
+            })
+        })
+        .await
+        .expect("h2c connection did not finish");
+
+        res.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 
     /// Boundary case of `max_requests_per_conn`: with a limit of 1 the very first

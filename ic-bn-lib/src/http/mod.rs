@@ -83,6 +83,25 @@ pub const fn http_method(v: &Method) -> &'static str {
     }
 }
 
+/// Returns `true` if the routing & the middleware can handle the request target.
+///
+/// That's an absolute path (origin-form, or absolute-form that hyper splits into the authority
+/// and the path), `*` with `OPTIONS` (asterisk-form), or no path with `CONNECT` (authority-form).
+/// The others would be routed & matched as a path that a backend doesn't get: e.g. `*` with
+/// any method, the authority-form with any method in HTTP/1, or an empty path in HTTP/2
+/// (a `:path` with only a fragment and no `:authority`). Also any other `:path` in HTTP/2,
+/// like `http://other-host/admin`, that a proxy would forward to an HTTP/1 backend as an
+/// absolute URI with another host & path: `http` doesn't parse those since 1.4.1, so `h2`
+/// resets their streams, but that's not something to rely on.
+pub fn is_valid_request_target<T>(request: &Request<T>) -> bool {
+    match request.uri().path() {
+        x if x.starts_with('/') => true,
+        "*" => request.method() == Method::OPTIONS,
+        "" => request.method() == Method::CONNECT,
+        _ => false,
+    }
+}
+
 /// Attempts to extract "host" from "host:port" format.
 /// Host can be either FQDN or IPv4/IPv6 address.
 pub fn extract_host(host_port: &str) -> Option<&str> {
@@ -280,6 +299,80 @@ mod test {
         (*req.headers_mut()).insert(HOST, hval!("foo.baz:443"));
         (*req.headers_mut()).insert(X_FORWARDED_HOST, hval!("dead.beef:443"));
         assert_eq!(extract_authority(&req), Some("dead.beef"));
+    }
+
+    #[test]
+    fn test_is_valid_request_target() {
+        let req = |method: &Method, uri: Uri| {
+            let mut req = Request::new(());
+            *req.method_mut() = method.clone();
+            *req.uri_mut() = uri;
+            req
+        };
+
+        // Like hyper builds it from an HTTP/2 `:path`: with the `:scheme` & the `:authority`,
+        // or alone if there's no `:authority`
+        let h2 = |path: &str, authority: bool| {
+            let mut parts = http::uri::Parts::default();
+            if authority {
+                parts.scheme = Some(http::uri::Scheme::HTTPS);
+                parts.authority = Some("foo.bar".parse().unwrap());
+            }
+            parts.path_and_query = Some(path.parse().unwrap());
+            Uri::from_parts(parts).unwrap()
+        };
+
+        let get = &Method::GET;
+        for (method, uri) in [
+            (get, Uri::from_static("/")),
+            (get, Uri::from_static("/foo?bar")),
+            (get, Uri::from_static("//foo")),
+            // Absolute-form, hyper splits it into the authority and the path
+            (get, Uri::from_static("http://foo.bar/foo")),
+            (get, Uri::from_static("http://foo.bar")),
+            (get, Uri::from_static("http://foo.bar?x")),
+            (get, h2("/foo", true)),
+            (get, h2("/foo", false)),
+            (get, h2("?x", false)),
+            (get, h2("#x", true)),
+            (&Method::OPTIONS, Uri::from_static("*")),
+            (&Method::OPTIONS, h2("*", true)),
+            (&Method::CONNECT, Uri::from_static("foo.bar:443")),
+            // Extended CONNECT (e.g. WebSockets over HTTP/2) has a path
+            (&Method::CONNECT, h2("/chat", true)),
+        ] {
+            assert!(
+                is_valid_request_target(&req(method, uri.clone())),
+                "{method} {uri}"
+            );
+        }
+
+        for (method, uri) in [
+            (get, h2("*", true)),
+            (&Method::POST, h2("*", false)),
+            // Empty path
+            (get, h2("#x", false)),
+            (get, Uri::from_static("*")),
+            // Authority-form
+            (get, Uri::from_static("foo.bar:443")),
+            (get, Uri::from_static("admin")),
+        ] {
+            assert!(
+                !is_valid_request_target(&req(method, uri.clone())),
+                "{method} {uri}"
+            );
+        }
+
+        // `http` doesn't take these for a path since 1.4.1 (so `h2` resets the streams with
+        // such a `:path`), otherwise they'd be in the URI path as is
+        for path in [
+            "http://other.host/admin",
+            "@other.host/admin",
+            "admin",
+            "*foo",
+        ] {
+            assert!(path.parse::<http::uri::PathAndQuery>().is_err(), "{path}");
+        }
     }
 
     #[test]

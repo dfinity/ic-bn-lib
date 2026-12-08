@@ -49,6 +49,7 @@ use crate::{
         client::Client,
         extract_authority, extract_host,
         headers::X_FORWARDED_HOST,
+        is_valid_request_target,
         middleware::{
             RemoteAddr,
             rate_limiter::{
@@ -476,8 +477,8 @@ struct Spellings<'a> {
 /// The legacy ones are what the WAF matched before these: the `Host` header or the URI host,
 /// and the path with the query. Both are needed since the router and the backends get the
 /// request as received, and the existing rulesets were written for the legacy spellings.
-/// Also the other hosts that the request names, and the decoded path, since a proxy forwards
-/// them as received, and the backends behind it could use or decode them.
+/// Also the other hosts that the request names, and the decoded path & query, since a proxy
+/// forwards them as received, and the backends behind it could use or decode them.
 ///
 /// The rules that block or rate-limit apply if any spelling matches, the rules that exempt
 /// from the later rules only if all of the required ones do. So compared to matching only
@@ -489,6 +490,7 @@ struct Target<'a, T> {
     req: &'a Request<T>,
     hosts: OnceCell<Spellings<'a>>,
     paths: OnceCell<Spellings<'a>>,
+    queries: OnceCell<Spellings<'a>>,
     paths_with_query: OnceCell<Spellings<'a>>,
 }
 
@@ -498,6 +500,7 @@ impl<'a, T> Target<'a, T> {
             req,
             hosts: OnceCell::new(),
             paths: OnceCell::new(),
+            queries: OnceCell::new(),
             paths_with_query: OnceCell::new(),
         }
     }
@@ -560,18 +563,52 @@ impl<'a, T> Target<'a, T> {
         })
     }
 
-    /// Same as `paths`, and each of them with the query as received
+    /// Query as received (empty if there's none), the decoded query as is and normalized
+    /// (like `paths` does it, so encoded twice is decoded for the unreserved characters),
+    /// and decoded with `+` as a space, like the form parsers do it.
+    /// All of them are required: the backends could decode the query in any of these ways.
+    fn queries(&self) -> &Spellings<'a> {
+        self.queries.get_or_init(|| {
+            let query = self.req.uri().query().unwrap_or_default();
+            let mut required = vec![Cow::Borrowed(query)];
+
+            if query.contains('%') {
+                let decoded =
+                    String::from_utf8_lossy(&percent_decode(query.as_bytes())).into_owned();
+                if let Cow::Owned(v) = decode_unreserved(&decoded) {
+                    required.push(Cow::Owned(v));
+                }
+                required.push(Cow::Owned(decoded));
+            }
+
+            // Replaced before decoding, since an encoded `+` (`%2B`) isn't a space
+            if query.contains('+') {
+                let decoded = percent_decode(query.replace('+', " ").as_bytes());
+                required.push(Cow::Owned(String::from_utf8_lossy(&decoded).into_owned()));
+            }
+
+            Spellings {
+                required: dedup(required),
+                other: vec![],
+            }
+        })
+    }
+
+    /// Same as `paths`, and each of them with each of `queries`
     fn paths_with_query(&self) -> &Spellings<'a> {
         self.paths_with_query.get_or_init(|| {
             let paths = &self.paths().required;
-            let Some(query) = self.req.uri().query() else {
+            if self.req.uri().query().is_none() {
                 return Spellings {
                     required: paths.clone(),
                     other: vec![],
                 };
-            };
+            }
 
-            let with_query = paths.iter().map(|x| Cow::Owned(format!("{x}?{query}")));
+            let with_query = paths
+                .iter()
+                .cartesian_product(&self.queries().required)
+                .map(|(path, query)| Cow::Owned(format!("{path}?{query}")));
             Spellings {
                 required: dedup(paths.iter().cloned().chain(with_query).collect()),
                 other: vec![],
@@ -623,13 +660,18 @@ pub struct RequestMatcher {
     pub host: Option<Regex>,
     /// Matched against the normalized path (see `normalize_path`), the path as received
     /// and the fully decoded path (e.g. with `%2F` decoded to `/`), as is and normalized.
-    /// Unless there's a `query` matcher, also against the path with the query as received,
-    /// see `Target` for how these combine. E.g. `^/health$` doesn't exempt `/health?x`:
-    /// add a `query` matcher to match the path alone, like `^$` (no query) or `.*` (any).
+    /// Unless there's a `query` matcher, also against each of these with each spelling of
+    /// the query (see `query`), see `Target` for how these combine. E.g. `^/health$` doesn't
+    /// exempt `/health?x`: add a `query` matcher to match the path alone, like `^$` (no query)
+    /// or `.*` (any).
+    /// Requests whose target isn't an absolute path (see `is_valid_request_target`)
+    /// are rejected if any rule matches on the path or the host.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub path: Option<Regex>,
-    /// Matched against the query string as received, without the leading `?`.
-    /// Requests without a query are matched as an empty string.
+    /// Matched against the query string without the leading `?`: as received, fully decoded
+    /// (e.g. `%3D` to `=`) as is and normalized like the path, and decoded with `+` as a space.
+    /// See `Target` for how these combine. Requests without a query are matched as an empty
+    /// string.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub query: Option<Regex>,
     #[serde_as(as = "Option<Vec<DisplayFromStr>>")]
@@ -701,10 +743,11 @@ impl RequestMatcher {
         }
 
         // Check if query matches
-        if let Some(v) = &self.query
-            && !v.is_match(req.uri().query().unwrap_or_default())
-        {
-            return Match::No;
+        if let Some(v) = &self.query {
+            result = result.min(Match::spellings(v, target.queries()));
+            if result == Match::No {
+                return result;
+            }
         }
 
         // Check if country code matches
@@ -1187,6 +1230,13 @@ impl Ruleset {
         // get the original path and may resolve them differently, or not at all.
         // So reject them if any rule depends on the path.
         if has_dot_segments(req.uri().path()) && self.has_path_rules() {
+            return Decision::Block(StatusCode::BAD_REQUEST);
+        }
+
+        // Neither can the targets that aren't absolute paths (see `is_valid_request_target`):
+        // e.g. `*` with `GET`, or an HTTP/2 `:path` of `http://other-host/admin` that a backend
+        // could take for an absolute URI, with a host & path that none of the spellings has.
+        if !is_valid_request_target(req) && (self.has_path_rules() || self.has_host_rules()) {
             return Decision::Block(StatusCode::BAD_REQUEST);
         }
 
@@ -2101,6 +2151,217 @@ mod test {
         assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
     }
 
+    /// Builds the URI like hyper does it from an HTTP/2 `:path`: with the `:scheme` and the
+    /// `:authority`, or alone if there's no `:authority`
+    fn h2_uri(path: &str, authority: Option<&str>) -> http::Uri {
+        let mut parts = http::uri::Parts::default();
+        if let Some(v) = authority {
+            parts.scheme = Some(http::uri::Scheme::HTTPS);
+            parts.authority = Some(v.parse().unwrap());
+        }
+        parts.path_and_query = Some(path.parse().unwrap());
+        http::Uri::from_parts(parts).unwrap()
+    }
+
+    fn request_with_target(version: Version, method: Method, uri: http::Uri) -> Request<()> {
+        Request::builder()
+            .version(version)
+            .method(method)
+            .uri(uri)
+            .header(HOST, "public.example.com")
+            .body(())
+            .unwrap()
+    }
+
+    /// The request targets other than absolute paths that hyper serves
+    fn non_origin_form_targets() -> Vec<(Version, Method, http::Uri)> {
+        vec![
+            (Version::HTTP_11, Method::GET, http::Uri::from_static("*")),
+            (Version::HTTP_11, Method::POST, http::Uri::from_static("*")),
+            // Authority-form
+            (
+                Version::HTTP_11,
+                Method::GET,
+                http::Uri::from_static("admin.example.com:443"),
+            ),
+            (
+                Version::HTTP_11,
+                Method::GET,
+                http::Uri::from_static("admin"),
+            ),
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("*", Some("public.example.com")),
+            ),
+            (Version::HTTP_2, Method::POST, h2_uri("*", None)),
+            // Empty path
+            (Version::HTTP_2, Method::GET, h2_uri("#admin", None)),
+        ]
+    }
+
+    #[test]
+    fn test_ruleset_rejects_non_origin_form() {
+        // Targets other than absolute paths are rejected if any rule matches on the path
+        // or the host
+        for ruleset in [
+            json!({ "requests": [{ "match": { "path": "^/admin" }, "action": "block" }] }),
+            json!({ "requests": [{ "match": { "path": "^/$" }, "action": "block" }] }),
+            json!({
+                "requests": [{ "match": { "host": "^admin\\.example\\.com$" }, "action": "block" }]
+            }),
+            json!({
+                "responses": [{
+                    "match_req": { "path": "^/admin" },
+                    "match_resp": { "status": ["500"] },
+                    "action": "block"
+                }]
+            }),
+        ] {
+            let ruleset: Ruleset = serde_json::from_value(ruleset).unwrap();
+
+            for (version, method, uri) in non_origin_form_targets() {
+                let req = request_with_target(version, method.clone(), uri.clone());
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    Decision::Block(StatusCode::BAD_REQUEST),
+                    "{version:?} {method} {uri}"
+                );
+            }
+
+            for (version, method, uri) in [
+                (
+                    Version::HTTP_11,
+                    Method::GET,
+                    http::Uri::from_static("/public"),
+                ),
+                (
+                    Version::HTTP_2,
+                    Method::GET,
+                    h2_uri("/public", Some("public.example.com")),
+                ),
+                // The asterisk-form is for `OPTIONS`
+                (
+                    Version::HTTP_11,
+                    Method::OPTIONS,
+                    http::Uri::from_static("*"),
+                ),
+                (
+                    Version::HTTP_2,
+                    Method::OPTIONS,
+                    h2_uri("*", Some("public.example.com")),
+                ),
+                // The authority-form is for `CONNECT`
+                (
+                    Version::HTTP_11,
+                    Method::CONNECT,
+                    http::Uri::from_static("public.example.com:443"),
+                ),
+                (
+                    Version::HTTP_2,
+                    Method::CONNECT,
+                    http::Uri::from_static("public.example.com:443"),
+                ),
+            ] {
+                let req = request_with_target(version, method.clone(), uri.clone());
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    Decision::Pass,
+                    "{version:?} {method} {uri}"
+                );
+            }
+        }
+
+        // `CONNECT` is matched on the host it names
+        let ruleset: Ruleset = serde_json::from_value(json!({
+            "requests": [{ "match": { "host": "^admin\\.example\\.com$" }, "action": "block" }]
+        }))
+        .unwrap();
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            let req = request_with_target(
+                version,
+                Method::CONNECT,
+                http::Uri::from_static("admin.example.com:443"),
+            );
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                Decision::Block(StatusCode::FORBIDDEN),
+                "{version:?}"
+            );
+        }
+
+        // Without path or host rules they're evaluated as usual
+        let ruleset: Ruleset = serde_json::from_value(
+            json!({ "requests": [{ "match": { "methods": ["PUT"] }, "action": "block" }] }),
+        )
+        .unwrap();
+        for (version, method, uri) in non_origin_form_targets() {
+            let req = request_with_target(version, method.clone(), uri.clone());
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                Decision::Pass,
+                "{version:?} {method} {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_waf_non_origin_form_with_router() {
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::from_pointee(
+                parse_ruleset(b"requests:\n- match:\n    path: ^/admin(/|$)\n  action: block\n")
+                    .unwrap(),
+            )),
+            None,
+            Duration::ZERO,
+            false,
+        );
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let mut router = Router::new()
+            .fallback(move || {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                async { "handler" }
+            })
+            .layer(layer);
+
+        let mut cases = vec![
+            (
+                Version::HTTP_11,
+                Method::GET,
+                http::Uri::from_static("/public"),
+                StatusCode::OK,
+            ),
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("/public", Some("public.example.com")),
+                StatusCode::OK,
+            ),
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("/admin", Some("public.example.com")),
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+        for (version, method, uri) in non_origin_form_targets() {
+            cases.push((version, method, uri, StatusCode::BAD_REQUEST));
+        }
+
+        for (version, method, uri, status) in cases {
+            let (parts, ()) =
+                request_with_target(version, method.clone(), uri.clone()).into_parts();
+            let req = Request::from_parts(parts, Body::empty());
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{version:?} {method} {uri}");
+        }
+
+        // Only `/public` got through
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn test_waf_path_rules_with_router() {
         use axum::routing::get;
@@ -2853,6 +3114,231 @@ mod test {
         for uri in ["/foo", "/foo?", "/foo?debug=0", "/bar?debug=1"] {
             let req = Request::builder().uri(uri).body("").unwrap();
             assert!(!rule.evaluate(&req), "{uri}");
+        }
+    }
+
+    /// Request with the given path & query, as HTTP/1.1 (origin-form) or HTTP/2
+    fn request_with_query(version: Version, path_and_query: &str) -> Request<()> {
+        let uri = if version == Version::HTTP_2 {
+            format!("https://example.com{path_and_query}")
+        } else {
+            path_and_query.to_string()
+        };
+
+        Request::builder()
+            .version(version)
+            .uri(uri)
+            .body(())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_query_decoded() {
+        // Every spelling that a backend could decode to `debug=1`
+        let debug = [
+            "debug=1",
+            "a=b&debug=1&c=d",
+            "%64ebug=1",
+            "debug=%31",
+            "%64%65%62%75%67%3D%31",
+            "%64%65%62%75%67%3d%31",
+            "debug%3D1",
+            "debug%3d1",
+            "a=b&de%62ug=1",
+            // Encoded twice, like the path is matched
+            "%2564ebug=1",
+            "debug=%2531",
+            "%2564%2565%2562%2575%2567=%2531",
+        ];
+
+        // A backend could decode to something else
+        let other = [
+            "debug=0",
+            "debug=%30",
+            "debug=10",
+            "xdebug=1",
+            "de%2Bbug=1",
+            "%2564ebug=0",
+        ];
+
+        let rulesets = [
+            "query: (^|&)debug=1(&|$)",
+            // The legacy path with the query
+            "path: ^/foo\\?(.*&)?debug=1(&|$)",
+        ];
+
+        for matcher in rulesets {
+            let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                for query in debug {
+                    let req = request_with_query(version, &format!("/foo?{query}"));
+                    assert_eq!(
+                        ruleset.evaluate_request(&req),
+                        Decision::Block(StatusCode::FORBIDDEN),
+                        "{matcher} {version:?} {query}"
+                    );
+                }
+
+                for query in other {
+                    let req = request_with_query(version, &format!("/foo?{query}"));
+                    assert_eq!(
+                        ruleset.evaluate_request(&req),
+                        Decision::Pass,
+                        "{matcher} {version:?} {query}"
+                    );
+                }
+            }
+        }
+
+        // `+` is a space for the form parsers, while `%2B` is a `+`
+        for (matcher, query, applies) in [
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+bar", true),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo%20bar", true),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+%62ar", true),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo%2Bbar", false),
+            ("query: (^|&)q=foo\\+bar(&|$)", "q=foo+bar", true),
+            ("query: (^|&)q=foo\\+bar(&|$)", "q=foo%2bbar", true),
+            ("query: (^|&)q=foo\\+bar(&|$)", "q=foo%20bar", false),
+        ] {
+            let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+            let req = request_with_query(Version::HTTP_11, &format!("/foo?{query}"));
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                if applies {
+                    Decision::Block(StatusCode::FORBIDDEN)
+                } else {
+                    Decision::Pass
+                },
+                "{matcher} {query}"
+            );
+        }
+
+        // The decoded query is paired with each spelling of the path
+        let ruleset =
+            parse_ruleset(b"requests:\n- match:\n    path: ^/login\\?admin=1$\n  action: block\n")
+                .unwrap();
+        for uri in [
+            "/login?%61dmin=1",
+            "/login?admin%3D1",
+            "/login?admin=%31",
+            "/login?%2561dmin=1",
+            "/%6Cogin?%61dmin=1",
+            "//login?admin%3d1",
+            "/log%69n?admin=%2531",
+        ] {
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                let req = request_with_query(version, uri);
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    Decision::Block(StatusCode::FORBIDDEN),
+                    "{version:?} {uri}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_query_decoded_rate_limit() {
+        let ruleset = parse_ruleset(
+            b"requests:
+- match:
+    query: (^|&)canisterId=aaaaa-aa(&|$)
+  action: limit:global:3/1h
+- match: {}
+  action: block
+",
+        )
+        .unwrap();
+
+        for (uri, decision) in [
+            ("/?canisterId=aaaaa-aa", Some(Decision::Pass)),
+            // Charged, but not exempted from the later rules
+            (
+                "/?canisterId=%61aaaa-aa",
+                Some(Decision::Block(StatusCode::FORBIDDEN)),
+            ),
+            (
+                "/?canisterId%3Daaaaa-aa",
+                Some(Decision::Block(StatusCode::FORBIDDEN)),
+            ),
+            // So the limit is reached in every spelling
+            ("/?canisterId=aaaaa-aa", None),
+            ("/?%63anisterId=aaaaa%2Daa", None),
+            ("/?canisterId=%2561aaaa-aa", None),
+        ] {
+            let req = request_with_query(Version::HTTP_11, uri);
+            let result = ruleset.evaluate_request(&req);
+            match decision {
+                Some(v) => assert_eq!(result, v, "{uri}"),
+                None => assert!(matches!(result, Decision::Throttle(_)), "{uri}: {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_query_decoded_exemptions() {
+        // Exemptions need every spelling of the query to match,
+        // so decoding can only make them apply to fewer requests
+        for (matcher, uri, applies) in [
+            ("query: ^safe=1$", "/?safe=1", true),
+            ("query: ^safe=1$", "/?safe=%31", false),
+            ("query: ^safe=1$", "/?saf%65=1", false),
+            ("query: ^safe=1$", "/?safe%3D1", false),
+            ("query: ^safe=1$", "/?safe=%2531", false),
+            ("query: ^$", "/", true),
+            ("query: ^$", "/?", true),
+            ("query: .*", "/?x=%31&y=a+b", true),
+            // Match as received, but not decoded
+            ("query: '^id=[^&]*$'", "/?id=x", true),
+            ("query: '^id=[^&]*$'", "/?id=x%26admin%3D1", false),
+            ("query: '^q=[^ ]*$'", "/?q=a%2Bb", true),
+            ("query: '^q=[^ ]*$'", "/?q=a+b", false),
+            // The legacy path with the query
+            ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=1", true),
+            ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=%31", false),
+            ("path: '^/admin(?:\\?id=[^&]*)?$'", "/admin?id=x", true),
+            (
+                "path: '^/admin(?:\\?id=[^&]*)?$'",
+                "/admin?id=x%26admin%3D1",
+                false,
+            ),
+        ] {
+            let req = request_with_query(Version::HTTP_11, uri);
+
+            // An exemption followed by a catch-all block, and an allowed rate limit likewise
+            for action in ["pass", "limit:global:1000/1h"] {
+                let yaml = format!(
+                    "requests:\n- match:\n    {matcher}\n  action: {action}\n- match: {{}}\n  action: block\n"
+                );
+                let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    if applies {
+                        Decision::Pass
+                    } else {
+                        Decision::Block(StatusCode::FORBIDDEN)
+                    },
+                    "{action} {matcher} {uri}"
+                );
+            }
+
+            // Response exemptions too
+            let yaml = format!(
+                "responses:\n- match_req:\n    {matcher}\n  match_resp: {{}}\n  action: pass\n- match_resp: {{}}\n  action: block\n"
+            );
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+            assert_eq!(
+                ruleset.evaluate_response(&req, &Response::new(())),
+                if applies {
+                    Decision::Pass
+                } else {
+                    Decision::Block(StatusCode::FORBIDDEN)
+                },
+                "response {matcher} {uri}"
+            );
         }
     }
 
