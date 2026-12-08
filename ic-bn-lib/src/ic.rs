@@ -107,13 +107,7 @@ impl AgentExt for Agent {
 
         let type_path = [b"subnet".as_ref(), subnet_id.as_slice(), b"type"];
         let subnet_type = match cert.tree.lookup_path(type_path) {
-            LookupResult::Found(v) => match std::str::from_utf8(v)? {
-                "system" => SubnetType::System,
-                "application" => SubnetType::Application,
-                "verified_application" => SubnetType::VerifiedApplication,
-                "cloud_engine" => SubnetType::CloudEngine,
-                other => SubnetType::Unknown(other.into()),
-            },
+            LookupResult::Found(v) => parse_subnet_type(v)?,
             LookupResult::Absent => {
                 return Err(AgentError::MessageError("Missing subnet type".into()));
             }
@@ -149,6 +143,17 @@ impl AgentExt for Agent {
 
         Ok(results)
     }
+}
+
+/// Maps a `/subnet/<id>/type` value the same way `Agent::fetch_subnet_by_id()` does
+fn parse_subnet_type(v: &[u8]) -> Result<SubnetType, AgentError> {
+    Ok(match std::str::from_utf8(v)? {
+        "system" => SubnetType::System,
+        "application" => SubnetType::Application,
+        "verified_application" => SubnetType::VerifiedApplication,
+        "cloud_engine" => SubnetType::CloudEngine,
+        other => SubnetType::Unknown(other.into()),
+    })
 }
 
 type Node = HashTreeNode<Vec<u8>>;
@@ -197,13 +202,23 @@ fn canister_ranges(
     let flat_path = [b"subnet".as_ref(), subnet_id.as_slice(), b"canister_ranges"];
     let shards_path = [b"canister_ranges".as_ref(), subnet_id.as_slice()];
 
-    let mut ranges = if let LookupResult::Found(v) = cert.tree.lookup_path(flat_path) {
+    let flat = cert.tree.lookup_path(flat_path);
+    let mut ranges = if let LookupResult::Found(v) = flat {
         parse(v)?
     } else {
-        let SubtreeLookupResult::Found(shards) = cert.tree.lookup_subtree(shards_path) else {
-            return Err(AgentError::MessageError(
-                "Canister ranges not found in the certificate".into(),
-            ));
+        let shards = match cert.tree.lookup_subtree(shards_path) {
+            SubtreeLookupResult::Found(v) => v,
+            // Only absent if neither list could hold them: a pruned flat list might
+            SubtreeLookupResult::Absent if !matches!(flat, LookupResult::Unknown) => {
+                return Err(AgentError::MessageError(
+                    "Canister ranges are absent from the certificate".into(),
+                ));
+            }
+            _ => {
+                return Err(AgentError::MessageError(
+                    "Canister ranges are pruned from the certificate".into(),
+                ));
+            }
         };
 
         let shards = labeled_entries(&shards).map_err(|e| {
@@ -763,5 +778,193 @@ mod test {
         let agent = agent_serving(full, served).await;
         let data = agent.fetch_subnet_data(&subnet_id).await.unwrap();
         assert_eq!(data.ranges, expected);
+    }
+
+    #[test]
+    fn parse_subnet_type_maps_all_types() {
+        for (raw, expected) in [
+            ("system", SubnetType::System),
+            ("application", SubnetType::Application),
+            ("verified_application", SubnetType::VerifiedApplication),
+            ("cloud_engine", SubnetType::CloudEngine),
+            // Unrecognized values are kept as is, without any normalization
+            ("future_type", SubnetType::Unknown("future_type".into())),
+            ("System", SubnetType::Unknown("System".into())),
+            ("", SubnetType::Unknown("".into())),
+        ] {
+            assert_eq!(
+                parse_subnet_type(raw.as_bytes()).unwrap(),
+                expected,
+                "{raw}"
+            );
+        }
+
+        assert!(matches!(
+            parse_subnet_type(&[0xff, 0xfe]),
+            Err(AgentError::Utf8ReadError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_subnet_data_requires_a_readable_type() {
+        let subnet_id = Principal::from_slice(&[0x03; 10]);
+        let range = (
+            Principal::from_slice(&[0x00; 10]),
+            Principal::from_slice(&[0xff; 10]),
+        );
+        let now = now_ns();
+
+        let state = |subnet: Tree| {
+            let shard = leaf(serde_cbor::to_vec(&vec![range]).unwrap());
+            let shards = tree_of(vec![(range.0.as_slice().to_vec(), shard)]);
+
+            tree_of(vec![
+                (
+                    b"canister_ranges".to_vec(),
+                    tree_of(vec![(subnet_id.as_slice().to_vec(), shards)]),
+                ),
+                (
+                    b"subnet".to_vec(),
+                    tree_of(vec![(subnet_id.as_slice().to_vec(), subnet)]),
+                ),
+                (b"time".to_vec(), leaf(leb128(now))),
+            ])
+        };
+
+        let public_key = label(b"public_key".to_vec(), leaf(vec![9, 9, 9]));
+        let type_leaf = leaf(b"cloud_engine".to_vec());
+        let type_entry = label(b"type".to_vec(), type_leaf.clone());
+
+        let full = state(fork(public_key.clone(), type_entry.clone()));
+        let agent = agent_serving(full.clone(), full.clone()).await;
+        let data = agent.fetch_subnet_data(&subnet_id).await.unwrap();
+        assert_eq!(data.subnet_type, SubnetType::CloudEngine);
+
+        let not_a_leaf = state(fork(
+            public_key.clone(),
+            label(b"type".to_vec(), label(b"x".to_vec(), type_leaf.clone())),
+        ));
+        let absent = state(public_key.clone());
+
+        // (name, signed tree, served tree, expected error)
+        let cases = [
+            (
+                "type value pruned",
+                full.clone(),
+                state(fork(
+                    public_key.clone(),
+                    label(b"type".to_vec(), pruned(type_leaf.digest())),
+                )),
+                "Subnet type is not readable",
+            ),
+            (
+                "type entry pruned",
+                full.clone(),
+                state(fork(public_key.clone(), pruned(type_entry.digest()))),
+                "Subnet type is not readable",
+            ),
+            (
+                "type is not a leaf",
+                not_a_leaf.clone(),
+                not_a_leaf,
+                "Subnet type is not readable",
+            ),
+            ("type absent", absent.clone(), absent, "Missing subnet type"),
+        ];
+
+        for (name, full, served, expected) in cases {
+            let agent = agent_serving(full, served).await;
+            let err = agent.fetch_subnet_data(&subnet_id).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{name}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_subnet_data_tells_pruned_ranges_from_absent() {
+        let subnet_id = Principal::from_slice(&[0x03; 10]);
+        let other_id = Principal::from_slice(&[0x04; 10]);
+        let range = (
+            Principal::from_slice(&[0x00; 10]),
+            Principal::from_slice(&[0xff; 10]),
+        );
+        let now = now_ns();
+
+        let ranges_leaf = leaf(serde_cbor::to_vec(&vec![range]).unwrap());
+        let shards_of = |id: &Principal| {
+            let shards = label(range.0.as_slice().to_vec(), ranges_leaf.clone());
+            label(id.as_slice().to_vec(), shards)
+        };
+        let own = shards_of(&subnet_id);
+        let other = shards_of(&other_id);
+
+        // `canister_ranges` is the whole /canister_ranges subtree, `flat` the value of
+        // /subnet/<id>/canister_ranges
+        let state = |canister_ranges: Option<Tree>, flat: Option<Tree>| {
+            let mut subnet = vec![(b"type".to_vec(), leaf(b"system".to_vec()))];
+            if let Some(v) = flat {
+                subnet.push((b"canister_ranges".to_vec(), v));
+            }
+
+            let mut entries = vec![
+                (
+                    b"subnet".to_vec(),
+                    tree_of(vec![(subnet_id.as_slice().to_vec(), tree_of(subnet))]),
+                ),
+                (b"time".to_vec(), leaf(leb128(now))),
+            ];
+            if let Some(v) = canister_ranges {
+                entries.push((b"canister_ranges".to_vec(), v));
+            }
+
+            tree_of(entries)
+        };
+
+        let full = state(Some(fork(own.clone(), other.clone())), None);
+        let flat_only = state(Some(other.clone()), Some(ranges_leaf.clone()));
+        let absent = state(Some(other.clone()), None);
+        let absent_all = state(None, None);
+
+        // (name, signed tree, served tree, expected error)
+        let cases = [
+            (
+                "the subnet's shards pruned",
+                full.clone(),
+                state(Some(fork(pruned(own.digest()), other.clone())), None),
+                "Canister ranges are pruned",
+            ),
+            (
+                "the whole /canister_ranges pruned",
+                full.clone(),
+                state(
+                    Some(pruned(fork(own.clone(), other.clone()).digest())),
+                    None,
+                ),
+                "Canister ranges are pruned",
+            ),
+            (
+                "the flat list pruned, no shards",
+                flat_only,
+                state(Some(other.clone()), Some(pruned(ranges_leaf.digest()))),
+                "Canister ranges are pruned",
+            ),
+            (
+                "the subnet's shards absent",
+                absent.clone(),
+                absent,
+                "Canister ranges are absent",
+            ),
+            (
+                "/canister_ranges absent",
+                absent_all.clone(),
+                absent_all,
+                "Canister ranges are absent",
+            ),
+        ];
+
+        for (name, full, served, expected) in cases {
+            let agent = agent_serving(full, served).await;
+            let err = agent.fetch_subnet_data(&subnet_id).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{name}: {err}");
+        }
     }
 }
