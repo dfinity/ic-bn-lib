@@ -499,8 +499,39 @@ impl ParsedEmail {
     }
 }
 
+/// Most header lines a message to be delivered may have
+const MAX_PARSED_HEADERS: usize = 10_000;
+
+/// Upper bound of the number of header fields the parser can find in `raw`.
+///
+/// A field takes at least one line, and the parser's header block ends at the
+/// first empty line (or before it).
+fn max_header_fields(raw: &[u8]) -> usize {
+    let mut lines = 1;
+    for (i, &c) in raw.iter().enumerate() {
+        if c != b'\n' {
+            continue;
+        }
+        if matches!(raw.get(i + 1..), Some([b'\n', ..] | [b'\r', b'\n', ..])) {
+            break;
+        }
+        lines += 1;
+    }
+    lines
+}
+
 /// Splits a raw message into its headers and the offset of the body
 fn split_email(raw: &[u8]) -> Result<(Vec<Header>, usize), IcSmtpDeliveryAgentError> {
+    // The parser builds a record for every field, and so does this function,
+    // kept for the whole delivery. The SMTP session refuses messages with too
+    // many fields before they get here, but the parser splits the fields a bit
+    // differently (it e.g. skips colon-less lines), so bound them before parsing.
+    if max_header_fields(raw) > MAX_PARSED_HEADERS {
+        return Err(IcSmtpDeliveryAgentError::Parser(format!(
+            "too many header lines (max {MAX_PARSED_HEADERS})"
+        )));
+    }
+
     let parsed = MessageParser::new()
         .parse(raw)
         // Make sure there's at least one standard header present
@@ -877,6 +908,44 @@ mod tests {
         // Both reject the same inputs
         assert!(parse_email(&[]).is_err());
         assert!(parse_email_bytes(&Bytes::new()).is_err());
+    }
+
+    /// A message with too many header fields is refused, also when the session's
+    /// count of them (which stops at the colon-less line) was lower
+    #[test]
+    fn test_too_many_headers() {
+        let msg =
+            |n| Bytes::from("From: a@b.c\r\nX\r\n".to_string() + &"a:\r\n".repeat(n) + "\r\nbody");
+
+        // Two lines besides the minimal fields
+        let r = parse_email_bytes(&msg(MAX_PARSED_HEADERS - 2)).unwrap();
+        assert_eq!(r.headers.len(), MAX_PARSED_HEADERS - 1);
+        assert_eq!(r.body.as_ref(), b"body");
+
+        for n in [MAX_PARSED_HEADERS - 1, 500_000] {
+            assert!(matches!(
+                parse_email_bytes(&msg(n)),
+                Err(IcSmtpDeliveryAgentError::Parser(e)) if e.contains("too many header lines")
+            ));
+        }
+
+        // The bound is never below what the parser finds
+        for raw in [
+            &b"A: b\r\nC: d\r\n\r\nE: f\r\n"[..],
+            b"A: b\nC: d\n\nE: f\n",
+            b"A: b\r\n  folded\r\nX\r\nC: d\r\n \r\nE: f\r\n\r\n",
+            b"A: b\r\n\x0c\r\nC: d\r\n",
+            b"A: b",
+            b"A: b\r\nC: d",
+        ] {
+            let parsed = MessageParser::new().parse(raw).unwrap();
+            assert!(
+                max_header_fields(raw) >= parsed.headers().len(),
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        assert_eq!(max_header_fields(b"A: b\r\nC: d\r\n\r\nE: f\r\n"), 2);
     }
 
     /// The zero-copy variant must actually share the buffer rather than copy it.

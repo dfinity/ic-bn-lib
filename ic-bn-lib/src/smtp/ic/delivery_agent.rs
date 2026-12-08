@@ -65,6 +65,22 @@ const CANISTER_TEXT_MAX_LEN: usize = 128;
 /// How much of an error (which may embed canister text) is logged
 const LOG_TEXT_MAX_LEN: usize = 512;
 
+/// Unit of the single-shot request budget, in bytes
+const BUDGET_UNIT: usize = 1024;
+
+/// How many units of the single-shot request budget `bytes` take
+const fn budget_units(bytes: usize) -> usize {
+    let units = bytes.div_ceil(BUDGET_UNIT);
+    if units == 0 { 1 } else { units }
+}
+
+/// Single-shot request budget for `n` requests of the largest size
+fn single_shot_budget(cfg: &IcSmtpUploadConfig, n: usize) -> usize {
+    budget_units(cfg.max_ingress_size)
+        .saturating_mul(n.max(1))
+        .min(Semaphore::MAX_PERMITS)
+}
+
 /// Makes the text a canister replied with safe to put into an SMTP reply, a notification
 /// or a log. The destination canister is picked by the SMTP client, so it's untrusted.
 fn canister_text(s: &str) -> String {
@@ -124,7 +140,8 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Limits how many uploads can be in flight to each destination canister.
+/// Limits how many uploads (or bytes of single-shot requests) can be in flight
+/// to each destination canister.
 ///
 /// A semaphore lives as long as somebody holds or waits for one of its permits
 /// (they keep a strong reference), the map only keeps weak ones. So a canister
@@ -165,7 +182,11 @@ impl CanisterPermits {
     }
 
     async fn acquire(&self, canister_id: Principal) -> Option<OwnedSemaphorePermit> {
-        self.semaphore(canister_id).acquire_owned().await.ok()
+        self.acquire_many(canister_id, 1).await
+    }
+
+    async fn acquire_many(&self, canister_id: Principal, n: u32) -> Option<OwnedSemaphorePermit> {
+        self.semaphore(canister_id).acquire_many_owned(n).await.ok()
     }
 }
 
@@ -240,6 +261,11 @@ pub struct IcSmtpDeliveryAgent {
     upload_cfg: IcSmtpUploadConfig,
     upload_permits: Arc<Semaphore>,
     canister_upload_permits: CanisterPermits,
+    /// Bytes of single-shot requests in flight (in `BUDGET_UNIT`s), across
+    /// every destination and to each one. The same bound for the copies of the
+    /// message they make as the upload permits are for the chunks.
+    single_shot_budget: Semaphore,
+    canister_single_shot_budget: CanisterPermits,
     metrics: Metrics,
     notification_handler: Option<Arc<dyn ReceivesIcSmtpNotifications>>,
 }
@@ -279,6 +305,14 @@ impl IcSmtpDeliveryAgent {
             caps_cache: Self::build_caps_cache(&upload_cfg, cache_capacity),
             upload_permits: Arc::new(Semaphore::new(upload_cfg.global_concurrency)),
             canister_upload_permits: CanisterPermits::new(upload_cfg.canister_concurrency),
+            single_shot_budget: Semaphore::new(single_shot_budget(
+                &upload_cfg,
+                upload_cfg.global_concurrency,
+            )),
+            canister_single_shot_budget: CanisterPermits::new(single_shot_budget(
+                &upload_cfg,
+                upload_cfg.canister_concurrency,
+            )),
             upload_cfg,
             metrics,
             notification_handler,
@@ -307,6 +341,9 @@ impl IcSmtpDeliveryAgent {
         self.caps_cache = Self::build_caps_cache(&cfg, capacity);
         self.upload_permits = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
         self.canister_upload_permits = CanisterPermits::new(cfg.canister_concurrency);
+        self.single_shot_budget = Semaphore::new(single_shot_budget(&cfg, cfg.global_concurrency));
+        self.canister_single_shot_budget =
+            CanisterPermits::new(single_shot_budget(&cfg, cfg.canister_concurrency));
         self.upload_cfg = cfg;
 
         self
@@ -616,6 +653,45 @@ impl IcSmtpDeliveryAgent {
         }
 
         Ok(())
+    }
+
+    /// Sends the message in a single call.
+    ///
+    /// The request (a copy of the whole message) is built only once its share of
+    /// the single-shot budget is held & is dropped along with it, so the copies in
+    /// memory are bounded by the budget rather than by the deliveries, their
+    /// destinations and how long those take to answer.
+    async fn send_single_shot(
+        &self,
+        canister_id: Principal,
+        envelope: Envelope,
+        parsed: &ParsedEmail,
+        message_id: String,
+        encoded_len: usize,
+    ) -> Result<(), DeliveryError> {
+        let units = u32::try_from(budget_units(encoded_len)).unwrap_or(u32::MAX);
+        let closed = || DeliveryError::Temporary("single-shot budget closed".into());
+
+        // The canister's own share first, as with the upload permits
+        let _canister_permit = self
+            .canister_single_shot_budget
+            .acquire_many(canister_id, units)
+            .await
+            .ok_or_else(closed)?;
+        let _permit = self
+            .single_shot_budget
+            .acquire_many(units)
+            .await
+            .map_err(|_| closed())?;
+
+        let ic_smtp_request = SmtpRequest {
+            envelope: Some(envelope),
+            message: Some(parsed.to_message()),
+            gateway_flags: None,
+            message_id: Some(message_id),
+        };
+
+        self.send_smtp_request(canister_id, ic_smtp_request).await
     }
 
     /// Uploads the body as chunks and finalizes it with a commit.
@@ -989,15 +1065,9 @@ impl IcSmtpDeliveryAgent {
         let res = match route {
             Route::Reject(e) => Err(e),
 
-            Route::SingleShot => {
-                let ic_smtp_request = SmtpRequest {
-                    envelope: Some(envelope),
-                    message: Some(parsed.to_message()),
-                    gateway_flags: None,
-                    message_id: Some(message_id),
-                };
-
-                self.send_smtp_request(dest.smtp, ic_smtp_request).await
+            Route::SingleShot(encoded_len) => {
+                self.send_single_shot(dest.smtp, envelope, &parsed, message_id, encoded_len)
+                    .await
             }
 
             Route::Chunked(plan) => {
@@ -1091,8 +1161,8 @@ struct Destination {
 /// How one destination canister will receive this message
 #[derive(Clone, Debug)]
 enum Route {
-    /// Fits into a single ingress message
-    SingleShot,
+    /// Fits into a single ingress message of the given encoded length
+    SingleShot(usize),
     /// Too large for one call, and the canister supports chunked upload
     Chunked(Arc<UploadPlan>),
     /// Cannot be delivered - no canister call will be made at all
@@ -1102,7 +1172,7 @@ enum Route {
 impl Route {
     const fn label(&self) -> &'static str {
         match self {
-            Self::SingleShot => "single_shot",
+            Self::SingleShot(_) => "single_shot",
             Self::Chunked(_) => "chunked",
             Self::Reject(_) => "rejected",
         }
@@ -1328,7 +1398,7 @@ impl IcSmtpDeliveryAgent {
 
         // Fits one ingress message
         if encoded <= self.upload_cfg.max_ingress_size {
-            return Route::SingleShot;
+            return Route::SingleShot(encoded);
         }
 
         if caps.supports_chunked() {
@@ -2153,6 +2223,9 @@ mod tests {
         max_encoded: AtomicUsize,
         /// Chunk uploads to this canister never get an answer
         stall: Option<Principal>,
+        /// Single-shot calls to these canisters never get an answer
+        /// (and are counted as in flight)
+        stall_single_shot: Vec<Principal>,
         /// Chunk upload calls in flight per canister: (now, max seen)
         in_flight: Mutex<HashMap<Principal, (usize, usize)>>,
         /// Abort calls seen
@@ -2235,6 +2308,12 @@ mod tests {
 
             self.max_encoded
                 .fetch_max(Encode!(&request).unwrap().len(), Ordering::SeqCst);
+
+            if self.stall_single_shot.contains(&canister_id) {
+                let _in_flight = InFlightCall::new(self, canister_id);
+                std::future::pending::<()>().await;
+            }
+
             self.single_shot
                 .lock()
                 .unwrap()
@@ -3114,6 +3193,75 @@ mod tests {
         for v in stuck {
             v.abort();
         }
+    }
+
+    /// The single-shot requests (copies of the message) in flight are bounded by
+    /// the budget, however many destinations a message has & however many
+    /// deliveries are stuck on stalling canisters, each of which gets only its
+    /// own share of it
+    #[tokio::test]
+    async fn test_single_shot_requests_are_bounded_by_the_budget() {
+        let cfg = IcSmtpUploadConfig {
+            // Room for two requests of the largest size, one per canister
+            global_concurrency: 2,
+            canister_concurrency: 1,
+            delivery_timeout: Duration::from_secs(120),
+            ..test_upload_cfg()
+        };
+
+        let stalling = (1..=4u8)
+            .map(|i| Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, i, 1, 1]))
+            .collect::<Vec<_>>();
+        let exec = Arc::new(ChunkingExecutor {
+            stall_single_shot: stalling.clone(),
+            ..Default::default()
+        });
+        let agent = Arc::new(create_chunking_agent(exec.clone(), cfg));
+
+        // Single-shot, but bigger than half the largest size
+        let message = |rcpts: &[Principal]| EmailMessage {
+            rcpt_to: rcpts
+                .iter()
+                .map(|p| email!(&format!("a@{p}.icp0.io")))
+                .collect(),
+            ..big_message(200_000)
+        };
+
+        // One message to all the stalling canisters, a few more to one of them
+        let stuck = [&stalling[..], &stalling[..1], &stalling[..1]]
+            .into_iter()
+            .map(|rcpts| {
+                let (agent, message) = (agent.clone(), message(rcpts));
+                tokio::spawn(
+                    async move { agent.deliver_mail(test_meta(), Arc::new(message)).await },
+                )
+            })
+            .collect::<Vec<_>>();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let in_flight = stalling
+            .iter()
+            .map(|&p| exec.in_flight(p).1)
+            .collect::<Vec<_>>();
+        assert!(in_flight.iter().all(|&n| n <= 1), "{in_flight:?}");
+        assert_eq!(in_flight.iter().sum::<usize>(), 2, "{in_flight:?}");
+
+        // The budget is given back once the deliveries are over
+        for v in stuck {
+            v.abort();
+            let _ = v.await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            agent.deliver_mail(
+                test_meta(),
+                Arc::new(message(&[principal!("gjxif-ryaaa-aaaad-ae4ka-cai")])),
+            ),
+        )
+        .await
+        .expect("the budget must be free")
+        .unwrap();
+        assert_eq!(exec.single_shot.lock().unwrap().len(), 1);
     }
 
     /// A chunk waiting for an upload permit isn't built yet, so the waiting

@@ -138,6 +138,16 @@ const fn leb128_len(mut n: usize) -> usize {
     len
 }
 
+/// Encoded length of the `headers` value (`vec record { name: text; value: text }`).
+///
+/// Computed rather than encoded, so that measuring a message neither copies
+/// nor encodes its header block.
+fn headers_encoded_len(headers: &[Header]) -> usize {
+    headers.iter().fold(leb128_len(headers.len()), |len, h| {
+        len + leb128_len(h.name.len()) + h.name.len() + leb128_len(h.value.len()) + h.value.len()
+    })
+}
+
 /// Encoded length of the `SmtpRequest` for this message
 pub fn single_shot_encoded_len(
     headers: &[Header],
@@ -145,9 +155,11 @@ pub fn single_shot_encoded_len(
     message_id: &str,
     body_len: usize,
 ) -> Result<usize, UploadPlanError> {
+    // Headers and body are measured without being copied: their encoded length
+    // replaces the one of the empty values in the probe.
     let probe = SmtpRequest {
         message: Some(Message {
-            headers: headers.to_vec(),
+            headers: vec![],
             body: vec![],
         }),
         envelope: Some(envelope.clone()),
@@ -159,7 +171,7 @@ pub fn single_shot_encoded_len(
         .map_err(|e| UploadPlanError::Encode(e.to_string()))?
         .len();
 
-    Ok(base - leb128_len(0) + leb128_len(body_len) + body_len)
+    Ok(base - 2 * leb128_len(0) + headers_encoded_len(headers) + leb128_len(body_len) + body_len)
 }
 
 /// Calculates the Candid overhead of the largest chunk (chunk 0 with headers)
@@ -178,13 +190,16 @@ fn chunk_overhead(
         body_size: 0,
         payload_sha256: vec![0; SHA256_LEN],
         payload: vec![],
-        headers: Some(headers.to_vec()),
+        // Measured without being copied, as in `single_shot_encoded_len`
+        headers: Some(vec![]),
         gateway_flags: None,
     };
 
-    Ok(Encode!(&probe)
+    let base = Encode!(&probe)
         .map_err(|e| UploadPlanError::Encode(e.to_string()))?
-        .len())
+        .len();
+
+    Ok(base - leb128_len(0) + headers_encoded_len(headers))
 }
 
 /// Smallest share of the ingress budget a chunk payload may be reduced to.
@@ -360,6 +375,59 @@ mod test {
             .len();
 
             assert_eq!(predicted, actual, "body_len {body_len}");
+        }
+    }
+
+    /// The header block is measured without encoding it, so the measurements
+    /// have to stay exact for any header count & length
+    #[test]
+    fn test_header_measurements_are_exact() {
+        let env = envelope(2);
+
+        let mut blocks = vec![vec![], headers(1), headers(127), headers(128), headers(300)];
+        blocks.push(
+            [0, 1, 127, 128, 16383, 16384, 20_000]
+                .into_iter()
+                .map(|n| Header {
+                    name: "ü".repeat(n / 2),
+                    value: "v".repeat(n),
+                })
+                .collect(),
+        );
+
+        for hdrs in blocks {
+            let actual = Encode!(&SmtpRequest {
+                message: Some(Message {
+                    headers: hdrs.clone(),
+                    body: vec![0xab; 1000],
+                }),
+                envelope: Some(env.clone()),
+                gateway_flags: None,
+                message_id: Some(MID.to_string()),
+            })
+            .unwrap()
+            .len();
+            assert_eq!(
+                single_shot_encoded_len(&hdrs, &env, MID, 1000).unwrap(),
+                actual
+            );
+
+            let actual = Encode!(&SmtpUploadChunk {
+                version: SMTP_UPLOAD_PROTOCOL_VERSION,
+                message_id: MID.to_string(),
+                envelope: env.clone(),
+                index: 0,
+                total_chunks: 0,
+                chunk_size: 0,
+                body_size: 0,
+                payload_sha256: vec![0; SHA256_LEN],
+                payload: vec![],
+                headers: Some(hdrs.clone()),
+                gateway_flags: None,
+            })
+            .unwrap()
+            .len();
+            assert_eq!(chunk_overhead(&hdrs, &env, MID).unwrap(), actual);
         }
     }
 

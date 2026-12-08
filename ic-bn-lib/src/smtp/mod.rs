@@ -74,6 +74,8 @@ pub enum MessageError {
     ParsingFailed,
     #[error("Too many 'Received' headers")]
     TooManyReceivedHeaders,
+    #[error("Too many header fields")]
+    TooManyHeaders,
     #[error("DKIM validation failed: {0}")]
     DkimValidationFailed(String),
 }
@@ -491,7 +493,7 @@ mod test {
 
     #[test]
     fn test_message_error() {
-        let cases: [(MessageError, &str, &str); 5] = [
+        let cases: [(MessageError, &str, &str); 6] = [
             (
                 MessageError::DeliveryFailed(DeliveryError::Temporary("busy".into())),
                 "Delivery failed: busy",
@@ -511,6 +513,11 @@ mod test {
                 MessageError::TooManyReceivedHeaders,
                 "Too many 'Received' headers",
                 "too_many_received_headers",
+            ),
+            (
+                MessageError::TooManyHeaders,
+                "Too many header fields",
+                "too_many_headers",
             ),
             (
                 MessageError::DkimValidationFailed("bad signature".into()),

@@ -161,6 +161,12 @@ pub struct SmtpServerCli {
     #[clap(env, long)]
     pub smtp_server_verify_dkim_strict: bool,
 
+    /// Messages with more header fields than this are refused, whether
+    /// DKIM verification is enabled or not. IC delivery also refuses messages
+    /// with more than 10000 header lines, whatever this is set to.
+    #[clap(env, long, default_value = "1000")]
+    pub smtp_server_max_headers: usize,
+
     /// Messages with more signature headers (`DKIM-Signature`, `ARC-Seal` etc)
     /// than this are refused rather than DKIM-verified, since each one costs
     /// a DNS lookup and a public-key operation.
@@ -213,6 +219,7 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
         cfg.max_recipients = v.smtp_server_max_recipients;
         cfg.max_session_data = v.smtp_server_max_session_data as usize;
         cfg.max_session_duration = v.smtp_server_max_session_duration;
+        cfg.max_headers = v.smtp_server_max_headers;
 
         cfg.timeout = v.smtp_server_timeout;
 
@@ -508,6 +515,8 @@ mod test {
             "42s",
             "--smtp-server-timeout",
             "11s",
+            "--smtp-server-max-headers",
+            "77",
             "--smtp-server-verify-ehlo-hostname",
             "--smtp-server-verify-spf",
             "--smtp-server-verify-dkim-strict",
@@ -526,6 +535,7 @@ mod test {
         assert_eq!(cfg.max_session_data, 1024 * 1024);
         assert_eq!(cfg.max_session_duration, Duration::from_secs(42));
         assert_eq!(cfg.timeout, Duration::from_secs(11));
+        assert_eq!(cfg.max_headers, 77);
 
         assert!(cfg.verify_ehlo_hostname);
         assert!(cfg.verify_spf);
@@ -706,6 +716,7 @@ mod test {
         assert_eq!(cfg.max_session_data, 50 * 1024 * 1024);
         assert_eq!(cfg.max_session_duration, Duration::from_secs(120));
         assert_eq!(cfg.timeout, Duration::from_secs(30));
+        assert_eq!(cfg.max_headers, 1000);
         assert_eq!(cfg.verify_dkim_max_signatures, 16);
         assert_eq!(cfg.verify_dkim_timeout, Duration::from_secs(30));
     }
