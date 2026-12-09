@@ -44,6 +44,13 @@ use crate::{
 
 pub(crate) const MAX_REPLY_LEN: usize = 256;
 
+/// The most `DKIM-Signature` fields of a message that `mail-auth` verifies.
+///
+/// It ignores the ones after that, so a message with more signatures than this
+/// is refused, whatever `verify_dkim_max_signatures` is set to: none of its
+/// signatures goes unchecked.
+pub const MAX_VERIFIED_DKIM_SIGNATURES: usize = 16;
+
 /// Error that leads to session termination.
 /// The only "expected" error is `Quit` that is caused by the client QUIT
 /// command.
@@ -145,6 +152,7 @@ pub struct SessionConfig {
     pub verify_dkim_max_headers: usize,
     /// A message with more signature fields (`DKIM-Signature`, `ARC-Seal` etc)
     /// than this is refused instead of being verified.
+    /// Values above [`MAX_VERIFIED_DKIM_SIGNATURES`] act as that.
     pub verify_dkim_max_signatures: usize,
     /// How long verifying the DKIM signatures of one message may take.
     /// It is cut short by the session TTL too.
@@ -209,7 +217,7 @@ impl SessionConfig {
             verify_dkim: false,
             verify_dkim_strict: false,
             verify_dkim_max_headers: 1000,
-            verify_dkim_max_signatures: 16,
+            verify_dkim_max_signatures: MAX_VERIFIED_DKIM_SIGNATURES,
             verify_dkim_timeout: Duration::from_secs(30),
             verify_dkim_permits: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |x| x.get()),

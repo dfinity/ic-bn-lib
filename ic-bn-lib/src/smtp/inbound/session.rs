@@ -28,8 +28,8 @@ use crate::{
     smtp::{
         DeliveryError, EmailMessage, MessageError, ProtocolError, client_key,
         inbound::{
-            MAX_REPLY_LEN, Session, SessionError, SessionResult, SessionState, SessionUpgrade,
-            dkim, headers::HeaderStats, request_str,
+            MAX_REPLY_LEN, MAX_VERIFIED_DKIM_SIGNATURES, Session, SessionError, SessionResult,
+            SessionState, SessionUpgrade, dkim, headers::HeaderStats, request_str,
         },
     },
     truncate,
@@ -613,15 +613,19 @@ impl<S: AsyncReadWrite> Session<S> {
         // The work grows with the number of signatures (a DNS lookup & a public-key
         // operation each) and of the header fields they cover - refuse to start
         // on a message that has unusually many of them.
-        if headers.fields > self.cfg.verify_dkim_max_headers
-            || headers.signatures > self.cfg.verify_dkim_max_signatures
+        // `mail-auth` ignores the signatures past its own limit, so a message with
+        // more is refused whatever the configured limit: else in strict mode a bad
+        // signature among them would go unchecked & the message would pass.
+        let max_signatures = self
+            .cfg
+            .verify_dkim_max_signatures
+            .min(MAX_VERIFIED_DKIM_SIGNATURES);
+
+        if headers.fields > self.cfg.verify_dkim_max_headers || headers.signatures > max_signatures
         {
             let error = format!(
-                "too many header fields ({}, max {}) or signatures ({}, max {}) to verify",
-                headers.fields,
-                self.cfg.verify_dkim_max_headers,
-                headers.signatures,
-                self.cfg.verify_dkim_max_signatures
+                "too many header fields ({}, max {}) or signatures ({}, max {max_signatures}) to verify",
+                headers.fields, self.cfg.verify_dkim_max_headers, headers.signatures,
             );
 
             info!(
@@ -1132,6 +1136,52 @@ mod test {
         assert_eq!(
             Capture::take(&out),
             "451 4.7.20 DKIM validation temporary failure.\r\n"
+        );
+    }
+
+    /// `mail-auth` ignores the signatures past the first `MAX_VERIFIED_DKIM_SIGNATURES`,
+    /// so a message with more is refused even if the limit is set higher: in strict
+    /// mode a bad signature after the good ones would otherwise let it pass
+    #[tokio::test]
+    async fn test_verify_dkim_signatures_past_mail_auth_limit() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        // Same selector, other key: doesn't verify
+        let (bad, _) = dkim_key("example.com", "good");
+        let dns = dns::FakeDns::new()
+            .txt("good._domainkey.example.com", &good_key)
+            .spawn()
+            .await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.verify_dkim_strict = true;
+        cfg.verify_dkim_max_signatures = MAX_VERIFIED_DKIM_SIGNATURES * 2;
+        cfg.authenticator = dns.authenticator.clone();
+        let (mut session, out) = new_session(cfg);
+
+        // `sign` puts its signature first
+        let sign_good = |mut msg: String| {
+            for _ in 0..MAX_VERIFIED_DKIM_SIGNATURES {
+                msg = sign(&good, &msg);
+            }
+            msg
+        };
+
+        // As many good ones as get verified: passes
+        let msg = sign_good(MSG.to_string());
+        assert!(verify(&mut session, msg).await.is_none());
+        assert_eq!(Capture::take(&out), "");
+
+        // A bad one after them: refused, not verified with it left out
+        let msg = sign_good(sign(&bad, MSG));
+        let res = verify(&mut session, msg).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.contains("signatures (17, max 16)")),
+            "{res:?}"
+        );
+        assert_eq!(
+            Capture::take(&out),
+            "550 5.7.20 Too many headers or signatures to verify.\r\n"
         );
     }
 

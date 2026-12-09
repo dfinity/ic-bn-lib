@@ -6,7 +6,10 @@ use url::Url;
 
 use crate::{
     parse_duration, parse_size,
-    smtp::{ic::upload::IcSmtpUploadConfig, inbound::SessionConfig},
+    smtp::{
+        ic::upload::IcSmtpUploadConfig,
+        inbound::{MAX_VERIFIED_DKIM_SIGNATURES, SessionConfig},
+    },
 };
 
 /// SMTP Server CLI
@@ -189,6 +192,7 @@ pub struct SmtpServerCli {
     /// Messages with more signature headers (`DKIM-Signature`, `ARC-Seal` etc)
     /// than this are refused rather than DKIM-verified, since each one costs
     /// a DNS lookup and a public-key operation.
+    /// At most 16: `mail-auth` doesn't verify the signatures past that many.
     #[clap(env, long, default_value = "16")]
     pub smtp_server_verify_dkim_max_signatures: usize,
 
@@ -248,6 +252,15 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
             return Err(anyhow!(
                 "`smtp_server_verify_dkim_max_lookups` and \
                  `smtp_server_verify_dkim_max_client_lookups` must be at least 1"
+            ));
+        }
+
+        if v.smtp_server_verify_dkim_max_signatures > MAX_VERIFIED_DKIM_SIGNATURES {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_max_signatures` ({}) must not exceed \
+                 {MAX_VERIFIED_DKIM_SIGNATURES}: `mail-auth` doesn't verify the \
+                 signatures past that many",
+                v.smtp_server_verify_dkim_max_signatures
             ));
         }
 
@@ -830,6 +843,28 @@ mod test {
             args.extend([opt, "0"]);
             assert!(SessionConfig::try_from(&parse(&args)).is_err(), "{opt}");
         }
+    }
+
+    /// No more signatures can be allowed than `mail-auth` verifies
+    #[test]
+    fn test_dkim_max_signatures_capped() {
+        let args = |max: &'static str| {
+            parse(&[
+                "--smtp-server-hostname",
+                "mx",
+                "--smtp-server-listen",
+                "[::1]:25",
+                "--smtp-server-verify-dkim-max-signatures",
+                max,
+            ])
+        };
+
+        let cfg = SessionConfig::try_from(&args("16")).unwrap();
+        assert_eq!(cfg.verify_dkim_max_signatures, 16);
+
+        let cli = args("17");
+        let err = SessionConfig::try_from(&cli).err().unwrap().to_string();
+        assert!(err.contains("must not exceed 16"), "{err}");
     }
 
     /// A call timeout that isn't below the delivery one doesn't bound anything
