@@ -73,7 +73,7 @@ indoc = "2.0.8"
 ic-agent = { version = "0.50.0" }
 ic-cdk = "0.20.3"
 ic-cdk-timers = "1.0.1"
-ic-custom-domains-canister-api = { version = "0.3", path = "./custom-domains/api" }
+ic-custom-domains-canister-api = { version = "0.4", path = "./custom-domains/api" }
 ic-http-types = "0.1.0"
 ic-smtp-gateway-protocol = "0.1.0"
 ic-stable-structures = "0.7.2"
@@ -85,7 +85,7 @@ instant-acme = { version = "0.8.5", default-features = false, features = [
     "hyper-rustls",
 ] }
 itertools = "0.15.0"
-mail-auth = "0.16.1"
+mail-auth = "0.17.1"
 mail-parser = { version = "1.0.3", features = ["full_encoding"] }
 mail-send = { version = "0.7.0", default-features = false, features = [
     "builder",
