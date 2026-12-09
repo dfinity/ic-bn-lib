@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
-    cell::OnceCell,
-    fmt, iter,
+    cell::{OnceCell, RefCell},
+    fmt,
     net::IpAddr,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
@@ -366,7 +366,9 @@ fn percent_decode(b: &[u8]) -> Vec<u8> {
     percent_decode_except(b, &[])
 }
 
-/// Same as `percent_decode`, but leaves the escapes of the given bytes as they are
+/// Same as `percent_decode`, but leaves the escapes of the given bytes encoded, with the hex
+/// digits uppercased: so they're spelled the same however the client spelled them (`%3d` and
+/// `%3D` are the same byte), while the data isn't decoded any further.
 fn percent_decode_except(b: &[u8], keep: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(b.len());
     percent_decode_into(&mut decoded, b, keep);
@@ -385,7 +387,11 @@ fn percent_decode_into(decoded: &mut Vec<u8>, b: &[u8], keep: &[u8]) {
         {
             let v = (hi << 4) | lo;
             if keep.contains(&v) {
-                decoded.extend_from_slice(&b[i..i + 3]);
+                decoded.extend_from_slice(&[
+                    b'%',
+                    b[i + 1].to_ascii_uppercase(),
+                    b[i + 2].to_ascii_uppercase(),
+                ]);
             } else {
                 decoded.push(v);
             }
@@ -401,8 +407,9 @@ fn percent_decode_into(decoded: &mut Vec<u8>, b: &[u8], keep: &[u8]) {
 
 /// Decodes the query like the form parsers see it: they split it into the fields on `&`,
 /// each field into the name & value on the first `=`, and decode those. So the encoded `&` and
-/// `=` in the names and the encoded `&` in the values are left as they are, since they'd be
-/// taken for separators otherwise, while an `=` in a value is unambiguous.
+/// `=` in the names and the encoded `&` in the values are left encoded (as `%26` and `%3D`,
+/// see `percent_decode_except`), since they'd be taken for separators otherwise, while an `=`
+/// in a value is unambiguous.
 fn form_decode(query: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(query.len());
 
@@ -542,13 +549,15 @@ struct Spellings<'a> {
 /// the legacy spellings, no rule restricts less or exempts more, and the other spellings
 /// close the bypasses through the different spellings of the same host or path.
 ///
-/// Computed lazily and once per request, so that the rules share them. Except the paths with
-/// the query, which are put together while matching (see `match_paths_with_query`).
+/// Computed lazily and once per request, so that the rules share them. The paths with the
+/// query are put together one at a time while matching, see `match_paths_with_query`.
 struct Target<'a, T> {
     req: &'a Request<T>,
     hosts: OnceCell<Spellings<'a>>,
     paths: OnceCell<Spellings<'a>>,
     queries: OnceCell<Spellings<'a>>,
+    /// Each of `paths` with each of `queries`, as many as were needed so far
+    paths_with_query: RefCell<Vec<String>>,
 }
 
 /// Upper bound of the number of `Target::paths` of the path
@@ -576,6 +585,7 @@ impl<'a, T> Target<'a, T> {
             hosts: OnceCell::new(),
             paths: OnceCell::new(),
             queries: OnceCell::new(),
+            paths_with_query: RefCell::new(Vec::new()),
         }
     }
 
@@ -639,9 +649,11 @@ impl<'a, T> Target<'a, T> {
 
     /// Query (empty if there's none) as received, and decoded: fully, like the form parsers see
     /// it (see `form_decode`), and all but the encoded separators (`&` and `=`), the last two
-    /// only if there are any. The latter keeps an encoded `=` in a value, which the form parsers
-    /// decode, for the rules that expect it encoded (like `k=[^=&]*&`). The decoded ones also
-    /// with `+` as a space, like the form parsers do it. Each of them as is and normalized
+    /// only if there are any, and with the separators that are left encoded spelled in
+    /// uppercase (see `percent_decode_except`). The latter keeps an encoded `=` in a value,
+    /// which the form parsers decode, for the rules that expect it encoded (like `k=[^=&]*&`).
+    /// The decoded ones also with `+` as a space, like the form parsers do it. Each of them as
+    /// is and normalized
     /// (see `decode_unreserved`), like `paths` does it: so the hex case doesn't matter, and
     /// encoded twice is decoded for the unreserved characters. All of them are required:
     /// the backends could decode the query in any of these ways.
@@ -693,23 +705,34 @@ impl<'a, T> Target<'a, T> {
 
     /// Matches the regex like `Match::spellings` against the required spellings that are
     /// each of `paths`, and each of them with each of `queries` if there's a query.
-    /// These are put together one at a time in the same buffer, and only until the outcome is
-    /// known, since there can be as many as the paths times the queries.
+    /// Only until the outcome is known, since there can be as many as the paths times the
+    /// queries. The ones with the query are put together on first use and kept for the other
+    /// rules: so each is built at most once per request, however many rules there are, and
+    /// they're bounded by `MAX_SPELLING_BYTES` in all.
     fn match_paths_with_query(&self, re: &Regex) -> Match {
-        let queries = self.req.uri().query().map(|_| &self.queries().required);
+        let paths = &self.paths().required;
+        let queries: &[Cow<'_, str>] = if self.req.uri().query().is_some() {
+            &self.queries().required
+        } else {
+            &[]
+        };
+        let mut built = self.paths_with_query.borrow_mut();
         let (mut any, mut all) = (false, true);
-        let mut buf = String::new();
 
-        for path in &self.paths().required {
-            let with_query = queries.into_iter().flatten().map(|query| {
-                buf.clear();
-                buf.push_str(path);
-                buf.push('?');
-                buf.push_str(query);
-                re.is_match(&buf)
-            });
+        for (i, path) in paths.iter().enumerate() {
+            for j in 0..=queries.len() {
+                let matched = if j == 0 {
+                    re.is_match(path)
+                } else {
+                    // They're matched in the same order each time, so if this one isn't
+                    // built yet, it's the next one
+                    let k = i * queries.len() + j - 1;
+                    if k == built.len() {
+                        built.push(format!("{path}?{}", queries[j - 1]));
+                    }
+                    re.is_match(&built[k])
+                };
 
-            for matched in iter::once(re.is_match(path)).chain(with_query) {
                 any |= matched;
                 all &= matched;
 
@@ -785,9 +808,10 @@ pub struct RequestMatcher {
     ///
     /// Write the rules for the query as the form parsers see it, like `id=x%26y&debug=1=2`:
     /// the names & values decoded, with an `=` in a value as is, and an `&` in a name or value
-    /// (or an `=` in a name) as `%26` (`%3D`). A rule that expects some fields encoded and
-    /// others decoded (e.g. `%3D` in one value and `=` in another) can't be matched
-    /// consistently, since a client can encode each field either way.
+    /// (or an `=` in a name) as `%26` (`%3D`), uppercase however the client spelled it.
+    /// A rule that expects some fields encoded and others decoded (e.g. `%3D` in one value
+    /// and `=` in another) can't be matched consistently, since a client can encode each
+    /// field either way.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub query: Option<Regex>,
     #[serde_as(as = "Option<Vec<DisplayFromStr>>")]
@@ -3395,17 +3419,22 @@ mod test {
             let target = Target::new(&req);
 
             let paths = &target.paths().required;
-            let mut required = paths.clone();
+            let mut with_query = vec![];
             if req.uri().query().is_some() {
                 for (path, query) in paths.iter().cartesian_product(&target.queries().required) {
-                    required.push(Cow::Owned(format!("{path}?{query}")));
+                    with_query.push(format!("{path}?{query}"));
                 }
             }
             let spellings = Spellings {
-                required,
+                required: paths
+                    .iter()
+                    .cloned()
+                    .chain(with_query.iter().cloned().map(Cow::Owned))
+                    .collect(),
                 other: vec![],
             };
 
+            // The rules share the paths with the query: each is built once, as needed
             for re in ["^/admin", "^/admin$", "admin", "=1", "^$", ".*", "a b", "x"] {
                 let re = Regex::new(re).unwrap();
                 assert_eq!(
@@ -3413,6 +3442,9 @@ mod test {
                     Match::spellings(&re, &spellings),
                     "{uri} {re}"
                 );
+
+                let built = target.paths_with_query.borrow();
+                assert_eq!(*built, with_query[..built.len()], "{uri} {re}");
             }
         }
     }
@@ -3610,7 +3642,14 @@ mod test {
             ("query: ^q=a%2Fb$", "q=a%2fb", true),
             ("query: ^q=a%2Fb$", "q=%61%2fb", true),
             ("query: ^q=a%2Fb$", "q=a%2fc", false),
+            // Also for the separators left encoded, while an encoded `%` in the data stays one:
+            // the name is `a=b` & the value `%61` in both
+            ("query: ^a%3Db=%61$", "a%3Db=%2561", true),
+            ("query: ^a%3Db=%61$", "a%3db=%2561", true),
+            ("query: ^a%3Db=%61$", "a%3db=%2562", false),
+            ("query: '^k=a%3Db&x=%31$'", "k=a%3db&x=%2531", true),
             // The legacy path with the query
+            ("path: ^/foo\\?a%3Db=%61$", "a%3db=%2561", true),
             (
                 "path: '^/foo\\?id=[^&]*&debug=1=2$'",
                 "id=x%26y&%64ebug=1%3D2",
