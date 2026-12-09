@@ -272,6 +272,7 @@ impl DnsCache for Prefetched {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::smtp::inbound::MAX_VERIFIED_DKIM_SIGNATURES;
 
     #[test]
     fn test_base32() {
@@ -289,6 +290,19 @@ mod test {
         }
 
         assert_eq!(base32(&[0xff; 32]).len(), 52);
+    }
+
+    /// The limit on the signatures of a message relies on `mail-auth` verifying
+    /// exactly `MAX_VERIFIED_DKIM_SIGNATURES` of them: if this fails, it changed
+    /// its limit and the constant has to follow it.
+    #[test]
+    fn test_mail_auth_signature_limit() {
+        let msg = "DKIM-Signature: v=1; a=rsa-sha256; d=b.c; s=s; h=from; bh=AAAA; b=AAAA\r\n"
+            .repeat(MAX_VERIFIED_DKIM_SIGNATURES + 1)
+            + "From: a@b.c\r\n\r\nbody";
+        let parsed = AuthenticatedMessage::parse(msg.as_bytes()).unwrap();
+        assert_eq!(parsed.dkim_signatures().len(), MAX_VERIFIED_DKIM_SIGNATURES);
+        assert!(!parsed.has_dkim_errors());
     }
 
     /// Only the signatures in the header block are looked up, all of them
