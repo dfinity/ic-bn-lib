@@ -1223,3 +1223,123 @@ async fn test_delivery_error_text_cannot_inject_replies() {
         SessionError::Quit
     ));
 }
+
+/// A session that sends only messages that get refused is closed after
+/// `max_failed_messages` of them, whatever they're refused for
+#[tokio::test]
+async fn test_max_failed_messages() {
+    use crate::smtp::inbound::mail_from::test::dns::FakeDns;
+
+    // The body hash doesn't match, so the signature fails
+    let signed = "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; \
+                  s=sel; h=from; bh=AAAA; b=AAAA\r\nFrom: a@b.c\r\n\r\nhi";
+    let dns = FakeDns::new().spawn().await;
+
+    let dkim = |cfg: &mut SessionConfig| {
+        cfg.skip_verification = false;
+        cfg.verify_dkim = true;
+        cfg.authenticator = dns.authenticator.clone();
+    };
+    // There's no capacity to verify it in time
+    let dkim_timeout = |cfg: &mut SessionConfig| {
+        dkim(cfg);
+        cfg.verify_dkim_permits = Arc::new(Semaphore::new(0));
+        cfg.verify_dkim_timeout = Duration::from_millis(100);
+    };
+    let delivery = |cfg: &mut SessionConfig| {
+        cfg.delivery_agent = Arc::new(TestDeliveryAgent(
+            Mutex::default(),
+            Some(DeliveryError::Temporary("boom".into())),
+        ));
+    };
+    let none = |_: &mut SessionConfig| {};
+    let too_big = "1".repeat(600);
+
+    for (setup, body, reply) in [
+        (
+            &dkim as &dyn Fn(&mut SessionConfig),
+            signed,
+            &b"550 5.7.20 DKIM validation failed.\r\n"[..],
+        ),
+        (
+            &dkim_timeout as &dyn Fn(&mut SessionConfig),
+            signed,
+            b"451 4.7.20 DKIM validation temporary failure.\r\n",
+        ),
+        (
+            &delivery as &dyn Fn(&mut SessionConfig),
+            "Subject: x\r\n\r\nhi",
+            b"450 4.5.0 Temporary delivery error: boom\r\n",
+        ),
+        (
+            &none as &dyn Fn(&mut SessionConfig),
+            too_big.as_str(),
+            b"552 5.3.4 Message too big, we accept up to 512 bytes.\r\n",
+        ),
+    ] {
+        let mut builder = create_basic_stream();
+        for _ in 0..2 {
+            builder
+                .read(b"MAIL FROM:<foo@bar>\r\n")
+                .write(b"250 2.1.0 OK\r\n")
+                .read(b"RCPT TO:<dead@beef>\r\n")
+                .write(b"250 2.1.5 OK\r\n")
+                .read(b"DATA\r\n")
+                .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+                .read(format!("{body}\r\n.\r\n").as_bytes())
+                .write(reply);
+        }
+        // Closed right after the last one, nothing else is run
+        let stream = builder
+            .write(b"421 4.3.2 Too many failed messages.\r\n")
+            .build();
+
+        let mut session = create_session(stream, None);
+        let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+        cfg.max_failed_messages = 2;
+        setup(cfg);
+
+        let res = session.handle(CancellationToken::new()).await;
+        assert!(
+            matches!(res, Err(SessionError::TooManyFailedMessages)),
+            "{res:?}"
+        );
+        assert_eq!(session.counters.messages_failed, 2);
+        assert_eq!(session.counters.messages_queued, 0);
+    }
+
+    let s: &'static str = SessionError::TooManyFailedMessages.into();
+    assert_eq!(s, "too_many_failed_messages");
+}
+
+/// Messages that are queued don't count, and the limit is per session
+#[tokio::test]
+async fn test_max_failed_messages_counts_only_refused_ones() {
+    let mut builder = create_basic_stream();
+    for _ in 0..2 {
+        builder
+            .read(b"MAIL FROM:<foo@bar>\r\n")
+            .write(b"250 2.1.0 OK\r\n")
+            .read(b"RCPT TO:<dead@beef>\r\n")
+            .write(b"250 2.1.5 OK\r\n")
+            .read(b"DATA\r\n")
+            .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+            .read(format!("{}\r\n.\r\n", "1".repeat(600)).as_bytes())
+            .write(b"552 5.3.4 Message too big, we accept up to 512 bytes.\r\n");
+        stream_send_message(&mut builder);
+    }
+    let stream = builder
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let mut session = create_session(stream, None);
+    Arc::get_mut(&mut session.cfg).unwrap().max_failed_messages = 3;
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+    assert_eq!(session.counters.messages_failed, 2);
+    assert_eq!(session.counters.messages_queued, 2);
+}

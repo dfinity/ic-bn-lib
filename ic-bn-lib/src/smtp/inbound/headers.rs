@@ -68,6 +68,17 @@ impl HeaderStats {
     }
 }
 
+/// Length of the header block of the raw message: up to the end of the last
+/// field that `HeaderStats::scan` (and `mail-auth`) finds in it
+pub fn header_block_len(msg: &[u8]) -> usize {
+    let mut start = 0;
+    while let Field::Named { end, .. } | Field::Unnamed { end } = scan_field(msg, start) {
+        start = end;
+    }
+
+    start
+}
+
 /// A header field found by `scan_field`
 enum Field {
     /// `name: value`, with the colon's position & the end of the field
@@ -421,6 +432,81 @@ mod test {
 
             let (ours, theirs) = ours_and_theirs(&msg);
             assert_eq!(ours, theirs, "{:?}", String::from_utf8_lossy(&msg));
+        }
+    }
+
+    /// `mail-auth` finds the same header fields in the header block alone as in
+    /// the whole message, & no body in it
+    #[test]
+    fn test_header_block_len() {
+        let check = |msg: &[u8]| {
+            let len = header_block_len(msg);
+            let block = AuthenticatedMessage::parse(&msg[..len]);
+            let whole = AuthenticatedMessage::parse(msg);
+            let ctx = String::from_utf8_lossy(msg);
+
+            assert_eq!(
+                block.as_ref().map(|x| x.headers().to_vec()),
+                whole.as_ref().map(|x| x.headers().to_vec()),
+                "{ctx:?}"
+            );
+            assert_eq!(
+                block.as_ref().map(|x| x.dkim_signatures().len()),
+                whole.as_ref().map(|x| x.dkim_signatures().len()),
+                "{ctx:?}"
+            );
+            assert!(block.is_none_or(|x| x.raw_body().is_empty()), "{ctx:?}");
+        };
+
+        assert_eq!(header_block_len(b""), 0);
+        assert_eq!(header_block_len(b"\r\nbody"), 0);
+        assert_eq!(header_block_len(b"A: b\r\nC: d\r\n\r\nbody"), 12);
+        assert_eq!(header_block_len(b"A: b\r\nbody\r\nC: d\r\n"), 6);
+        assert_eq!(header_block_len(b"A: b\nbody\nC: d\n"), 15);
+        assert_eq!(header_block_len(b"A: b\r\nC: d"), 6);
+
+        for msg in [
+            &b"DKIM-Signature: v=1; d=a.b; s=s\r\n\tb=AAAA\r\nFrom: a@b.c\r\n\r\nbody\r\n"[..],
+            b"DKIM-Signature: v=1; d=a.b; s=s\r\nFrom: a@b.c\r\nbody\r\nDKIM-Signature: v=1\r\n",
+            b"DKIM-Signature: v=1; d=a.b; s=s\nFrom: a@b.c\nbody\nDKIM-Signature: v=1\n\nx",
+            b"From: a@b.c\r\nDKIM-Signature: v=1; d=a.b; s=s",
+        ] {
+            check(msg);
+        }
+
+        // The same random header blocks as above
+        const PARTS: &[&[u8]] = &[
+            b"Received",
+            b"DKIM-Signature",
+            b"From",
+            b"X",
+            b":",
+            b" ",
+            b"\t",
+            b"\r\n",
+            b"\r\n",
+            b"\n",
+            b"\r",
+            b"v=1;",
+            b"body",
+        ];
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..20_000 {
+            let len = (next() % 40) as usize;
+            let msg = (0..len)
+                .flat_map(|_| PARTS[(next() % PARTS.len() as u64) as usize])
+                .copied()
+                .collect::<Vec<_>>();
+
+            check(&msg);
         }
     }
 
