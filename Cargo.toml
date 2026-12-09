@@ -43,7 +43,7 @@ clap = { version = "4.6.10", features = ["derive", "string", "env"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 derive-new = "0.7.0"
 flate2 = { version = "1.1.11" }
-fqdn = { version = "0.5.2", features = ["punycode"] }
+fqdn = { version = "0.5.3", features = ["punycode"] }
 futures = "0.3.34"
 futures-util = "0.3.34"
 governor = "0.10.4"
