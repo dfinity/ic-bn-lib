@@ -2482,6 +2482,7 @@ mod test {
             // Absolute-form: hyper splits it into the authority and the path
             ("GET", "http://foo.bar/foo", true),
             ("GET", "http://foo.bar", true),
+            ("GET", "http://foo.bar?x", true),
             ("OPTIONS", "*", true),
             ("CONNECT", "foo.bar:443", true),
             ("GET", "*", false),
@@ -2634,6 +2635,8 @@ mod test {
             ),
             (get("admin"), &[Outcome::Reset, Outcome::BadRequest]),
             (get("*"), &[Outcome::BadRequest]),
+            // Only a query: `http` reports the path as `/`, but it's forwarded as is
+            (get("?admin"), &[Outcome::BadRequest]),
             // Only a fragment and no `:authority` makes an empty path
             (
                 vec![

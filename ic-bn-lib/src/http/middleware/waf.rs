@@ -2376,6 +2376,12 @@ mod test {
             // Empty path, also with an extended `CONNECT` (it has a `:path`)
             (Version::HTTP_2, Method::GET, h2_uri("#admin", None)),
             (Version::HTTP_2, Method::CONNECT, h2_uri("#admin", None)),
+            // Only a query, that `http` reports with the path `/`
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("?admin", Some("public.example.com")),
+            ),
         ]
     }
 
