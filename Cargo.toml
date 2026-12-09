@@ -135,10 +135,15 @@ rustls-acme = { version = "0.15.4", default-features = false, features = [
 rustls-platform-verifier = "0.7.1"
 scopeguard = "1.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
+# Only for reading WAF rulesets, so no `serialize`. `comments` is only there so that the WAF
+# can turn comment capture off: any crate in a build can turn the feature on.
+serde-saphyr = { version = "3.0.0", default-features = false, features = [
+    "deserialize",
+    "comments",
+] }
 serde_cbor = "0.11.2"
 serde_json = "1.0.157"
 serde_with = "3.25.0"
-serde_yaml_ng = "0.10.0"
 # Only the SNP guest API (`Firmware::get_report`) is used. "crypto_nossl" would pull in rsa 0.9
 # (RUSTSEC-2023-0071), and "openssl" clashes with the "crypto_nossl" that dfinity/ic enables.
 sev = { version = "9.0.0", default-features = false, features = ["snp"] }

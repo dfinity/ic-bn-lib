@@ -104,10 +104,10 @@ rustls-acme = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true }
 scopeguard = { workspace = true }
 serde = { workspace = true }
+serde-saphyr = { workspace = true }
 serde_cbor = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
-serde_yaml_ng = { workspace = true }
 sev = { workspace = true, optional = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true, optional = true }

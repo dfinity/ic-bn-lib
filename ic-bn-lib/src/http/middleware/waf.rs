@@ -74,12 +74,12 @@ pub struct WafCli {
     #[clap(env, long, group = "waf_input")]
     pub waf_api: bool,
 
-    /// URL where to fetch WAF rules.
+    /// URL where to fetch WAF rules, in JSON or YAML.
     /// Conflicts with `waf_api` and `waf_file`.
     #[clap(env, long, group = "waf_input")]
     pub waf_url: Option<Url>,
 
-    /// File from which to load WAF rules.
+    /// File from which to load WAF rules, in JSON or YAML.
     /// Conflicts with `waf_api` and `waf_url`.
     #[clap(env, long, group = "waf_input")]
     pub waf_file: Option<PathBuf>,
@@ -1291,13 +1291,103 @@ where
     }
 }
 
+/// Parses a ruleset from JSON or, if that fails, from YAML.
+///
+/// In YAML every value is read as the text it's written as, e.g. `200`, `NO` and `true` aren't a
+/// number or a boolean (but `!!binary` text where a list is expected is decoded, so e.g.
+/// `headers: !!binary ''` is an empty list). Required values (`match`, `regex`, `name`, `action`)
+/// can't be empty or null (e.g. `key:`, `~` or `null`): write `match: {}` for a matcher without
+/// conditions, and quote text, e.g. `regex: ""`. Optional values that are empty or null are left
+/// out, and so are values that are only an anchor, e.g. `query: &x=1`: quote values that start
+/// with `&`.
+/// Input without a document (empty, or only comments) is an empty ruleset, but an empty document
+/// (`---`), or one that is only a tag or an anchor, is refused: write `{}`. Merge keys (`<<`) are
+/// refused, and so are U+0085, U+2028 and U+2029, see `refuse_unicode_line_breaks`.
 fn parse_ruleset(data: &[u8]) -> Result<Ruleset, Error> {
     let ruleset: Ruleset = serde_json::from_slice(data)
         .context("unable to parse ruleset as JSON")
-        .or_else(|_| serde_yaml_ng::from_slice(data))
+        .or_else(|_| -> anyhow::Result<Ruleset> {
+            refuse_unicode_line_breaks(data)?;
+            Ok(serde_saphyr::from_slice_with_options(data, yaml_options())?)
+        })
         .context("unable to parse ruleset as YAML")?;
 
     Ok(ruleset)
+}
+
+/// Refuses U+0085 (NEL), U+2028 and U+2029 anywhere in a YAML ruleset. serde_yaml_ng (YAML 1.1)
+/// read them as line breaks in most places, and serde-saphyr (YAML 1.2) reads them as text. So a
+/// key after one on the same line could silently become part of a comment or of another key,
+/// leaving out a matcher. In values they can be written as `\N`, `\L` and `\P` in double quotes,
+/// or as `\x{85}`, `\x{2028}` and `\x{2029}` in a regex.
+fn refuse_unicode_line_breaks(data: &[u8]) -> anyhow::Result<()> {
+    // serde-saphyr refuses input that isn't UTF-8
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Ok(());
+    };
+    let Some((pos, c)) = text
+        .char_indices()
+        .find(|&(_, c)| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+    else {
+        return Ok(());
+    };
+
+    // Lines and columns as in serde-saphyr's errors: from 1, with `\r\n` as one line break, and
+    // without byte order marks at the start of a line, which serde-saphyr skips before a
+    // document's first content (it counts them at the start of a later line of a quoted or plain
+    // value, so there the column is lower by one for each)
+    let before = &text[..pos];
+    let line = before.matches('\n').count() + before.matches('\r').count()
+        - before.matches("\r\n").count()
+        + 1;
+    let line_start = before.rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let column = before[line_start..]
+        .trim_start_matches('\u{feff}')
+        .chars()
+        .count()
+        + 1;
+    let escape = match c {
+        '\u{85}' => "\\N",
+        '\u{2028}' => "\\L",
+        _ => "\\P",
+    };
+
+    Err(anyhow!(
+        "U+{:04X} isn't allowed, as YAML 1.1 reads it as a line break and YAML 1.2 as text: \
+         write a line break, or {escape} in double quotes, at line {line}, column {column}",
+        u32::from(c)
+    ))
+}
+
+/// Options for reading rulesets from YAML.
+/// Not `null_as_string`: it would read `regex:` as an empty regex, which matches any value, and
+/// `match:` as a matcher that matches everything.
+/// The budget limits the nesting to 64 levels, and the size to 250,000 nodes and 64 MiB of text,
+/// counting what aliases repeat, and to 50,000 aliases and 50,000 anchors. Its other defaults
+/// apply too, e.g. anchors can hold at most 1,000,000 events in all, counting the events of an
+/// anchor inside another again.
+fn yaml_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        // Single-line errors without an excerpt of the ruleset: they're logged and returned by
+        // the API
+        with_snippet: false,
+        // Pass repeated keys on to the rules, which ignore unknown fields and refuse repeated
+        // ones, as with serde_yaml_ng
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
+        // serde_yaml_ng ignored `<<`, so merging would silently change what existing rules match
+        merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        // The default budget, but without its alias/anchor ratio check, which refuses 100 or
+        // more aliases if that's more than 10 per anchor, e.g. a list of headers that 100 other
+        // rules refer to. The node limit bounds what aliases expand to.
+        budget: serde_saphyr::budget! { enforce_alias_anchor_ratio: false },
+        // Comments aren't kept. Keeping them would refuse more than 32 comment lines in a row
+        // right after a key or a `-` whose value starts on a later line, e.g. before the first
+        // rule.
+        emit_comments: false,
+        // `!!binary` on text is ignored, as with serde_yaml_ng, so the text isn't decoded. Where a
+        // list is expected, `!!binary` text is still decoded.
+        ignore_binary_tag_for_string: true,
+    }
 }
 
 /// Trait to fetch ruleset
@@ -1373,7 +1463,7 @@ impl<S> Layer<S> for WafLayer {
 }
 
 /// API handler to update the ruleset.
-/// Supports JSON and YAML.
+/// Supports JSON and YAML, see `parse_ruleset`.
 async fn api_handler(State(state): State<WafLayer>, body: Bytes) -> AxumResponse {
     let ruleset = match parse_ruleset(&body) {
         Ok(v) => v,
@@ -1594,6 +1684,941 @@ mod test {
 
         // Invalid as both JSON and YAML representations of a Ruleset
         assert!(parse_ruleset(b"{not valid as either format").is_err());
+    }
+
+    /// Asserts that parsing the ruleset fails with an error that contains `expected`
+    #[track_caller]
+    fn assert_parse_ruleset_err(data: &str, expected: &str) {
+        let e = format!("{:#}", parse_ruleset(data.as_bytes()).unwrap_err());
+        assert!(
+            e.contains(expected),
+            "{expected:?} isn't in {e:?}, for {data:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_ruleset_yaml_scalars() {
+        // Every value is the text it's written as, even where YAML could read a number or a
+        // boolean
+        for value in [
+            "NO", "yes", "true", "1_000", "010", "0x1F", "1e3", ".inf", "12:30",
+        ] {
+            let matcher = format!("path: {value}\n    country_code: {value}");
+            let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+            let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+            assert_eq!(rules[0].matcher.path.as_ref().unwrap().as_str(), value);
+            assert_eq!(
+                rules[0].matcher.country_code.as_ref().unwrap().as_str(),
+                value
+            );
+        }
+
+        let yaml = "requests:\n- match:\n    methods: [GET, OPTIONS]\n  action: block\n";
+        let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+        assert_eq!(
+            rules[0].matcher.methods,
+            Some(vec![Method::GET, Method::OPTIONS])
+        );
+
+        // Status codes and ranges, plain or quoted
+        let yaml = concat!(
+            "responses:\n",
+            "- match_resp:\n",
+            "    status: [200, 400-499, \"404\", '500']\n",
+            "  action: block\n",
+        );
+        let rules = parse_ruleset(yaml.as_bytes()).unwrap().responses.unwrap();
+        assert_eq!(
+            rules[0].matcher.status,
+            Some(vec![
+                StatusRange {
+                    from: 200,
+                    to: None
+                },
+                StatusRange {
+                    from: 400,
+                    to: Some(499)
+                },
+                StatusRange {
+                    from: 404,
+                    to: None
+                },
+                StatusRange {
+                    from: 500,
+                    to: None
+                },
+            ])
+        );
+
+        // JSON with numbers where strings are expected is read by the YAML fallback
+        let json = json!({"responses": [{"match_resp": {"status": [404]}, "action": "block"}]});
+        let rules = parse_ruleset(json.to_string().as_bytes())
+            .unwrap()
+            .responses
+            .unwrap();
+        assert_eq!(
+            rules[0].matcher.status,
+            Some(vec![StatusRange {
+                from: 404,
+                to: None
+            }])
+        );
+
+        // A `|` or `>` block scalar on the last line ends with a line feed even without a line
+        // break after it, as the YAML test suite expects. serde_yaml_ng left it out, so a regex
+        // there no longer matches. With `|-` or `>-` both read the same.
+        for (style, expected) in [
+            (">", "^/admin/\n"),
+            ("|", "^/admin/\n"),
+            ("|-", "^/admin/"),
+            (">-", "^/admin/"),
+        ] {
+            let yaml =
+                format!("requests:\n- action: block\n  match:\n    path: {style}\n      ^/admin/");
+            let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+            assert_eq!(
+                rules[0].matcher.path.as_ref().unwrap().as_str(),
+                expected,
+                "{style}"
+            );
+        }
+
+        // An escaped surrogate pair is one character. serde_yaml_ng refused it.
+        let yaml = "requests:\n- match:\n    path: \"^/\\ud83d\\ude00$\"\n  action: block\n";
+        let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+        assert_eq!(
+            rules[0].matcher.path.as_ref().unwrap().as_str(),
+            "^/\u{1f600}$"
+        );
+
+        // In fields that are ignored, which aren't read as text, floats that aren't finite are
+        // refused. In text fields they're text, see above.
+        for note in [".inf", "-.Inf", ".nan", "1e999"] {
+            assert_parse_ruleset_err(
+                &format!("requests:\n- match: {{}}\n  action: block\n  note: {note}\n"),
+                "non-finite float",
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_ruleset_yaml_empty() {
+        // No document: an empty ruleset, as before. That includes an empty file or response body
+        for yaml in [
+            "",
+            "\n",
+            "  \n\n",
+            "# only a comment\n",
+            "\u{feff}# comment\n",
+        ] {
+            assert!(
+                parse_ruleset(yaml.as_bytes()).unwrap().is_empty(),
+                "{yaml:?}"
+            );
+        }
+
+        // These have no document either. serde_yaml_ng refused them.
+        for yaml in ["...\n", "# comment\n...\n", "\t\n"] {
+            assert!(
+                parse_ruleset(yaml.as_bytes()).unwrap().is_empty(),
+                "{yaml:?}"
+            );
+        }
+
+        // An empty document, or one that is only a tag or an anchor, is refused. It used to be an
+        // empty ruleset. And a null, as before
+        for yaml in [
+            "---\n",
+            "---\n...\n",
+            "# comment\n---\n",
+            "--- !foo\n",
+            "!!str\n",
+            "--- &a\n",
+            "~\n",
+            "null\n",
+            "--- ~\n",
+        ] {
+            assert_parse_ruleset_err(yaml, "expected mapping start");
+        }
+        assert_parse_ruleset_err("--- !!map\n", "unsupported tag `!!map`");
+
+        // An empty ruleset has to be explicit
+        for yaml in [
+            "{}",
+            "--- {}\n",
+            "requests: []\n",
+            "requests:\nresponses: ~\n",
+        ] {
+            assert!(
+                parse_ruleset(yaml.as_bytes()).unwrap().is_empty(),
+                "{yaml:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_ruleset_yaml_nulls() {
+        let rule = |matcher: &str| format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+
+        // Required values can't be empty or null. They used to be the text: e.g. an empty
+        // `regex:` matched any value of the header, so a `pass` rule exempted any request with it
+        for matcher in [
+            "headers:\n    - name: x-foo\n      regex:",
+            "headers:\n    - name: x-foo\n      regex: # TODO",
+            "headers:\n    - name: x-foo\n      regex: ~",
+            "headers:\n    - name: x-foo\n      regex: null",
+            "headers:\n    - name: x-foo\n      value: NULL",
+            "headers:\n    - name: null\n      regex: .+",
+            "methods: [GET, null]",
+        ] {
+            assert_parse_ruleset_err(&rule(matcher), "cannot deserialize null into string");
+        }
+
+        // Quoted, they're strings
+        let yaml = rule("headers:\n    - name: x-foo\n      regex: \"\"");
+        let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+        assert_eq!(
+            rules[0].matcher.headers.as_ref().unwrap()[0].regex.as_str(),
+            ""
+        );
+
+        // JSON falls back to YAML, so the same goes for its nulls
+        let json = json!({"requests": [{
+            "match": {"headers": [{"name": "x-foo", "regex": null}]},
+            "action": "block"
+        }]});
+        assert_parse_ruleset_err(&json.to_string(), "cannot deserialize null into string");
+
+        // Nor can a matcher. An empty one used to match everything, e.g. when the keys under it
+        // weren't indented, and were then ignored
+        for yaml in [
+            "requests:\n- match:\n  action: block\n",
+            "requests:\n- match:\n  path: ^/admin$\n  action: pass\n",
+            "requests:\n- match: ~\n  action: block\n",
+            "responses:\n- match_resp:\n  action: block\n",
+        ] {
+            assert_parse_ruleset_err(yaml, "expected mapping start");
+        }
+
+        // Optional values can be empty or null, which leaves them out, as before
+        let yaml = concat!(
+            "requests:\n",
+            "- match:\n",
+            "    host:\n",
+            "    path: ~\n",
+            "    query: null\n",
+            "    methods:\n",
+            "    headers:\n",
+            "    country_code: # none\n",
+            "  action: block\n",
+            "responses:\n",
+            "- match_req:\n",
+            "  match_resp:\n",
+            "    headers: ~\n",
+            "    status:\n",
+            "  action: block\n",
+        );
+        let expected = json!({
+            "requests": [{"match": {}, "action": "block"}],
+            "responses": [{"match_resp": {}, "action": "block"}],
+        });
+        assert_eq!(
+            parse_ruleset(yaml.as_bytes()).unwrap(),
+            parse_ruleset(expected.to_string().as_bytes()).unwrap()
+        );
+
+        // So is `!!null` without a value, which serde_yaml_ng refused, and `!!null` on a null in
+        // quotes or in a `|-` or `>-` block scalar, or on an empty `|` or `>`, e.g. `''`, which
+        // serde_yaml_ng read as the text in text fields and refused elsewhere
+        let empty = json!({"requests": [{"match": {}, "action": "block"}]}).to_string();
+        let empty = parse_ruleset(empty.as_bytes()).unwrap();
+        for matcher in [
+            "path: !!null",
+            "methods: !!null",
+            "path: !!null ''",
+            "path: !!null \"~\"",
+            "query: !!null 'null'",
+            "country_code: !!null \"NULL\"",
+            "methods: !!null ''",
+            "headers: !!null 'Null'",
+            "path: !!null |-\n      null",
+            "host: !!null >-\n      ~",
+            "headers: !!null |-\n      NULL",
+            "methods: !!null |",
+            "path: !!null >",
+        ] {
+            assert_eq!(
+                parse_ruleset(rule(matcher).as_bytes()).unwrap(),
+                empty,
+                "{matcher}"
+            );
+        }
+        // Also for the request matcher of a response rule, and for the lists of rules
+        let yaml = "responses:\n- match_req: !!null ''\n  match_resp: {}\n  action: block\n";
+        let rules = parse_ruleset(yaml.as_bytes()).unwrap().responses.unwrap();
+        assert!(rules[0].matcher_req.is_none());
+        for yaml in [
+            "requests: !!null ''\nresponses: !!null\n",
+            "requests: !!null |-\n  ~\nresponses: !!null \"Null\"\n",
+        ] {
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+            assert!(ruleset.requests.is_none(), "{yaml}");
+            assert!(ruleset.responses.is_none(), "{yaml}");
+        }
+
+        // But `!!null` on other text, or in a required value, is refused. serde_yaml_ng read it
+        // as the text there, apart from plain text in optional fields.
+        for yaml in [
+            rule("path: !!null \"^/a\""),
+            // In a `|` or `>` block scalar, text ends with a line feed, so it isn't a null
+            rule("path: !!null |\n      null"),
+            rule("query: !!null >\n      Null"),
+            rule("headers:\n    - name: x-foo\n      regex: !!null ''"),
+            rule("headers:\n    - name: x-foo\n      regex: !!null x"),
+            "responses:\n- match_resp:\n    status: [!!null 200]\n  action: block\n".to_string(),
+        ] {
+            assert_parse_ruleset_err(&yaml, "cannot deserialize null into string");
+        }
+
+        // So are values that are only an anchor. serde_yaml_ng refused this one, as it only took
+        // ASCII letters, digits, `-` and `_` in anchor names. Quoted, it's text.
+        for (query, expected) in [("&debug=1", None), ("'&debug=1'", Some("&debug=1"))] {
+            let rules = parse_ruleset(rule(&format!("query: {query}")).as_bytes())
+                .unwrap()
+                .requests
+                .unwrap();
+            assert_eq!(
+                rules[0].matcher.query.as_ref().map(|v| v.as_str()),
+                expected,
+                "{query}"
+            );
+        }
+
+        // An empty list is kept, and then the rule never matches, as before
+        let req = Request::builder().uri("/").body(()).unwrap();
+        let ruleset =
+            parse_ruleset(b"requests:\n- match:\n    methods: []\n  action: block\n").unwrap();
+        assert_eq!(
+            ruleset.requests.as_ref().unwrap()[0].matcher.methods,
+            Some(vec![])
+        );
+        assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
+
+        let ruleset =
+            parse_ruleset(b"requests:\n- match:\n    methods:\n  action: block\n").unwrap();
+        assert_eq!(ruleset.requests.as_ref().unwrap()[0].matcher.methods, None);
+        assert_eq!(
+            ruleset.evaluate_request(&req),
+            Decision::Block(StatusCode::FORBIDDEN)
+        );
+
+        let ruleset =
+            parse_ruleset(b"responses:\n- match_resp:\n    status: []\n  action: block\n").unwrap();
+        assert_eq!(
+            ruleset.responses.as_ref().unwrap()[0].matcher.status,
+            Some(vec![])
+        );
+        assert_eq!(
+            ruleset.evaluate_response(&req, &Response::new(())),
+            Decision::Pass
+        );
+    }
+
+    #[test]
+    fn test_parse_ruleset_yaml_keys() {
+        // Repeated fields are refused, as before
+        for yaml in [
+            "requests:\n- match:\n    path: ^/a$\n    path: ^/b$\n  action: block\n",
+            "requests:\n- match: {}\n  matcher: {}\n  action: block\n",
+            "requests:\n- match: {}\n  action: pass\n  action: block\n",
+            "requests: []\nrequests: []\n",
+        ] {
+            assert_parse_ruleset_err(yaml, "duplicate field");
+        }
+
+        // Unknown fields are ignored in the rules, even repeated, as before. They're refused at
+        // the top level, see `test_ruleset_fetcher_url_error_status`
+        let yaml = concat!(
+            "requests:\n",
+            "- match:\n",
+            "    path: ^/admin\n",
+            "    note: a\n",
+            "    note: b\n",
+            "  action: block\n",
+            "  description: blocks the admin pages\n",
+        );
+        let expected = json!({"requests": [{"match": {"path": "^/admin"}, "action": "block"}]});
+        assert_eq!(
+            parse_ruleset(yaml.as_bytes()).unwrap(),
+            parse_ruleset(expected.to_string().as_bytes()).unwrap()
+        );
+
+        // A null key is refused, even where unknown keys are ignored
+        assert_parse_ruleset_err(
+            "requests:\n- match:\n    path: ^/a\n    ~: x\n  action: block\n",
+            "cannot deserialize null into string",
+        );
+
+        // In a flow mapping, these keys are unknown and so ignored. As in YAML 1.2, a `?` without
+        // a space after it is part of the key: serde_yaml_ng read it as `methods`. And a key split
+        // over two lines is joined with a space: serde_yaml_ng refused it.
+        for matcher in [
+            "{path: ^/a, ?methods: [GET]}",
+            "{path: ^/a, meth\n    ods: [GET]}",
+        ] {
+            let yaml = format!("requests:\n- match: {matcher}\n  action: block\n");
+            let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+            assert_eq!(rules[0].matcher.path.as_ref().unwrap().as_str(), "^/a");
+            assert_eq!(rules[0].matcher.methods, None, "{matcher:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_ruleset_yaml_documents() {
+        // A single document
+        for yaml in ["requests: []\n---\nresponses: []\n", "--- {}\n--- {}\n"] {
+            assert_parse_ruleset_err(yaml, "multiple YAML documents");
+        }
+
+        // Byte order marks before the first content are skipped, also after blank or comment
+        // lines, before a directive or `---`, and several in a row. serde_yaml_ng refused all of
+        // these: it counted one as a column, so `requests:` was out of line with `- match:`, and
+        // `---` or `%` didn't start the line, and it read one right after another as text.
+        for yaml in [
+            "\u{feff}requests:\n- match: {}\n  action: block\n",
+            "\u{feff}---\nrequests:\n- match: {}\n  action: block\n",
+            "# comment\n\u{feff}requests:\n- match: {}\n  action: block\n",
+            "\n\u{feff}requests:\n- match: {}\n  action: block\n",
+            "\u{feff}%YAML 1.2\n---\nrequests:\n- match: {}\n  action: block\n",
+            "\u{feff}\u{feff}requests:\n- match: {}\n  action: block\n",
+            "\u{feff}\u{feff}\u{feff}requests:\n- match: {}\n  action: block\n",
+        ] {
+            assert!(
+                !parse_ruleset(yaml.as_bytes()).unwrap().is_empty(),
+                "{yaml:?}"
+            );
+        }
+        // One inside the document is refused, at the start of a line, or of an unquoted key or
+        // value. serde_yaml_ng counted it as a column, or kept it in the key or the value: a
+        // field whose key started with one was ignored.
+        for yaml in [
+            "---\n\u{feff}requests: []\n",
+            "requests:\n- match:\n    \u{feff}path: ^/a$\n  action: block\n",
+            "requests:\n- match: {methods: [GET], \u{feff}path: ^/a$}\n  action: block\n",
+            "requests:\n- match:\n    path: \u{feff}^/a$\n  action: block\n",
+        ] {
+            assert_parse_ruleset_err(yaml, "a BOM must not appear inside a document");
+        }
+
+        // YAML 1.3 is read as YAML 1.2. serde_yaml_ng refused it.
+        assert!(parse_ruleset(b"%YAML 1.3\n---\nrequests: []\n").is_ok());
+
+        // UTF-8 only
+        let e =
+            parse_ruleset(b"requests:\n- match:\n    path: \xff\n  action: block\n").unwrap_err();
+        assert!(format!("{e:#}").contains("not valid UTF-8"), "{e:#}");
+
+        // Any number of comments in a row, also right after a key or a `-` whose value starts on
+        // a later line, where serde-saphyr refuses more than 32 unless `emit_comments` is off
+        let comments = "# comment\n".repeat(40);
+        for yaml in [
+            format!("requests:\n{comments}- match: {{}}\n  action: block\n"),
+            format!("requests:\n-\n{comments}  match: {{}}\n  action: block\n"),
+            format!("requests:\n- match:\n{comments}    path: ^/a\n  action: block\n"),
+            format!("requests:\n- match:\n    path:\n{comments}      ^/a\n  action: block\n"),
+        ] {
+            let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+            assert_eq!(rules.len(), 1, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn test_parse_ruleset_yaml_unicode_line_breaks() {
+        // U+0085 (NEL), U+2028 and U+2029 are refused anywhere in YAML, with where they are.
+        // serde_yaml_ng read them as line breaks, but kept U+2028 and U+2029 in quotes, where a
+        // value went on after them, e.g. in the middle of a flow-style value, and at the end of a
+        // `|` or `>` block scalar without `-`, after text on its last line or with `+`.
+        // serde-saphyr reads them as text, so e.g. a key after one in a comment would be dropped.
+        for (c, name, escape) in [
+            ('\u{85}', "U+0085", "\\N"),
+            ('\u{2028}', "U+2028", "\\L"),
+            ('\u{2029}', "U+2029", "\\P"),
+        ] {
+            for (yaml, position) in [
+                // In a comment, before a key
+                (
+                    format!(
+                        "requests:\n- match:\n    path: ^/a # x{c}    methods: [GET]\n  action: block\n"
+                    ),
+                    "line 3, column 18",
+                ),
+                // After a `,` in a flow mapping, before a key
+                (
+                    format!(
+                        "requests:\n- match: {{path: ^/a,{c}methods: [GET]}}\n  action: block\n"
+                    ),
+                    "line 2, column 21",
+                ),
+                // In a quoted value
+                (
+                    format!("requests:\n- match:\n    path: \"^/a{c}b$\"\n  action: block\n"),
+                    "line 3, column 15",
+                ),
+                // At the end of a comment, after a byte order mark, other line breaks and
+                // characters of more than one byte
+                (
+                    format!("\u{feff}requests: [] # é😀{c}\r\n"),
+                    "line 1, column 18",
+                ),
+                (
+                    format!("requests:\r\n- match: {{}}\r  action: block\r\n  # {c}\n"),
+                    "line 4, column 5",
+                ),
+            ] {
+                let e = format!("{:#}", parse_ruleset(yaml.as_bytes()).unwrap_err());
+                assert_eq!(
+                    e,
+                    format!(
+                        "unable to parse ruleset as YAML: {name} isn't allowed, as YAML 1.1 reads \
+                         it as a line break and YAML 1.2 as text: write a line break, or {escape} \
+                         in double quotes, at {position}"
+                    )
+                );
+            }
+        }
+
+        // In values they can be escaped, in double quotes or in a regex
+        let path = |p: &str| format!("requests:\n- match:\n    path: {p}\n  action: block\n");
+        for (yaml, expected) in [
+            (path("\"^/a\\N\\L\\Pb$\""), "^/a\u{85}\u{2028}\u{2029}b$"),
+            (path("^/a\\x{2028}b$"), "^/a\\x{2028}b$"),
+        ] {
+            let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+            assert_eq!(rules[0].matcher.path.as_ref().unwrap().as_str(), expected);
+        }
+
+        // JSON that serde_json reads is read first, so there they're allowed as before. JSON that
+        // it refuses, e.g. with numbers in `status`, is read as YAML, where they're refused.
+        let json = json!({"requests": [{"match": {"path": "^/a\u{2028}b$"}, "action": "block"}]});
+        let json = json.to_string();
+        assert!(json.contains('\u{2028}'));
+        let rules = parse_ruleset(json.as_bytes()).unwrap().requests.unwrap();
+        assert_eq!(
+            rules[0].matcher.path.as_ref().unwrap().as_str(),
+            "^/a\u{2028}b$"
+        );
+        let json = json!({"responses": [{
+            "match_resp": {"status": [500], "headers": [{"name": "x-a", "regex": "a\u{2028}b"}]},
+            "action": "block"
+        }]});
+        assert_parse_ruleset_err(&json.to_string(), "U+2028 isn't allowed");
+    }
+
+    #[test]
+    fn test_parse_ruleset_yaml_tags_and_anchors() {
+        // Aliases are expanded
+        let yaml = concat!(
+            "requests:\n",
+            "- match:\n",
+            "    headers: &evil\n",
+            "      - name: x-evil\n",
+            "        regex: ^1$\n",
+            "  action: block\n",
+            "- match:\n",
+            "    path: ^/admin\n",
+            "    headers: *evil\n",
+            "  action: block:451\n",
+        );
+        let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+        assert!(rules[1].matcher.headers.is_some());
+        assert_eq!(rules[1].matcher.headers, rules[0].matcher.headers);
+
+        // An anchor can be used more than 100 times
+        let yaml = concat!(
+            "requests:\n",
+            "- match:\n",
+            "    headers: &bots\n",
+            "      - name: user-agent\n",
+            "        regex: bot\n",
+            "  action: block\n",
+        )
+        .to_string()
+            + &"- match:\n    path: ^/a\n    headers: *bots\n  action: block\n".repeat(150);
+        let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+        assert_eq!(rules.len(), 151);
+        assert_eq!(rules[150].matcher.headers, rules[0].matcher.headers);
+
+        // But the nodes that aliases repeat count towards the limit of 250,000 nodes
+        let mut yaml = String::from(
+            "requests:\n- match: {}\n  action: block\n  a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n",
+        );
+        for i in 1..=5 {
+            let aliases = vec![format!("*a{}", i - 1); 10].join(", ");
+            yaml += &format!("  a{i}: &a{i} [{aliases}]\n");
+        }
+        assert_parse_ruleset_err(&yaml, "budget breached: Nodes");
+
+        // And at most 50,000 aliases, 50,000 anchors and 64 MiB of text, counting what aliases
+        // repeat
+        let methods =
+            |list: &str| format!("requests:\n- match:\n    methods: [{list}]\n  action: block\n");
+        let aliases = format!("&m GET{}", ", *m".repeat(50_000));
+        assert!(parse_ruleset(methods(&aliases).as_bytes()).is_ok());
+        assert_parse_ruleset_err(&methods(&(aliases + ", *m")), "budget breached: Aliases");
+        let anchors = (0..50_001).map(|i| format!("&a{i} GET")).join(", ");
+        assert_parse_ruleset_err(&methods(&anchors), "budget breached: Anchors");
+        let yaml = format!(
+            "requests:\n- match: {{}}\n  action: block\n  note: &big {}\n  more: [{}]\n",
+            "x".repeat(1024 * 1024),
+            ["*big"; 64].join(", ")
+        );
+        assert_parse_ruleset_err(&yaml, "budget breached: ScalarBytes");
+        // The budget's other defaults apply too, e.g. anchors hold at most 1,000,000 events in
+        // all, counting the events of an anchor inside another again
+        let mut note = format!("[{}]", ["x"; 50_000].join(", "));
+        for i in 0..20 {
+            note = format!("&a{i} [{note}]");
+        }
+        assert_parse_ruleset_err(
+            &format!("requests:\n- match: {{}}\n  action: block\n  note: {note}\n"),
+            "budget breached: RecordedAnchorEvents",
+        );
+
+        // Merge keys are refused: they used to be ignored, so the 2nd rule blocked every POST
+        let yaml = concat!(
+            "requests:\n",
+            "- match: &admin\n",
+            "    path: ^/admin\n",
+            "  action: pass\n",
+            "- match:\n",
+            "    <<: *admin\n",
+            "    methods: [POST]\n",
+            "  action: block\n",
+        );
+        assert_parse_ruleset_err(yaml, "merge keys are not allowed");
+
+        let rule = |path: &str| format!("requests:\n- match:\n    path: {path}\n  action: pass\n");
+
+        // Anchor names can have other characters, e.g. `.`, `:` or letters that aren't ASCII.
+        // serde_yaml_ng refused `.` and `è`, and ended the name at `:`, which made `:b ^/health$`
+        // the regex, one that never matches.
+        for path in ["&a.b ^/health$", "&a:b ^/health$", "&règle ^/health$"] {
+            let rules = parse_ruleset(rule(path).as_bytes())
+                .unwrap()
+                .requests
+                .unwrap();
+            assert_eq!(
+                rules[0].matcher.path.as_ref().unwrap().as_str(),
+                "^/health$",
+                "{path}"
+            );
+        }
+        // So with nothing after such a name the value is empty, and the matcher is left out.
+        // serde_yaml_ng read `&a:b` as the regex `:b`.
+        let rules = parse_ruleset(rule("&a:b").as_bytes())
+            .unwrap()
+            .requests
+            .unwrap();
+        assert!(rules[0].matcher.path.is_none());
+
+        // A tag doesn't leave out a matcher that has a value. A local tag keeps the value, as
+        // before (`!time`, `!degrees` and `!radians` are refused, see below), and the null tag
+        // is refused for one
+        let rules = parse_ruleset(rule("!null ^/health$").as_bytes())
+            .unwrap()
+            .requests
+            .unwrap();
+        assert_eq!(
+            rules[0].matcher.path.as_ref().unwrap().as_str(),
+            "^/health$"
+        );
+        assert_parse_ruleset_err(
+            &rule("!!null ^/health$"),
+            "cannot deserialize null into string",
+        );
+
+        // A local tag or `!!binary` without a value, or with `~`, `null`, `Null` or `NULL`, is
+        // refused. It used to be an empty regex, or that text.
+        for path in [
+            "!important",
+            "!foo ~",
+            "!foo null",
+            "!foo Null",
+            "!!binary",
+            "!!binary ~",
+            "!!binary NULL",
+        ] {
+            assert_parse_ruleset_err(&rule(path), "cannot deserialize null into string");
+        }
+        // With a null spelling, also as a header name or in `methods`
+        for yaml in [
+            "requests:\n- match:\n    headers: [{name: !foo ~, regex: a}]\n  action: pass\n",
+            "requests:\n- match:\n    methods: [GET, !foo Null]\n  action: pass\n",
+        ] {
+            assert_parse_ruleset_err(yaml, "cannot deserialize null into string");
+        }
+        // So is a tag without a value on a list or a matcher, apart from `!!binary` on a list and
+        // `!!null` on an optional one. It used to be an empty list, e.g. `headers` without a
+        // condition, or a matcher that matched everything.
+        for (yaml, expected) in [
+            (
+                "requests:\n- match:\n    headers: !important\n  action: pass\n",
+                "expected sequence start",
+            ),
+            (
+                "requests:\n- match:\n    methods: !!str\n  action: block\n",
+                "expected sequence start",
+            ),
+            (
+                "requests:\n- match: !important\n  action: pass\n",
+                "expected mapping start",
+            ),
+            (
+                "responses:\n- match_req: !!binary\n  match_resp: {}\n  action: pass\n",
+                "expected mapping start",
+            ),
+        ] {
+            assert_parse_ruleset_err(yaml, expected);
+        }
+
+        // `!!binary` and other tags are ignored on text, as before
+        for tag in ["!!binary", "!!str", "!!set", "!!foo", "!foo"] {
+            for value in ["Xi9oZWFsdGgk", "^/health$"] {
+                let rules = parse_ruleset(rule(&format!("{tag} {value}")).as_bytes())
+                    .unwrap()
+                    .requests
+                    .unwrap();
+                assert_eq!(
+                    rules[0].matcher.path.as_ref().unwrap().as_str(),
+                    value,
+                    "{tag}"
+                );
+            }
+        }
+        // But on a list, `!!binary` with a quoted or block value that is empty or only spaces,
+        // tabs, line feeds, carriage returns or form feeds is an empty list, which serde_yaml_ng
+        // refused. Without a value it was an empty list there already, apart from right before
+        // the `}` that ends a flow mapping, which serde_yaml_ng refused too.
+        for yaml in [
+            "requests:\n- match:\n    headers: !!binary ''\n    methods: !!binary \"\"\n  action: block\n",
+            "requests:\n- match:\n    headers: !!binary ' '\n    methods: !!binary |\n  action: block\n",
+            "requests:\n- match:\n    headers: !!binary\n    methods: !!binary\n  action: block\n",
+            "requests:\n- match: {headers: !!binary, methods: !!binary}\n  action: block\n",
+        ] {
+            let rules = parse_ruleset(yaml.as_bytes()).unwrap().requests.unwrap();
+            assert_eq!(rules[0].matcher.headers, Some(vec![]), "{yaml}");
+            assert_eq!(rules[0].matcher.methods, Some(vec![]), "{yaml}");
+        }
+        let ruleset =
+            parse_ruleset(b"requests: !!binary ''\nresponses: !!binary \"\\t\\f\\r\\n \"\n")
+                .unwrap();
+        assert!(ruleset.requests.unwrap().is_empty());
+        assert!(ruleset.responses.unwrap().is_empty());
+        // Other whitespace, e.g. a vertical tab, isn't removed, so the value isn't valid base64
+        assert_parse_ruleset_err("requests: !!binary \"\\v\"\n", "invalid !!binary base64");
+        // Other tags that load without a value do so right before `}` too, which serde_yaml_ng
+        // refused: `!` or `!!str` on a regex, and `!!null` on an optional field
+        let flow = |m: &str| format!("requests:\n- match: {{path: ^/a, {m}}}\n  action: pass\n");
+        for m in ["host: !!str", "host: !"] {
+            let rules = parse_ruleset(flow(m).as_bytes()).unwrap().requests.unwrap();
+            assert_eq!(rules[0].matcher.host.as_ref().unwrap().as_str(), "", "{m}");
+        }
+        let rules = parse_ruleset(flow("query: !!null").as_bytes())
+            .unwrap()
+            .requests
+            .unwrap();
+        assert!(rules[0].matcher.query.is_none());
+        assert!(rules[0].matcher.path.is_some());
+
+        // A tag can have `#`, which serde_yaml_ng refused. It's read like other unknown tags, and
+        // `!include#frag` like `!include`, so here the tag is ignored. But a `!` after the `!`,
+        // `!!` or `!name!` that a tag starts with is refused. serde_yaml_ng read such a tag like
+        // other unknown tags.
+        for path in ["!include#frag ^/health$", "!foo#bar ^/health$"] {
+            let rules = parse_ruleset(rule(path).as_bytes())
+                .unwrap()
+                .requests
+                .unwrap();
+            assert_eq!(
+                rules[0].matcher.path.as_ref().unwrap().as_str(),
+                "^/health$",
+                "{path}"
+            );
+        }
+        // On a sequence, `!include#frag` is refused, like `!include`
+        assert_parse_ruleset_err(
+            "requests:\n- match:\n    methods: !include#frag [GET]\n  action: block\n",
+            "!include currently only supports the scalar form",
+        );
+        for path in ["!!str! ^/health$", "!a.b!c ^/health$"] {
+            assert_parse_ruleset_err(
+                &rule(path),
+                "did not find expected whitespace or line break",
+            );
+        }
+
+        // A tag on the wrong kind of node is refused anywhere, also in fields that are ignored: a
+        // tag for scalars on a sequence (`[...]` or `- ` items) or a mapping, `!!seq` on a mapping
+        // and `!!map` on a sequence. The tag used to be ignored.
+        for (yaml, tag) in [
+            (
+                "requests:\n- match:\n    methods: !!str [GET]\n  action: block\n",
+                "!!str",
+            ),
+            (
+                "requests:\n- match: !!null {path: ^/a}\n  action: block\n",
+                "!!null",
+            ),
+            (
+                "requests:\n- match: !!seq {path: ^/a}\n  action: block\n",
+                "!!seq",
+            ),
+            (
+                "requests:\n- match:\n    methods: !!map [GET]\n  action: block\n",
+                "!!map",
+            ),
+            (
+                "requests:\n- match: {}\n  action: block\n  note: !!int [1]\n",
+                "!!int",
+            ),
+            (
+                "requests: !!binary\n- match: {}\n  action: block\n",
+                "!!binary",
+            ),
+            (
+                "requests:\n- match:\n    methods: !time [GET]\n  action: block\n",
+                "!time",
+            ),
+        ] {
+            assert_parse_ruleset_err(yaml, &format!("unsupported tag `{tag}`"));
+        }
+
+        // `!!int`, `!!float`, `!!bool`, `!!timestamp`, `!!seq` and `!!map` are refused for text,
+        // and so are serde-saphyr's `!!time`, `!!degrees` and `!!radians`, and the local tags
+        // `!time`, `!degrees` and `!radians`, which it reads as those. They used to be ignored.
+        for tag in [
+            "!!int",
+            "!!float",
+            "!!bool",
+            "!!timestamp",
+            "!!time",
+            "!!degrees",
+            "!!radians",
+            "!time",
+            "!degrees",
+            "!radians",
+        ] {
+            assert_parse_ruleset_err(
+                &rule(&format!("{tag} 200")),
+                "cannot deserialize tagged scalar into string",
+            );
+        }
+        for tag in ["!!seq", "!!map"] {
+            assert_parse_ruleset_err(
+                &rule(&format!("{tag} 200")),
+                &format!("unsupported tag `{tag}`"),
+            );
+        }
+        assert_parse_ruleset_err(
+            "responses:\n- match_resp:\n    status: [!!int 200]\n  action: block\n",
+            "cannot deserialize tagged scalar into string",
+        );
+        // In fields that are ignored, core tags have to fit the value, and `!!timestamp`,
+        // `!!time`, `!!degrees`, `!!radians`, `!time`, `!degrees` and `!radians` are refused
+        // whatever the value. They used to be ignored.
+        let note = |v: &str| format!("requests:\n- match: {{}}\n  action: block\n  note: {v}\n");
+        assert!(parse_ruleset(note("!!int 200").as_bytes()).is_ok());
+        for (v, expected) in [
+            ("!!int x", "invalid u128"),
+            (
+                "!!timestamp 2001-12-14",
+                "cannot deserialize tagged scalar into string",
+            ),
+            ("!!time 1.5", "invalid floating point"),
+            ("!!degrees 1.5", "invalid floating point"),
+            ("!!radians 0.5", "invalid floating point"),
+            ("!time 1.5", "invalid floating point"),
+            ("!degrees 1.5", "invalid floating point"),
+            ("!radians 0.5", "invalid floating point"),
+        ] {
+            assert_parse_ruleset_err(&note(v), expected);
+        }
+        // A tag without a value right before the `]` or `}` that ends a flow sequence or mapping
+        // loads here, which serde_yaml_ng refused. In a list that is read, it's still refused.
+        for v in ["[a, !foo]", "{a: !foo}"] {
+            assert!(parse_ruleset(note(v).as_bytes()).is_ok(), "{v}");
+        }
+        assert_parse_ruleset_err(
+            "requests:\n- match:\n    methods: [GET, !foo]\n  action: block\n",
+            "cannot deserialize null into string",
+        );
+        // And tags other than `!!str` and `!` on the names of fields are refused. They used to
+        // be ignored.
+        let tagged =
+            |tag: &str| format!("requests:\n- match:\n    {tag} path: ^/a\n  action: pass\n");
+        for tag in ["!foo", "!!int", "!!null"] {
+            assert_parse_ruleset_err(
+                &tagged(tag),
+                &format!("tag `{tag}` on a struct field name is not allowed"),
+            );
+        }
+        for tag in ["!!str", "!"] {
+            let rules = parse_ruleset(tagged(tag).as_bytes())
+                .unwrap()
+                .requests
+                .unwrap();
+            assert_eq!(
+                rules[0].matcher.path.as_ref().unwrap().as_str(),
+                "^/a",
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_ruleset_errors() {
+        // On a single line, with where the problem is, and without an excerpt of the ruleset
+        for (yaml, expected) in [
+            (
+                concat!(
+                    "requests:\n- match:\n    headers:\n",
+                    "    - name: x-foo\n      regex:\n  action: block\n",
+                ),
+                "cannot deserialize null into string",
+            ),
+            (
+                "requests:\n- match: {}\n  action: foo\n",
+                "unsupported action format",
+            ),
+            // The regex error has several lines
+            (
+                "requests:\n- match:\n    path: ^/a(\n  action: block\n",
+                "unclosed group",
+            ),
+            (
+                "requests:\n- match:\n    path: ^/a # \u{2028}\n  action: block\n",
+                "U+2028 isn't allowed",
+            ),
+        ] {
+            let e = format!("{:#}", parse_ruleset(yaml.as_bytes()).unwrap_err());
+            assert!(e.starts_with("unable to parse ruleset as YAML: "), "{e}");
+            assert!(e.contains(expected), "{e}");
+            assert!(e.contains(" at line "), "{e}");
+            assert!(!e.contains('\n'), "{e}");
+        }
+
+        // At most 64 levels of nesting, which leaves 61 in a field of a rule
+        let nested = |levels: usize| {
+            format!(
+                "requests:\n- match: {{}}\n  action: block\n  note: {}{}\n",
+                "[".repeat(levels),
+                "]".repeat(levels)
+            )
+        };
+        assert!(parse_ruleset(nested(61).as_bytes()).is_ok());
+        assert_parse_ruleset_err(&nested(62), "budget breached: Depth");
+        // Far deeper nesting is refused early by the parser (serde_yaml_ng took quadratic time)
+        assert_parse_ruleset_err(&nested(10_000), "recursion limit exceeded");
     }
 
     #[test]
@@ -4467,6 +5492,29 @@ mod test {
             .await
             .unwrap();
         assert_eq!(&body[..], b"Ruleset updated\n");
+
+        // Invalid ruleset -> 400 with the reason on a single line, and the ruleset is kept
+        let resp = api_handler(
+            State(layer.clone()),
+            Bytes::from_static(b"requests:\n- match:\n  action: block\n"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(
+            body.starts_with(
+                "Unable to parse ruleset: unable to parse ruleset as YAML: expected mapping start"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains('\n'), "{body}");
+        assert_eq!(
+            layer.ruleset.load_full(),
+            Some(Arc::new(parse_ruleset(yaml).unwrap()))
+        );
 
         // Same body again -> reports no change
         let resp = api_handler(State(layer.clone()), Bytes::from_static(yaml)).await;
