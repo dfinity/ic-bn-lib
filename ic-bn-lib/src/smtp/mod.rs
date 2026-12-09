@@ -1,9 +1,12 @@
 use std::{
     fmt::{Debug, Display},
+    hash::Hash,
     net::IpAddr,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
+
+use ahash::AHashMap;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -15,10 +18,12 @@ use prometheus::{
 };
 use serde_with::SerializeDisplay;
 use strum::{Display, IntoStaticStr};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
+    http::middleware::rate_limiter::ip_rate_limit_key,
     network::TlsInfo,
     smtp::{address::EmailAddress, inbound::SessionError},
 };
@@ -177,6 +182,8 @@ pub struct SessionCounters {
     pub bytes_tx: usize,
     pub commands: usize,
     pub messages_queued: usize,
+    /// Messages refused: failed verification or delivery, too big
+    pub messages_failed: usize,
     pub errors: usize,
 }
 
@@ -188,6 +195,7 @@ impl SessionCounters {
             bytes_tx: 0,
             commands: 0,
             messages_queued: 0,
+            messages_failed: 0,
             errors: 0,
         }
     }
@@ -341,6 +349,64 @@ impl DeliversMail for DummyDeliveryAgent {
         warn!("DummyDeliveryAgent: {message}");
         Ok(())
     }
+}
+
+/// Limits how much of something shared each key (a destination canister, an
+/// SMTP client) can have in flight: uploads, bytes of single-shot requests,
+/// DKIM lookups.
+///
+/// A semaphore lives as long as somebody holds or waits for one of its permits
+/// (they keep a strong reference), the map only keeps weak ones. So a key
+/// gets a fresh semaphore only when nobody holds a permit for it.
+#[derive(Debug)]
+pub(crate) struct KeyedPermits<K> {
+    permits: usize,
+    semaphores: Mutex<AHashMap<K, Weak<Semaphore>>>,
+}
+
+impl<K: Copy + Eq + Hash> KeyedPermits<K> {
+    fn new(permits: usize) -> Self {
+        Self {
+            permits: permits.max(1),
+            semaphores: Mutex::default(),
+        }
+    }
+
+    fn semaphore(&self, key: K) -> Arc<Semaphore> {
+        let mut semaphores = self
+            .semaphores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(v) = semaphores.get(&key).and_then(Weak::upgrade) {
+            return v;
+        }
+
+        // Drop the entries of the keys nobody holds permits for anymore before
+        // the map has to grow. This keeps it at most ~2x the live entries.
+        if semaphores.len() >= semaphores.capacity() {
+            semaphores.retain(|_, v| v.strong_count() > 0);
+        }
+
+        let semaphore = Arc::new(Semaphore::new(self.permits));
+        semaphores.insert(key, Arc::downgrade(&semaphore));
+        semaphore
+    }
+
+    async fn acquire(&self, key: K) -> Option<OwnedSemaphorePermit> {
+        self.acquire_many(key, 1).await
+    }
+
+    async fn acquire_many(&self, key: K, n: u32) -> Option<OwnedSemaphorePermit> {
+        self.semaphore(key).acquire_many_owned(n).await.ok()
+    }
+}
+
+/// The SMTP client that the per-client limits are kept for: its IPv4 address
+/// or IPv6 /64, which a single client usually controls whole. It picks the
+/// destinations & the names in its messages, so they can't tell clients apart.
+const fn client_key(remote_ip: IpAddr) -> IpAddr {
+    ip_rate_limit_key(remote_ip)
 }
 
 /// Makes text that came from an untrusted party safe to put into an SMTP reply,

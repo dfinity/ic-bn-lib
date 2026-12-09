@@ -1,3 +1,4 @@
+mod dkim;
 pub mod ehlo;
 mod headers;
 pub mod mail_from;
@@ -35,9 +36,9 @@ use uuid::Uuid;
 use crate::{
     network::{AsyncReadWrite, TlsInfo},
     smtp::{
-        DeliversMail, DummyDeliveryAgent, DummyRecipientResolver, EmailMessage, MessageError,
-        Metrics, ProtocolError, ReceivesSmtpNotifications, ResolvesRecipient, SessionCounters,
-        SessionMeta, address::EmailAddress,
+        DeliversMail, DummyDeliveryAgent, DummyRecipientResolver, EmailMessage, KeyedPermits,
+        MessageError, Metrics, ProtocolError, ReceivesSmtpNotifications, ResolvesRecipient,
+        SessionCounters, SessionMeta, address::EmailAddress,
     },
 };
 
@@ -73,6 +74,8 @@ pub enum SessionError {
     TtlExceeded(u64),
     #[error("Too many errors")]
     TooManyErrors,
+    #[error("Too many failed messages")]
+    TooManyFailedMessages,
     #[error("{0}")]
     Other(#[from] anyhow::Error),
 }
@@ -120,6 +123,9 @@ pub struct SessionConfig {
     pub max_session_data: usize,
     pub max_errors: usize,
     pub max_messages_per_session: usize,
+    /// How many messages a session can have refused (failed verification or
+    /// delivery, too big) before it is closed
+    pub max_failed_messages: usize,
     pub max_received_headers: usize,
     /// A message with more header fields than this is refused.
     /// Bounds the work & memory of handling (parsing, delivering) a message
@@ -143,8 +149,15 @@ pub struct SessionConfig {
     /// How long verifying the DKIM signatures of one message may take.
     /// It is cut short by the session TTL too.
     pub verify_dkim_timeout: Duration,
-    /// Limits how many messages are DKIM-verified at once by all sessions sharing this config
+    /// Limits how many messages have their DKIM verification work (parsing,
+    /// hashing, public-key operations) run at once by all sessions sharing this
+    /// config. The DNS lookups are made without a permit.
     verify_dkim_permits: Arc<Semaphore>,
+    /// Limits on how many DKIM lookups are in flight at once: by all sessions sharing
+    /// this config, and by those of each client (IPv4 address or IPv6 /64).
+    /// The sender picks the names, so it decides how long they take.
+    pub(crate) verify_dkim_lookups: Arc<Semaphore>,
+    pub(crate) verify_dkim_client_lookups: Arc<KeyedPermits<IpAddr>>,
     pub greeting_delay: Option<Duration>,
 
     pub timeout: Duration,
@@ -184,6 +197,7 @@ impl SessionConfig {
             max_session_data: 50 * 1024 * 1024,
             max_errors: 5,
             max_messages_per_session: 5,
+            max_failed_messages: 3,
             max_received_headers: 50,
             max_headers: 1000,
 
@@ -200,6 +214,8 @@ impl SessionConfig {
             verify_dkim_permits: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |x| x.get()),
             )),
+            verify_dkim_lookups: Arc::new(Semaphore::new(256)),
+            verify_dkim_client_lookups: Arc::new(KeyedPermits::new(8)),
 
             greeting_delay: None,
             timeout: Duration::from_secs(30),
@@ -217,10 +233,19 @@ impl SessionConfig {
         }
     }
 
-    /// Sets how many messages may be DKIM-verified at once by all sessions sharing this config.
-    /// Verification runs on blocking threads, by default as many as there are CPUs.
+    /// Sets how many messages may have their DKIM verification work run at once by
+    /// all sessions sharing this config. It runs on blocking threads, by default as
+    /// many as there are CPUs.
     pub fn set_verify_dkim_concurrency(&mut self, n: usize) {
         self.verify_dkim_permits = Arc::new(Semaphore::new(n.max(1)));
+    }
+
+    /// Sets how many DKIM lookups may be in flight at once: by all sessions sharing
+    /// this config (256 by default), and by those of each client (8 by default).
+    /// The latter should be lower, so that a client can't take all of them.
+    pub fn set_verify_dkim_lookups(&mut self, max: usize, max_per_client: usize) {
+        self.verify_dkim_lookups = Arc::new(Semaphore::new(max.max(1)));
+        self.verify_dkim_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
     }
 
     /// Generates all required HELO/EHLO bodies in advance
