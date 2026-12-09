@@ -93,20 +93,23 @@ pub const fn http_method(v: &Method) -> &'static str {
 /// that has a `:path`). Also any other `:path` in HTTP/2, like `http://other-host/admin`, that
 /// a proxy would forward to an HTTP/1 backend as an absolute URI with another host & path:
 /// `http` doesn't parse those since 1.4.1, so `h2` resets their streams, but that's not
-/// something to rely on. Neither is a query-only `:path` in HTTP/2 like `?x`: `http` reports
-/// its path as `/`, but a proxy forwards it as is (`path_and_query`) to an HTTP/2 backend.
-/// The HTTP/1 absolute-form without a path (`http://host?x`) is valid though.
+/// something to rely on. Neither is a query-only target like `?x`: `http` reports its path
+/// as `/`, but a proxy forwards it as is (`path_and_query`), e.g. as an HTTP/2 `:path`.
+/// Except the HTTP/1 absolute-form without a path (`http://host?x`), which is valid: there the
+/// path is empty, which is the same as `/`.
 pub fn is_valid_request_target<T>(request: &Request<T>) -> bool {
     let uri = request.uri();
 
     match uri.path() {
         x if x.starts_with('/') => {
-            matches!(
-                request.version(),
-                Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
-            ) || uri
-                .path_and_query()
+            uri.path_and_query()
                 .is_none_or(|x| x.as_str().starts_with('/'))
+                // HTTP/2 has a scheme & an authority with any `:path`
+                || (matches!(
+                    request.version(),
+                    Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
+                ) && uri.scheme().is_some()
+                    && uri.authority().is_some())
         }
         "*" => request.method() == Method::OPTIONS,
         "" => request.method() == Method::CONNECT && request.uri().authority().is_some(),
@@ -336,6 +339,8 @@ mod test {
             parts.path_and_query = Some(path.parse().unwrap());
             (Uri::from_parts(parts).unwrap(), Version::HTTP_2)
         };
+        // Same URI in HTTP/1, like another server could build it
+        let h1_parts = |path: &str, authority: bool| (h2(path, authority).0, Version::HTTP_11);
 
         let get = &Method::GET;
         for (method, target) in [
@@ -347,6 +352,7 @@ mod test {
             (get, h1("http://foo.bar")),
             // ... which can be empty with a query too
             (get, h1("http://foo.bar?x")),
+            (get, h1_parts("?x", true)),
             (get, h2("/foo", true)),
             (get, h2("/foo", false)),
             (get, h2("/?x", true)),
@@ -376,6 +382,9 @@ mod test {
             (get, h2("?x", true)),
             (get, h2("?x", false)),
             (&Method::CONNECT, h2("?x", true)),
+            // ... also in HTTP/1 without the absolute-form
+            (get, h1_parts("?x", false)),
+            (&Method::OPTIONS, h1_parts("?x", false)),
             // Extended CONNECT (it has a `:path`) without an `:authority`, or no authority at all
             (&Method::CONNECT, h2("#x", false)),
             (

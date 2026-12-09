@@ -2382,6 +2382,7 @@ mod test {
                 Method::GET,
                 h2_uri("?admin", Some("public.example.com")),
             ),
+            (Version::HTTP_11, Method::GET, h2_uri("?admin", None)),
         ]
     }
 

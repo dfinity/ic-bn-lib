@@ -2483,6 +2483,7 @@ mod test {
             ("GET", "http://foo.bar/foo", true),
             ("GET", "http://foo.bar", true),
             ("GET", "http://foo.bar?x", true),
+            ("GET", "?admin", false),
             ("OPTIONS", "*", true),
             ("CONNECT", "foo.bar:443", true),
             ("GET", "*", false),
