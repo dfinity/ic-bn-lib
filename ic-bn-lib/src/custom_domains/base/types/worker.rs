@@ -9,7 +9,6 @@ use std::{
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use candid::Principal;
-use chrono::{DateTime, Utc};
 use derive_new::new;
 use fqdn::FQDN;
 use instant_acme::{RevocationReason, RevocationRequest};
@@ -320,14 +319,10 @@ impl Worker {
         match &task_result.outcome {
             TaskOutcome::Success(v) => {
                 let validity = match v {
-                    TaskOutput::Issue(v) => {
-                        let not_before = DateTime::<Utc>::from_timestamp_secs(v.not_before as i64)
-                            .unwrap_or_default();
-                        let not_after = DateTime::<Utc>::from_timestamp_secs(v.not_after as i64)
-                            .unwrap_or_default();
-
-                        Some((not_before.to_string(), not_after.to_string()))
-                    }
+                    TaskOutput::Issue(v) => Some((
+                        format_log_timestamp(v.not_before),
+                        format_log_timestamp(v.not_after),
+                    )),
 
                     _ => None,
                 };
@@ -658,6 +653,19 @@ const fn validation_timeout_failure(timeout: Duration) -> TaskFailReason {
     }
 }
 
+/// Formats a UNIX timestamp like chrono's `DateTime<Utc>` did, e.g. `2026-12-08 09:05:07 UTC`.
+/// Values outside the years -9999 to 9999 fall back to the epoch, as chrono's
+/// `unwrap_or_default()` did outside its wider range. Certificate dates are always within them.
+fn format_log_timestamp(ts: UtcTimestamp) -> String {
+    // `::time`, since `time` is `tokio::time` here
+    ::time::OffsetDateTime::from_unix_timestamp(ts as i64)
+        .unwrap_or(::time::OffsetDateTime::UNIX_EPOCH)
+        .format(::time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
+        ))
+        .unwrap_or_default()
+}
+
 /// Validates the domain of a task and returns its canister ID.
 ///
 /// If a canister ID is provided, it is validated with limited checks. Otherwise, a full
@@ -962,6 +970,39 @@ mod tests {
         rcgen::{CertificateParams, DnType, KeyPair},
         tls::acme::instant_acme::RevocationRequest,
     };
+
+    #[test]
+    fn test_format_log_timestamp() {
+        // As chrono's `DateTime<Utc>` was displayed
+        assert_eq!(super::format_log_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            super::format_log_timestamp(1_700_000_000),
+            "2023-11-14 22:13:20 UTC"
+        );
+        // The first and the last second of the years that a certificate can hold
+        assert_eq!(
+            super::format_log_timestamp(-62_167_219_200_i64 as u64),
+            "0000-01-01 00:00:00 UTC"
+        );
+        assert_eq!(
+            super::format_log_timestamp(253_402_300_799),
+            "9999-12-31 23:59:59 UTC"
+        );
+        // That's -1 as `i64`
+        assert_eq!(
+            super::format_log_timestamp(u64::MAX),
+            "1969-12-31 23:59:59 UTC"
+        );
+        // Out of range. chrono formatted years up to 262142, but no certificate holds them.
+        assert_eq!(
+            super::format_log_timestamp(253_402_300_800),
+            "1970-01-01 00:00:00 UTC"
+        );
+        assert_eq!(
+            super::format_log_timestamp(i64::MAX as u64),
+            "1970-01-01 00:00:00 UTC"
+        );
+    }
 
     // A self-signed cert generated once and reused by MockAcmeClient, since key generation
     // and signing are expensive in unoptimized builds and would otherwise dominate the

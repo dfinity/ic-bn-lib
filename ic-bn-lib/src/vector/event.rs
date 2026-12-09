@@ -1444,24 +1444,25 @@ mod test {
     fn test_encode_value_timestamp() {
         // `encode_value` splits a timestamp into whole seconds plus a positive
         // subsecond remainder, which also has to hold before the epoch.
+        // (RFC 3339 timestamp, seconds, nanos)
         let cases = [
-            (0, 0),
-            (1_700_000_000, 123_456_789),
-            // 1969-12-31T23:59:59.5Z
-            (-1, 500_000_000),
-            (-1_000_000, 1),
+            ("1970-01-01T00:00:00Z", 0, 0),
+            ("2023-11-14T22:13:20.123456789Z", 1_700_000_000, 123_456_789),
+            ("1969-12-31T23:59:59.5Z", -1, 500_000_000),
+            ("1969-12-20T10:13:20.000000001Z", -1_000_000, 1),
         ];
 
-        for (seconds, nanos) in cases {
-            let ts = chrono::DateTime::from_timestamp(seconds, nanos).unwrap();
+        for (rfc3339, seconds, nanos) in cases {
+            // The timestamp's type is inferred from `Value::Timestamp`
+            let ts = rfc3339.parse().unwrap();
             let v = crate::vector::encode_value(vrl::value::Value::Timestamp(ts));
             assert_eq!(
                 v.kind,
                 Some(value::Kind::Timestamp(prost_types::Timestamp {
                     seconds,
-                    nanos: nanos as i32,
+                    nanos
                 })),
-                "{ts} was encoded incorrectly"
+                "{rfc3339} was encoded incorrectly"
             );
             roundtrip(&v);
         }
