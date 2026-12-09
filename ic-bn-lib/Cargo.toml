@@ -105,7 +105,7 @@ rustls-platform-verifier = { workspace = true }
 scopeguard = { workspace = true }
 serde = { workspace = true }
 serde-saphyr = { workspace = true }
-serde_cbor = { workspace = true }
+serde_cbor_2 = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
 sev = { workspace = true, optional = true }

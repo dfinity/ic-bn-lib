@@ -790,8 +790,8 @@ mod test {
 
         (
             [(CONTENT_TYPE, "application/cbor")],
-            serde_cbor::to_vec(&TransportCallResponse::Replied {
-                certificate: serde_cbor::to_vec(&cert).unwrap(),
+            serde_cbor_2::to_vec(&TransportCallResponse::Replied {
+                certificate: serde_cbor_2::to_vec(&cert).unwrap(),
             })
             .unwrap(),
         )
@@ -801,7 +801,7 @@ mod test {
     fn cbor(response: &QueryResponse) -> Response {
         (
             [(CONTENT_TYPE, "application/cbor")],
-            serde_cbor::to_vec(response).unwrap(),
+            serde_cbor_2::to_vec(response).unwrap(),
         )
             .into_response()
     }
@@ -813,7 +813,7 @@ mod test {
         let update = path.ends_with("/call");
         let canister = path.rsplit('/').nth(1).unwrap_or_default().to_string();
 
-        let Ok(envelope) = serde_cbor::from_slice::<Envelope>(&body) else {
+        let Ok(envelope) = serde_cbor_2::from_slice::<Envelope>(&body) else {
             return (StatusCode::BAD_REQUEST, "not a CBOR envelope").into_response();
         };
 

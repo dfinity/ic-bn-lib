@@ -192,9 +192,10 @@ fn canister_ranges(
     cert: &Certificate,
     subnet_id: &Principal,
 ) -> Result<Vec<CanisterRange>, AgentError> {
+    // `InvalidCborData` holds serde_cbor's error type, which `custom` builds without naming it
     let parse = |v: &[u8]| {
-        serde_cbor::from_slice::<Vec<(Principal, Principal)>>(v)
-            .map_err(AgentError::InvalidCborData)
+        serde_cbor_2::from_slice::<Vec<(Principal, Principal)>>(v)
+            .map_err(|e| AgentError::InvalidCborData(serde::de::Error::custom(e)))
     };
 
     // The flat list is a single leaf, so it's either there in full or not at all.
@@ -342,8 +343,8 @@ mod test {
             certificate: Vec<u8>,
         }
 
-        serde_cbor::to_vec(&ReadStateResponse {
-            certificate: serde_cbor::to_vec(cert).unwrap(),
+        serde_cbor_2::to_vec(&ReadStateResponse {
+            certificate: serde_cbor_2::to_vec(cert).unwrap(),
         })
         .unwrap()
     }
@@ -413,7 +414,7 @@ mod test {
             (b"type".to_vec(), leaf(b"application".to_vec())),
         ]);
 
-        let ranges_cbor = serde_cbor::to_vec(&vec![(range_start, range_end)]).unwrap();
+        let ranges_cbor = serde_cbor_2::to_vec(&vec![(range_start, range_end)]).unwrap();
         let shard_tree = tree_of(vec![(b"shard".to_vec(), leaf(ranges_cbor))]);
 
         let tree = tree_of(vec![
@@ -474,7 +475,7 @@ mod test {
         };
 
         let ranges_tree = |range: (Principal, Principal)| {
-            let ranges_cbor = serde_cbor::to_vec(&vec![range]).unwrap();
+            let ranges_cbor = serde_cbor_2::to_vec(&vec![range]).unwrap();
             tree_of(vec![(b"shard".to_vec(), leaf(ranges_cbor))])
         };
 
@@ -690,7 +691,7 @@ mod test {
 
         // Shards are labeled by the first canister ID they contain
         let shard_leaf =
-            |ranges: &[(Principal, Principal)]| leaf(serde_cbor::to_vec(&ranges).unwrap());
+            |ranges: &[(Principal, Principal)]| leaf(serde_cbor_2::to_vec(&ranges).unwrap());
         let shard = |ranges: &[(Principal, Principal)]| {
             label(ranges[0].0.as_slice().to_vec(), shard_leaf(ranges))
         };
@@ -706,7 +707,7 @@ mod test {
             if let Some(r) = legacy_ranges {
                 inner.push((
                     b"canister_ranges".to_vec(),
-                    leaf(serde_cbor::to_vec(&r).unwrap()),
+                    leaf(serde_cbor_2::to_vec(&r).unwrap()),
                 ));
             }
 
@@ -780,6 +781,44 @@ mod test {
         assert_eq!(data.ranges, expected);
     }
 
+    #[tokio::test]
+    async fn fetch_subnet_data_reports_unreadable_ranges_as_invalid_cbor() {
+        let subnet_id = Principal::from_slice(&[0x03; 10]);
+
+        // A CBOR map where a list of ranges is expected, and a byte that starts no CBOR value
+        for (ranges, msg) in [
+            (vec![0xa0], "invalid type: map, expected a sequence"),
+            (vec![0xff], "unexpected code at offset 1"),
+        ] {
+            let state = tree_of(vec![
+                (
+                    b"subnet".to_vec(),
+                    tree_of(vec![(
+                        subnet_id.as_slice().to_vec(),
+                        tree_of(vec![
+                            (b"canister_ranges".to_vec(), leaf(ranges.clone())),
+                            (b"node".to_vec(), empty()),
+                            (b"public_key".to_vec(), leaf(vec![9, 9, 9])),
+                            (b"type".to_vec(), leaf(b"system".to_vec())),
+                        ]),
+                    )]),
+                ),
+                (b"time".to_vec(), leaf(leb128(now_ns()))),
+            ]);
+            let agent = agent_serving(state.clone(), state).await;
+            let err = agent.fetch_subnet_data(&subnet_id).await.unwrap_err();
+            assert!(
+                matches!(err, AgentError::InvalidCborData(_)),
+                "{ranges:?}: {err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid CBOR data, could not deserialize: {msg}"),
+                "{ranges:?}"
+            );
+        }
+    }
+
     #[test]
     fn parse_subnet_type_maps_all_types() {
         for (raw, expected) in [
@@ -815,7 +854,7 @@ mod test {
         let now = now_ns();
 
         let state = |subnet: Tree| {
-            let shard = leaf(serde_cbor::to_vec(&vec![range]).unwrap());
+            let shard = leaf(serde_cbor_2::to_vec(&vec![range]).unwrap());
             let shards = tree_of(vec![(range.0.as_slice().to_vec(), shard)]);
 
             tree_of(vec![
@@ -889,7 +928,7 @@ mod test {
         );
         let now = now_ns();
 
-        let ranges_leaf = leaf(serde_cbor::to_vec(&vec![range]).unwrap());
+        let ranges_leaf = leaf(serde_cbor_2::to_vec(&vec![range]).unwrap());
         let shards_of = |id: &Principal| {
             let shards = label(range.0.as_slice().to_vec(), ranges_leaf.clone());
             label(id.as_slice().to_vec(), shards)
