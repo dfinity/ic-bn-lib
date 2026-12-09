@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     fmt,
     net::IpAddr,
     num::{NonZeroU32, NonZeroUsize},
@@ -49,6 +49,7 @@ use crate::{
         client::Client,
         extract_authority, extract_host,
         headers::X_FORWARDED_HOST,
+        is_valid_request_target,
         middleware::{
             RemoteAddr,
             rate_limiter::{
@@ -362,8 +363,21 @@ pub fn has_dot_segments(path: &str) -> bool {
 
 /// Decodes all the percent-encoded bytes, leaves the malformed escapes as they are
 fn percent_decode(b: &[u8]) -> Vec<u8> {
-    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
+    percent_decode_except(b, &[])
+}
+
+/// Same as `percent_decode`, but leaves the escapes of the given bytes encoded, with the hex
+/// digits uppercased: so they're spelled the same however the client spelled them (`%3d` and
+/// `%3D` are the same byte), while the data isn't decoded any further.
+fn percent_decode_except(b: &[u8], keep: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(b.len());
+    percent_decode_into(&mut decoded, b, keep);
+    decoded
+}
+
+/// Same as `percent_decode_except`, but appends to the given buffer
+fn percent_decode_into(decoded: &mut Vec<u8>, b: &[u8], keep: &[u8]) {
+    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
 
     let mut i = 0;
     while i < b.len() {
@@ -371,7 +385,17 @@ fn percent_decode(b: &[u8]) -> Vec<u8> {
             && i + 2 < b.len()
             && let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2]))
         {
-            decoded.push((hi << 4) | lo);
+            let v = (hi << 4) | lo;
+            if keep.contains(&v) {
+                decoded.extend_from_slice(&[
+                    b'%',
+                    b[i + 1].to_ascii_uppercase(),
+                    b[i + 2].to_ascii_uppercase(),
+                ]);
+            } else {
+                decoded.push(v);
+            }
+
             i += 3;
             continue;
         }
@@ -379,8 +403,43 @@ fn percent_decode(b: &[u8]) -> Vec<u8> {
         decoded.push(b[i]);
         i += 1;
     }
+}
+
+/// Decodes the query like the form parsers see it: they split it into the fields on `&`,
+/// each field into the name & value on the first `=`, and decode those. So the encoded `&` and
+/// `=` in the names and the encoded `&` in the values are left encoded (as `%26` and `%3D`,
+/// see `percent_decode_except`), since they'd be taken for separators otherwise, while an `=`
+/// in a value is unambiguous.
+fn form_decode(query: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(query.len());
+
+    for (i, field) in query.split(|x| *x == b'&').enumerate() {
+        if i > 0 {
+            decoded.push(b'&');
+        }
+
+        let (name, value) = field
+            .iter()
+            .position(|x| *x == b'=')
+            .map_or((field, None), |i| (&field[..i], Some(&field[i + 1..])));
+
+        percent_decode_into(&mut decoded, name, b"&=");
+        if let Some(v) = value {
+            decoded.push(b'=');
+            percent_decode_into(&mut decoded, v, b"&");
+        }
+    }
 
     decoded
+}
+
+/// Returns `true` if any of the given bytes is percent-encoded in the value
+fn has_encoded(v: &[u8], bytes: &[u8]) -> bool {
+    let hex = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
+    v.windows(3).any(|x| match (x[0], hex(x[1]), hex(x[2])) {
+        (b'%', Some(hi), Some(lo)) => bytes.contains(&((hi << 4) | lo)),
+        _ => false,
+    })
 }
 
 /// Canonicalizes the host (without the port) like the domain resolution does it:
@@ -420,6 +479,21 @@ fn legacy_host<T>(req: &Request<T>) -> &str {
 /// Maximum number of the hosts a request can name (see `named_hosts`) if any rule matches
 /// on the host. More is unusual and would make matching expensive, so it's rejected.
 const MAX_NAMED_HOSTS: usize = 16;
+
+/// Maximum bytes in the spellings of the request's path & query that the rules could match
+/// (see `Ruleset::exceeds_spelling_budget`), more is rejected rather than matched in fewer
+/// spellings. Fits any URI up to 7 KiB however it's encoded, and any URI without `%` and `+`
+/// (`http` takes up to 64 KiB), while a short encoded one can't make matching expensive.
+const MAX_SPELLING_BYTES: usize = 512 * 1024;
+
+/// Maximum bytes that the rules match in all, in the spellings of the query beyond the query
+/// as received (the only one that the WAF matched before these), alone and with each path
+/// (see `Ruleset::exceeds_spelling_budget`): each rule matches them anew, so more rules
+/// leave room for fewer. More is rejected. That's about as much as a thousand rules match in
+/// an 8 KiB URI without encodings, which these spellings don't change. E.g. a 2 KiB query
+/// with `%` and `+` (but no encoded `&` and `=`) passes a thousand rules on the path, and a
+/// 7 KiB URI however it's encoded about ninety.
+const MAX_EXTRA_MATCHING_BYTES: usize = 32 * 1024 * 1024;
 
 /// Returns the hosts that the request names, as received: the elements of each
 /// `X-Forwarded-Host` value, each `Host` value and the URI authority.
@@ -476,20 +550,41 @@ struct Spellings<'a> {
 /// The legacy ones are what the WAF matched before these: the `Host` header or the URI host,
 /// and the path with the query. Both are needed since the router and the backends get the
 /// request as received, and the existing rulesets were written for the legacy spellings.
-/// Also the other hosts that the request names, and the decoded path, since a proxy forwards
-/// them as received, and the backends behind it could use or decode them.
+/// Also the other hosts that the request names, and the decoded path & query, since a proxy
+/// forwards them as received, and the backends behind it could use or decode them.
 ///
 /// The rules that block or rate-limit apply if any spelling matches, the rules that exempt
 /// from the later rules only if all of the required ones do. So compared to matching only
 /// the legacy spellings, no rule restricts less or exempts more, and the other spellings
 /// close the bypasses through the different spellings of the same host or path.
 ///
-/// Computed lazily and once per request, so that the rules share them.
+/// Computed lazily and once per request, so that the rules share them. The paths with the
+/// query are put together one at a time while matching, see `match_paths_with_query`.
 struct Target<'a, T> {
     req: &'a Request<T>,
     hosts: OnceCell<Spellings<'a>>,
     paths: OnceCell<Spellings<'a>>,
-    paths_with_query: OnceCell<Spellings<'a>>,
+    queries: OnceCell<Spellings<'a>>,
+    /// Each of `paths` with each of `queries`, as many as were needed so far
+    paths_with_query: RefCell<Vec<String>>,
+}
+
+/// Upper bound of the number of `Target::paths` of the path
+fn max_paths(path: &str) -> usize {
+    if path.contains('%') { 4 } else { 2 }
+}
+
+/// Upper bound of the number of `Target::queries` of the query
+fn max_queries(query: &str) -> usize {
+    // Each decoded as is and normalized
+    let decoded = if has_encoded(query.as_bytes(), b"&=") {
+        6
+    } else {
+        2
+    };
+
+    1 + usize::from(query.contains('%')) * (1 + decoded)
+        + usize::from(query.contains('+')) * decoded
 }
 
 impl<'a, T> Target<'a, T> {
@@ -498,7 +593,8 @@ impl<'a, T> Target<'a, T> {
             req,
             hosts: OnceCell::new(),
             paths: OnceCell::new(),
-            paths_with_query: OnceCell::new(),
+            queries: OnceCell::new(),
+            paths_with_query: RefCell::new(Vec::new()),
         }
     }
 
@@ -560,23 +656,103 @@ impl<'a, T> Target<'a, T> {
         })
     }
 
-    /// Same as `paths`, and each of them with the query as received
-    fn paths_with_query(&self) -> &Spellings<'a> {
-        self.paths_with_query.get_or_init(|| {
-            let paths = &self.paths().required;
-            let Some(query) = self.req.uri().query() else {
-                return Spellings {
-                    required: paths.clone(),
-                    other: vec![],
-                };
+    /// Query (empty if there's none) as received, and decoded: fully, like the form parsers see
+    /// it (see `form_decode`), and all but the encoded separators (`&` and `=`), the last two
+    /// only if there are any, and with the separators that are left encoded spelled in
+    /// uppercase (see `percent_decode_except`). The latter keeps an encoded `=` in a value,
+    /// which the form parsers decode, for the rules that expect it encoded (like `k=[^=&]*&`).
+    /// The decoded ones also with `+` as a space, like the form parsers do it. Each of them as
+    /// is and normalized
+    /// (see `decode_unreserved`), like `paths` does it: so the hex case doesn't matter, and
+    /// encoded twice is decoded for the unreserved characters. All of them are required:
+    /// the backends could decode the query in any of these ways.
+    fn queries(&self) -> &Spellings<'a> {
+        const SEPARATORS: &[u8] = b"&=";
+
+        self.queries.get_or_init(|| {
+            let query = self.req.uri().query().unwrap_or_default();
+            let mut required = vec![Cow::Borrowed(query)];
+            let has_separators = has_encoded(query.as_bytes(), SEPARATORS);
+
+            if let Cow::Owned(v) = decode_unreserved(query) {
+                required.push(Cow::Owned(v));
+            }
+
+            // Decoded as is and normalized
+            let mut push_decoded = |v: &str| {
+                let v = v.as_bytes();
+                let decoded = [
+                    Some(percent_decode(v)),
+                    has_separators.then(|| form_decode(v)),
+                    has_separators.then(|| percent_decode_except(v, SEPARATORS)),
+                ];
+
+                for v in decoded.into_iter().flatten() {
+                    let v = String::from_utf8_lossy(&v).into_owned();
+                    if let Cow::Owned(x) = decode_unreserved(&v) {
+                        required.push(Cow::Owned(x));
+                    }
+                    required.push(Cow::Owned(v));
+                }
             };
 
-            let with_query = paths.iter().map(|x| Cow::Owned(format!("{x}?{query}")));
+            if query.contains('%') {
+                push_decoded(query);
+            }
+
+            // Replaced before decoding, since an encoded `+` (`%2B`) isn't a space
+            if query.contains('+') {
+                push_decoded(&query.replace('+', " "));
+            }
+
             Spellings {
-                required: dedup(paths.iter().cloned().chain(with_query).collect()),
+                required: dedup(required),
                 other: vec![],
             }
         })
+    }
+
+    /// Matches the regex like `Match::spellings` against the required spellings that are
+    /// each of `paths`, and each of them with each of `queries` if there's a query.
+    /// Only until the outcome is known, since there can be as many as the paths times the
+    /// queries. The ones with the query are put together on first use and kept for the other
+    /// rules: so each is built at most once per request, however many rules there are, and
+    /// they're bounded by `MAX_SPELLING_BYTES` in all.
+    fn match_paths_with_query(&self, re: &Regex) -> Match {
+        let paths = &self.paths().required;
+        let queries: &[Cow<'_, str>] = if self.req.uri().query().is_some() {
+            &self.queries().required
+        } else {
+            &[]
+        };
+        let mut built = self.paths_with_query.borrow_mut();
+        let (mut any, mut all) = (false, true);
+
+        for (i, path) in paths.iter().enumerate() {
+            for j in 0..=queries.len() {
+                let matched = if j == 0 {
+                    re.is_match(path)
+                } else {
+                    // They're matched in the same order each time, so if this one isn't
+                    // built yet, it's the next one
+                    let k = i * queries.len() + j - 1;
+                    if k == built.len() {
+                        built.push(format!("{path}?{}", queries[j - 1]));
+                    }
+                    re.is_match(&built[k])
+                };
+
+                any |= matched;
+                all &= matched;
+
+                // Some match and some don't, which can't change
+                if any && !all {
+                    return Match::Partial;
+                }
+            }
+        }
+
+        if all { Match::Full } else { Match::No }
     }
 }
 
@@ -623,13 +799,29 @@ pub struct RequestMatcher {
     pub host: Option<Regex>,
     /// Matched against the normalized path (see `normalize_path`), the path as received
     /// and the fully decoded path (e.g. with `%2F` decoded to `/`), as is and normalized.
-    /// Unless there's a `query` matcher, also against the path with the query as received,
-    /// see `Target` for how these combine. E.g. `^/health$` doesn't exempt `/health?x`:
-    /// add a `query` matcher to match the path alone, like `^$` (no query) or `.*` (any).
+    /// Unless there's a `query` matcher, also against each of these with each spelling of
+    /// the query (see `query`), see `Target` for how these combine. E.g. `^/health$` doesn't
+    /// exempt `/health?x`: add a `query` matcher to match the path alone, like `^$` (no query)
+    /// or `.*` (any). Write the query part of such a rule like for `query`.
+    /// Requests whose target isn't an absolute path (see `is_valid_request_target`)
+    /// are rejected if any rule matches on the path or the host, and the ones with too many
+    /// bytes in all the spellings (see `MAX_SPELLING_BYTES`) if any matches on the path or query,
+    /// or too many for all the rules to match (see `MAX_EXTRA_MATCHING_BYTES`).
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub path: Option<Regex>,
-    /// Matched against the query string as received, without the leading `?`.
-    /// Requests without a query are matched as an empty string.
+    /// Matched against the query string without the leading `?`: as received, fully decoded
+    /// (e.g. `%3D` to `=`), decoded like the form parsers see it (the encoded `&` and `=` that
+    /// they take for data are left as they are), and decoded except all the encoded `&` and `=`.
+    /// Each as is and normalized like the path, and the decoded ones also with `+` as a space.
+    /// See `Target` for how these combine. Requests without a query are matched as an empty
+    /// string.
+    ///
+    /// Write the rules for the query as the form parsers see it, like `id=x%26y&debug=1=2`:
+    /// the names & values decoded, with an `=` in a value as is, and an `&` in a name or value
+    /// (or an `=` in a name) as `%26` (`%3D`), uppercase however the client spelled it.
+    /// A rule that expects some fields encoded and others decoded (e.g. `%3D` in one value
+    /// and `=` in another) can't be matched consistently, since a client can encode each
+    /// field either way.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub query: Option<Regex>,
     #[serde_as(as = "Option<Vec<DisplayFromStr>>")]
@@ -689,22 +881,23 @@ impl RequestMatcher {
 
         // Check if path matches
         if let Some(v) = &self.path {
-            let paths = if self.query.is_none() {
-                target.paths_with_query()
+            let matched = if self.query.is_none() {
+                target.match_paths_with_query(v)
             } else {
-                target.paths()
+                Match::spellings(v, target.paths())
             };
-            result = result.min(Match::spellings(v, paths));
+            result = result.min(matched);
             if result == Match::No {
                 return result;
             }
         }
 
         // Check if query matches
-        if let Some(v) = &self.query
-            && !v.is_match(req.uri().query().unwrap_or_default())
-        {
-            return Match::No;
+        if let Some(v) = &self.query {
+            result = result.min(Match::spellings(v, target.queries()));
+            if result == Match::No {
+                return result;
+            }
         }
 
         // Check if country code matches
@@ -1181,6 +1374,51 @@ impl Ruleset {
         self.request_matchers().any(|x| x.host.is_some())
     }
 
+    /// Returns `true` if the spellings of the request's path & query (see `Target`) that a rule
+    /// could match have more than `MAX_SPELLING_BYTES`, if any of the rules matches on them.
+    /// Or if the rules would match more than `MAX_EXTRA_MATCHING_BYTES` in the spellings of
+    /// the query other than the one as received, each rule in all of those it matches on.
+    /// Estimated from above without computing them: each spelling has at most as many bytes
+    /// as the path or the query as received.
+    fn exceeds_spelling_budget<B>(&self, req: &Request<B>) -> bool {
+        let (path, query) = (req.uri().path(), req.uri().query());
+        let (n_paths, n_queries) = (max_paths(path), query.map_or(1, max_queries));
+        let with_query =
+            |n_queries| query.map_or(0, |x| n_paths * n_queries * (path.len() + 1 + x.len()));
+
+        // The rules on the path with a query matcher, on the query, and on the path without one,
+        // which is matched with each query too (see `RequestMatcher::matches`)
+        let paths = n_paths * path.len();
+        let queries = n_queries * query.map_or(0, str::len);
+        let paths_with_query = paths + with_query(n_queries);
+
+        // Then it doesn't matter which of them the rules match, or how many rules there are:
+        // the query is only matched as received
+        if paths + queries + paths_with_query <= MAX_SPELLING_BYTES && n_queries == 1 {
+            return false;
+        }
+
+        let (mut path_rules, mut query_rules, mut path_with_query_rules) = (0usize, 0usize, 0usize);
+        for v in self.request_matchers() {
+            path_rules += usize::from(v.path.is_some() && v.query.is_some());
+            query_rules += usize::from(v.query.is_some());
+            path_with_query_rules += usize::from(v.path.is_some() && v.query.is_none());
+        }
+
+        let any = |rules: usize| usize::from(rules > 0);
+        let spellings = any(path_rules) * paths
+            + any(query_rules) * queries
+            + any(path_with_query_rules) * paths_with_query;
+
+        // The other spellings of the query, alone and with each path
+        let extra_queries = (n_queries - 1) * query.map_or(0, str::len);
+        let extra_matching = query_rules
+            .saturating_mul(extra_queries)
+            .saturating_add(path_with_query_rules.saturating_mul(with_query(n_queries - 1)));
+
+        spellings > MAX_SPELLING_BYTES || extra_matching > MAX_EXTRA_MATCHING_BYTES
+    }
+
     /// Evaluate given request against ruleset
     fn evaluate_request<B>(&self, req: &Request<B>) -> Decision {
         // Paths with dot-segments can't be matched unambiguously: the router and the backends
@@ -1190,9 +1428,21 @@ impl Ruleset {
             return Decision::Block(StatusCode::BAD_REQUEST);
         }
 
+        // Neither can the targets that aren't absolute paths (see `is_valid_request_target`):
+        // e.g. `*` with `GET`, or an HTTP/2 `:path` of `http://other-host/admin` that a backend
+        // could take for an absolute URI, with a host & path that none of the spellings has.
+        if !is_valid_request_target(req) && (self.has_path_rules() || self.has_host_rules()) {
+            return Decision::Block(StatusCode::BAD_REQUEST);
+        }
+
         // Each of these is matched, see `Target`
         if named_hosts(req).nth(MAX_NAMED_HOSTS).is_some() && self.has_host_rules() {
             return Decision::Block(StatusCode::BAD_REQUEST);
+        }
+
+        // Each of these too, so too many bytes in them are rejected
+        if self.exceeds_spelling_budget(req) {
+            return Decision::Block(StatusCode::URI_TOO_LONG);
         }
 
         let Some(v) = &self.requests else {
@@ -3126,6 +3376,225 @@ mod test {
         assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
     }
 
+    /// Builds the URI like hyper does it from an HTTP/2 `:path`: with the `:scheme` and the
+    /// `:authority`, or alone if there's no `:authority`
+    fn h2_uri(path: &str, authority: Option<&str>) -> http::Uri {
+        let mut parts = http::uri::Parts::default();
+        if let Some(v) = authority {
+            parts.scheme = Some(http::uri::Scheme::HTTPS);
+            parts.authority = Some(v.parse().unwrap());
+        }
+        parts.path_and_query = Some(path.parse().unwrap());
+        http::Uri::from_parts(parts).unwrap()
+    }
+
+    fn request_with_target(version: Version, method: Method, uri: http::Uri) -> Request<()> {
+        Request::builder()
+            .version(version)
+            .method(method)
+            .uri(uri)
+            .header(HOST, "public.example.com")
+            .body(())
+            .unwrap()
+    }
+
+    /// The request targets other than absolute paths that hyper serves
+    fn non_origin_form_targets() -> Vec<(Version, Method, http::Uri)> {
+        vec![
+            (Version::HTTP_11, Method::GET, http::Uri::from_static("*")),
+            (Version::HTTP_11, Method::POST, http::Uri::from_static("*")),
+            // Authority-form
+            (
+                Version::HTTP_11,
+                Method::GET,
+                http::Uri::from_static("admin.example.com:443"),
+            ),
+            (
+                Version::HTTP_11,
+                Method::GET,
+                http::Uri::from_static("admin"),
+            ),
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("*", Some("public.example.com")),
+            ),
+            (Version::HTTP_2, Method::POST, h2_uri("*", None)),
+            // Empty path, also with an extended `CONNECT` (it has a `:path`)
+            (Version::HTTP_2, Method::GET, h2_uri("#admin", None)),
+            (Version::HTTP_2, Method::CONNECT, h2_uri("#admin", None)),
+            // Only a query, that `http` reports with the path `/`
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("?admin", Some("public.example.com")),
+            ),
+            (Version::HTTP_11, Method::GET, h2_uri("?admin", None)),
+        ]
+    }
+
+    #[test]
+    fn test_ruleset_rejects_non_origin_form() {
+        // Targets other than absolute paths are rejected if any rule matches on the path
+        // or the host
+        for ruleset in [
+            json!({ "requests": [{ "match": { "path": "^/admin" }, "action": "block" }] }),
+            json!({ "requests": [{ "match": { "path": "^/$" }, "action": "block" }] }),
+            json!({
+                "requests": [{ "match": { "host": "^admin\\.example\\.com$" }, "action": "block" }]
+            }),
+            json!({
+                "responses": [{
+                    "match_req": { "path": "^/admin" },
+                    "match_resp": { "status": ["500"] },
+                    "action": "block"
+                }]
+            }),
+        ] {
+            let ruleset: Ruleset = serde_json::from_value(ruleset).unwrap();
+
+            for (version, method, uri) in non_origin_form_targets() {
+                let req = request_with_target(version, method.clone(), uri.clone());
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    Decision::Block(StatusCode::BAD_REQUEST),
+                    "{version:?} {method} {uri}"
+                );
+            }
+
+            for (version, method, uri) in [
+                (
+                    Version::HTTP_11,
+                    Method::GET,
+                    http::Uri::from_static("/public"),
+                ),
+                (
+                    Version::HTTP_2,
+                    Method::GET,
+                    h2_uri("/public", Some("public.example.com")),
+                ),
+                // The asterisk-form is for `OPTIONS`
+                (
+                    Version::HTTP_11,
+                    Method::OPTIONS,
+                    http::Uri::from_static("*"),
+                ),
+                (
+                    Version::HTTP_2,
+                    Method::OPTIONS,
+                    h2_uri("*", Some("public.example.com")),
+                ),
+                // The authority-form is for `CONNECT`
+                (
+                    Version::HTTP_11,
+                    Method::CONNECT,
+                    http::Uri::from_static("public.example.com:443"),
+                ),
+                (
+                    Version::HTTP_2,
+                    Method::CONNECT,
+                    http::Uri::from_static("public.example.com:443"),
+                ),
+            ] {
+                let req = request_with_target(version, method.clone(), uri.clone());
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    Decision::Pass,
+                    "{version:?} {method} {uri}"
+                );
+            }
+        }
+
+        // `CONNECT` is matched on the host it names
+        let ruleset: Ruleset = serde_json::from_value(json!({
+            "requests": [{ "match": { "host": "^admin\\.example\\.com$" }, "action": "block" }]
+        }))
+        .unwrap();
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            let req = request_with_target(
+                version,
+                Method::CONNECT,
+                http::Uri::from_static("admin.example.com:443"),
+            );
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                Decision::Block(StatusCode::FORBIDDEN),
+                "{version:?}"
+            );
+        }
+
+        // Without path or host rules they're evaluated as usual
+        let ruleset: Ruleset = serde_json::from_value(
+            json!({ "requests": [{ "match": { "methods": ["PUT"] }, "action": "block" }] }),
+        )
+        .unwrap();
+        for (version, method, uri) in non_origin_form_targets() {
+            let req = request_with_target(version, method.clone(), uri.clone());
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                Decision::Pass,
+                "{version:?} {method} {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_waf_non_origin_form_with_router() {
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::from_pointee(
+                parse_ruleset(b"requests:\n- match:\n    path: ^/admin(/|$)\n  action: block\n")
+                    .unwrap(),
+            )),
+            None,
+            Duration::ZERO,
+            false,
+        );
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let mut router = Router::new()
+            .fallback(move || {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                async { "handler" }
+            })
+            .layer(layer);
+
+        let mut cases = vec![
+            (
+                Version::HTTP_11,
+                Method::GET,
+                http::Uri::from_static("/public"),
+                StatusCode::OK,
+            ),
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("/public", Some("public.example.com")),
+                StatusCode::OK,
+            ),
+            (
+                Version::HTTP_2,
+                Method::GET,
+                h2_uri("/admin", Some("public.example.com")),
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+        for (version, method, uri) in non_origin_form_targets() {
+            cases.push((version, method, uri, StatusCode::BAD_REQUEST));
+        }
+
+        for (version, method, uri, status) in cases {
+            let (parts, ()) =
+                request_with_target(version, method.clone(), uri.clone()).into_parts();
+            let req = Request::from_parts(parts, Body::empty());
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{version:?} {method} {uri}");
+        }
+
+        // Only `/public` got through
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn test_waf_path_rules_with_router() {
         use axum::routing::get;
@@ -3860,6 +4329,241 @@ mod test {
     }
 
     #[test]
+    fn test_spelling_budget() {
+        // Every spelling of the query differs (see `max_queries`)
+        let encoded = "a%3Db=%2561%26%3Dx+y&";
+        // 42 KB, in 14 spellings
+        let oversized = encoded.repeat(2000);
+        // 10 KB in 4 spellings, with a 1.5 KB query in 14
+        let (path, query) = (
+            format!("/{}", "a%2561%2F/".repeat(1000)),
+            "x=%2561+%26%3d&".repeat(100),
+        );
+
+        // (rule, path & query, whether it's rejected)
+        for (matcher, uri, rejected) in [
+            ("query: ^admin", format!("/?{oversized}"), true),
+            ("path: ^/admin", format!("/?{oversized}"), true),
+            (
+                "path: ^/admin\n    query: ^admin",
+                format!("/?{oversized}"),
+                true,
+            ),
+            // Without rules on the path or the query
+            ("host: ^admin", format!("/?{oversized}"), false),
+            ("methods: [POST]", format!("/?{oversized}"), false),
+            // Only the rules on the path without a query matcher match each path with the query
+            ("path: ^/admin", format!("{path}?{query}"), true),
+            ("query: ^admin", format!("{path}?{query}"), false),
+            (
+                "path: ^/admin\n    query: ^admin",
+                format!("{path}?{query}"),
+                false,
+            ),
+            // A long query without encodings, or a shorter one with all of them
+            (
+                "path: ^/admin",
+                format!("/foo?{}", "k=v&".repeat(15000)),
+                false,
+            ),
+            (
+                "query: ^admin",
+                format!("/foo?{}", "k=v&".repeat(15000)),
+                false,
+            ),
+            (
+                "path: ^/admin",
+                format!("/%66oo?{}", encoded.repeat(300)),
+                false,
+            ),
+        ] {
+            let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                let req = request_with_query(version, &uri);
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    if rejected {
+                        Decision::Block(StatusCode::URI_TOO_LONG)
+                    } else {
+                        Decision::Pass
+                    },
+                    "{matcher} {version:?} {}",
+                    uri.len()
+                );
+            }
+        }
+
+        // 7 KiB however it's encoded, with rules on each of the spellings
+        let ruleset = parse_ruleset(
+            b"requests:
+- match:
+    path: ^/admin
+  action: block
+- match:
+    query: ^admin
+  action: block
+- match:
+    path: ^/admin
+    query: ^admin
+  action: block
+",
+        )
+        .unwrap();
+        let uri = format!("/%66oo?{}", encoded.repeat(341));
+        assert_eq!(uri.len(), 7 * 1024);
+        let req = request_with_query(Version::HTTP_11, &uri);
+        assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
+
+        // Each rule matches the spellings anew, so the ones beyond the query as received are
+        // bounded across the rules too
+        let rules = |n: usize, matcher: &str| {
+            let mut yaml = String::from("requests:\n");
+            for i in 0..n {
+                yaml += &format!("- match:\n    {matcher}{i}\n  action: block\n");
+            }
+            parse_ruleset(yaml.as_bytes()).unwrap()
+        };
+
+        // (rules, path & query, whether it's rejected)
+        for (ruleset, uri, rejected) in [
+            // 6.7 KiB, in about 50 paths with the query
+            (
+                rules(1000, "path: ^/admin"),
+                format!("//%2561%2f/?{}", encoded.repeat(320)),
+                true,
+            ),
+            (
+                rules(80, "path: ^/admin"),
+                format!("//%2561%2f/?{}", encoded.repeat(320)),
+                false,
+            ),
+            (
+                rules(1000, "query: ^admin"),
+                format!("//%2561%2f/?{}", encoded.repeat(320)),
+                true,
+            ),
+            (
+                rules(1000, "path: ^/admin\n    query: ^admin"),
+                format!("//%2561%2f/?{}", encoded.repeat(320)),
+                true,
+            ),
+            // A query with `%` and `+`, but no encoded separators
+            (
+                rules(1000, "path: ^/admin"),
+                format!("/search?{}", "q=caf%C3%A9+au+lait&".repeat(100)),
+                false,
+            ),
+            // Without encodings, the query is only matched as received
+            (
+                rules(1000, "path: ^/admin"),
+                format!("/%61/?{}", "k=v&".repeat(15000)),
+                false,
+            ),
+        ] {
+            let req = request_with_query(Version::HTTP_11, &uri);
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                if rejected {
+                    Decision::Block(StatusCode::URI_TOO_LONG)
+                } else {
+                    Decision::Pass
+                },
+                "{} {}",
+                uri.len(),
+                ruleset.requests.as_ref().map_or(0, Vec::len)
+            );
+        }
+    }
+
+    #[test]
+    fn test_max_spellings() {
+        // The estimates of `Ruleset::exceeds_spelling_budget` are upper bounds
+        for query in [
+            "",
+            "a=b",
+            "a=%62",
+            "a=b+c",
+            "a=%62+c",
+            "a%3Db=%2561%26%3Dx+y",
+            "k=a%3Db&%2564ebug=1%3d2",
+            "x=%FF%E2%82+%26",
+            "%%%2+%2B+",
+        ] {
+            let req = Request::builder()
+                .uri(format!("/?{query}"))
+                .body(())
+                .unwrap();
+            let target = Target::new(&req);
+            let v = &target.queries().required;
+            assert!(v.len() <= max_queries(query), "{query}: {v:?}");
+            assert!(v.iter().all(|x| x.len() <= query.len()), "{query}: {v:?}");
+        }
+
+        for path in [
+            "/",
+            "/a//b",
+            "/a/./b/..",
+            "/%61",
+            "/a%2Fb/%2e%2E/c",
+            "/%FF%E2%82",
+            "/%2561",
+        ] {
+            let req = Request::builder().uri(path).body(()).unwrap();
+            let target = Target::new(&req);
+            let v = &target.paths().required;
+            assert!(v.len() <= max_paths(path), "{path}: {v:?}");
+            assert!(v.iter().all(|x| x.len() <= path.len()), "{path}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn test_match_paths_with_query() {
+        // Same as matching each path, and each with each query, like `Match::spellings` does it
+        for uri in [
+            "/admin",
+            "/admin?",
+            "/admin?x=1",
+            "//admin?%61=1",
+            "/%61dmin?a%3Db=%2561%26%3Dx+y",
+            "/public?admin",
+        ] {
+            let req = Request::builder().uri(uri).body(()).unwrap();
+            let target = Target::new(&req);
+
+            let paths = &target.paths().required;
+            let mut with_query = vec![];
+            if req.uri().query().is_some() {
+                for (path, query) in paths.iter().cartesian_product(&target.queries().required) {
+                    with_query.push(format!("{path}?{query}"));
+                }
+            }
+            let spellings = Spellings {
+                required: paths
+                    .iter()
+                    .cloned()
+                    .chain(with_query.iter().cloned().map(Cow::Owned))
+                    .collect(),
+                other: vec![],
+            };
+
+            // The rules share the paths with the query: each is built once, as needed
+            for re in ["^/admin", "^/admin$", "admin", "=1", "^$", ".*", "a b", "x"] {
+                let re = Regex::new(re).unwrap();
+                assert_eq!(
+                    target.match_paths_with_query(&re),
+                    Match::spellings(&re, &spellings),
+                    "{uri} {re}"
+                );
+
+                let built = target.paths_with_query.borrow();
+                assert_eq!(*built, with_query[..built.len()], "{uri} {re}");
+            }
+        }
+    }
+
+    #[test]
     fn test_request_matcher_query() {
         let rule = RequestMatcher {
             host: None,
@@ -3878,6 +4582,366 @@ mod test {
         for uri in ["/foo", "/foo?", "/foo?debug=0", "/bar?debug=1"] {
             let req = Request::builder().uri(uri).body("").unwrap();
             assert!(!rule.evaluate(&req), "{uri}");
+        }
+    }
+
+    /// Request with the given path & query, as HTTP/1.1 (origin-form) or HTTP/2
+    fn request_with_query(version: Version, path_and_query: &str) -> Request<()> {
+        let uri = if version == Version::HTTP_2 {
+            format!("https://example.com{path_and_query}")
+        } else {
+            path_and_query.to_string()
+        };
+
+        Request::builder()
+            .version(version)
+            .uri(uri)
+            .body(())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_query_decoded() {
+        // Every spelling that a backend could decode to `debug=1`
+        let debug = [
+            "debug=1",
+            "a=b&debug=1&c=d",
+            "%64ebug=1",
+            "debug=%31",
+            "%64%65%62%75%67%3D%31",
+            "%64%65%62%75%67%3d%31",
+            "debug%3D1",
+            "debug%3d1",
+            "a=b&de%62ug=1",
+            // Encoded twice, like the path is matched
+            "%2564ebug=1",
+            "debug=%2531",
+            "%2564%2565%2562%2575%2567=%2531",
+        ];
+
+        // A backend could decode to something else
+        let other = [
+            "debug=0",
+            "debug=%30",
+            "debug=10",
+            "xdebug=1",
+            "de%2Bbug=1",
+            "%2564ebug=0",
+        ];
+
+        let rulesets = [
+            "query: (^|&)debug=1(&|$)",
+            // The legacy path with the query
+            "path: ^/foo\\?(.*&)?debug=1(&|$)",
+        ];
+
+        for matcher in rulesets {
+            let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                for query in debug {
+                    let req = request_with_query(version, &format!("/foo?{query}"));
+                    assert_eq!(
+                        ruleset.evaluate_request(&req),
+                        Decision::Block(StatusCode::FORBIDDEN),
+                        "{matcher} {version:?} {query}"
+                    );
+                }
+
+                for query in other {
+                    let req = request_with_query(version, &format!("/foo?{query}"));
+                    assert_eq!(
+                        ruleset.evaluate_request(&req),
+                        Decision::Pass,
+                        "{matcher} {version:?} {query}"
+                    );
+                }
+            }
+        }
+
+        // `+` is a space for the form parsers, while `%2B` is a `+`
+        for (matcher, query, applies) in [
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+bar", true),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo%20bar", true),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+%62ar", true),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo%2Bbar", false),
+            ("query: (^|&)q=foo\\+bar(&|$)", "q=foo+bar", true),
+            ("query: (^|&)q=foo\\+bar(&|$)", "q=foo%2bbar", true),
+            ("query: (^|&)q=foo\\+bar(&|$)", "q=foo%20bar", false),
+            // With `+` as a space and encoded twice, like the path is matched
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+%2562ar", true),
+            (
+                "query: (^|&)q=foo bar(&|$)",
+                "q=%2566oo+%2562%2561%2572",
+                true,
+            ),
+            ("query: (^|&)q=foo bar(&|$)", "q=foo+%2562az", false),
+            // The legacy path with the query
+            ("path: ^/foo\\?q=foo bar$", "q=foo+bar", true),
+            ("path: ^/foo\\?q=foo bar$", "q=foo+%2562ar", true),
+            ("path: ^/foo\\?q=foo bar$", "q=%2566oo+%2562ar", true),
+            ("path: ^/foo\\?q=foo bar$", "q=foo+%2562az", false),
+            // Encoded separators are data for the form parsers, which split the query before
+            // decoding the names & values: `id` is `x&y` and `debug` is `1/2` here
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "id=x%26y&%64ebug=1%2F2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "%69d=x%26y&debug=%31%2f2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "id=x%26y&%2564ebug=1%2F2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1/2$'",
+                "id=x%26y%26%64ebug=1%2F2",
+                false,
+            ),
+            ("query: '^k=[^=&]*&debug=1$'", "k=a%3Db&%64ebug=1", true),
+            ("query: '^k=[^=&]*&debug=1$'", "k=a%3Db%26debug=1", false),
+            ("query: '^q=[^&]*&debug=1 2$'", "q=a%26b&%64ebug=1+2", true),
+            // The legacy path with the query
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1/2$'",
+                "id=x%26y&%64ebug=1%2F2",
+                true,
+            ),
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1/2$'",
+                "id=x%26y%26%64ebug=1%2F2",
+                false,
+            ),
+            (
+                "path: '^/foo\\?q=[^&]*&debug=1 2$'",
+                "q=a%26b&%64ebug=1+2",
+                true,
+            ),
+            // Mixed: the form parsers take an encoded `&` for data, and `=` in a value too
+            (
+                "query: '^id=[^&]*&debug=1=2$'",
+                "id=x%26y&%64ebug=1%3D2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1=2$'",
+                "%69d=x%26y&%2564ebug=1%3d2",
+                true,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1=2$'",
+                "id=x%26y%26%64ebug=1%3D2",
+                false,
+            ),
+            (
+                "query: '^id=[^&]*&debug=1=2 3$'",
+                "id=x%26y&%64ebug=1%3D2+3",
+                true,
+            ),
+            // ... but an `=` in a name for a separator
+            (
+                "query: '^a%3Db=x=y&debug=1$'",
+                "a%3Db=x%3Dy&%64ebug=1",
+                true,
+            ),
+            // Only all but the encoded separators decoded, and normalized, has `k=a%3Db&debug=1`
+            ("query: '^k=[^=&]*&debug=1$'", "k=a%3Db&%2564ebug=1", true),
+            // The hex case doesn't matter for the rules with encoded characters
+            ("query: ^q=a%2Fb$", "q=a%2fb", true),
+            ("query: ^q=a%2Fb$", "q=%61%2fb", true),
+            ("query: ^q=a%2Fb$", "q=a%2fc", false),
+            // Also for the separators left encoded, while an encoded `%` in the data stays one:
+            // the name is `a=b` & the value `%61` in both
+            ("query: ^a%3Db=%61$", "a%3Db=%2561", true),
+            ("query: ^a%3Db=%61$", "a%3db=%2561", true),
+            ("query: ^a%3Db=%61$", "a%3db=%2562", false),
+            ("query: '^k=a%3Db&x=%31$'", "k=a%3db&x=%2531", true),
+            // The legacy path with the query
+            ("path: ^/foo\\?a%3Db=%61$", "a%3db=%2561", true),
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1=2$'",
+                "id=x%26y&%64ebug=1%3D2",
+                true,
+            ),
+            (
+                "path: '^/foo\\?id=[^&]*&debug=1=2$'",
+                "id=x%26y%26%64ebug=1%3D2",
+                false,
+            ),
+            (
+                "path: '^/foo\\?a%3Db=x=y&debug=1$'",
+                "a%3Db=x%3Dy&%64ebug=1",
+                true,
+            ),
+            ("path: ^/foo\\?q=a%2Fb$", "q=a%2fb", true),
+        ] {
+            let yaml = format!("requests:\n- match:\n    {matcher}\n  action: block\n");
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+            let req = request_with_query(Version::HTTP_11, &format!("/foo?{query}"));
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                if applies {
+                    Decision::Block(StatusCode::FORBIDDEN)
+                } else {
+                    Decision::Pass
+                },
+                "{matcher} {query}"
+            );
+        }
+
+        // The decoded query is paired with each spelling of the path
+        let ruleset =
+            parse_ruleset(b"requests:\n- match:\n    path: ^/login\\?admin=1$\n  action: block\n")
+                .unwrap();
+        for uri in [
+            "/login?%61dmin=1",
+            "/login?admin%3D1",
+            "/login?admin=%31",
+            "/login?%2561dmin=1",
+            "/%6Cogin?%61dmin=1",
+            "//login?admin%3d1",
+            "/log%69n?admin=%2531",
+        ] {
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                let req = request_with_query(version, uri);
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    Decision::Block(StatusCode::FORBIDDEN),
+                    "{version:?} {uri}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_query_decoded_rate_limit() {
+        let ruleset = parse_ruleset(
+            b"requests:
+- match:
+    query: (^|&)canisterId=aaaaa-aa(&|$)
+  action: limit:global:3/1h
+- match: {}
+  action: block
+",
+        )
+        .unwrap();
+
+        for (uri, decision) in [
+            ("/?canisterId=aaaaa-aa", Some(Decision::Pass)),
+            // Charged, but not exempted from the later rules
+            (
+                "/?canisterId=%61aaaa-aa",
+                Some(Decision::Block(StatusCode::FORBIDDEN)),
+            ),
+            (
+                "/?canisterId%3Daaaaa-aa",
+                Some(Decision::Block(StatusCode::FORBIDDEN)),
+            ),
+            // So the limit is reached in every spelling
+            ("/?canisterId=aaaaa-aa", None),
+            ("/?%63anisterId=aaaaa%2Daa", None),
+            ("/?canisterId=%2561aaaa-aa", None),
+        ] {
+            let req = request_with_query(Version::HTTP_11, uri);
+            let result = ruleset.evaluate_request(&req);
+            match decision {
+                Some(v) => assert_eq!(result, v, "{uri}"),
+                None => assert!(matches!(result, Decision::Throttle(_)), "{uri}: {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_query_decoded_exemptions() {
+        // Exemptions need every spelling of the query to match,
+        // so decoding can only make them apply to fewer requests
+        for (matcher, uri, applies) in [
+            ("query: ^safe=1$", "/?safe=1", true),
+            ("query: ^safe=1$", "/?safe=%31", false),
+            ("query: ^safe=1$", "/?saf%65=1", false),
+            ("query: ^safe=1$", "/?safe%3D1", false),
+            ("query: ^safe=1$", "/?safe=%2531", false),
+            ("query: ^$", "/", true),
+            ("query: ^$", "/?", true),
+            ("query: .*", "/?x=%31&y=a+b", true),
+            // Match as received, but not decoded
+            ("query: '^id=[^&]*$'", "/?id=x", true),
+            ("query: '^id=[^&]*$'", "/?id=x%26admin%3D1", false),
+            ("query: '^q=[^ ]*$'", "/?q=a%2Bb", true),
+            ("query: '^q=[^ ]*$'", "/?q=a+b", false),
+            // With `+` as a space and encoded twice: exempted only if every spelling matches,
+            // including the one with `+` as a space normalized (`q=foo bar`)
+            (
+                "query: '^q=foo[+ ](?:%2562|%62|b)ar$'",
+                "/?q=foo+%2562ar",
+                true,
+            ),
+            ("query: '^q=foo(?:\\+.*| %.*)$'", "/?q=foo+%2562ar", false),
+            ("query: '^q=[^ ]*$'", "/?q=foo+%2562ar", false),
+            // With encoded separators: every spelling has to match, including the one that
+            // keeps them encoded (`a=%261`)
+            ("query: .*", "/?id=x%26y&%64ebug=1%2F2", true),
+            ("query: '^id=x(?:%26|&)y$'", "/?id=x%26y", true),
+            ("query: '^a=(?:&1|%26%31)$'", "/?a=%26%31", false),
+            // ... and the one the form parsers see (`a=%26=`)
+            ("query: '^a=(?:%26%3D|&=|%26=)$'", "/?a=%26%3D", true),
+            ("query: '^a=(?:%26%3D|&=)$'", "/?a=%26%3D", false),
+            // ... and the normalized one (`q=a%2Fb`)
+            ("query: '(?i)^q=(?:a%2fb|a/b)$'", "/?q=a%2fb", true),
+            ("query: '^q=(?:a%2fb|a/b)$'", "/?q=a%2fb", false),
+            // The legacy path with the query
+            ("path: '^/a(?:\\?id=x(?:%26|&)y)?$'", "/a?id=x%26y", true),
+            ("path: '^/a(?:\\?a=(?:&1|%26%31))?$'", "/a?a=%26%31", false),
+            ("path: '^/a(?:\\?a=(?:%26%3D|&=))?$'", "/a?a=%26%3D", false),
+            ("path: '^/a(?:\\?q=(?:a%2fb|a/b))?$'", "/a?q=a%2fb", false),
+            ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=1", true),
+            ("path: ^/admin(?:\\?safe=1)?$", "/admin?safe=%31", false),
+            ("path: '^/admin(?:\\?id=[^&]*)?$'", "/admin?id=x", true),
+            (
+                "path: '^/admin(?:\\?id=[^&]*)?$'",
+                "/admin?id=x%26admin%3D1",
+                false,
+            ),
+        ] {
+            let req = request_with_query(Version::HTTP_11, uri);
+
+            // An exemption followed by a catch-all block, and an allowed rate limit likewise
+            for action in ["pass", "limit:global:1000/1h"] {
+                let yaml = format!(
+                    "requests:\n- match:\n    {matcher}\n  action: {action}\n- match: {{}}\n  action: block\n"
+                );
+                let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    if applies {
+                        Decision::Pass
+                    } else {
+                        Decision::Block(StatusCode::FORBIDDEN)
+                    },
+                    "{action} {matcher} {uri}"
+                );
+            }
+
+            // Response exemptions too
+            let yaml = format!(
+                "responses:\n- match_req:\n    {matcher}\n  match_resp: {{}}\n  action: pass\n- match_resp: {{}}\n  action: block\n"
+            );
+            let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+            assert_eq!(
+                ruleset.evaluate_response(&req, &Response::new(())),
+                if applies {
+                    Decision::Pass
+                } else {
+                    Decision::Block(StatusCode::FORBIDDEN)
+                },
+                "response {matcher} {uri}"
+            );
         }
     }
 
