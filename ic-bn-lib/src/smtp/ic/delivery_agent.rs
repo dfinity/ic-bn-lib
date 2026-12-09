@@ -1412,22 +1412,6 @@ impl IcSmtpDeliveryAgent {
             )
             .await;
 
-        // A destination refused for a stalled upload makes the sender retry the
-        // whole message, until the penalty is over: so it's sent to none of them,
-        // or each retry would deliver it to the others once more. Only the
-        // refused ones go on, for their metrics & notifications.
-        let destinations = if destinations
-            .iter()
-            .any(|(_, _, route)| matches!(route, Route::Stalled))
-        {
-            destinations
-                .into_iter()
-                .filter(|(_, _, route)| matches!(route, Route::Stalled))
-                .collect()
-        } else {
-            destinations
-        };
-
         let meta = Arc::new(meta);
 
         // Deliver the message to all relevant canisters concurrently
@@ -1451,7 +1435,8 @@ impl IcSmtpDeliveryAgent {
             .unwrap_or(Ok(()))
     }
 
-    /// Decides how each destination canister will receive this message (single-call, chunked etc)
+    /// Decides how each destination canister will receive this message (single-call, chunked etc).
+    /// If any is refused for a stalled upload, only those are returned.
     async fn plan_destinations(
         &self,
         mapping: &AHashMap<Principal, Destination>,
@@ -1471,41 +1456,58 @@ impl IcSmtpDeliveryAgent {
             too_big(envelope) && self.stalled_canisters.contains(smtp)
         };
 
-        // Envelope and capabilities for each destination.
-        let mut prepared = Vec::with_capacity(mapping.len());
-        for dest in mapping.values() {
-            let envelope = Envelope {
-                from: mail_from.clone().into(),
-                to: dest.rcpts.iter().map(Into::into).collect(),
-            };
-
-            // Without asking for its capabilities: if that failed, it would be taken
-            // for a canister that can't take the message at all
-            let caps = if stalled(dest.smtp, &envelope) {
-                None
-            } else {
-                Some(self.capabilities(dest.smtp).await)
-            };
-
-            prepared.push((dest.clone(), envelope, caps));
-        }
-
-        // Decided once & for all here, after the capabilities were looked up (it could
-        // have stalled an upload meanwhile, & its capabilities then taken for legacy
-        // ones) & before the plan is sized: refused ones aren't part of it, so that
-        // e.g. their envelopes don't decide the chunk size for the others
-        let prepared = prepared
-            .into_iter()
-            .map(|(dest, envelope, caps)| {
-                let caps = caps.filter(|_| !stalled(dest.smtp, &envelope));
-                (dest, envelope, caps)
+        let envelopes = mapping
+            .values()
+            .map(|dest| {
+                let envelope = Envelope {
+                    from: mail_from.clone().into(),
+                    to: dest.rcpts.iter().map(Into::into).collect(),
+                };
+                (dest.clone(), envelope)
             })
             .collect::<Vec<_>>();
 
-        // Everything else that doesn't fit a single call needs a chunking plan
+        // A destination refused for a stalled upload makes the sender retry the
+        // whole message, until the penalty is over: so it's sent to none of them,
+        // or each retry would deliver it to the others once more. Only the refused
+        // ones are returned then, for their metrics & notifications. Each is
+        // checked once per call, as a penalty can also end meanwhile.
+        let refused = |envelopes: &[(Destination, Envelope)]| {
+            envelopes
+                .iter()
+                .filter(|(dest, envelope)| stalled(dest.smtp, envelope))
+                .map(|(dest, envelope)| (dest.clone(), envelope.clone(), Route::Stalled))
+                .collect::<Vec<_>>()
+        };
+
+        // Checked before the first capability lookup, so that a known refusal
+        // doesn't wait for (possibly slow) lookups of the others, and after each
+        // one: a penalty can start meanwhile, & a refused canister's capabilities
+        // then be taken for legacy ones. Before the plan is sized as well, so
+        // that refused envelopes don't decide the chunk size.
+        let mut caps = Vec::with_capacity(envelopes.len());
+        loop {
+            let refused = refused(&envelopes);
+            if !refused.is_empty() {
+                return refused;
+            }
+
+            let Some((dest, _)) = envelopes.get(caps.len()) else {
+                break;
+            };
+            caps.push(self.capabilities(dest.smtp).await);
+        }
+
+        let prepared = envelopes
+            .into_iter()
+            .zip(caps)
+            .map(|((dest, envelope), caps)| (dest, envelope, caps))
+            .collect::<Vec<_>>();
+
+        // Everything that doesn't fit a single call needs a chunking plan
         let needs_chunking = prepared
             .iter()
-            .filter(|(_, env, caps)| caps.is_some() && too_big(env))
+            .filter(|(_, env, _)| too_big(env))
             .map(|(_, env, _)| env)
             .collect::<Vec<_>>();
 
@@ -1530,9 +1532,8 @@ impl IcSmtpDeliveryAgent {
         prepared
             .into_iter()
             .map(|(dest, envelope, caps)| {
-                let route = caps.map_or(Route::Stalled, |caps| {
-                    self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est)
-                });
+                let route =
+                    self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est);
                 (dest, envelope, route)
             })
             .collect()
@@ -4467,36 +4468,47 @@ mod tests {
 
     /// A message for a canister refused for a stalled upload and for a healthy one
     /// is sent to neither: the sender retries it whole, so the healthy one would get
-    /// it again each time. Messages that fit a single call still go to both.
+    /// it again each time. It's refused before any capability is looked up, so a
+    /// slow lookup for the healthy one doesn't hold it. Messages that fit a single
+    /// call still go to both.
     #[tokio::test]
     async fn test_stalled_destination_holds_back_the_others() {
-        let exec = Arc::new(ChunkingExecutor::with_caps(
-            ChunkingExecutor::chunking_caps(),
-        ));
+        let healthy = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            // The healthy one's capability lookup doesn't finish until released
+            caps_hold: Some(healthy),
+            ..Default::default()
+        });
         let agent = create_chunking_agent(exec.clone(), test_upload_cfg());
         agent.stalled_canisters.insert(principal!(STALLING));
 
         let message = |body_len| EmailMessage {
             rcpt_to: vec![
                 email!("jane.doe@foo.bar"),
-                email!("b@gjxif-ryaaa-aaaad-ae4ka-cai.icp0.io"),
+                email!(&format!("b@{healthy}.icp0.io")),
             ],
             ..big_message(body_len)
         };
 
         let err = agent
             .deliver_mail(test_meta(), Arc::new(message(300_000)))
+            .timeout(Duration::from_secs(10))
             .await
+            .expect("must not wait for a capability lookup")
             .unwrap_err();
         assert!(
             matches!(&err, DeliveryError::Temporary(v) if v.contains("did not answer an upload call in time")),
             "{err:?}"
         );
+        assert_eq!(exec.caps_calls.load(Ordering::SeqCst), 0);
         assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
         assert_eq!(exec.commit_calls.load(Ordering::SeqCst), 0);
         assert!(exec.delivered.lock().unwrap().is_empty());
         assert!(exec.single_shot.lock().unwrap().is_empty());
 
+        // Lets the lookup finish
+        exec.caps_release.notify_one();
         agent
             .deliver_mail(test_meta(), Arc::new(message(1000)))
             .await
@@ -4504,11 +4516,11 @@ mod tests {
         assert_eq!(exec.single_shot.lock().unwrap().len(), 2);
     }
 
-    /// A destination refused for a stalled upload isn't part of the chunking plan,
-    /// also when the penalty starts while its capabilities are looked up: its wider
-    /// envelope would leave too little room in the chunks for the others
+    /// Also when the penalty starts while a capability lookup runs, whichever
+    /// destination is looked up first: the lookups stop there, and nothing is
+    /// planned for the others (so the refused envelope can't size their chunks)
     #[tokio::test]
-    async fn test_stalled_destination_is_left_out_of_the_plan() {
+    async fn test_destination_stalled_during_planning_holds_back_the_others() {
         let stalling = principal!(STALLING);
         let healthy = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
         let exec = Arc::new(ChunkingExecutor {
@@ -4519,58 +4531,26 @@ mod tests {
         let cfg = test_upload_cfg();
         let agent = create_chunking_agent(exec.clone(), cfg.clone());
 
-        // A header block that leaves just enough room in the chunks
-        let mut raw = "From: a@b.c\r\nSubject: x\r\n".to_string();
-        for i in 0..20 {
-            raw += &format!("X-Pad-{i}: {}\r\n", "x".repeat(10_750));
-        }
-        raw += "\r\n";
-        raw += &"b".repeat(100_000);
-        let raw = bytes::Bytes::from(raw);
+        let raw = bytes::Bytes::from(format!(
+            "From: a@b.c\r\nSubject: x\r\n\r\n{}",
+            "b".repeat(300_000)
+        ));
         let parsed = parse_email_bytes(&raw, cfg.max_headers).unwrap();
 
         let from = email!("john@doe.com");
-        let destination = |smtp, rcpts| Destination {
+        let destination = |smtp| Destination {
             smtp,
             origins: vec![DestCanister {
                 smtp,
                 orig: smtp,
                 custom_domain: false,
             }],
-            rcpts,
+            rcpts: vec![email!(&format!("a@{smtp}.icp0.io"))],
         };
-        let wide = (0..300)
-            .map(|i| email!(&format!("r{i}-{}@{stalling}.icp0.io", "x".repeat(40))))
-            .collect();
         let mapping = AHashMap::from_iter([
-            (stalling, destination(stalling, wide)),
-            (
-                healthy,
-                destination(healthy, vec![email!(&format!("a@{healthy}.icp0.io"))]),
-            ),
+            (stalling, destination(stalling)),
+            (healthy, destination(healthy)),
         ]);
-
-        // The premise: only the healthy one's envelope leaves enough room
-        let envelope = |v: &Destination| Envelope {
-            from: from.clone().into(),
-            to: v.rcpts.iter().map(Into::into).collect(),
-        };
-        let (narrow, wide) = (envelope(&mapping[&healthy]), envelope(&mapping[&stalling]));
-        let plan = |envelopes: &[&Envelope]| {
-            plan_chunks(
-                &parsed.headers,
-                envelopes,
-                "mid",
-                &parsed.body,
-                cfg.max_ingress_size,
-                cfg.chunk_size,
-            )
-        };
-        assert!(plan(&[&narrow]).is_ok());
-        assert!(matches!(
-            plan(&[&narrow, &wide]),
-            Err(UploadPlanError::HeadersTooLarge { .. })
-        ));
 
         // It stalls an upload while its capabilities are looked up
         let penalize = async {
@@ -4583,13 +4563,8 @@ mod tests {
             penalize
         );
 
-        assert_eq!(routes.len(), 2);
-        for (dest, _, route) in routes {
-            if dest.smtp == healthy {
-                assert!(matches!(route, Route::Chunked(_)), "{route:?}");
-            } else {
-                assert!(matches!(route, Route::Stalled), "{route:?}");
-            }
-        }
+        assert_eq!(routes.len(), 1, "{routes:?}");
+        assert_eq!(routes[0].0.smtp, stalling);
+        assert!(matches!(routes[0].2, Route::Stalled), "{:?}", routes[0].2);
     }
 }
