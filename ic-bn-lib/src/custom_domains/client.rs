@@ -101,6 +101,14 @@ const MAX_PAGES: usize = 10_000;
 #[cfg(test)]
 const MAX_PAGES: usize = 5;
 
+/// Upper bound on the number of registrations `all_registrations()` accepts, the canister's
+/// `MAX_STORED_DOMAINS`. Plain queries are answered by a single replica, which could otherwise
+/// make the client accumulate any amount of data.
+#[cfg(not(test))]
+const MAX_REGISTRATIONS: usize = 1_000_000;
+#[cfg(test)]
+const MAX_REGISTRATIONS: usize = 1_000;
+
 /// Associated data names binding an encrypted blob to its role in a record
 const FIELD_CERT: &str = "cert";
 const FIELD_PRIV_KEY: &str = "priv_key";
@@ -112,6 +120,40 @@ fn aad(field: &str, domain: &str) -> Vec<u8> {
         domain.trim_end_matches('.').to_ascii_lowercase()
     )
     .into_bytes()
+}
+
+/// Checks that a page of the plain (uncertified) listing moves forward through the canister's
+/// ordered keys, as its `list_certificates_page` does: the items are in key order, at or after
+/// `start_key` (inclusive) and before `next_key`, which is after `start_key`. So a forged reply
+/// can't make the listing repeat entries or go back, and it ends after one pass over the keys.
+fn check_page_order(
+    start_key: Option<&str>,
+    items: &[RegisteredDomainApi],
+    next_key: Option<&str>,
+) -> Result<(), anyhow::Error> {
+    if let (Some(start), Some(next)) = (start_key, next_key)
+        && next <= start
+    {
+        return Err(anyhow!(
+            "Page from {start:?} continues from {next:?}, which is not after it"
+        ));
+    }
+
+    let mut previous: Option<&str> = None;
+    for domain in items.iter().map(|x| x.domain.as_str()) {
+        let in_order =
+            previous.map_or_else(|| start_key.is_none_or(|s| s <= domain), |p| p < domain);
+
+        if !in_order || next_key.is_some_and(|n| domain >= n) {
+            return Err(anyhow!(
+                "Page from {start_key:?} to {next_key:?} lists {domain:?} out of order"
+            ));
+        }
+
+        previous = Some(domain);
+    }
+
+    Ok(())
 }
 
 #[derive(new)]
@@ -782,25 +824,37 @@ impl Repository for CanisterClient {
         let mut legacy = 0;
 
         for _ in 0..MAX_PAGES {
+            let input = ListCertificatesPageInput {
+                start_key: start_key.clone(),
+                limit: None,
+            };
+
             let response = if use_update {
                 self.update::<ListCertificatesPageInput, CertificatesPage, ListCertificatesPageError>(
                     "list_certificates_page",
-                    &ListCertificatesPageInput {
-                        start_key,
-                        limit: None,
-                    },
+                    &input,
                 )
                 .await?
             } else {
                 self.query::<ListCertificatesPageInput, CertificatesPage, ListCertificatesPageError>(
-                        "list_certificates_page",
-                        &ListCertificatesPageInput {
-                            start_key,
-                            limit: None,
-                        },
-                    )
-                    .await?
+                    "list_certificates_page",
+                    &input,
+                )
+                .await?
             };
+
+            check_page_order(
+                start_key.as_deref(),
+                &response.items,
+                response.next_key.as_deref(),
+            )
+            .map_err(RepositoryError::InternalError)?;
+
+            if registered_domains.len() + response.items.len() > MAX_REGISTRATIONS {
+                return Err(RepositoryError::InternalError(anyhow!(
+                    "Too many registrations (more than {MAX_REGISTRATIONS})"
+                )));
+            }
 
             let registrations = response
                 .items
@@ -2038,10 +2092,13 @@ mod test {
     #[tokio::test]
     async fn all_registrations_stops_after_max_pages() {
         let mock = Mock::start().await;
-        for _ in 0..MAX_PAGES {
+        for i in 0..MAX_PAGES {
             mock.reply::<_, ListCertificatesPageError>(
                 "list_certificates_page",
-                Ok(CertificatesPage::new(vec![], Some("a.example.com".into()))),
+                Ok(CertificatesPage::new(
+                    vec![],
+                    Some(format!("{i}.example.com")),
+                )),
             );
         }
 
@@ -2052,6 +2109,81 @@ mod test {
             "unexpected error: {err}"
         );
         assert_eq!(mock.methods().len(), MAX_PAGES);
+    }
+
+    #[tokio::test]
+    async fn all_registrations_rejects_a_page_that_does_not_move_forward() {
+        // The second page doesn't continue past its start key, so the listing would repeat
+        // the same page
+        let mock = Mock::start().await;
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("a.example.com", "A")],
+                Some("b.example.com".into()),
+            )),
+        );
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(vec![], Some("b.example.com".into()))),
+        );
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        let err = client.all_registrations(false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("which is not after it"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(mock.methods().len(), 2);
+    }
+
+    #[test]
+    fn check_page_order_accepts_only_forward_pages() {
+        let reg = |d: &str| api_domain(d, "X");
+        let (a, b, c) = ("a.example.com", "b.example.com", "c.example.com");
+
+        // Valid pages, including an empty one that only moves the start forward
+        assert!(check_page_order(None, &[reg(a), reg(b)], Some(c)).is_ok());
+        assert!(check_page_order(Some(b), &[reg(b), reg(c)], None).is_ok());
+        assert!(check_page_order(Some(a), &[], Some(b)).is_ok());
+        assert!(check_page_order(None, &[], None).is_ok());
+
+        // `next_key` not after the start
+        assert!(check_page_order(Some(b), &[], Some(b)).is_err());
+        assert!(check_page_order(Some(b), &[], Some(a)).is_err());
+        // Items before the start, repeated, unsorted or at/after `next_key`
+        assert!(check_page_order(Some(b), &[reg(a)], None).is_err());
+        assert!(check_page_order(None, &[reg(a), reg(a)], None).is_err());
+        assert!(check_page_order(None, &[reg(b), reg(a)], None).is_err());
+        assert!(check_page_order(None, &[reg(a), reg(c)], Some(c)).is_err());
+        assert!(check_page_order(None, &[reg(c)], Some(b)).is_err());
+    }
+
+    #[tokio::test]
+    async fn all_registrations_stops_at_max_registrations() {
+        const PER_PAGE: usize = 300;
+        let pages = MAX_REGISTRATIONS / PER_PAGE + 1;
+        assert!(pages <= MAX_PAGES);
+
+        let mock = Mock::start().await;
+        let key = |i: usize| format!("d{i:06}.example.com");
+        for p in 0..pages {
+            let items = (p * PER_PAGE..(p + 1) * PER_PAGE)
+                .map(|i| api_domain(&key(i), "X"))
+                .collect();
+            mock.reply::<_, ListCertificatesPageError>(
+                "list_certificates_page",
+                Ok(CertificatesPage::new(items, Some(key((p + 1) * PER_PAGE)))),
+            );
+        }
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        let err = client.all_registrations(false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Too many registrations"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(mock.methods().len(), pages);
     }
 
     #[tokio::test]
