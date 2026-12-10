@@ -314,11 +314,20 @@ impl CanisterClient {
             .is_none_or(|t| t.elapsed() >= self.certified_resync_interval)
     }
 
-    /// Renews the proof that allowed plain queries for the download that uses them, if it isn't
-    /// recent anymore (see `PLAIN_QUERIES_PROOF_VALIDITY`): with a fresh one, which must still
-    /// allow them. Otherwise the download must be discarded, as a replica could have forged its
-    /// pages since the canister was upgraded to serve certified queries.
-    async fn renew_plain_queries(&self) -> Result<(), anyhow::Error> {
+    /// For a download that started with plain queries: checks that they are still allowed,
+    /// renewing the proof that allowed them if it isn't recent anymore (see
+    /// `PLAIN_QUERIES_PROOF_VALIDITY`), with a fresh one that must still allow them. Otherwise
+    /// (e.g. another caller found that the canister serves certified queries now) the download
+    /// must be discarded, as a replica could have forged its pages since the canister was
+    /// upgraded to serve certified queries.
+    async fn ensure_plain_queries(&self) -> Result<(), anyhow::Error> {
+        let mode = self.read_mode();
+        if mode != ReadMode::PlainQueries {
+            return Err(anyhow!(
+                "plain queries aren't used anymore ({mode:?}), discarding the download"
+            ));
+        }
+
         if !self.plain_queries_expired() {
             return Ok(());
         }
@@ -776,6 +785,9 @@ impl CanisterClient {
 
     /// Fetch and cache registrations with plain queries, see `update_cache_conditional()`
     async fn update_cache(&self, last_change: Option<u64>) -> Result<(), anyhow::Error> {
+        // Plain queries are used only while a recent proof allows them (see `refresh`)
+        let plain_queries = self.read_mode() == ReadMode::PlainQueries;
+
         // TODO update canister to send last change together with domains?
         let last_change = if let Some(v) = last_change {
             v
@@ -788,8 +800,9 @@ impl CanisterClient {
             .await
             .context("unable to fetch registrations data")?;
 
-        // Plain queries are used only while a recent proof allows them (see `refresh`)
-        self.renew_plain_queries().await?;
+        if plain_queries {
+            self.ensure_plain_queries().await?;
+        }
 
         // Update cache
         self.certificates.store(Arc::new(certificates));
@@ -1082,6 +1095,8 @@ impl Repository for CanisterClient {
         let mut registered_domains = vec![];
         let mut start_key = None;
         let mut legacy = 0;
+        // Plain queries are used only while a recent proof allows them (see `refresh`)
+        let plain_queries = !use_update && self.read_mode() == ReadMode::PlainQueries;
 
         for _ in 0..MAX_PAGES {
             let input = ListCertificatesPageInput {
@@ -1111,8 +1126,8 @@ impl Repository for CanisterClient {
             .map_err(RepositoryError::InternalError)?;
 
             // A long download outlives the proof that allowed plain queries (see `refresh`)
-            if !use_update {
-                self.renew_plain_queries()
+            if plain_queries {
+                self.ensure_plain_queries()
                     .await
                     .map_err(RepositoryError::InternalError)?;
             }
@@ -3244,6 +3259,45 @@ mod test {
             "unexpected error: {err:#}"
         );
         assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn a_plain_download_is_discarded_if_another_caller_changes_the_mode() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+
+        let client = Arc::new(mock.client(Arc::new(PrefixCipher)));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+
+        // While a plain download is under way (its proof stays valid), another caller finds
+        // that the canister serves certified queries now
+        program_slow_plain_download(&mock, &client, 556);
+        client
+            .plain_queries_until
+            .store(now_ns() + 60_000_000_000, Ordering::SeqCst);
+        let refresh = tokio::spawn({
+            let client = client.clone();
+            async move { client.refresh(false).await }
+        });
+        // Once the download requested its pages (the second one's reply is slow)
+        for _ in 0..100 {
+            if count(&mock, "list_certificates_page") >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(count(&mock, "list_certificates_page") >= 2);
+        client.set_read_mode(ReadMode::Certified);
+
+        let err = refresh.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("plain queries aren't used anymore"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
     }
 
     #[tokio::test]
