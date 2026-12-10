@@ -309,6 +309,24 @@ impl CanisterClient {
             .is_none_or(|t| t.elapsed() >= self.certified_resync_interval)
     }
 
+    /// Renews the proof that allowed plain queries for the download that uses them, if it isn't
+    /// recent anymore (see `PLAIN_QUERIES_PROOF_VALIDITY`): with a fresh one, which must still
+    /// allow them. Otherwise the download must be discarded, as a replica could have forged its
+    /// pages since the canister was upgraded to serve certified queries.
+    async fn renew_plain_queries(&self) -> Result<(), anyhow::Error> {
+        if !self.plain_queries_expired() {
+            return Ok(());
+        }
+
+        let context = "the proof that allowed plain queries expired during the download";
+        match self.check_read_mode().await.context(context)? {
+            ReadMode::PlainQueries => Ok(()),
+            mode => Err(
+                anyhow!("the canister serves certified queries now ({mode:?})").context(context),
+            ),
+        }
+    }
+
     /// Whether plain queries are used, but the proof that allowed them isn't recent anymore
     /// (see `PLAIN_QUERIES_PROOF_VALIDITY`): their replies can't be used then
     fn plain_queries_expired(&self) -> bool {
@@ -738,13 +756,8 @@ impl CanisterClient {
             .await
             .context("unable to fetch registrations data")?;
 
-        // Plain queries are used only while a recent proof allows them (see `refresh`): a
-        // download that outlived it may hold forged pages
-        if self.plain_queries_expired() {
-            return Err(anyhow!(
-                "the proof that allowed plain queries expired during the download"
-            ));
-        }
+        // Plain queries are used only while a recent proof allows them (see `refresh`)
+        self.renew_plain_queries().await?;
 
         // Update cache
         self.certificates.store(Arc::new(certificates));
@@ -1065,10 +1078,11 @@ impl Repository for CanisterClient {
             )
             .map_err(RepositoryError::InternalError)?;
 
-            if !use_update && self.plain_queries_expired() {
-                return Err(RepositoryError::InternalError(anyhow!(
-                    "the proof that allowed plain queries expired during the download"
-                )));
+            // A long download outlives the proof that allowed plain queries (see `refresh`)
+            if !use_update {
+                self.renew_plain_queries()
+                    .await
+                    .map_err(RepositoryError::InternalError)?;
             }
 
             if registered_domains.len() + response.items.len() > MAX_REGISTRATIONS {
@@ -3078,18 +3092,10 @@ mod test {
         assert!(client.certified_root.load().is_none());
     }
 
-    #[tokio::test]
-    async fn plain_queries_stop_when_their_proof_expires_during_a_download() {
-        let mock = Mock::start().await;
-        mock.metadata(Some(None));
-        program_refresh(&mock, 555);
-
-        let client = mock.client(Arc::new(PrefixCipher));
-        client.refresh(false).await.unwrap();
-        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
-
-        // A change, downloaded in two pages: the proof expires before the second arrives
-        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(556));
+    /// Programs a change of the plain listing, downloaded in two pages, the second of which
+    /// arrives after a delay, and makes the proof that allowed plain queries expire before it
+    fn program_slow_plain_download(mock: &Mock, client: &CanisterClient, timestamp: u64) {
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(timestamp));
         mock.reply::<_, ListCertificatesPageError>(
             "list_certificates_page",
             Ok(CertificatesPage::new(
@@ -3105,16 +3111,45 @@ mod test {
             )),
             Duration::from_millis(500),
         );
+
         let deadline = now_ns() + 250_000_000;
         client.plain_queries_until.store(deadline, Ordering::SeqCst);
+    }
 
+    #[tokio::test]
+    async fn plain_downloads_renew_their_proof() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        assert_eq!(count(&mock, "read_state"), 1);
+
+        // The proof expires during the download, and a fresh one still allows plain queries:
+        // the download goes on
+        program_slow_plain_download(&mock, &client, 556);
+        client.refresh(false).await.unwrap();
+        assert_eq!(count(&mock, "read_state"), 2);
+        assert_eq!(
+            cached_certs(&client),
+            vec![Pem(b"CERT-BKEY-B".to_vec()), Pem(b"CERT-BKEY-B".to_vec())]
+        );
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 556);
+
+        // It expires again, and the canister was upgraded to serve certified queries in the
+        // meantime: the download is discarded, as a replica could have forged its pages since
+        program_slow_plain_download(&mock, &client, 557);
+        mock.metadata(Some(Some(b"1")));
         let err = client.refresh(false).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("expired during the download"),
             "unexpected error: {err:#}"
         );
-        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
-        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
+        assert_eq!(client.read_mode(), ReadMode::Certified);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 556);
+        assert_eq!(cached_certs(&client).len(), 2);
     }
 
     #[tokio::test]
