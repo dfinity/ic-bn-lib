@@ -229,9 +229,10 @@ fn bench_listing_size() -> (u64, u64) {
 
 /// Inserts `count` domain entries that `cleanup_stale_domains` has to remove. They are either
 /// never-issued entries whose registration has expired, like abandoned registrations (keyed
-/// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, entries whose
+/// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, listed entries whose
 /// certificate expired `EXPIRED_DOMAIN_EXPIRATION_TIME` ago, whose removal also deletes their
-/// stored certificate (keyed `bench-cert-expired-{start_index..start_index+count}.test`).
+/// stored certificate and their listing (keyed `bench-cert-expired-{start_index..start_index+count}.test`).
+/// Listing each takes ~2.5M instructions, so keep `count` within a few thousands then.
 #[update]
 fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
     let now = get_time_secs();
@@ -248,19 +249,22 @@ fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
                 continue;
             }
 
+            // Listed (and certified), so that removing them updates the listing too
             let domain = format!("bench-cert-expired-{}.test", start_index + i);
             let mut entry = DomainEntry::new(None, created_at);
+            entry.canister_id = Some(Principal::management_canister());
             entry.not_before = Some(not_after.saturating_sub(1_000_000));
             entry.not_after = Some(not_after);
-            state.domains.insert(domain.clone(), entry);
+            state.put_domain(domain.clone(), entry);
             // Sized like an encrypted certificate chain and private key, with high-valued bytes,
             // which CBOR encodes in two bytes each like most bytes of a ciphertext
             let cert = CertificateEntry {
                 enc_cert: vec![0xff; 8192],
                 enc_priv_key: vec![0xff; 512],
             };
-            state.certificates.insert(domain, cert);
+            state.put_certificate(domain, cert);
         }
+        state.flush_listing(now);
     });
 }
 

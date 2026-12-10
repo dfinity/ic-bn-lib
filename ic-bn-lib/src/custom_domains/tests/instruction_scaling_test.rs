@@ -536,6 +536,8 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
     seed_up_to(&env, LIVE_DOMAINS, EXHAUSTED_DOMAINS).await?;
     seed_expired(&env, NEVER_ISSUED_DOMAINS, false).await?;
     seed_expired(&env, ISSUED_DOMAINS, true).await?;
+    // The issued ones are listed, so the passes remove them from the listing as well
+    assert_eq!(listed_count(&env).await?, ISSUED_DOMAINS);
 
     let mut remaining = NEVER_ISSUED_DOMAINS + ISSUED_DOMAINS;
     let mut start_key = None;
@@ -563,8 +565,24 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
     }
     assert_eq!(remaining, 0, "a sweep left expired domains");
     assert_eq!(domain_count(&env).await?, LIVE_DOMAINS);
+    assert_eq!(listed_count(&env).await?, 0);
 
     Ok(())
+}
+
+/// Number of listed registrations (see `bench_listing_size`)
+async fn listed_count(env: &TestEnv) -> anyhow::Result<u64> {
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_listing_size",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_listing_size failed: {e}"))?;
+    Ok(Decode!(&result, u64, u64)?.0)
 }
 
 /// Seeds `count` live entries that `cleanup_stale_domains` has to rewrite, keyed like those of

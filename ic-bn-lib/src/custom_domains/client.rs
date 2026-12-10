@@ -270,11 +270,13 @@ impl CanisterClient {
     /// `check_read_mode`) is read with plain queries instead. Their replies can't be trusted
     /// to tell every change, so `force` downloads the registrations in any case then.
     pub(crate) async fn refresh(&self, force: bool) -> Result<(), anyhow::Error> {
+        // The metadata is checked again on every full refresh: the canister may have been
+        // upgraded to serve certified queries, or downgraded to a version that doesn't, whose
+        // certified data (kept across upgrades) still certifies the registrations of before
         let mode = match self.read_mode() {
-            ReadMode::Certified => ReadMode::Certified,
-            // Plain queries only while the proof that allowed them is recent. And the canister
-            // may have been upgraded to serve certified queries: check on every full refresh.
-            ReadMode::PlainQueries if !force && now_ns() < self.plain_queries_until() => {
+            ReadMode::Certified if !force => ReadMode::Certified,
+            // Plain queries only while the proof that allowed them is recent
+            ReadMode::PlainQueries if !force && !self.plain_queries_expired() => {
                 ReadMode::PlainQueries
             }
             _ => self.check_read_mode().await?,
@@ -307,8 +309,11 @@ impl CanisterClient {
             .is_none_or(|t| t.elapsed() >= self.certified_resync_interval)
     }
 
-    fn plain_queries_until(&self) -> u64 {
-        self.plain_queries_until.load(Ordering::SeqCst)
+    /// Whether plain queries are used, but the proof that allowed them isn't recent anymore
+    /// (see `PLAIN_QUERIES_PROOF_VALIDITY`): their replies can't be used then
+    fn plain_queries_expired(&self) -> bool {
+        self.read_mode() == ReadMode::PlainQueries
+            && now_ns() >= self.plain_queries_until.load(Ordering::SeqCst)
     }
 
     pub(crate) fn read_mode(&self) -> ReadMode {
@@ -639,6 +644,9 @@ impl CanisterClient {
         &self,
         min_last_change: u64,
     ) -> Result<CertifiedDownload, anyhow::Error> {
+        // No page may come from a state older than any page before it, in any attempt
+        let mut min = min_last_change;
+
         'download: for attempt in 1..=CERTIFIED_DOWNLOAD_ATTEMPTS {
             let last_attempt = attempt == CERTIFIED_DOWNLOAD_ATTEMPTS;
             let mut registrations = vec![];
@@ -652,9 +660,8 @@ impl CanisterClient {
             // through them, with at most a page per registration and a last one. Pages are cut
             // by size too, so a big registry may take more than `MAX_PAGES`.
             for _ in 0..=MAX_REGISTRATIONS {
-                // No page of a state older than the previous page's
-                let min = state.map_or(min_last_change, |(last_change, _)| last_change);
                 let (page, root) = self.get_certified_page(start_key.clone(), min).await?;
+                min = min.max(page.last_change);
 
                 // The registrations changed during the download: start it again, or on the last
                 // attempt, go on with the pages of the newer state
@@ -730,6 +737,14 @@ impl CanisterClient {
             .fetch_data(false)
             .await
             .context("unable to fetch registrations data")?;
+
+        // Plain queries are used only while a recent proof allows them (see `refresh`): a
+        // download that outlived it may hold forged pages
+        if self.plain_queries_expired() {
+            return Err(anyhow!(
+                "the proof that allowed plain queries expired during the download"
+            ));
+        }
 
         // Update cache
         self.certificates.store(Arc::new(certificates));
@@ -1050,6 +1065,12 @@ impl Repository for CanisterClient {
             )
             .map_err(RepositoryError::InternalError)?;
 
+            if !use_update && self.plain_queries_expired() {
+                return Err(RepositoryError::InternalError(anyhow!(
+                    "the proof that allowed plain queries expired during the download"
+                )));
+            }
+
             if registered_domains.len() + response.items.len() > MAX_REGISTRATIONS {
                 return Err(RepositoryError::InternalError(anyhow!(
                     "Too many registrations (more than {MAX_REGISTRATIONS})"
@@ -1245,6 +1266,8 @@ mod test {
     enum Reply {
         /// A successful reply carrying a Candid-encoded `Result<R, E>`
         Candid(Vec<u8>),
+        /// Like `Candid`, sent after a delay
+        Slow(Vec<u8>, Duration),
         /// A replica-level rejection of the call
         Reject(String),
         /// HTTP 200 with a body that is not valid CBOR
@@ -1351,6 +1374,16 @@ mod test {
         /// Programs the Candid-encoded `Result` that `method` will return next.
         fn reply<R: CandidType, E: CandidType>(&self, method: &str, res: Result<R, E>) {
             self.push(method, Reply::Candid(Encode!(&res).unwrap()));
+        }
+
+        /// Like `reply`, sent after `delay`
+        fn reply_slow<R: CandidType, E: CandidType>(
+            &self,
+            method: &str,
+            res: Result<R, E>,
+            delay: Duration,
+        ) {
+            self.push(method, Reply::Slow(Encode!(&res).unwrap(), delay));
         }
 
         fn state(&self) -> Calls {
@@ -1584,6 +1617,13 @@ mod test {
                 reply: ReplyResponse { arg },
                 signatures: vec![],
             }),
+            Some(Reply::Slow(arg, delay)) => {
+                tokio::time::sleep(delay).await;
+                cbor(&QueryResponse::Replied {
+                    reply: ReplyResponse { arg },
+                    signatures: vec![],
+                })
+            }
             Some(Reply::Reject(msg)) => cbor(&QueryResponse::Rejected {
                 reject: RejectResponse {
                     reject_code: RejectCode::CanisterReject,
@@ -2818,8 +2858,9 @@ mod test {
         let before = FakeCanister::new(DOMAINS, 500);
         let after = FakeCanister::new(&[DOMAINS, &["d.example.com"]].concat(), 600);
 
-        // The first page comes from before a change, the second from after it
-        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(after.state()));
+        // The state is verified before a change, the first page comes from before it, the
+        // second from after it
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(before.state()));
         mock.reply::<_, CertifiedListingError>(
             "list_certificates_page_certified",
             Ok(before.page(None)),
@@ -2981,6 +3022,99 @@ mod test {
         assert_eq!(client.read_mode(), ReadMode::Certified);
         assert_eq!(count(&mock, "read_state"), 3);
         assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+    }
+
+    #[tokio::test]
+    async fn a_restarted_download_takes_no_state_older_than_seen() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(Some(b"1")));
+        let before = FakeCanister::new(DOMAINS, 500);
+        let after = FakeCanister::new(&[DOMAINS, &["d.example.com"]].concat(), 600);
+
+        // A change between the pages restarts the download, after which a replica replays
+        // (valid) pages of the older state
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(before.state()));
+        mock.reply::<_, CertifiedListingError>(
+            "list_certificates_page_certified",
+            Ok(before.page(None)),
+        );
+        mock.reply::<_, CertifiedListingError>(
+            "list_certificates_page_certified",
+            Ok(after.page(Some("c.example.com"))),
+        );
+        before.program_pages(&mock);
+        after.program_pages(&mock);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+
+        // The replayed pages are rejected and their queries retried: after the restart, the
+        // download only takes pages of the newest state it saw
+        assert_eq!(
+            cached_certs(&client),
+            certs_of(&[DOMAINS, &["d.example.com"]].concat())
+        );
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 600);
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_is_noticed_on_a_full_refresh() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        let client = certified_client(&mock, &canister).await;
+
+        // Downgraded to a version without certified queries: its certified data, kept across
+        // the upgrade, still certifies the old registrations, which a replica may serve
+        mock.metadata(Some(None));
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::Certified);
+
+        // A full refresh checks the metadata, and uses plain queries then
+        program_refresh(&mock, 555);
+        client.refresh(true).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+        assert!(client.certified_root.load().is_none());
+    }
+
+    #[tokio::test]
+    async fn plain_queries_stop_when_their_proof_expires_during_a_download() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+
+        // A change, downloaded in two pages: the proof expires before the second arrives
+        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(556));
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("a.example.com", "B")],
+                Some("b.example.com".into()),
+            )),
+        );
+        mock.reply_slow::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("b.example.com", "B")],
+                None,
+            )),
+            Duration::from_millis(500),
+        );
+        let deadline = now_ns() + 250_000_000;
+        client.plain_queries_until.store(deadline, Ordering::SeqCst);
+
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expired during the download"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
     }
 
     #[tokio::test]
