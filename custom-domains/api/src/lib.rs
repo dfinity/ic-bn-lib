@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use strum::{EnumIter, IntoStaticStr};
 use thiserror::Error;
 
+pub mod certification;
+
 type TaskId = u64;
 type UtcTimestamp = u64;
 
@@ -67,6 +69,9 @@ pub type GetLastChangeTimeResult = Result<UtcTimestamp, GetLastChangeTimeError>;
 pub type ListCertificatesPageResult = Result<CertificatesPage, ListCertificatesPageError>;
 pub type ListDomainsPageResult = Result<DomainsPage, ListDomainsPageError>;
 pub type HasNextTaskResult = Result<bool, HasNextTaskError>;
+pub type GetCertifiedListingStateResult = Result<CertifiedListingState, CertifiedListingError>;
+pub type ListCertificatesPageCertifiedResult =
+    Result<CertifiedCertificatesPage, CertifiedListingError>;
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
 pub struct InitArg {
@@ -277,6 +282,32 @@ pub struct RegisteredDomain {
     pub enc_priv_key: Vec<u8>,
 }
 
+/// The certified state of the registrations that `list_certificates_page` lists,
+/// see [`certification`]
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub struct CertifiedListingState {
+    /// Time of the last change of the listed registrations (as `get_last_change_time` returns).
+    /// It only grows, and changes exactly when the listed registrations do.
+    pub last_change: UtcTimestamp,
+    /// IC data certificate (CBOR) of the canister's certified data
+    pub certificate: Vec<u8>,
+    /// Witness (CBOR hash tree) of `last_change` and of the root hash of the registrations
+    pub witness: Vec<u8>,
+}
+
+/// A page of registrations like [`CertificatesPage`], with what certifies it
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
+pub struct CertifiedCertificatesPage {
+    pub items: Vec<RegisteredDomain>,
+    pub next_key: Option<String>,
+    /// See [`CertifiedListingState::last_change`]
+    pub last_change: UtcTimestamp,
+    /// IC data certificate (CBOR) of the canister's certified data
+    pub certificate: Vec<u8>,
+    /// Witness (CBOR hash tree) of the page, see [`certification::verify_page`]
+    pub witness: Vec<u8>,
+}
+
 /// A page of domain entries with pagination information (items exclude enc_cert and enc_priv_key).
 #[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
 pub struct DomainsPage {
@@ -359,6 +390,21 @@ pub enum GetDomainEntryError {
 pub enum ListCertificatesPageError {
     #[error("Unauthorized")]
     Unauthorized,
+    #[error("Internal error: {0}")]
+    InternalError(String),
+}
+
+#[derive(CandidType, Deserialize, Serialize, Debug, Clone, PartialEq, Eq, IntoStaticStr, Error)]
+#[strum(serialize_all = "snake_case")]
+pub enum CertifiedListingError {
+    #[error("Unauthorized")]
+    Unauthorized,
+    /// The certified tree is still being built after an upgrade
+    #[error("Certified registrations are not ready yet")]
+    NotReady,
+    /// There's a data certificate only in query calls, not in update or inter-canister calls
+    #[error("No data certificate: the method must be called as a query")]
+    CertificateUnavailable,
     #[error("Internal error: {0}")]
     InternalError(String),
 }
@@ -628,6 +674,30 @@ mod test {
         let page_input = "record { start_key : opt text; limit : opt nat32 }";
         assert_eq!(candid_ty::<ListCertificatesPageInput>(), page_input);
         assert_eq!(candid_ty::<ListDomainsPageInput>(), page_input);
+    }
+
+    #[test]
+    fn test_candid_type_of_certified_types() {
+        let state = "record { last_change : nat64; certificate : blob; witness : blob }";
+        let page = format!(
+            "record {{ next_key : opt text; last_change : nat64; certificate : blob; \
+             witness : blob; items : vec {} }}",
+            candid_ty::<RegisteredDomain>()
+        );
+        let error =
+            "variant { NotReady; Unauthorized; CertificateUnavailable; InternalError : text }";
+
+        assert_eq!(candid_ty::<CertifiedListingState>(), state);
+        assert_eq!(candid_ty::<CertifiedCertificatesPage>(), page);
+        assert_eq!(candid_ty::<CertifiedListingError>(), error);
+        assert_eq!(
+            candid_ty::<GetCertifiedListingStateResult>(),
+            format!("variant {{ Ok : {state}; Err : {error} }}")
+        );
+        assert_eq!(
+            candid_ty::<ListCertificatesPageCertifiedResult>(),
+            format!("variant {{ Ok : {page}; Err : {error} }}")
+        );
     }
 
     #[test]

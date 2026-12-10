@@ -2910,11 +2910,14 @@ dependencies = [
 
 [[package]]
 name = "ic-custom-domains-canister-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "candid",
  "derive-new",
+ "ic-certification",
  "serde",
+ "serde_cbor_2",
+ "sha2 0.11.3",
  "strum 0.28.0",
  "thiserror 2.0.18",
 ]

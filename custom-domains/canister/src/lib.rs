@@ -2,14 +2,15 @@ use std::time::Duration;
 
 use candid::Principal;
 use ic_cdk::{
-    api::{accept_message, in_replicated_execution, msg_caller, time},
+    api::{accept_message, data_certificate, in_replicated_execution, msg_caller, time},
     init, inspect_message, post_upgrade, query, trap, update,
 };
 use ic_cdk_timers::{set_timer, set_timer_interval};
 use ic_custom_domains_canister_api::{
-    FetchTaskError, FetchTaskResult, GetDomainEntryError, GetDomainEntryResult,
-    GetDomainStatusError, GetDomainStatusResult, GetLastChangeTimeError, GetLastChangeTimeResult,
-    HasNextTaskError, HasNextTaskResult, InitArg, InputTask, ListCertificatesPageError,
+    CertifiedListingError, FetchTaskError, FetchTaskResult, GetCertifiedListingStateResult,
+    GetDomainEntryError, GetDomainEntryResult, GetDomainStatusError, GetDomainStatusResult,
+    GetLastChangeTimeError, GetLastChangeTimeResult, HasNextTaskError, HasNextTaskResult, InitArg,
+    InputTask, ListCertificatesPageCertifiedResult, ListCertificatesPageError,
     ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageError,
     ListDomainsPageInput, ListDomainsPageResult, STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError,
     SubmitTaskResult, TaskResult, TryAddTaskError, TryAddTaskResult,
@@ -28,6 +29,22 @@ use crate::{
 /// Interval of the refresh of the stats served by `http_request` for a registry too large for
 /// a query to scan
 const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
+
+/// Instructions that building the certified tree may take in `init`/`post_upgrade`, which may
+/// take up to 300B (with deterministic time slicing), leaving room for the rest of the upgrade
+const FIRST_LISTING_BUILD_STEP_INSTRUCTIONS: u64 = 100_000_000_000;
+
+/// Instructions that each later step of the build may take, in a timer, which runs as an
+/// update message (limited to 40B instructions)
+const LISTING_BUILD_STEP_INSTRUCTIONS: u64 = 10_000_000_000;
+
+/// Public metadata section (`icp:public <name>`, see `CERTIFIED_READS_METADATA`) that tells
+/// clients, through a `read_state` request that the subnet certifies, that this version serves
+/// certified queries
+#[cfg(target_family = "wasm")]
+#[unsafe(link_section = "icp:public custom_domains:certified_reads")]
+#[used]
+static CERTIFIED_READS_METADATA: [u8; 1] = *b"1";
 
 #[cfg(feature = "bench")]
 mod bench;
@@ -91,6 +108,22 @@ fn init(init_arg: InitArg) {
         let metrics = cell.borrow();
         metrics.last_upgrade_time.set(get_time_secs() as i64);
     });
+
+    with_state_mut(|state| state.init_last_change(get_time_secs()));
+
+    // The certified tree is kept on the heap: build it (from the stored listing, or for the
+    // first time from the registry)
+    build_listing(FIRST_LISTING_BUILD_STEP_INSTRUCTIONS);
+}
+
+/// Continues building the certified tree with at most `max_instructions` instructions, and if
+/// it's not complete then, in a new message. The certified methods answer `NotReady` until then.
+fn build_listing(max_instructions: u64) {
+    if !with_state_mut(|state| state.build_listing_step(max_instructions, usize::MAX)) {
+        set_timer(Duration::ZERO, async {
+            build_listing(LISTING_BUILD_STEP_INSTRUCTIONS)
+        });
+    }
 }
 
 /// Refreshes the domain stats and, unless they show that no domain is nearing expiration, the
@@ -182,6 +215,27 @@ async fn get_last_change_time() -> GetLastChangeTimeResult {
 async fn list_certificates_page(input: ListCertificatesPageInput) -> ListCertificatesPageResult {
     validate_caller(ListCertificatesPageError::Unauthorized)?;
     with_state(|state| state.list_certificates_page(input))
+}
+
+/// `last_change` with the data certificate & a witness that certify it, along with the root
+/// hash of the listed registrations (see `ic_custom_domains_canister_api::certification`).
+/// Only a query call gets a data certificate.
+#[query]
+fn get_certified_listing_state() -> GetCertifiedListingStateResult {
+    validate_caller(CertifiedListingError::Unauthorized)?;
+    let certificate = data_certificate().ok_or(CertifiedListingError::CertificateUnavailable)?;
+    with_state(|state| state.certified_listing_state(certificate))
+}
+
+/// Like `list_certificates_page`, with the data certificate & a witness that certify the page.
+/// Only a query call gets a data certificate.
+#[query]
+fn list_certificates_page_certified(
+    input: ListCertificatesPageInput,
+) -> ListCertificatesPageCertifiedResult {
+    validate_caller(CertifiedListingError::Unauthorized)?;
+    let certificate = data_certificate().ok_or(CertifiedListingError::CertificateUnavailable)?;
+    with_state(|state| state.list_certificates_page_certified(input, certificate))
 }
 
 #[query]
