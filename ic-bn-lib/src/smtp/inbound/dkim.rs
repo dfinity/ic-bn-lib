@@ -10,11 +10,14 @@
 
 use std::{
     borrow::Borrow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     hash::Hash,
-    time::Instant,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
+use ahash::AHashMap;
 use futures::{FutureExt, StreamExt, stream};
 use mail_auth::{
     AuthenticatedMessage, DkimResult, DnsCache, DnsError, Error, MessageAuthenticator, NoCache,
@@ -23,7 +26,7 @@ use mail_auth::{
     dns::ToFqdn,
 };
 use tokio::{
-    sync::Semaphore,
+    sync::{Semaphore, oneshot},
     time::{Instant as TokioInstant, timeout, timeout_at},
 };
 
@@ -110,23 +113,48 @@ pub fn base32(data: &[u8]) -> String {
     out
 }
 
+/// The network of a client: its IPv4 /24 or IPv6 /48.
+///
+/// A sender often has a whole one of those, and so many clients (see
+/// `client_key()`): together they only get the network's share of the lookups.
+pub const fn network_key(remote_ip: IpAddr) -> IpAddr {
+    match remote_ip.to_canonical() {
+        IpAddr::V4(v) => IpAddr::V4(Ipv4Addr::from_bits(v.to_bits() & (u32::MAX << 8))),
+        IpAddr::V6(v) => IpAddr::V6(Ipv6Addr::from_bits(v.to_bits() & (u128::MAX << 80))),
+    }
+}
+
+/// The slots that the lookups of a message are made with: one of each kind for
+/// each lookup, taken in this order
+pub struct LookupLimits {
+    /// The client's own (see `client_key()`), `client_limit` of them
+    pub client: Arc<Semaphore>,
+    pub client_limit: usize,
+    /// Those of the client's network
+    pub network: Arc<Semaphore>,
+    /// The client's network, see `network_key()`
+    pub network_key: IpAddr,
+    /// The global ones
+    pub global: Arc<LookupSlots>,
+    /// How long a lookup may take, and so hold a global slot
+    pub lookup_timeout: Duration,
+}
+
 /// Makes the lookups, all at once as far as the limits on the lookups in flight
-/// allow: the client's own, then the global one.
+/// allow: the client's own, its network's, then the global one.
 ///
 /// The outcome of each is kept whatever it is, so that the verification ends up
 /// with the same result for the signature as if it had made the lookup itself.
 /// The ones that don't finish by the deadline are left out, so the verification
 /// gives their signatures a temporary error and still verifies the others.
 ///
-/// `client_limit` is how many slots the client has (`client_slots`' permits):
-/// a lookup may take only as long as lets every lookup of the message get a turn
-/// by the deadline, even if all the earlier ones hold their slots that long.
+/// A lookup may take at most `lookup_timeout`, and only as long as lets every
+/// lookup of the message get a turn of the client's `client_limit` slots by the
+/// deadline, even if all the earlier ones hold their slots that long.
 pub async fn prefetch(
     authenticator: &MessageAuthenticator,
     lookups: Vec<Lookup>,
-    client_slots: &Semaphore,
-    client_limit: usize,
-    slots: &Semaphore,
+    limits: &LookupLimits,
     deadline: TokioInstant,
 ) -> Prefetched {
     // Each name once, keyed the same way as the verifier's lookups are
@@ -140,15 +168,17 @@ pub async fn prefetch(
         .collect::<Vec<_>>();
 
     // The lookups get the client's slots in turns of `client_limit`
-    let turns = lookups.len().div_ceil(client_limit.max(1)).max(1);
-    let lookup_timeout = deadline.saturating_duration_since(TokioInstant::now())
-        / u32::try_from(turns).unwrap_or(u32::MAX);
+    let turns = lookups.len().div_ceil(limits.client_limit.max(1)).max(1);
+    let lookup_timeout = (deadline.saturating_duration_since(TokioInstant::now())
+        / u32::try_from(turns).unwrap_or(u32::MAX))
+    .min(limits.lookup_timeout);
 
     let concurrency = lookups.len().max(1);
     let mut lookups = stream::iter(lookups)
         .map(|(name, kind)| async move {
-            let _client_slot = client_slots.acquire().await.ok()?;
-            let _slot = slots.acquire().await.ok()?;
+            let _client_slot = limits.client.acquire().await.ok()?;
+            let _network_slot = limits.network.acquire().await.ok()?;
+            let _slot = limits.global.acquire(limits.network_key).await?;
 
             let lookup = async {
                 match kind {
@@ -269,10 +299,432 @@ impl DnsCache for Prefetched {
     }
 }
 
+/// The global lookup slots, shared by all the sessions of a config.
+///
+/// The sender picks the names, so it decides how long its lookups hold their
+/// slots, up to the lookup time limit. When all of them are taken they are not
+/// handed out first come, first served: else a sender with enough clients, each
+/// with its own share of stalled lookups queued up, would be ahead of everyone
+/// else for good. A slot that frees up goes to the network (see `network_key()`)
+/// holding the fewest, among those to the one that got a slot the longest ago
+/// (or came the longest ago, if it didn't get one yet), and then to its lookup
+/// that waits the longest.
+///
+/// So however many lookups the others have waiting, those of a network holding
+/// none wait only for the networks that came before them to get a slot, and
+/// for each of those that held one when they came to get one more: as long as
+/// there aren't more such networks than slots, for at most about twice the
+/// time a lookup may hold its slot.
+pub struct LookupSlots(Mutex<SlotsState>);
+
+struct SlotsState {
+    /// Slots nobody holds. There are some only when no lookup waits.
+    free: usize,
+    /// The networks that hold slots or have lookups waiting for one
+    networks: AHashMap<IpAddr, NetworkSlots>,
+    /// The networks that have lookups waiting, in the order they get slots
+    queue: BTreeSet<QueueKey>,
+    /// Counter for the networks' turns & the waiting lookups
+    counter: u64,
+}
+
+/// Slots held, turn & the network
+type QueueKey = (usize, u64, IpAddr);
+
+struct NetworkSlots {
+    held: usize,
+    /// When it last got a slot, or came if it didn't get one since
+    turn: u64,
+    /// Its lookups that wait for a slot, in the order they came
+    waiting: VecDeque<(u64, oneshot::Sender<LookupSlot>)>,
+}
+
+impl SlotsState {
+    const fn tick(&mut self) -> u64 {
+        self.counter += 1;
+        self.counter
+    }
+
+    /// Changes what a network has, and its place in the queue with it.
+    /// It's forgotten once it holds no slot & has no lookup waiting.
+    fn update<T>(&mut self, network: IpAddr, f: impl FnOnce(&mut NetworkSlots) -> T) -> T {
+        let counter = &mut self.counter;
+        let slots = self.networks.entry(network).or_insert_with(|| {
+            *counter += 1;
+            NetworkSlots {
+                held: 0,
+                turn: *counter,
+                waiting: VecDeque::new(),
+            }
+        });
+
+        let key = |x: &NetworkSlots| (x.held, x.turn, network);
+        if !slots.waiting.is_empty() {
+            self.queue.remove(&key(slots));
+        }
+
+        let out = f(slots);
+
+        if !slots.waiting.is_empty() {
+            self.queue.insert(key(slots));
+        } else if slots.held == 0 {
+            self.networks.remove(&network);
+        }
+
+        out
+    }
+
+    /// Gives a free slot to the network
+    fn grant(&mut self, network: IpAddr) {
+        let turn = self.tick();
+        self.update(network, |x| {
+            x.held += 1;
+            x.turn = turn;
+        });
+    }
+
+    /// Gives a free slot to the first waiting lookup of the network next in the queue
+    fn grant_next(&mut self) -> Option<(IpAddr, oneshot::Sender<LookupSlot>)> {
+        let &(.., network) = self.queue.first()?;
+        let turn = self.tick();
+        let tx = self.update(network, |x| {
+            let (_, tx) = x.waiting.pop_front()?;
+            x.held += 1;
+            x.turn = turn;
+            Some(tx)
+        })?;
+
+        Some((network, tx))
+    }
+
+    /// Takes back a slot of the network & gives it to the next waiting lookup, if any
+    fn release(&mut self, network: IpAddr) -> Option<(IpAddr, oneshot::Sender<LookupSlot>)> {
+        self.update(network, |x| x.held = x.held.saturating_sub(1));
+
+        let next = self.grant_next();
+        if next.is_none() {
+            self.free += 1;
+        }
+
+        next
+    }
+
+    /// Takes a lookup that doesn't wait anymore out of the queue
+    fn cancel(&mut self, network: IpAddr, id: u64) {
+        let waits = self
+            .networks
+            .get(&network)
+            .is_some_and(|x| x.waiting.iter().any(|(v, _)| *v == id));
+
+        if waits {
+            self.update(network, |x| x.waiting.retain(|(v, _)| *v != id));
+        }
+    }
+}
+
+impl LookupSlots {
+    pub fn new(slots: usize) -> Self {
+        Self(Mutex::new(SlotsState {
+            free: slots.max(1),
+            networks: AHashMap::new(),
+            queue: BTreeSet::new(),
+            counter: 0,
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SlotsState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for a slot for a lookup of a client in the network
+    pub async fn acquire(self: &Arc<Self>, network: IpAddr) -> Option<LookupSlot> {
+        let mut waiting = {
+            let mut state = self.lock();
+
+            if state.free > 0 {
+                state.free -= 1;
+                state.grant(network);
+                drop(state);
+
+                return Some(LookupSlot {
+                    slots: self.clone(),
+                    network,
+                });
+            }
+
+            let (tx, rx) = oneshot::channel();
+            let id = state.tick();
+            state.update(network, |x| x.waiting.push_back((id, tx)));
+            drop(state);
+
+            Waiting {
+                slots: self,
+                network,
+                id,
+                rx,
+            }
+        };
+
+        (&mut waiting.rx).await.ok()
+    }
+
+    /// Slots nobody holds
+    #[cfg(test)]
+    pub fn available_permits(&self) -> usize {
+        self.lock().free
+    }
+
+    /// Slots held by the network
+    #[cfg(test)]
+    pub fn held(&self, network: IpAddr) -> usize {
+        self.lock().networks.get(&network).map_or(0, |x| x.held)
+    }
+
+    /// Lookups waiting for a slot
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.lock().networks.values().map(|x| x.waiting.len()).sum()
+    }
+}
+
+/// A global lookup slot held by a network, given back when dropped
+pub struct LookupSlot {
+    slots: Arc<LookupSlots>,
+    network: IpAddr,
+}
+
+impl Drop for LookupSlot {
+    fn drop(&mut self) {
+        let next = self.slots.lock().release(self.network);
+
+        // Outside of the lock: if the lookup has just stopped waiting, the
+        // slot comes back right away (dropping it locks)
+        if let Some((network, tx)) = next {
+            let _ = tx.send(Self {
+                slots: self.slots.clone(),
+                network,
+            });
+        }
+    }
+}
+
+/// A lookup waiting for a slot
+struct Waiting<'a> {
+    slots: &'a LookupSlots,
+    network: IpAddr,
+    id: u64,
+    rx: oneshot::Receiver<LookupSlot>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        // Gives up its place if it's still waiting. If it already got a slot,
+        // that's in `rx` and comes back when it's dropped, after the lock is.
+        self.slots.lock().cancel(self.network, self.id);
+    }
+}
+
 #[cfg(test)]
 mod test {
+    use tokio_test::{assert_ready, task::spawn};
+
     use super::*;
     use crate::smtp::inbound::MAX_VERIFIED_DKIM_SIGNATURES;
+
+    fn ip(v: &str) -> IpAddr {
+        v.parse().unwrap()
+    }
+
+    #[test]
+    fn test_network_key() {
+        let key = |v: &str| network_key(ip(v));
+
+        assert_eq!(key("1.2.3.4"), ip("1.2.3.0"));
+        assert_eq!(key("1.2.3.255"), ip("1.2.3.0"));
+        assert_ne!(key("1.2.4.1"), key("1.2.3.1"));
+        // An IPv4 client on a dual-stack listener
+        assert_eq!(key("::ffff:1.2.3.4"), ip("1.2.3.0"));
+
+        assert_eq!(key("2001:db8:1:2:3:4:5:6"), ip("2001:db8:1::"));
+        assert_eq!(key("2001:db8:1:ffff::1"), ip("2001:db8:1::"));
+        assert_ne!(key("2001:db8:2::1"), key("2001:db8:1::1"));
+    }
+
+    /// A free slot goes to the network holding the fewest, among those to the
+    /// one that got a slot the longest ago, and then to its oldest waiting lookup
+    #[test]
+    fn test_lookup_slots_fairness() {
+        let slots = Arc::new(LookupSlots::new(3));
+        let (a, b, c) = (ip("10.0.1.0"), ip("10.0.2.0"), ip("10.0.3.0"));
+
+        let acquire = || slots.acquire(a).now_or_never().unwrap().unwrap();
+        let (h1, h2, h3) = (acquire(), acquire(), acquire());
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(slots.held(a), 3);
+
+        let mut a1 = spawn(slots.acquire(a));
+        let mut b1 = spawn(slots.acquire(b));
+        let mut a2 = spawn(slots.acquire(a));
+        let mut c1 = spawn(slots.acquire(c));
+        let mut b2 = spawn(slots.acquire(b));
+        for v in [&mut a1, &mut b1, &mut a2, &mut c1, &mut b2] {
+            assert!(v.poll().is_pending());
+        }
+        assert_eq!(slots.waiting(), 5);
+
+        // b & c hold none: they're first, in the order they came
+        drop(h1);
+        let b1 = assert_ready!(b1.poll()).unwrap();
+        drop(h2);
+        let c1 = assert_ready!(c1.poll()).unwrap();
+        assert!(a1.poll().is_pending());
+        assert!(b2.poll().is_pending());
+
+        // a holds none now, b one
+        drop(h3);
+        let a1 = assert_ready!(a1.poll()).unwrap();
+        assert!(b2.poll().is_pending());
+
+        // Both hold one: b got its own the longest ago
+        drop(c1);
+        let b2 = assert_ready!(b2.poll()).unwrap();
+        drop(b1);
+        let a2 = assert_ready!(a2.poll()).unwrap();
+        assert_eq!((slots.held(a), slots.held(b)), (2, 1));
+
+        drop((a1, a2, b2));
+        assert_eq!(slots.available_permits(), 3);
+        assert_eq!(slots.waiting(), 0);
+        assert!(slots.lock().networks.is_empty());
+        assert!(slots.lock().queue.is_empty());
+    }
+
+    /// Among the networks holding as few, a slot goes to the one that got one the
+    /// longest ago, or came the longest ago if it didn't get one yet: a network
+    /// that comes waits for those that held one then to get one more at most, and
+    /// one that comes back is behind those already waiting
+    #[test]
+    fn test_lookup_slots_round_robin() {
+        let slots = Arc::new(LookupSlots::new(2));
+        let (a, b, c, d) = (
+            ip("10.0.1.0"),
+            ip("10.0.2.0"),
+            ip("10.0.3.0"),
+            ip("10.0.4.0"),
+        );
+
+        let ha = slots.acquire(a).now_or_never().unwrap().unwrap();
+        let hb = slots.acquire(b).now_or_never().unwrap().unwrap();
+        let mut a1 = spawn(slots.acquire(a));
+        let mut b1 = spawn(slots.acquire(b));
+        let mut c1 = spawn(slots.acquire(c));
+        for v in [&mut a1, &mut b1, &mut c1] {
+            assert!(v.poll().is_pending());
+        }
+
+        // a & b got theirs before c came
+        drop(ha);
+        let a1 = assert_ready!(a1.poll()).unwrap();
+        drop(hb);
+        let b1 = assert_ready!(b1.poll()).unwrap();
+        assert!(c1.poll().is_pending());
+
+        // Then it's c's turn, even with d waiting
+        let mut d1 = spawn(slots.acquire(d));
+        assert!(d1.poll().is_pending());
+        drop(a1);
+        let c1 = assert_ready!(c1.poll()).unwrap();
+
+        // a comes back, behind d
+        let mut a2 = spawn(slots.acquire(a));
+        assert!(a2.poll().is_pending());
+        drop(b1);
+        let d1 = assert_ready!(d1.poll()).unwrap();
+        assert!(a2.poll().is_pending());
+        drop(c1);
+        let a2 = assert_ready!(a2.poll()).unwrap();
+
+        drop((a2, d1));
+        assert_eq!(slots.available_permits(), 2);
+        assert!(slots.lock().networks.is_empty());
+        assert!(slots.lock().queue.is_empty());
+    }
+
+    /// A lookup that stops waiting gives up its place, and a slot handed to one
+    /// that stopped waiting before it took it comes back
+    /// Lookups that give up while waiting race with the slots being handed to
+    /// them on other threads: no slot may get lost, nor any network left behind
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_lookup_slots_cancel_races() {
+        const SLOTS: usize = 4;
+        let slots = Arc::new(LookupSlots::new(SLOTS));
+
+        // Rounds, as the races happen only some of the time
+        for _ in 0..20 {
+            let tasks = (0..4000u32)
+                .map(|i| {
+                    let slots = slots.clone();
+                    let network = IpAddr::V4(Ipv4Addr::new(10, 0, u8::try_from(i % 7).unwrap(), 0));
+                    // From giving up right away to waiting a little, so that slots are
+                    // handed to lookups just as they give up
+                    let wait = Duration::from_micros(u64::from(i % 50) * 20);
+
+                    tokio::spawn(async move {
+                        if let Ok(Some(slot)) =
+                            tokio::time::timeout(wait, slots.acquire(network)).await
+                        {
+                            tokio::task::yield_now().await;
+                            drop(slot);
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            for task in tasks {
+                task.await.unwrap();
+            }
+
+            assert_eq!(slots.available_permits(), SLOTS);
+            assert_eq!(slots.waiting(), 0);
+            let state = slots.lock();
+            assert!(state.networks.is_empty());
+            assert!(state.queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_lookup_slots_cancel() {
+        let slots = Arc::new(LookupSlots::new(1));
+        let (a, b, c, d) = (
+            ip("10.0.1.0"),
+            ip("10.0.2.0"),
+            ip("10.0.3.0"),
+            ip("10.0.4.0"),
+        );
+
+        let held = slots.acquire(a).now_or_never().unwrap().unwrap();
+        let mut b1 = spawn(slots.acquire(b));
+        assert!(b1.poll().is_pending());
+        let mut c1 = spawn(slots.acquire(c));
+        assert!(c1.poll().is_pending());
+        assert_eq!(slots.waiting(), 2);
+
+        drop(b1);
+        assert_eq!(slots.waiting(), 1);
+        drop(held);
+        let c1 = assert_ready!(c1.poll()).unwrap();
+
+        let mut d1 = spawn(slots.acquire(d));
+        assert!(d1.poll().is_pending());
+        drop(c1);
+        assert_eq!(slots.held(d), 1);
+        drop(d1);
+
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(slots.waiting(), 0);
+        assert!(slots.lock().networks.is_empty());
+        assert!(slots.lock().queue.is_empty());
+    }
 
     #[test]
     fn test_base32() {

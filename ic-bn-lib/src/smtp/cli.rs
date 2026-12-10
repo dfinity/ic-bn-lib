@@ -8,7 +8,7 @@ use crate::{
     parse_duration, parse_size,
     smtp::{
         ic::upload::IcSmtpUploadConfig,
-        inbound::{MAX_VERIFIED_DKIM_SIGNATURES, SessionConfig},
+        inbound::{MAX_VERIFIED_DKIM_SIGNATURES, SessionConfig, default_network_lookups},
     },
 };
 
@@ -204,15 +204,32 @@ pub struct SmtpServerCli {
 
     /// How many DKIM DNS lookups may be in flight at once, across all SMTP sessions.
     /// The sender picks the names and so how long they take: this keeps them from
-    /// taking over the resolver.
+    /// taking over the resolver. When they're all taken, the next free one goes
+    /// to a lookup of the network (see below) that has the fewest.
     #[clap(env, long, default_value = "256")]
     pub smtp_server_verify_dkim_max_lookups: usize,
 
+    /// How many DKIM DNS lookups the SMTP clients of one network (an IPv4 /24 or an
+    /// IPv6 /48) may have in flight at once, across all of their sessions. A sender
+    /// with many addresses often has a whole network, this keeps it from taking all
+    /// of the lookups. At least the per-client limit and lower than the global one.
+    /// By default an eighth of the global one, or the per-client one if that's more.
+    #[clap(env, long)]
+    pub smtp_server_verify_dkim_max_network_lookups: Option<usize>,
+
     /// How many DKIM DNS lookups a single SMTP client (an IPv4 address or an IPv6 /64)
-    /// may have in flight at once, across all of its sessions. Should be lower than
+    /// may have in flight at once, across all of its sessions. Must be lower than
     /// the global one, so that a client can't take all of them.
     #[clap(env, long, default_value = "8")]
     pub smtp_server_verify_dkim_max_client_lookups: usize,
+
+    /// How long a single DKIM DNS lookup may take, and so hold one of the global
+    /// lookup slots. The sender picks the names, and the lookups of other messages
+    /// may be waiting for the slot: at most a quarter of
+    /// `smtp_server_verify_dkim_timeout`, so that they still get their turn.
+    /// By default a sixth of it, at most 5s.
+    #[clap(env, long, value_parser = parse_duration)]
+    pub smtp_server_verify_dkim_lookup_timeout: Option<Duration>,
 
     /// Setting this enables logging of SMTP sessions/messages/errors to Vector using native protocol.
     /// The rest of the options are used from LOG_VECTOR_* parameters.
@@ -248,12 +265,43 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
             ));
         }
 
-        if v.smtp_server_verify_dkim_max_lookups == 0
-            || v.smtp_server_verify_dkim_max_client_lookups == 0
-        {
+        let max_lookups = v.smtp_server_verify_dkim_max_lookups;
+        let max_client_lookups = v.smtp_server_verify_dkim_max_client_lookups;
+        if max_lookups == 0 || max_client_lookups == 0 {
             return Err(anyhow!(
                 "`smtp_server_verify_dkim_max_lookups` and \
                  `smtp_server_verify_dkim_max_client_lookups` must be at least 1"
+            ));
+        }
+
+        if max_client_lookups >= max_lookups {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_max_client_lookups` ({max_client_lookups}) must be \
+                 lower than `smtp_server_verify_dkim_max_lookups` ({max_lookups}), so that a \
+                 client can't take all of the lookups"
+            ));
+        }
+
+        let max_network_lookups = v
+            .smtp_server_verify_dkim_max_network_lookups
+            .unwrap_or_else(|| default_network_lookups(max_lookups, max_client_lookups));
+        if max_network_lookups < max_client_lookups || max_network_lookups >= max_lookups {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_max_network_lookups` ({max_network_lookups}) must be \
+                 at least `smtp_server_verify_dkim_max_client_lookups` ({max_client_lookups}) \
+                 and lower than `smtp_server_verify_dkim_max_lookups` ({max_lookups}), so that \
+                 a network can't take all of the lookups"
+            ));
+        }
+
+        if let Some(lookup_timeout) = v.smtp_server_verify_dkim_lookup_timeout
+            && (lookup_timeout.is_zero() || lookup_timeout > v.smtp_server_verify_dkim_timeout / 4)
+        {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_lookup_timeout` ({lookup_timeout:?}) must be above \
+                 zero and at most a quarter of `smtp_server_verify_dkim_timeout` ({:?}), so \
+                 that a lookup waiting for slots held by stalled ones still gets its turn",
+                v.smtp_server_verify_dkim_timeout
             ));
         }
 
@@ -288,10 +336,8 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
         cfg.verify_dkim_strict = v.smtp_server_verify_dkim_strict;
         cfg.verify_dkim_max_signatures = v.smtp_server_verify_dkim_max_signatures;
         cfg.verify_dkim_timeout = v.smtp_server_verify_dkim_timeout;
-        cfg.set_verify_dkim_lookups(
-            v.smtp_server_verify_dkim_max_lookups,
-            v.smtp_server_verify_dkim_max_client_lookups,
-        );
+        cfg.verify_dkim_lookup_timeout = v.smtp_server_verify_dkim_lookup_timeout;
+        cfg.set_verify_dkim_lookup_limits(max_lookups, max_network_lookups, max_client_lookups);
 
         Ok(cfg)
     }
@@ -844,6 +890,134 @@ mod test {
             let mut args = base.to_vec();
             args.extend([opt, "0"]);
             assert!(SessionConfig::try_from(&parse(&args)).is_err(), "{opt}");
+        }
+    }
+
+    /// The limit of a network of clients is an eighth of the global one by
+    /// default, and each limit must be lower than the one above it
+    #[test]
+    fn test_dkim_network_lookup_limits() {
+        let base = [
+            "--smtp-server-hostname",
+            "mx",
+            "--smtp-server-listen",
+            "[::1]:25",
+        ];
+        let args = |extra: &[&'static str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+
+        assert_eq!(args(&[]).smtp_server_verify_dkim_max_network_lookups, None);
+        let cfg = SessionConfig::try_from(&args(&[])).unwrap();
+        assert_eq!(cfg.verify_dkim_network_lookups.permits, 32);
+
+        // Never below the client limit
+        let cfg = SessionConfig::try_from(&args(&[
+            "--smtp-server-verify-dkim-max-lookups",
+            "20",
+            "--smtp-server-verify-dkim-max-client-lookups",
+            "3",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.verify_dkim_network_lookups.permits, 3);
+
+        let cfg = SessionConfig::try_from(&args(&[
+            "--smtp-server-verify-dkim-max-network-lookups",
+            "100",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.verify_dkim_lookups.available_permits(), 256);
+        assert_eq!(cfg.verify_dkim_network_lookups.permits, 100);
+        assert_eq!(cfg.verify_dkim_client_lookups.permits, 8);
+
+        for (max, network, client, ok) in [
+            ("8", "8", "8", false),
+            ("8", "16", "16", false),
+            ("8", "7", "8", false),
+            ("8", "7", "7", true),
+            ("256", "256", "8", false),
+            ("256", "300", "8", false),
+            ("256", "255", "8", true),
+            ("256", "7", "8", false),
+            ("256", "8", "8", true),
+        ] {
+            let cli = args(&[
+                "--smtp-server-verify-dkim-max-lookups",
+                max,
+                "--smtp-server-verify-dkim-max-network-lookups",
+                network,
+                "--smtp-server-verify-dkim-max-client-lookups",
+                client,
+            ]);
+            let res = SessionConfig::try_from(&cli);
+            assert_eq!(res.is_ok(), ok, "{max} {network} {client}");
+        }
+
+        // Without the network limit, the client one still has to be lower
+        for (max, client) in [("8", "8"), ("8", "9"), ("1", "1")] {
+            let cli = args(&[
+                "--smtp-server-verify-dkim-max-lookups",
+                max,
+                "--smtp-server-verify-dkim-max-client-lookups",
+                client,
+            ]);
+            let Err(e) = SessionConfig::try_from(&cli) else {
+                panic!("{max} {client}");
+            };
+            assert!(e.to_string().contains("must be lower than"), "{e}");
+        }
+    }
+
+    /// The lookup time limit is at most a quarter of the DKIM timeout
+    #[test]
+    fn test_dkim_lookup_timeout() {
+        let base = [
+            "--smtp-server-hostname",
+            "mx",
+            "--smtp-server-listen",
+            "[::1]:25",
+        ];
+        let args = |extra: &[&'static str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+
+        let cli = args(&[]);
+        assert_eq!(cli.smtp_server_verify_dkim_lookup_timeout, None);
+        let cfg = SessionConfig::try_from(&cli).unwrap();
+        assert_eq!(cfg.verify_dkim_lookup_timeout, None);
+        assert_eq!(cfg.dkim_lookup_timeout(), Duration::from_secs(5));
+
+        // Follows a shorter DKIM timeout
+        let cfg =
+            SessionConfig::try_from(&args(&["--smtp-server-verify-dkim-timeout", "6s"])).unwrap();
+        assert_eq!(cfg.dkim_lookup_timeout(), Duration::from_secs(1));
+
+        let cfg = SessionConfig::try_from(&args(&[
+            "--smtp-server-verify-dkim-lookup-timeout",
+            "7500ms",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.verify_dkim_lookup_timeout,
+            Some(Duration::from_millis(7500))
+        );
+        assert_eq!(cfg.dkim_lookup_timeout(), Duration::from_millis(7500));
+
+        for (lookup_timeout, timeout) in [("0s", "30s"), ("7501ms", "30s"), ("2s", "7s")] {
+            let cli = args(&[
+                "--smtp-server-verify-dkim-lookup-timeout",
+                lookup_timeout,
+                "--smtp-server-verify-dkim-timeout",
+                timeout,
+            ]);
+            let Err(e) = SessionConfig::try_from(&cli) else {
+                panic!("{lookup_timeout} {timeout}");
+            };
+            assert!(e.to_string().contains("lookup_timeout"), "{e}");
         }
     }
 
