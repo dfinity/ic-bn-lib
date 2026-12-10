@@ -57,6 +57,11 @@ pub const DEFAULT_PAGE_LIMIT: u32 = 100;
 // Maximum number of domains that can be returned in a single page to safely stay lower than 2MB response
 pub const MAX_PAGE_LIMIT: u32 = 400;
 
+/// Longest domain name, in bytes, that the canister registers and lists (as the registration
+/// API does): above the longest DNS name (253 bytes in text form). It bounds the names in a
+/// page of certificates and in its witness.
+pub const MAX_DOMAIN_LEN: usize = 255;
+
 // Interval for purging stale, unregistered domains
 pub const STALE_DOMAINS_CLEANUP_INTERVAL: Duration = Duration::from_hours(3);
 

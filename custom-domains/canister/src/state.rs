@@ -15,7 +15,7 @@ use ic_custom_domains_canister_api::{
     FetchTaskError, FetchTaskResult, GetCertifiedListingStateResult, GetDomainEntryResult,
     GetDomainStatusResult, GetLastChangeTimeResult, HasNextTaskResult, InputTask,
     ListCertificatesPageCertifiedResult, ListCertificatesPageInput, ListCertificatesPageResult,
-    ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry, MAX_PAGE_LIMIT,
+    ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry, MAX_DOMAIN_LEN, MAX_PAGE_LIMIT,
     MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY, RegisteredDomain,
     RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult, TASK_TIMEOUT,
     TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
@@ -354,8 +354,10 @@ pub struct ListingBuild {
 
 /// Maximum size of the registrations in a page of `list_certificates_page_certified` (unless
 /// its only registration is larger), as `certified_record_size` counts them: well within the
-/// 3 MiB a query reply may take, as the rest of it (the data certificate, the witness's
-/// boundary labels and pruned hashes) takes a few KB
+/// 3 MiB a query reply may take, as the rest of it (the data certificate, the witness's two
+/// boundary labels, which are names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes)
+/// takes a few KB. A page of a single larger registration is bounded too: its certificate and
+/// key came in a single ingress message, of at most 2 MiB.
 const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
 
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
@@ -364,8 +366,7 @@ const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
 const CERTIFIED_RECORD_OVERHEAD: usize = 128;
 
 /// Size of a registration in a certified page: its certificate and key, its name twice (it's
-/// also a label of the witness, and the canister doesn't bound it) and
-/// `CERTIFIED_RECORD_OVERHEAD`
+/// also a label of the witness) and `CERTIFIED_RECORD_OVERHEAD`
 const fn certified_record_size(domain_len: usize, enc_cert_len: usize, key_len: usize) -> usize {
     enc_cert_len + key_len + 2 * domain_len + CERTIFIED_RECORD_OVERHEAD
 }
@@ -1176,6 +1177,14 @@ impl CanisterState {
                     return Err(TryAddTaskError::DomainNotFound(domain));
                 }
 
+                // Names are bounded, and so are pages of certificates (see
+                // `MAX_CERTIFIED_PAGE_BYTES`)
+                if domain.len() > MAX_DOMAIN_LEN {
+                    return Err(TryAddTaskError::InternalError(format!(
+                        "Domain name longer than {MAX_DOMAIN_LEN} bytes"
+                    )));
+                }
+
                 // The capacity limit only applies to new entries, so that existing domains
                 // can still be updated or deleted when the registry is full
                 if self.domains.len() >= self.max_domains {
@@ -1830,7 +1839,9 @@ impl CanisterState {
             // `not_after` is only ever set alongside the certificate, so it's a reliable,
             // cheap proxy for "certificate issued" that avoids a `certificates` map lookup
             // for every entry scanned (as opposed to only the ones actually returned below).
+            // Names over `MAX_DOMAIN_LEN` aren't listed (see `leaf_of`).
             if domain_entry.not_after.is_some()
+                && domain.len() <= MAX_DOMAIN_LEN
                 && let Some(canister_id) = &domain_entry.canister_id
             {
                 if count >= limit {
@@ -1918,6 +1929,12 @@ fn leaf_of(
     entry: Option<&DomainEntry>,
     certificate: Option<&CertificateEntry>,
 ) -> Option<[u8; 32]> {
+    // A name over `MAX_DOMAIN_LEN`, registered before it was enforced, is never listed: no CA
+    // issues a certificate for one, and it would leave pages of certificates unbounded
+    if domain.len() > MAX_DOMAIN_LEN {
+        return None;
+    }
+
     let entry = entry?;
     let canister_id = entry.canister_id?;
     entry.not_after?;
@@ -7583,25 +7600,73 @@ mod tests {
 
     #[test]
     fn test_certified_pages_count_the_names() {
-        // Long names and tiny certificates: a page of `MAX_PAGE_LIMIT` of them would take over
-        // 3 MiB (each name is also a label of the witness), so pages are cut by size
+        // Names of the longest length: their certificates alone fit in a page, but not with
+        // their names (each is also a label of the witness), so pages are cut by size
         let names = (0..MAX_PAGE_LIMIT)
-            .map(|i| format!("{i:04}.{}.com", "a".repeat(4_000)))
+            .map(|i| format!("{i:04}.{}.com", "a".repeat(MAX_DOMAIN_LEN - 9)))
             .collect::<Vec<_>>();
+        assert!(names.iter().all(|n| n.len() == MAX_DOMAIN_LEN));
+        assert!(names.len() * 3_500 <= MAX_CERTIFIED_PAGE_BYTES);
         let registrations = names
             .iter()
-            .map(|n| (n.as_str(), certified_record_size(n.len(), 4, 0)))
+            .map(|n| (n.as_str(), certified_record_size(n.len(), 3_500, 0)))
             .collect::<Vec<_>>();
         let state = state_with_sized_registrations(&registrations);
 
         // `certified_pages` checks the size of each page, encoded too
         let pages = certified_pages(&state);
-        assert!(pages.len() > 2, "{} pages", pages.len());
+        assert_eq!(pages.len(), 2);
         assert_eq!(
             pages.into_iter().flat_map(|(d, _)| d).collect::<Vec<_>>(),
             names
         );
         check_listing(&state);
+    }
+
+    #[test]
+    fn test_names_over_the_limit_are_never_listed() {
+        // As registered before the limit was enforced
+        let longest = format!("b{}.com", "b".repeat(MAX_DOMAIN_LEN - 5));
+        let too_long = format!("c{}.com", "c".repeat(MAX_DOMAIN_LEN - 4));
+        assert_eq!(longest.len(), MAX_DOMAIN_LEN);
+        let min = certified_record_size(too_long.len(), 1, 0);
+        let state = state_with_sized_registrations(&[
+            ("a.com", min),
+            (&longest, min),
+            (&too_long, min),
+            ("d.com", min),
+        ]);
+
+        // Neither certified (nor plain, see `check_listing`) pages list it
+        assert_eq!(
+            certified_pages(&state),
+            [page(&["a.com", &longest, "d.com"], None)]
+        );
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_try_add_task_rejects_names_over_the_limit() {
+        let mut state = create_test_empty_state();
+        let issue = |domain: &str| InputTask {
+            domain: domain.to_string(),
+            kind: TaskKind::Issue,
+            wildcard: None,
+            canister_id: None,
+            validated_canister_id: None,
+        };
+
+        let longest = format!("{}.com", "a".repeat(MAX_DOMAIN_LEN - 4));
+        assert_eq!(longest.len(), MAX_DOMAIN_LEN);
+        assert!(state.try_add_task(issue(&longest), 1_000).is_ok());
+        assert!(state.domains.contains_key(&longest));
+
+        let too_long = format!("b{longest}");
+        assert!(matches!(
+            state.try_add_task(issue(&too_long), 1_000),
+            Err(TryAddTaskError::InternalError(_))
+        ));
+        assert!(!state.domains.contains_key(&too_long));
     }
 
     #[test]
