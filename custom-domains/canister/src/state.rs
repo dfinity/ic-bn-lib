@@ -1491,9 +1491,14 @@ impl CanisterState {
 
         // Versions before certified queries set `last_change` to the current time, so they may
         // have set it back, below what this one published (see `record_change`): clients
-        // would take the state for an older one than they have, and ignore it
-        if let Some(watermark) = *self.listing_watermark.get()
-            && *self.last_change.get() < watermark.last_change
+        // would take the state for an older one than they have, and ignore it. They also
+        // changed registrations without always advancing it (e.g. a retarget), so an untrusted
+        // listing must get a `last_change` of its own too: at the same one as the state before,
+        // a replica could replay pages of that state (while they're fresh), which clients
+        // would take for the same one as the new state.
+        if !trusted
+            && let Some(watermark) = *self.listing_watermark.get()
+            && *self.last_change.get() <= watermark.last_change
         {
             self.last_change.set(watermark.last_change + 1);
         }
@@ -7062,6 +7067,31 @@ mod tests {
         drop(state);
         assert!(set > published);
         assert_eq!(*upgraded(&memory, 15).last_change.get(), set);
+
+        // An untrusted listing at the same `last_change` (a retarget, which didn't advance
+        // it) gets a later one, so that pages of the state before can't pass for the new one
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+        apply_legacy_change(&mut state, LegacyChange::Retarget);
+        assert_eq!(*state.last_change.get(), published);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
+
+        // While a direct upgrade keeps it
+        let memory = DefaultMemoryImpl::default();
+        let state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+        drop(state);
+        assert_eq!(*upgraded(&memory, 11).last_change.get(), published);
     }
 
     #[test]
