@@ -773,6 +773,8 @@ impl CanisterClient {
     /// Fetch and cache registrations with plain queries if changes happened, for a canister
     /// that serves no certified queries (see `refresh`)
     async fn update_cache_conditional(&self) -> Result<(), anyhow::Error> {
+        // Plain queries are used only while a recent proof allows them (see `refresh`)
+        self.ensure_plain_queries().await?;
         let last_change = self.get_last_change_time().await?;
         let cached_timestamp = self.last_change_time.load(Ordering::SeqCst);
 
@@ -785,8 +787,9 @@ impl CanisterClient {
 
     /// Fetch and cache registrations with plain queries, see `update_cache_conditional()`
     async fn update_cache(&self, last_change: Option<u64>) -> Result<(), anyhow::Error> {
-        // Plain queries are used only while a recent proof allows them (see `refresh`)
-        let plain_queries = self.read_mode() == ReadMode::PlainQueries;
+        // Plain queries are used only while a recent proof allows them (see `refresh`): from the
+        // start of the download to its publication
+        self.ensure_plain_queries().await?;
 
         // TODO update canister to send last change together with domains?
         let last_change = if let Some(v) = last_change {
@@ -800,9 +803,7 @@ impl CanisterClient {
             .await
             .context("unable to fetch registrations data")?;
 
-        if plain_queries {
-            self.ensure_plain_queries().await?;
-        }
+        self.ensure_plain_queries().await?;
 
         // Update cache
         self.certificates.store(Arc::new(certificates));
@@ -2336,6 +2337,15 @@ mod test {
     // Caching
     // ---------------------------------------------------------------------------------------
 
+    /// Makes the client use plain queries, as a recent proof that the canister serves no certified
+    /// ones does (see `refresh`)
+    fn authorize_plain_queries(client: &CanisterClient) {
+        client.set_read_mode(ReadMode::PlainQueries);
+        client
+            .plain_queries_until
+            .store(now_ns() + 60_000_000_000, Ordering::SeqCst);
+    }
+
     /// Programs a `get_last_change_time` + single-page `list_certificates_page` pair.
     fn program_refresh(mock: &Mock, timestamp: u64) {
         mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(timestamp));
@@ -2354,6 +2364,7 @@ mod test {
         program_refresh(&mock, 555);
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         assert!(client.get_certificates().await.unwrap().is_empty());
         assert!(client.get_custom_domains().await.unwrap().is_empty());
 
@@ -2390,6 +2401,7 @@ mod test {
         program_refresh(&mock, 555);
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         client.update_cache(Some(77)).await.unwrap();
 
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 77);
@@ -2525,6 +2537,7 @@ mod test {
         program_refresh(&mock, 555);
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         client.update_cache(None).await.unwrap();
 
         // Only the timestamp is programmed this time, so fetching the pages fails.
@@ -2548,6 +2561,7 @@ mod test {
         mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(42));
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         client.last_change_time.store(42, Ordering::SeqCst);
 
         client.update_cache_conditional().await.unwrap();
@@ -2564,6 +2578,7 @@ mod test {
         program_refresh(&mock, 43);
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         client.last_change_time.store(42, Ordering::SeqCst);
 
         client.update_cache_conditional().await.unwrap();
@@ -2587,6 +2602,7 @@ mod test {
         mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(43));
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         client.last_change_time.store(42, Ordering::SeqCst);
 
         let err = client.update_cache_conditional().await.unwrap_err();
@@ -3298,6 +3314,49 @@ mod test {
         );
         assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
+    }
+
+    #[tokio::test]
+    async fn a_plain_poll_is_discarded_if_the_mode_changes_during_its_probe() {
+        let mock = Mock::start().await;
+        let client = Arc::new(mock.client(Arc::new(PrefixCipher)));
+        authorize_plain_queries(&client);
+
+        // The change probe is slow, and another caller finds that the canister serves certified
+        // queries now while it's under way
+        mock.reply_slow::<u64, GetLastChangeTimeError>(
+            "get_last_change_time",
+            Ok(556),
+            Duration::from_millis(500),
+        );
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("a.example.com", "B")],
+                None,
+            )),
+        );
+        let refresh = tokio::spawn({
+            let client = client.clone();
+            async move { client.refresh(false).await }
+        });
+
+        for _ in 0..100 {
+            if count(&mock, "get_last_change_time") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(&mock, "get_last_change_time"), 1);
+        client.set_read_mode(ReadMode::Certified);
+
+        let err = refresh.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("plain queries aren't used anymore"),
+            "unexpected error: {err:#}"
+        );
+        assert!(cached_certs(&client).is_empty());
+        assert_eq!(count(&mock, "list_certificates_page"), 0);
     }
 
     #[tokio::test]
