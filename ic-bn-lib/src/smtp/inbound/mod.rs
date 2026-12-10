@@ -41,6 +41,7 @@ use crate::{
         SessionCounters, SessionMeta, address::EmailAddress,
     },
 };
+use dkim::LookupSlots;
 
 pub(crate) const MAX_REPLY_LEN: usize = 256;
 
@@ -50,6 +51,16 @@ pub(crate) const MAX_REPLY_LEN: usize = 256;
 /// is refused, whatever `verify_dkim_max_signatures` is set to: none of its
 /// signatures goes unchecked.
 pub const MAX_VERIFIED_DKIM_SIGNATURES: usize = 16;
+
+/// The most a single DKIM lookup takes by default, see
+/// `SessionConfig::verify_dkim_lookup_timeout`. A resolver attempt's timeout.
+pub const DEFAULT_DKIM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many DKIM lookups the clients of a network may have in flight by default,
+/// out of `max`: an eighth, or as many as a client if that's more
+pub(crate) fn default_network_lookups(max: usize, max_per_client: usize) -> usize {
+    (max / 8).max(max_per_client)
+}
 
 /// Error that leads to session termination.
 /// The only "expected" error is `Quit` that is caused by the client QUIT
@@ -157,14 +168,21 @@ pub struct SessionConfig {
     /// How long verifying the DKIM signatures of one message may take.
     /// It is cut short by the session TTL too.
     pub verify_dkim_timeout: Duration,
+    /// How long a single DKIM lookup may take, and so hold one of the lookup
+    /// slots that all sessions share: the sender picks the names, and lookups of
+    /// other messages may be waiting for the slot. `None` is a sixth of
+    /// `verify_dkim_timeout`, at most [`DEFAULT_DKIM_LOOKUP_TIMEOUT`].
+    pub verify_dkim_lookup_timeout: Option<Duration>,
     /// Limits how many messages have their DKIM verification work (parsing,
     /// hashing, public-key operations) run at once by all sessions sharing this
     /// config. The DNS lookups are made without a permit.
     verify_dkim_permits: Arc<Semaphore>,
     /// Limits on how many DKIM lookups are in flight at once: by all sessions sharing
-    /// this config, and by those of each client (IPv4 address or IPv6 /64).
+    /// this config, by those of each network (IPv4 /24 or IPv6 /48) and by those of
+    /// each client (IPv4 address or IPv6 /64).
     /// The sender picks the names, so it decides how long they take.
-    pub(crate) verify_dkim_lookups: Arc<Semaphore>,
+    pub(crate) verify_dkim_lookups: Arc<LookupSlots>,
+    pub(crate) verify_dkim_network_lookups: Arc<KeyedPermits<IpAddr>>,
     pub(crate) verify_dkim_client_lookups: Arc<KeyedPermits<IpAddr>>,
     pub greeting_delay: Option<Duration>,
 
@@ -219,10 +237,14 @@ impl SessionConfig {
             verify_dkim_max_headers: 1000,
             verify_dkim_max_signatures: MAX_VERIFIED_DKIM_SIGNATURES,
             verify_dkim_timeout: Duration::from_secs(30),
+            verify_dkim_lookup_timeout: None,
             verify_dkim_permits: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |x| x.get()),
             )),
-            verify_dkim_lookups: Arc::new(Semaphore::new(256)),
+            verify_dkim_lookups: Arc::new(LookupSlots::new(256)),
+            verify_dkim_network_lookups: Arc::new(KeyedPermits::new(default_network_lookups(
+                256, 8,
+            ))),
             verify_dkim_client_lookups: Arc::new(KeyedPermits::new(8)),
 
             greeting_delay: None,
@@ -251,9 +273,39 @@ impl SessionConfig {
     /// Sets how many DKIM lookups may be in flight at once: by all sessions sharing
     /// this config (256 by default), and by those of each client (8 by default).
     /// The latter should be lower, so that a client can't take all of them.
+    /// Those of each network get an eighth of all of them, or as many as a client
+    /// if that's more, see [`Self::set_verify_dkim_lookup_limits`].
     pub fn set_verify_dkim_lookups(&mut self, max: usize, max_per_client: usize) {
-        self.verify_dkim_lookups = Arc::new(Semaphore::new(max.max(1)));
+        self.set_verify_dkim_lookup_limits(
+            max,
+            default_network_lookups(max, max_per_client),
+            max_per_client,
+        );
+    }
+
+    /// Sets how many DKIM lookups may be in flight at once: by all sessions sharing
+    /// this config, by those of each network (IPv4 /24 or IPv6 /48: a sender with
+    /// many addresses often has a whole one) and by those of each client (IPv4
+    /// address or IPv6 /64). Each should be lower than the one before, so that a
+    /// client or a network can't take all of them.
+    ///
+    /// When all of them are taken, the next free one goes to a lookup of the
+    /// network holding the fewest.
+    pub fn set_verify_dkim_lookup_limits(
+        &mut self,
+        max: usize,
+        max_per_network: usize,
+        max_per_client: usize,
+    ) {
+        self.verify_dkim_lookups = Arc::new(LookupSlots::new(max));
+        self.verify_dkim_network_lookups = Arc::new(KeyedPermits::new(max_per_network));
         self.verify_dkim_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
+    }
+
+    /// How long a single DKIM lookup may take, see `verify_dkim_lookup_timeout`
+    pub(crate) fn dkim_lookup_timeout(&self) -> Duration {
+        self.verify_dkim_lookup_timeout
+            .unwrap_or_else(|| (self.verify_dkim_timeout / 6).min(DEFAULT_DKIM_LOOKUP_TIMEOUT))
     }
 
     /// Generates all required HELO/EHLO bodies in advance
