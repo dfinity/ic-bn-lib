@@ -335,16 +335,28 @@ impl CanisterClient {
             b"metadata".as_slice(),
             CERTIFIED_READS_METADATA.as_bytes(),
         ];
+        let module_hash_path = [
+            b"canister".as_slice(),
+            self.canister_id.as_slice(),
+            b"module_hash".as_slice(),
+        ];
+        let labels = |path: &[&[u8]]| path.iter().map(|x| Label::from_bytes(x)).collect();
 
         let certificate = self
             .agent
             .read_state_raw(
-                vec![path.iter().map(|x| Label::from_bytes(x)).collect()],
+                vec![labels(&path), labels(&module_hash_path)],
                 self.canister_id,
             )
             .await
             .context("unable to read the canister's metadata")?;
         let time = certificate_time(&certificate)?;
+
+        // The certificate must be one of the canister's subnet. The agent also accepts one of
+        // the root subnet (it has no delegation, so no canister ranges are checked), which
+        // proves the absence of the canister, and so of its metadata.
+        lookup_value(&certificate, module_hash_path)
+            .context("the certificate doesn't cover the canister")?;
 
         match lookup_value(&certificate, path) {
             Ok(_) => {
@@ -433,7 +445,6 @@ impl CanisterClient {
         self.agent
             .verify(&certificate, self.canister_id)
             .context("invalid certificate")?;
-        self.certified_reads_seen(certificate_time(&certificate)?);
 
         let certified_data = lookup_value(
             &certificate,
@@ -444,6 +455,9 @@ impl CanisterClient {
             ],
         )
         .context("no certified data in the certificate")?;
+
+        // Only a certificate of the canister's data counts
+        self.certified_reads_seen(certificate_time(&certificate)?);
 
         Ok(certified_data.to_vec())
     }
@@ -1369,9 +1383,12 @@ mod test {
         let canister_tree = metadata.map_or_else(
             || label("module_hash", leaf(vec![0; 32])),
             |v| {
-                label(
-                    "metadata",
-                    label(CERTIFIED_READS_METADATA.as_bytes().to_vec(), leaf(v)),
+                fork(
+                    label(
+                        "metadata",
+                        label(CERTIFIED_READS_METADATA.as_bytes().to_vec(), leaf(v)),
+                    ),
+                    label("module_hash", leaf(vec![0; 32])),
                 )
             },
         );
@@ -2923,6 +2940,49 @@ mod test {
         let err = client.refresh(false).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("unable to find out"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+        assert_eq!(count(&mock, "list_certificates_page"), 0);
+        assert!(cached_certs(&client).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_certificate_of_another_subnet_is_no_proof() {
+        // A genuine, fresh certificate of the root key without a delegation (as the root
+        // subnet's are), for a subnet that hosts other canisters only
+        let other = fork(
+            label(
+                "canister",
+                label(
+                    principal!("ryjl3-tyaaa-aaaaa-aaaba-cai")
+                        .as_slice()
+                        .to_vec(),
+                    label("module_hash", leaf(vec![0; 32])),
+                ),
+            ),
+            label("time", leaf(leb128(now_ns()))),
+        );
+
+        let mock = Mock::start().await;
+        mock.read_state_certificate(serde_cbor_2::to_vec(&sign(other)).unwrap());
+        program_refresh(&mock, 555);
+        let client = mock.client(Arc::new(PrefixCipher));
+
+        // The agent accepts it, and it proves the metadata absent along with the canister
+        let err = client
+            .agent
+            .read_state_canister_metadata(client.canister_id, CERTIFIED_READS_METADATA)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::LookupPathAbsent(_)),
+            "unexpected error: {err:?}"
+        );
+
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("doesn't cover the canister"),
             "unexpected error: {err:#}"
         );
         assert_eq!(client.read_mode(), ReadMode::Unknown);
