@@ -53,7 +53,7 @@ use crate::{
         },
         flags::DomainFlags,
     },
-    ic_agent::{Agent, AgentError, lookup_value},
+    ic_agent::{Agent, AgentError, Certificate, hash_tree::Label, lookup_value},
     tasks::Run,
     tls::{Pem, ProvidesCertificates},
 };
@@ -156,6 +156,33 @@ fn check_page_order(
     Ok(())
 }
 
+/// The time of a certificate, in nanoseconds since the epoch
+fn certificate_time(certificate: &Certificate) -> Result<u64, anyhow::Error> {
+    let time =
+        lookup_value(certificate, [b"time".as_slice()]).context("no time in the certificate")?;
+    decode_leb128(time).ok_or_else(|| anyhow!("malformed time in the certificate"))
+}
+
+/// Decodes an unsigned LEB128 value that takes up all of `bytes`
+fn decode_leb128(bytes: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+
+    for (i, byte) in bytes.iter().enumerate() {
+        let part = u64::from(byte & 0x7f);
+        let shift = u32::try_from(7 * i).ok().filter(|&s| s < 64)?;
+        if shift > 0 && part >> (64 - shift) != 0 {
+            return None;
+        }
+
+        value |= part << shift;
+        if byte & 0x80 == 0 {
+            return (i + 1 == bytes.len()).then_some(value);
+        }
+    }
+
+    None
+}
+
 #[derive(new)]
 pub struct CanisterClient {
     agent: Agent,
@@ -174,6 +201,10 @@ pub struct CanisterClient {
     /// See `ReadMode`
     #[new(default)]
     read_mode: AtomicU8,
+    /// Time (ns since the epoch) of the newest verified certificate that showed the canister
+    /// serving certified queries: an older certified absence of its metadata is a replay
+    #[new(default)]
+    certified_reads_seen_at: AtomicU64,
     /// See `CERTIFIED_RESYNC_INTERVAL`
     #[new(value = "CERTIFIED_RESYNC_INTERVAL")]
     certified_resync_interval: Duration,
@@ -253,21 +284,18 @@ impl CanisterClient {
     /// it. Only a certified proof that the metadata is absent makes the client fall back to
     /// plain queries: other errors keep the current mode.
     async fn check_read_mode(&self) -> Result<ReadMode, anyhow::Error> {
-        let result = self
-            .agent
-            .read_state_canister_metadata(self.canister_id, CERTIFIED_READS_METADATA)
-            .await;
+        let result = self.serves_certified_queries().await;
         let current = self.read_mode();
 
         let mode = match result {
-            Ok(_) => {
+            Ok(true) => {
                 if current != ReadMode::Certified {
                     info!("{self:?}: the canister serves certified queries, using them");
                 }
                 ReadMode::Certified
             }
 
-            Err(AgentError::LookupPathAbsent(_)) => {
+            Ok(false) => {
                 if current != ReadMode::PlainQueries {
                     warn!(
                         "{self:?}: the canister serves no certified queries, using plain ones, \
@@ -278,8 +306,9 @@ impl CanisterClient {
             }
 
             Err(err) if current == ReadMode::Unknown => {
-                return Err(anyhow!(err)
-                    .context("unable to find out whether the canister serves certified queries"));
+                return Err(
+                    err.context("unable to find out whether the canister serves certified queries")
+                );
             }
 
             Err(err) => {
@@ -290,6 +319,59 @@ impl CanisterClient {
 
         self.set_read_mode(mode);
         Ok(mode)
+    }
+
+    /// Whether the canister's certified metadata says that it serves certified queries.
+    ///
+    /// Only the certificate's own proof counts: errors of its verification never do, although
+    /// some are "absent path" errors too (e.g. a delegation naming a subnet that its genuine
+    /// certificate lacks, which is looked up before the signature is checked). And a proof of
+    /// absence must be newer than any certificate that showed certified queries: a replica may
+    /// replay one from before the canister was upgraded, while it's within `ingress_expiry`.
+    async fn serves_certified_queries(&self) -> Result<bool, anyhow::Error> {
+        let path = [
+            b"canister".as_slice(),
+            self.canister_id.as_slice(),
+            b"metadata".as_slice(),
+            CERTIFIED_READS_METADATA.as_bytes(),
+        ];
+
+        let certificate = self
+            .agent
+            .read_state_raw(
+                vec![path.iter().map(|x| Label::from_bytes(x)).collect()],
+                self.canister_id,
+            )
+            .await
+            .context("unable to read the canister's metadata")?;
+        let time = certificate_time(&certificate)?;
+
+        match lookup_value(&certificate, path) {
+            Ok(_) => {
+                self.certified_reads_seen(time);
+                Ok(true)
+            }
+
+            Err(AgentError::LookupPathAbsent(_)) => {
+                let seen = self.certified_reads_seen_at.load(Ordering::SeqCst);
+                if time <= seen {
+                    return Err(anyhow!(
+                        "the metadata's absence is certified at {time} ns, but certified \
+                         queries were already seen at {seen} ns: a replay"
+                    ));
+                }
+
+                Ok(false)
+            }
+
+            Err(err) => Err(anyhow!(err).context("unable to look up the canister's metadata")),
+        }
+    }
+
+    /// Records that a verified certificate of `time` showed certified queries
+    fn certified_reads_seen(&self, time: u64) {
+        self.certified_reads_seen_at
+            .fetch_max(time, Ordering::SeqCst);
     }
 
     /// Fetches and caches the registrations with certified queries if their certified state
@@ -351,6 +433,7 @@ impl CanisterClient {
         self.agent
             .verify(&certificate, self.canister_id)
             .context("invalid certificate")?;
+        self.certified_reads_seen(certificate_time(&certificate)?);
 
         let certified_data = lookup_value(
             &certificate,
@@ -1072,6 +1155,10 @@ mod test {
         /// What `read_state` answers for the canister's `CERTIFIED_READS_METADATA`: not mocked
         /// (an HTTP error) if `None`, a certified absence if `Some(None)`
         metadata: Option<Option<Vec<u8>>>,
+        /// Time of the `read_state` certificate (ns), the current time if `None`
+        metadata_time: Option<u64>,
+        /// A raw `read_state` certificate (CBOR) to answer with instead of `metadata`
+        read_state_certificate: Option<Vec<u8>>,
     }
 
     /// Owned snapshot of the calls the mock recorded. [`Mock::state`] returns one of these
@@ -1173,6 +1260,16 @@ mod test {
         fn metadata(&self, value: Option<Option<&[u8]>>) {
             self.state.lock().unwrap().metadata = value.map(|v| v.map(<[u8]>::to_vec));
         }
+
+        /// Programs the time of the `read_state` certificates (ns)
+        fn metadata_time(&self, time: Option<u64>) {
+            self.state.lock().unwrap().metadata_time = time;
+        }
+
+        /// Programs a raw `read_state` certificate (CBOR) to answer with
+        fn read_state_certificate(&self, certificate: Vec<u8>) {
+            self.state.lock().unwrap().read_state_certificate = Some(certificate);
+        }
     }
 
     // ic_agent's DER prefix for BLS12-381 public keys and its state-root domain separator
@@ -1253,15 +1350,21 @@ mod test {
         }
     }
 
-    /// Reply to a `read_state` request for the canister's certified-reads metadata: certifies
-    /// the value, or that there's none
-    fn read_state_reply(canister: Principal, metadata: Option<Vec<u8>>) -> Response {
+    /// Reply to a `read_state` request with a certificate (CBOR)
+    fn read_state_body(certificate: Vec<u8>) -> Response {
         #[derive(serde::Serialize)]
         struct ReadStateResponse {
             #[serde(with = "crate::ic_agent::export::serde_bytes")]
             certificate: Vec<u8>,
         }
 
+        let body = serde_cbor_2::to_vec(&ReadStateResponse { certificate }).unwrap();
+        ([(CONTENT_TYPE, "application/cbor")], body).into_response()
+    }
+
+    /// Reply to a `read_state` request for the canister's certified-reads metadata: certifies
+    /// the value, or that there's none, at `time` (ns)
+    fn read_state_reply(canister: Principal, metadata: Option<Vec<u8>>, time: u64) -> Response {
         // A canister without the metadata: its tree has other labels only, which proves that
         let canister_tree = metadata.map_or_else(
             || label("module_hash", leaf(vec![0; 32])),
@@ -1277,15 +1380,10 @@ mod test {
                 "canister",
                 label(canister.as_slice().to_vec(), canister_tree),
             ),
-            label("time", leaf(leb128(now_ns()))),
+            label("time", leaf(leb128(time))),
         );
 
-        let body = serde_cbor_2::to_vec(&ReadStateResponse {
-            certificate: serde_cbor_2::to_vec(&sign(tree)).unwrap(),
-        })
-        .unwrap();
-
-        ([(CONTENT_TYPE, "application/cbor")], body).into_response()
+        read_state_body(serde_cbor_2::to_vec(&sign(tree)).unwrap())
     }
 
     fn cbor(response: &QueryResponse) -> Response {
@@ -1315,7 +1413,7 @@ mod test {
                 method_name, arg, ..
             } => (method_name.clone(), arg.clone()),
             EnvelopeContent::ReadState { .. } => {
-                let metadata = {
+                let (metadata, time, certificate) = {
                     let mut state = state.lock().unwrap();
                     state.calls.push(RecordedCall {
                         canister: canister.clone(),
@@ -1323,12 +1421,26 @@ mod test {
                         arg: vec![],
                         update: false,
                     });
-                    state.metadata.clone()
+                    (
+                        state.metadata.clone(),
+                        state.metadata_time,
+                        state.read_state_certificate.clone(),
+                    )
                 };
+
+                if let Some(v) = certificate {
+                    return read_state_body(v);
+                }
 
                 return metadata.map_or_else(
                     || (StatusCode::BAD_REQUEST, "read_state is not mocked").into_response(),
-                    |metadata| read_state_reply(Principal::from_text(&canister).unwrap(), metadata),
+                    |metadata| {
+                        read_state_reply(
+                            Principal::from_text(&canister).unwrap(),
+                            metadata,
+                            time.unwrap_or_else(now_ns),
+                        )
+                    },
                 );
             }
         };
@@ -2699,5 +2811,122 @@ mod test {
         assert_eq!(client.read_mode(), ReadMode::Certified);
         assert_eq!(count(&mock, "read_state"), 2);
         assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+    }
+
+    #[test]
+    fn decode_leb128_reads_exactly_one_value() {
+        for v in [0, 1, 127, 128, 300, now_ns(), u64::MAX] {
+            assert_eq!(decode_leb128(&leb128(v)), Some(v), "{v}");
+        }
+
+        // Empty, unterminated, with trailing bytes, or over 64 bits
+        assert_eq!(decode_leb128(&[]), None);
+        assert_eq!(decode_leb128(&[0x80]), None);
+        assert_eq!(decode_leb128(&[0x01, 0x00]), None);
+        assert_eq!(
+            decode_leb128(&[0xff; 9].iter().chain(&[0x02]).copied().collect::<Vec<_>>()),
+            None
+        );
+        assert_eq!(
+            decode_leb128(
+                &[0x80; 10]
+                    .iter()
+                    .chain(&[0x00])
+                    .copied()
+                    .collect::<Vec<_>>()
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replayed_absence_of_the_metadata_does_not_downgrade() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        let client = certified_client(&mock, &canister).await;
+        let seen = client.certified_reads_seen_at.load(Ordering::SeqCst);
+        assert!(seen > 0);
+
+        // A certified refresh fails, so the metadata is checked again. A replica answers with
+        // a (still valid) certificate from before the canister served certified queries.
+        assert!(client.refresh(false).await.is_err());
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+        mock.metadata(Some(None));
+        mock.metadata_time(Some(seen - 60_000_000_000));
+        program_refresh(&mock, 555);
+
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("a replay"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+        assert_eq!(count(&mock, "list_certificates_page"), 0);
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+
+        // An absence certified later than certified queries were seen is a real downgrade
+        mock.metadata_time(None);
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn an_absent_path_in_a_delegation_is_no_proof() {
+        #[derive(serde::Serialize)]
+        struct RawDelegation {
+            #[serde(with = "crate::ic_agent::export::serde_bytes")]
+            subnet_id: Vec<u8>,
+            #[serde(with = "crate::ic_agent::export::serde_bytes")]
+            certificate: Vec<u8>,
+        }
+
+        #[derive(serde::Serialize)]
+        struct RawCertificate {
+            tree: HashTree<Vec<u8>>,
+            #[serde(with = "crate::ic_agent::export::serde_bytes")]
+            signature: Vec<u8>,
+            delegation: RawDelegation,
+        }
+
+        // A genuine certificate of the root key, which has no subnets at all, delegating to a
+        // subnet it lacks: the agent looks the subnet up before checking the outer signature
+        let root_signed = sign(label("time", leaf(leb128(now_ns()))));
+        let forged = RawCertificate {
+            tree: fork(
+                label("canister", leaf(vec![])),
+                label("time", leaf(leb128(now_ns()))),
+            ),
+            signature: vec![0; 48],
+            delegation: RawDelegation {
+                subnet_id: principal!("aaaaa-aa").as_slice().to_vec(),
+                certificate: serde_cbor_2::to_vec(&root_signed).unwrap(),
+            },
+        };
+
+        let mock = Mock::start().await;
+        mock.read_state_certificate(serde_cbor_2::to_vec(&forged).unwrap());
+        program_refresh(&mock, 555);
+        let client = mock.client(Arc::new(PrefixCipher));
+
+        // This is an "absent path" error of the agent, but not about the metadata
+        let err = client
+            .agent
+            .read_state_canister_metadata(client.canister_id, CERTIFIED_READS_METADATA)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::LookupPathAbsent(_)),
+            "unexpected error: {err:?}"
+        );
+
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unable to find out"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+        assert_eq!(count(&mock, "list_certificates_page"), 0);
+        assert!(cached_certs(&client).is_empty());
     }
 }
