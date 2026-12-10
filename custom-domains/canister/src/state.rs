@@ -39,7 +39,8 @@ use crate::{
     },
     storage::{
         CERTIFICATES_MEMORY_ID, DOMAINS_MEMORY_ID, LAST_CHANGE_MEMORY_ID, LISTING_MEMORY_ID,
-        LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS, STATE,
+        LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS,
+        PUBLISHED_LAST_CHANGE_MEMORY_ID, STATE,
     },
 };
 
@@ -534,6 +535,10 @@ pub struct CanisterState {
     pub listing_version: StableCell<u32, VirtualMemory<DefaultMemoryImpl>>,
     /// The registry as the last `pre_upgrade` left it, see `start_listing_build`
     pub listing_watermark: StableCell<Option<ListingWatermark>, VirtualMemory<DefaultMemoryImpl>>,
+    /// The highest `last_change` that a version maintaining the listing ever set (see
+    /// `set_last_change`). Versions before certified queries don't know of it, so it survives
+    /// them, even if `pre_upgrade` was skipped or they set `last_change` back.
+    pub published_last_change: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
     pub max_domains: u64,
     pub group_queue: GroupQueue,
     /// Time when `fetch_next_task` last found no task to dispatch, reset when a task or a task
@@ -558,6 +563,10 @@ impl CanisterState {
             listing_watermark: StableCell::init(
                 memory_manager.get(LISTING_WATERMARK_MEMORY_ID),
                 None,
+            ),
+            published_last_change: StableCell::init(
+                memory_manager.get(PUBLISHED_LAST_CHANGE_MEMORY_ID),
+                0,
             ),
             max_domains: MAX_STORED_DOMAINS,
             group_queue: GroupQueue::default(),
@@ -1340,14 +1349,23 @@ impl CanisterState {
     /// change, including several within the same second
     fn record_change(&mut self, now: UtcTimestamp) {
         let last_change = now.max(self.last_change.get().saturating_add(1));
+        self.set_last_change(last_change);
+    }
+
+    /// Sets `last_change`, which clients may see from now on: it's kept in
+    /// `published_last_change` too
+    fn set_last_change(&mut self, last_change: UtcTimestamp) {
         self.last_change.set(last_change);
+        if last_change > *self.published_last_change.get() {
+            self.published_last_change.set(last_change);
+        }
     }
 
     /// Starts `last_change` on a fresh install at the install time, rather than at 0: clients
     /// that cached the state of an earlier install would take a lower value for an old reply.
     pub fn init_last_change(&mut self, now: UtcTimestamp) {
         if *self.last_change.get() == 0 {
-            self.last_change.set(now);
+            self.set_last_change(now);
         }
     }
 
@@ -1496,12 +1514,15 @@ impl CanisterState {
         // same one as the new state. They also set it to the current time, so they may have
         // set it back below what this one published (see `record_change`), and clients would
         // take the state for an older one than they have, and ignore it. The watermark covers
-        // the latter; without it (e.g. `pre_upgrade` was skipped) the current one still holds
-        // the highest that this version can know of.
+        // the latter, and `published_last_change` covers both even without it (e.g.
+        // `pre_upgrade` was skipped).
         if !trusted {
-            let published = self.listing_watermark.get().map_or(0, |w| w.last_change);
-            self.last_change
-                .set((*self.last_change.get()).max(published) + 1);
+            let published = self
+                .listing_watermark
+                .get()
+                .map_or(0, |w| w.last_change)
+                .max(*self.published_last_change.get());
+            self.set_last_change((*self.last_change.get()).max(published) + 1);
         }
 
         // A migration that an upgrade interrupted starts over, and keeps what it stored,
@@ -7080,6 +7101,28 @@ mod tests {
         assert!(published > watermark);
         apply_legacy_change(&mut state, LegacyChange::Retarget);
         assert_eq!(*state.last_change.get(), published);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
+
+        // A downgrade that skipped `pre_upgrade`, then a legacy write that sets `last_change`
+        // back below what was published (but above the watermark): the new state still gets a
+        // later one than any published
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let watermark = *state.last_change.get();
+        register(&mut state, "f.com", 1, watermark + 100);
+        let published = *state.last_change.get();
+        apply_legacy_change(&mut state, LegacyChange::Retarget);
+        state.last_change.set(published - 1);
+        assert!(published - 1 > watermark);
         drop(state);
 
         let mut state = upgraded(&memory, 15);

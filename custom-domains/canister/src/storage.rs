@@ -22,6 +22,7 @@ const AUTHORIZED_PRINCIPAL_MEMORY_ID: MemoryId = MemoryId::new(4);
 pub const LISTING_MEMORY_ID: MemoryId = MemoryId::new(5);
 pub const LISTING_VERSION_MEMORY_ID: MemoryId = MemoryId::new(6);
 pub const LISTING_WATERMARK_MEMORY_ID: MemoryId = MemoryId::new(7);
+pub const PUBLISHED_LAST_CHANGE_MEMORY_ID: MemoryId = MemoryId::new(8);
 
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
@@ -65,6 +66,7 @@ mod tests {
             LISTING_MEMORY_ID,
             LISTING_VERSION_MEMORY_ID,
             LISTING_WATERMARK_MEMORY_ID,
+            PUBLISHED_LAST_CHANGE_MEMORY_ID,
         ];
         let unique = ids
             .iter()
