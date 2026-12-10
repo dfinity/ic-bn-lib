@@ -15,10 +15,10 @@ use ic_custom_domains_canister_api::{
     FetchTaskError, FetchTaskResult, GetCertifiedListingStateResult, GetDomainEntryResult,
     GetDomainStatusResult, GetLastChangeTimeResult, HasNextTaskResult, InputTask,
     ListCertificatesPageCertifiedResult, ListCertificatesPageInput, ListCertificatesPageResult,
-    ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry, MAX_DOMAIN_LEN, MAX_PAGE_LIMIT,
-    MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY, RegisteredDomain,
-    RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult, TASK_TIMEOUT,
-    TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
+    ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry, MAX_CERTIFICATE_BYTES,
+    MAX_DOMAIN_LEN, MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
+    RegisteredDomain, RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult,
+    TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
     TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
     certification::{CertifiedListing, encode_tree, leaf_hash},
 };
@@ -352,12 +352,11 @@ pub struct ListingBuild {
     pub cursor: Option<String>,
 }
 
-/// Maximum size of the registrations in a page of `list_certificates_page_certified` (unless
-/// its only registration is larger), as `certified_record_size` counts them: well within the
-/// 3 MiB a query reply may take, as the rest of it (the data certificate, the witness's two
-/// boundary labels, which are names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes)
-/// takes a few KB. A page of a single larger registration is bounded too: its certificate and
-/// key came in a single ingress message, of at most 2 MiB.
+/// Maximum size of the registrations in a page of `list_certificates_page_certified`, as
+/// `certified_record_size` counts them: well within the 3 MiB a query reply may take, as the
+/// rest of it (the data certificate, the witness's two boundary labels, which are names of at
+/// most `MAX_DOMAIN_LEN` bytes, and its pruned hashes) takes a few KB. Any listed registration
+/// fits in a page (see `MAX_CERTIFICATE_BYTES`).
 const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
 
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
@@ -370,6 +369,11 @@ const CERTIFIED_RECORD_OVERHEAD: usize = 128;
 const fn certified_record_size(domain_len: usize, enc_cert_len: usize, key_len: usize) -> usize {
     enc_cert_len + key_len + 2 * domain_len + CERTIFIED_RECORD_OVERHEAD
 }
+
+// Any listed registration fits in a certified page
+const _: () = assert!(
+    certified_record_size(MAX_DOMAIN_LEN, MAX_CERTIFICATE_BYTES, 0) <= MAX_CERTIFIED_PAGE_BYTES
+);
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -1278,6 +1282,16 @@ impl CanisterState {
             return Err(SubmitTaskError::NonExistingTaskSubmitted(task_id));
         }
 
+        // Certificates are bounded, and so are pages of certificates (see
+        // `MAX_CERTIFIED_PAGE_BYTES`)
+        if let TaskOutcome::Success(TaskOutput::Issue(output)) = &task_result.outcome
+            && output.enc_cert.len() + output.enc_priv_key.len() > MAX_CERTIFICATE_BYTES
+        {
+            return Err(SubmitTaskError::InternalError(format!(
+                "Certificate and key larger than {MAX_CERTIFICATE_BYTES} bytes"
+            )));
+        }
+
         // A result may make a task dispatchable (e.g. a renewal replaced by a failed `Delete`)
         self.no_task_since = None;
 
@@ -1839,7 +1853,8 @@ impl CanisterState {
             // `not_after` is only ever set alongside the certificate, so it's a reliable,
             // cheap proxy for "certificate issued" that avoids a `certificates` map lookup
             // for every entry scanned (as opposed to only the ones actually returned below).
-            // Names over `MAX_DOMAIN_LEN` aren't listed (see `leaf_of`).
+            // Names over `MAX_DOMAIN_LEN` and certificates over `MAX_CERTIFICATE_BYTES` aren't
+            // listed (see `leaf_of`).
             if domain_entry.not_after.is_some()
                 && domain.len() <= MAX_DOMAIN_LEN
                 && let Some(canister_id) = &domain_entry.canister_id
@@ -1852,6 +1867,10 @@ impl CanisterState {
                 let Some(cert_entry) = self.certificates.get(domain) else {
                     continue;
                 };
+                if cert_entry.enc_cert.len() + cert_entry.enc_priv_key.len() > MAX_CERTIFICATE_BYTES
+                {
+                    continue;
+                }
 
                 registered_domains.push(RegisteredDomain {
                     domain: domain.clone(),
@@ -1929,8 +1948,9 @@ fn leaf_of(
     entry: Option<&DomainEntry>,
     certificate: Option<&CertificateEntry>,
 ) -> Option<[u8; 32]> {
-    // A name over `MAX_DOMAIN_LEN`, registered before it was enforced, is never listed: no CA
-    // issues a certificate for one, and it would leave pages of certificates unbounded
+    // A name over `MAX_DOMAIN_LEN` or a certificate over `MAX_CERTIFICATE_BYTES`, stored before
+    // they were enforced, is never listed: no CA issues such certificates, and they would leave
+    // pages of certificates unbounded
     if domain.len() > MAX_DOMAIN_LEN {
         return None;
     }
@@ -1939,6 +1959,9 @@ fn leaf_of(
     let canister_id = entry.canister_id?;
     entry.not_after?;
     let certificate = certificate?;
+    if certificate.enc_cert.len() + certificate.enc_priv_key.len() > MAX_CERTIFICATE_BYTES {
+        return None;
+    }
 
     Some(leaf_hash(
         domain,
@@ -7550,10 +7573,11 @@ mod tests {
     #[test]
     fn test_certified_pages_are_cut_by_size() {
         const MAX: usize = MAX_CERTIFIED_PAGE_BYTES;
+        let min = certified_record_size("a.com".len(), 0, 0);
+        let largest = certified_record_size("a.com".len(), MAX_CERTIFICATE_BYTES, 0);
 
-        // A registration that would take a page over the limit starts the next page, which
-        // holds it even if it's over the limit alone
-        let state = state_with_sized_registrations(&[("a.com", 1_490_000), ("b.com", 1_900_000)]);
+        // A registration that would take a page over the limit starts the next page
+        let state = state_with_sized_registrations(&[("a.com", largest), ("b.com", largest)]);
         assert_eq!(
             certified_pages(&state),
             [page(&["a.com"], Some("b.com")), page(&["b.com"], None)]
@@ -7561,29 +7585,29 @@ mod tests {
         check_listing(&state);
 
         // Registrations of exactly the limit together fit in a page
-        let min = certified_record_size("a.com".len(), 0, 0);
         let state = state_with_sized_registrations(&[
             ("a.com", MAX / 2),
             ("b.com", MAX / 2),
-            ("c.com", min),
-            ("d.com", MAX - min),
-            ("e.com", min + 1),
+            ("c.com", MAX / 3),
+            ("d.com", MAX / 3),
+            ("e.com", MAX / 3),
+            ("f.com", min),
         ]);
         assert_eq!(
             certified_pages(&state),
             [
                 page(&["a.com", "b.com"], Some("c.com")),
-                page(&["c.com", "d.com"], Some("e.com")),
-                page(&["e.com"], None),
+                page(&["c.com", "d.com", "e.com"], Some("f.com")),
+                page(&["f.com"], None),
             ]
         );
         check_listing(&state);
 
-        // Pages of a single registration each, whether it's under or over the limit
+        // Pages of a single registration each, while each is over half the limit
         let state = state_with_sized_registrations(&[
             ("a.com", MAX / 2 + 1),
             ("b.com", MAX / 2 + 1),
-            ("c.com", MAX + 1),
+            ("c.com", MAX / 2 + 1),
             ("d.com", min + 17),
         ]);
         assert_eq!(
@@ -7591,8 +7615,7 @@ mod tests {
             [
                 page(&["a.com"], Some("b.com")),
                 page(&["b.com"], Some("c.com")),
-                page(&["c.com"], Some("d.com")),
-                page(&["d.com"], None),
+                page(&["c.com", "d.com"], None),
             ]
         );
         check_listing(&state);
@@ -7624,25 +7647,76 @@ mod tests {
     }
 
     #[test]
-    fn test_names_over_the_limit_are_never_listed() {
-        // As registered before the limit was enforced
+    fn test_registrations_over_the_limits_are_never_listed() {
+        // As stored before the limits were enforced
         let longest = format!("b{}.com", "b".repeat(MAX_DOMAIN_LEN - 5));
         let too_long = format!("c{}.com", "c".repeat(MAX_DOMAIN_LEN - 4));
         assert_eq!(longest.len(), MAX_DOMAIN_LEN);
         let min = certified_record_size(too_long.len(), 1, 0);
+        let largest = certified_record_size("e.com".len(), MAX_CERTIFICATE_BYTES, 0);
         let state = state_with_sized_registrations(&[
             ("a.com", min),
             (&longest, min),
             (&too_long, min),
             ("d.com", min),
+            ("e.com", largest),
+            ("f.com", largest + 1),
+            ("g.com", min),
         ]);
 
-        // Neither certified (nor plain, see `check_listing`) pages list it
+        // Neither certified (nor plain, see `check_listing`) pages list them
         assert_eq!(
             certified_pages(&state),
-            [page(&["a.com", &longest, "d.com"], None)]
+            [page(&["a.com", &longest, "d.com", "e.com", "g.com"], None)]
         );
         check_listing(&state);
+    }
+
+    #[test]
+    fn test_submit_task_result_rejects_certificates_over_the_limit() {
+        let mut state = create_test_empty_state();
+        let now = 1_000;
+
+        for (domain, size, accepted) in [
+            ("largest.com", MAX_CERTIFICATE_BYTES, true),
+            ("too-large.com", MAX_CERTIFICATE_BYTES + 1, false),
+        ] {
+            state
+                .try_add_task(input_task(domain, TaskKind::Issue), now)
+                .unwrap();
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            assert_eq!(task.domain, domain);
+
+            let result = state.submit_task_result(
+                TaskResult {
+                    domain: domain.to_string(),
+                    outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                        canister_id: Principal::anonymous(),
+                        enc_cert: vec![1; size - 100],
+                        enc_priv_key: vec![2; 100],
+                        not_before: now,
+                        not_after: now + 90 * 24 * 3600,
+                    })),
+                    task_id: task.id,
+                    task_kind: task.kind,
+                    duration_secs: 1,
+                },
+                now,
+            );
+            if accepted {
+                assert!(result.is_ok(), "{domain}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(SubmitTaskError::InternalError(_))),
+                    "{domain}: {result:?}"
+                );
+            }
+
+            let domain = domain.to_string();
+            assert_eq!(state.certificates.contains_key(&domain), accepted);
+            let entry = state.domains.get(&domain).unwrap();
+            assert_eq!(entry.not_after.is_some(), accepted);
+        }
     }
 
     #[test]
