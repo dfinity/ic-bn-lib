@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, anyhow};
@@ -63,8 +63,15 @@ use crate::{
 const CERTIFIED_QUERY_ATTEMPTS: usize = 3;
 
 /// Attempts to download all registrations from one certified state, which a change during the
-/// download (between its pages) defeats
+/// download (between its pages) defeats. The last one takes pages of different states rather
+/// than fail, see `CertifiedDownload::root`.
 const CERTIFIED_DOWNLOAD_ATTEMPTS: usize = 3;
+
+/// How long a certified proof that the canister serves no certified queries allows plain ones,
+/// from the time of its certificate. A replica may replay a proof from before the canister was
+/// upgraded to serve them (as long as the agent takes its certificate), so plain queries are
+/// only used while the proof is this recent, which bounds how long they follow an upgrade.
+const PLAIN_QUERIES_PROOF_VALIDITY: Duration = Duration::from_secs(60);
 
 /// How often the periodic refresh downloads the registrations with certified queries although
 /// their certified state didn't change. Every change of the registrations changes their
@@ -156,6 +163,24 @@ fn check_page_order(
     Ok(())
 }
 
+/// The current time, in nanoseconds since the epoch
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Registrations downloaded with certified queries
+struct CertifiedDownload {
+    registrations: Vec<RegisteredDomain>,
+    /// `last_change` of the newest certified state that a page came from
+    last_change: u64,
+    /// Root hash of the certified registrations, if all pages came from the same state: then
+    /// the registrations are exactly those at `last_change`. Otherwise each page holds those
+    /// of its own state, at or after the previous page's.
+    root: Option<[u8; 32]>,
+}
+
 /// The time of a certificate, in nanoseconds since the epoch
 fn certificate_time(certificate: &Certificate) -> Result<u64, anyhow::Error> {
     let time =
@@ -205,6 +230,14 @@ pub struct CanisterClient {
     /// serving certified queries: an older certified absence of its metadata is a replay
     #[new(default)]
     certified_reads_seen_at: AtomicU64,
+    /// Time (ns since the epoch) until which plain queries may be used, see
+    /// `PLAIN_QUERIES_PROOF_VALIDITY`
+    #[new(default)]
+    plain_queries_until: AtomicU64,
+    /// Highest `last_change` of certified registrations that the caches held: a replica may
+    /// replay an older certified state (while the agent takes its certificate), never accepted
+    #[new(default)]
+    certified_floor: AtomicU64,
     /// See `CERTIFIED_RESYNC_INTERVAL`
     #[new(value = "CERTIFIED_RESYNC_INTERVAL")]
     certified_resync_interval: Duration,
@@ -239,8 +272,11 @@ impl CanisterClient {
     pub(crate) async fn refresh(&self, force: bool) -> Result<(), anyhow::Error> {
         let mode = match self.read_mode() {
             ReadMode::Certified => ReadMode::Certified,
-            // A canister may be upgraded to serve certified queries: check on every full refresh
-            ReadMode::PlainQueries if !force => ReadMode::PlainQueries,
+            // Plain queries only while the proof that allowed them is recent. And the canister
+            // may have been upgraded to serve certified queries: check on every full refresh.
+            ReadMode::PlainQueries if !force && now_ns() < self.plain_queries_until() => {
+                ReadMode::PlainQueries
+            }
             _ => self.check_read_mode().await?,
         };
 
@@ -269,6 +305,10 @@ impl CanisterClient {
             .load()
             .as_deref()
             .is_none_or(|t| t.elapsed() >= self.certified_resync_interval)
+    }
+
+    fn plain_queries_until(&self) -> u64 {
+        self.plain_queries_until.load(Ordering::SeqCst)
     }
 
     pub(crate) fn read_mode(&self) -> ReadMode {
@@ -376,6 +416,19 @@ impl CanisterClient {
                     ));
                 }
 
+                // Not only a newer proof than any of certified queries: also a recent one, as
+                // the canister may have been upgraded since an older one (which the agent takes
+                // for longer)
+                let validity = u64::try_from(PLAIN_QUERIES_PROOF_VALIDITY.as_nanos())?;
+                let until = time.saturating_add(validity);
+                if now_ns() >= until {
+                    return Err(anyhow!(
+                        "the metadata's absence is certified at {time} ns, more than \
+                         {PLAIN_QUERIES_PROOF_VALIDITY:?} ago"
+                    ));
+                }
+
+                self.plain_queries_until.store(until, Ordering::SeqCst);
                 Ok(false)
             }
 
@@ -393,50 +446,60 @@ impl CanisterClient {
     /// differs from the cached one, or with `force` in any case
     async fn refresh_certified(&self, force: bool) -> Result<(), anyhow::Error> {
         let (last_change, root) = self.get_certified_state().await?;
-        let cached_change = self.last_change_time.load(Ordering::SeqCst);
-        let cached_root = self.certified_root.load_full();
 
-        if let Some(cached_root) = &cached_root {
-            // A replica can replay a certified state up to `ingress_expiry` old (see
-            // `verify_certificate`), but never one older than the cached
-            if last_change < cached_change {
-                warn!(
-                    "{self:?}: ignoring a certified state of {last_change}, \
-                     older than the cached one of {cached_change}"
-                );
-                return Ok(());
-            }
-
-            if !force && last_change == cached_change && **cached_root == root {
-                return Ok(());
-            }
-        }
-
-        let (domains, last_change, root) = self
-            .all_registrations_certified()
-            .await
-            .context("unable to fetch certified registrations")?;
-
-        if cached_root.is_some() && last_change < cached_change {
+        // A replica can replay a certified state up to `ingress_expiry` old (see
+        // `verify_certificate`), but never one older than the cached
+        let floor = self.certified_floor.load(Ordering::SeqCst);
+        if last_change < floor {
             warn!(
-                "{self:?}: ignoring certified registrations of {last_change}, \
-                 older than the cached ones of {cached_change}"
+                "{self:?}: ignoring a certified state of {last_change}, \
+                 older than the cached one of {floor}"
             );
             return Ok(());
         }
 
-        let (certificates, custom_domains) = self.cache_entries(domains);
+        let cached_root = self.certified_root.load_full();
+        if !force
+            && cached_root.as_deref() == Some(&root)
+            && last_change == self.last_change_time.load(Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+
+        // No page may come from a state older than the one just verified, which a replica
+        // could otherwise replay pages of
+        let download = self
+            .all_registrations_certified(last_change)
+            .await
+            .context("unable to fetch certified registrations")?;
+        let count = download.registrations.len();
+
+        let (certificates, custom_domains) = self.cache_entries(download.registrations);
         self.certificates.store(Arc::new(certificates));
         self.custom_domains.store(Arc::new(custom_domains));
-        self.last_change_time.store(last_change, Ordering::SeqCst);
-        self.certified_root.store(Some(Arc::new(root)));
+        self.last_change_time
+            .store(download.last_change, Ordering::SeqCst);
+        self.certified_floor
+            .fetch_max(download.last_change, Ordering::SeqCst);
+        // Registrations of different states aren't those of any: without a root, the next poll
+        // downloads them again
+        self.certified_root.store(download.root.map(Arc::new));
         self.last_certified_download
             .store(Some(Arc::new(Instant::now())));
 
-        info!(
-            "Cache updated from certified state of {last_change}: {} certs",
-            self.certificates.load().len()
-        );
+        if download.root.is_some() {
+            info!(
+                "Cache updated from certified state of {}: {count} certs",
+                download.last_change
+            );
+        } else {
+            warn!(
+                "{self:?}: cache updated from certified states up to {} (the registrations \
+                 changed during the download): {count} certs",
+                download.last_change
+            );
+        }
+
         Ok(())
     }
 
@@ -507,11 +570,12 @@ impl CanisterClient {
             .context("no verified certified state"))
     }
 
-    /// A verified page of registrations from `start_key`, and its certified `last_change` and
-    /// root hash of the registrations
+    /// A verified page of registrations from `start_key`, of a certified state at or after
+    /// `min_last_change`, and the root hash of its registrations
     async fn get_certified_page(
         &self,
         start_key: Option<String>,
+        min_last_change: u64,
     ) -> Result<(CertifiedCertificatesPage, [u8; 32]), anyhow::Error> {
         let input = ListCertificatesPageInput {
             start_key: start_key.clone(),
@@ -540,6 +604,15 @@ impl CanisterClient {
                     page.last_change,
                 )?;
 
+                // A replica may replay a page of an older state (and another one likely has
+                // a fresh one)
+                if page.last_change < min_last_change {
+                    return Err(anyhow!(
+                        "page of a certified state of {}, older than {min_last_change}",
+                        page.last_change
+                    ));
+                }
+
                 Ok::<_, anyhow::Error>((page, root))
             }
             .await;
@@ -558,16 +631,20 @@ impl CanisterClient {
             .context(format!("no verified page from {start_key:?}")))
     }
 
-    /// All registrations, with their certified `last_change` and root hash, from verified pages
-    /// that all come from the same certified state. So the result is exactly the registrations
-    /// at that `last_change`.
+    /// All registrations, from verified pages of certified states at or after `min_last_change`.
+    /// They all come from the same state, so that the result is exactly the registrations of
+    /// that state, unless the registrations kept changing during `CERTIFIED_DOWNLOAD_ATTEMPTS`
+    /// downloads (as they may in a big registry), see `CertifiedDownload::root`.
     async fn all_registrations_certified(
         &self,
-    ) -> Result<(Vec<RegisteredDomain>, u64, [u8; 32]), anyhow::Error> {
-        'download: for _ in 0..CERTIFIED_DOWNLOAD_ATTEMPTS {
+        min_last_change: u64,
+    ) -> Result<CertifiedDownload, anyhow::Error> {
+        'download: for attempt in 1..=CERTIFIED_DOWNLOAD_ATTEMPTS {
+            let last_attempt = attempt == CERTIFIED_DOWNLOAD_ATTEMPTS;
             let mut registrations = vec![];
             let mut start_key = None;
             let mut state = None;
+            let mut consistent = true;
             let mut legacy = 0;
 
             // Each verified page holds exactly the certified registrations from its start key up
@@ -575,13 +652,20 @@ impl CanisterClient {
             // through them, with at most a page per registration and a last one. Pages are cut
             // by size too, so a big registry may take more than `MAX_PAGES`.
             for _ in 0..=MAX_REGISTRATIONS {
-                let (page, root) = self.get_certified_page(start_key.clone()).await?;
+                // No page of a state older than the previous page's
+                let min = state.map_or(min_last_change, |(last_change, _)| last_change);
+                let (page, root) = self.get_certified_page(start_key.clone(), min).await?;
 
-                // The registrations changed during the download: start it again
+                // The registrations changed during the download: start it again, or on the last
+                // attempt, go on with the pages of the newer state
                 let page_state = (page.last_change, root);
-                if state.get_or_insert(page_state) != &page_state {
-                    continue 'download;
+                if state.is_some_and(|s| s != page_state) {
+                    if !last_attempt {
+                        continue 'download;
+                    }
+                    consistent = false;
                 }
+                state = Some(page_state);
 
                 if registrations.len() + page.items.len() > MAX_REGISTRATIONS {
                     return Err(anyhow!(
@@ -603,7 +687,11 @@ impl CanisterClient {
                     }
 
                     let (last_change, root) = page_state;
-                    return Ok((registrations, last_change, root));
+                    return Ok(CertifiedDownload {
+                        registrations,
+                        last_change,
+                        root: consistent.then_some(root),
+                    });
                 }
             }
 
@@ -613,9 +701,7 @@ impl CanisterClient {
             ));
         }
 
-        Err(anyhow!(
-            "registrations kept changing during the download ({CERTIFIED_DOWNLOAD_ATTEMPTS} attempts)"
-        ))
+        Err(anyhow!("no download attempt"))
     }
 
     /// Fetch and cache registrations with plain queries if changes happened, for a canister
@@ -2754,6 +2840,147 @@ mod test {
         );
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 600);
         assert_eq!(count(&mock, "list_certificates_page_certified"), 4);
+    }
+
+    #[tokio::test]
+    async fn pages_older_than_the_verified_state_are_retried() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(Some(b"1")));
+        let older = FakeCanister::new(&DOMAINS[..1], 500);
+        let current = FakeCanister::new(DOMAINS, 600);
+
+        // The state is verified at 600, then a replica replays a (valid) page of 500
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(current.state()));
+        mock.reply::<_, CertifiedListingError>(
+            "list_certificates_page_certified",
+            Ok(older.page(None)),
+        );
+        current.program_pages(&mock);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 600);
+
+        // Only pages of older states: nothing is cached
+        let newer = FakeCanister::new(&DOMAINS[..2], 700);
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(newer.state()));
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(current.page(None)),
+            );
+        }
+
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("older than 700"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 600);
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_keeps_changing_is_downloaded_across_states() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(Some(b"1")));
+
+        // States of 500 to 800, each with another last registration (on the second page)
+        let states = (0..=CERTIFIED_DOWNLOAD_ATTEMPTS)
+            .map(|i| {
+                let last = format!("z{i}.example.com");
+                let domains = [DOMAINS, &[last.as_str()]].concat();
+                FakeCanister::new(&domains, 500 + 100 * i as u64)
+            })
+            .collect::<Vec<_>>();
+
+        // Every download sees a change between its two pages
+        mock.reply::<_, CertifiedListingError>(
+            "get_certified_listing_state",
+            Ok(states[0].state()),
+        );
+        for pair in states.windows(2) {
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[0].page(None)),
+            );
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[1].page(Some("c.example.com"))),
+            );
+        }
+
+        // The last download is taken although its pages come from two states...
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        let last = &states[CERTIFIED_DOWNLOAD_ATTEMPTS];
+        let last_domain = format!("z{CERTIFIED_DOWNLOAD_ATTEMPTS}.example.com");
+        assert_eq!(
+            cached_certs(&client),
+            certs_of(&[DOMAINS, &[last_domain.as_str()]].concat())
+        );
+        assert_eq!(
+            client.last_change_time.load(Ordering::SeqCst),
+            last.last_change
+        );
+        assert!(client.certified_root.load().is_none());
+
+        // ...so the next poll downloads the registrations again, although they didn't change
+        last.program(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(
+            client.certified_root.load_full().as_deref(),
+            Some(&last.root())
+        );
+        assert_eq!(
+            count(&mock, "list_certificates_page_certified"),
+            2 * CERTIFIED_DOWNLOAD_ATTEMPTS + 2
+        );
+
+        // And it's unchanged after that
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(last.state()));
+        client.refresh(false).await.unwrap();
+        assert_eq!(
+            count(&mock, "list_certificates_page_certified"),
+            2 * CERTIFIED_DOWNLOAD_ATTEMPTS + 2
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_queries_need_a_recent_proof() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+        let client = mock.client(Arc::new(PrefixCipher));
+
+        // An absence proof that the agent takes, but not recent: e.g. replayed from before an
+        // upgrade
+        mock.metadata_time(Some(now_ns() - 120 * 1_000_000_000));
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ago"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+        assert_eq!(count(&mock, "get_last_change_time"), 0);
+
+        // A recent one allows plain queries...
+        mock.metadata_time(None);
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+
+        // ...until it isn't recent anymore: then a poll checks the metadata again (and uses
+        // certified queries once the canister serves them)
+        client.plain_queries_until.store(0, Ordering::SeqCst);
+        mock.metadata(Some(Some(b"1")));
+        let canister = FakeCanister::new(DOMAINS, 600);
+        canister.program(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::Certified);
+        assert_eq!(count(&mock, "read_state"), 3);
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
     }
 
     #[tokio::test]

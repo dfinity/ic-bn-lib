@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     hash::Hash,
     ops::Bound as RangeBound,
     time::Duration,
@@ -548,8 +548,9 @@ pub struct CanisterState {
     pub certified: CertifiedListing,
     /// Progress of building `certified`, `None` once it's complete
     pub listing_build: Option<ListingBuild>,
-    /// Domains whose listing may have changed in the current call, see `flush_listing`
-    dirty: BTreeSet<String>,
+    /// Domains whose listing may have changed in the current call, see `flush_listing`, with
+    /// their leaf hash before it if the stored listing doesn't tell it (see `listing_stored`)
+    dirty: BTreeMap<String, Option<Option<[u8; 32]>>>,
 }
 
 impl CanisterState {
@@ -578,7 +579,7 @@ impl CanisterState {
                 mode: ListingBuildMode::Migrate,
                 cursor: None,
             }),
-            dirty: BTreeSet::new(),
+            dirty: BTreeMap::new(),
         }
     }
     /// Processes all domains and returns true if next task exists. If a query can't check all
@@ -1380,44 +1381,81 @@ impl CanisterState {
         let fields = listed_fields(&entry);
         let previous = self.domains.insert(domain.clone(), entry);
         if previous.as_ref().map(listed_fields) != Some(fields) {
-            self.dirty.insert(domain);
+            self.mark_dirty(&domain, |state| {
+                leaf_of(
+                    &domain,
+                    previous.as_ref(),
+                    state.certificates.get(&domain).as_ref(),
+                )
+            });
         }
     }
 
     fn remove_domain(&mut self, domain: &String) {
-        if self.domains.remove(domain).is_some() {
-            self.dirty.insert(domain.clone());
+        if let Some(previous) = self.domains.remove(domain) {
+            self.mark_dirty(domain, |state| {
+                leaf_of(
+                    domain,
+                    Some(&previous),
+                    state.certificates.get(domain).as_ref(),
+                )
+            });
         }
     }
 
     pub(crate) fn put_certificate(&mut self, domain: String, certificate: CertificateEntry) {
-        self.certificates.insert(domain.clone(), certificate);
-        self.dirty.insert(domain);
+        let previous = self.certificates.insert(domain.clone(), certificate);
+        self.mark_dirty(&domain, |state| {
+            leaf_of(
+                &domain,
+                state.domains.get(&domain).as_ref(),
+                previous.as_ref(),
+            )
+        });
     }
 
     /// Returns whether there was a certificate
     fn remove_certificate(&mut self, domain: &String) -> bool {
-        let removed = self.certificates.remove(domain).is_some();
-        if removed {
-            self.dirty.insert(domain.clone());
-        }
-        removed
+        let Some(previous) = self.certificates.remove(domain) else {
+            return false;
+        };
+
+        self.mark_dirty(domain, |state| {
+            leaf_of(domain, state.domains.get(domain).as_ref(), Some(&previous))
+        });
+        true
     }
 
-    /// Leaf hash of the registration of `domain`, if `list_certificates_page` lists it: if it
-    /// has a certificate (`not_after` is only ever set along with it) and a canister
-    fn listed_leaf(&self, domain: &String) -> Option<[u8; 32]> {
-        let entry = self.domains.get(domain)?;
-        let canister_id = entry.canister_id?;
-        entry.not_after?;
-        let certificate = self.certificates.get(domain)?;
+    /// Records that the registration of `domain` changed in the current call (see
+    /// `flush_listing`), along with its leaf hash before the change (`leaf_before`, from the
+    /// registry before the change and the state otherwise) if the stored listing doesn't tell
+    /// it (see `listing_stored`). Only the first change of a call counts.
+    fn mark_dirty(&mut self, domain: &String, leaf_before: impl FnOnce(&Self) -> Option<[u8; 32]>) {
+        if !self.dirty.contains_key(domain) {
+            let before = (!self.listing_stored(domain)).then(|| leaf_before(self));
+            self.dirty.insert(domain.clone(), before);
+        }
+    }
 
-        Some(leaf_hash(
+    /// Whether the stored listing tells how `domain` is listed: always, except while a migration
+    /// computes it, for the domains that it didn't process yet
+    fn listing_stored(&self, domain: &str) -> bool {
+        match &self.listing_build {
+            Some(ListingBuild {
+                mode: ListingBuildMode::Migrate,
+                cursor,
+            }) => cursor.as_deref().is_some_and(|cursor| domain < cursor),
+            _ => true,
+        }
+    }
+
+    /// Leaf hash of the registration of `domain`, if `list_certificates_page` lists it
+    fn listed_leaf(&self, domain: &String) -> Option<[u8; 32]> {
+        leaf_of(
             domain,
-            &canister_id,
-            &certificate.enc_cert,
-            &certificate.enc_priv_key,
-        ))
+            self.domains.get(domain).as_ref(),
+            self.certificates.get(domain).as_ref(),
+        )
     }
 
     /// Whether the certified tree covers `domain` yet: always, once it's built
@@ -1435,11 +1473,15 @@ impl CanisterState {
     /// `last_change` once and records it as their version. Runs at the end of every method
     /// that changes the registry, so that `last_change` changes exactly when the listing does.
     pub fn flush_listing(&mut self, now: UtcTimestamp) {
-        let changed: Vec<(String, Option<[u8; 32]>)> = std::mem::take(&mut self.dirty)
+        let changed: Vec<(String, Option<[u8; 32]>, bool)> = std::mem::take(&mut self.dirty)
             .into_iter()
-            .filter_map(|domain| {
+            .filter_map(|(domain, before)| {
                 let leaf = self.listed_leaf(&domain);
-                (leaf != self.listing.get(&domain).map(|e| e.leaf)).then_some((domain, leaf))
+                let stored = self.listing.get(&domain).map(|e| e.leaf);
+                // As it was listed before: as stored, unless a migration didn't reach it yet
+                // (then it isn't stored, but `list_certificates_page` may have listed it)
+                let before = before.unwrap_or(stored);
+                (leaf != stored || leaf != before).then_some((domain, leaf, leaf != before))
             })
             .collect();
 
@@ -1447,10 +1489,15 @@ impl CanisterState {
             return;
         }
 
-        self.record_change(now);
+        if changed
+            .iter()
+            .any(|(_, _, listing_changed)| *listing_changed)
+        {
+            self.record_change(now);
+        }
         let version = *self.last_change.get();
 
-        for (domain, leaf) in changed {
+        for (domain, leaf, _) in changed {
             // Not yet covered entries are added by the build, from the stored listing
             let covered = self.certified_covers(&domain);
 
@@ -1835,6 +1882,27 @@ impl CanisterState {
 /// within the instruction limit of a query execution
 fn query_scan_exhausted(scanned: u64) -> bool {
     scanned >= MAX_QUERY_SCANNED_ENTRIES || instructions_used() >= QUERY_SCAN_INSTRUCTION_BUDGET
+}
+
+/// Leaf hash of the registration of `domain` with `entry` and `certificate`, if
+/// `list_certificates_page` lists it: if it has a certificate (`not_after` is only ever set along
+/// with it) and a canister
+fn leaf_of(
+    domain: &str,
+    entry: Option<&DomainEntry>,
+    certificate: Option<&CertificateEntry>,
+) -> Option<[u8; 32]> {
+    let entry = entry?;
+    let canister_id = entry.canister_id?;
+    entry.not_after?;
+    let certificate = certificate?;
+
+    Some(leaf_hash(
+        domain,
+        &canister_id,
+        &certificate.enc_cert,
+        &certificate.enc_priv_key,
+    ))
 }
 
 /// Up to `n` keys of `map` from `from` (inclusive) on
@@ -6813,6 +6881,56 @@ mod tests {
 
         // The operations must have exercised the listing
         assert!(changes > 500, "only {changes} changes");
+    }
+
+    #[test]
+    fn test_migration_records_removals_of_domains_it_did_not_reach() {
+        let mut state = create_test_empty_state();
+        let now = 1_000;
+        let canister_id = Principal::from_slice(&[1; 10]);
+
+        // Registered by a version that kept no listing, the second with a `Delete` underway
+        for (domain, task) in [("a.com", None), ("b.com", Some(TaskKind::Delete))] {
+            let mut entry = DomainEntry::new(task, now);
+            entry.canister_id = Some(canister_id);
+            entry.not_after = Some(now + 1_000);
+            entry.taken_at = task.map(|_| 7);
+            state.domains.insert(domain.to_string(), entry);
+            state.certificates.insert(
+                domain.to_string(),
+                CertificateEntry {
+                    enc_cert: domain.as_bytes().to_vec(),
+                    enc_priv_key: vec![1],
+                },
+            );
+        }
+
+        // The migration only processes "a.com" for now: "b.com" isn't in the stored listing
+        state.start_listing_build(0);
+        assert!(!state.build_listing_step(u64::MAX, 1));
+        assert!(state.listing.get(&"b.com".to_string()).is_none());
+        let before = *state.last_change.get();
+
+        // `list_certificates_page` listed "b.com": removing it is a change for its clients
+        state
+            .submit_task_result(
+                TaskResult {
+                    domain: "b.com".to_string(),
+                    task_id: 7,
+                    task_kind: TaskKind::Delete,
+                    outcome: TaskOutcome::Success(TaskOutput::Delete),
+                    duration_secs: 1,
+                },
+                now + 10,
+            )
+            .unwrap();
+        assert!(
+            *state.last_change.get() > before,
+            "the removal must advance last_change"
+        );
+
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
     }
 
     #[test]
