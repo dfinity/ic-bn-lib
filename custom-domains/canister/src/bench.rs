@@ -7,7 +7,11 @@
 //! bypassing every validation `try_add_task` normally applies.
 
 use candid::{CandidType, Principal};
-use ic_cdk::{api::instruction_counter, call::Call, update};
+use ic_cdk::{
+    api::{canister_version, instruction_counter},
+    call::Call,
+    update,
+};
 use ic_custom_domains_canister_api::{
     EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
     TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
@@ -183,17 +187,33 @@ fn seed_listed(
 fn bench_listing_build_step(restart: bool, migrate: bool, max_entries: u64) -> (u64, bool) {
     with_state_mut(|state| {
         if restart {
+            // As `pre_upgrade` and `post_upgrade` do. Without the registry recorded by the
+            // former, the latter discards the stored listing, and the migration stores every
+            // entry anew, as when none is stored yet.
+            let version = canister_version();
             if migrate {
-                // No listing is stored yet, so that the migration stores every entry
-                state.listing.clear_new();
-                state.listing_version.set(0);
+                state.listing_watermark.set(None);
+            } else {
+                state.save_listing_watermark(version);
             }
-            state.start_listing_build();
+            state.start_listing_build(version + 1);
         }
 
         let start = instruction_counter();
         let complete = state.build_listing_step(u64::MAX, max_entries as usize);
         (instruction_counter() - start, complete)
+    })
+}
+
+/// The lowest and the highest version of the entries of the stored listing (see
+/// `ListingEntry`): a build that computes the listing from the registry sets them to the
+/// `last_change` of the build, while a rebuild from the stored listing keeps them
+#[update]
+fn bench_listing_versions() -> (u64, u64) {
+    with_state(|state| {
+        state.listing.values().fold((u64::MAX, 0), |(min, max), e| {
+            (min.min(e.version), max.max(e.version))
+        })
     })
 }
 

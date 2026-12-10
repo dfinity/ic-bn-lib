@@ -39,7 +39,7 @@ use crate::{
     },
     storage::{
         CERTIFICATES_MEMORY_ID, DOMAINS_MEMORY_ID, LAST_CHANGE_MEMORY_ID, LISTING_MEMORY_ID,
-        LISTING_VERSION_MEMORY_ID, MAX_STORED_DOMAINS, STATE,
+        LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS, STATE,
     },
 };
 
@@ -238,7 +238,7 @@ impl Storable for CertificateEntry {
 }
 
 /// Version of the format of the stored `listing` (of its leaf hashes). A canister that finds an
-/// older one (0: none was built yet) rebuilds it from the registry after an upgrade.
+/// older one (0: none is complete) computes it from the registry after an upgrade.
 pub const LISTING_VERSION: u32 = 1;
 
 /// A listed registration, as certified (see `ic_custom_domains_canister_api::certification`)
@@ -282,9 +282,61 @@ impl Storable for ListingEntry {
     }
 }
 
+/// The registry as `pre_upgrade` left it, from which `CanisterState::start_listing_build`
+/// finds out whether the stored listing still reflects the registry after the upgrade
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListingWatermark {
+    /// Canister version in `pre_upgrade`. The upgrade increments it once, and so does every
+    /// other upgrade and every message execution (but a non-replicated query) in between.
+    pub canister_version: u64,
+    pub last_change: UtcTimestamp,
+    /// Number of `domains`
+    pub domains: u64,
+    /// Number of `certificates`
+    pub certificates: u64,
+}
+
+const LISTING_WATERMARK_SIZE: u32 = 32;
+
+impl Storable for ListingWatermark {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: LISTING_WATERMARK_SIZE,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        [
+            self.canister_version,
+            self.last_change,
+            self.domains,
+            self.certificates,
+        ]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect()
+    }
+
+    fn from_bytes(bytes: std::borrow::Cow<[u8]>) -> Self {
+        let (fields, _) = bytes.as_chunks::<8>();
+        let field = |i: usize| u64::from_be_bytes(fields[i]);
+
+        Self {
+            canister_version: field(0),
+            last_change: field(1),
+            domains: field(2),
+            certificates: field(3),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListingBuildMode {
-    /// Computes the listing from the registry, for a stored listing of an older version
+    /// Computes the listing from the registry, for a stored listing of an older version (or
+    /// none, see `CanisterState::start_listing_build`)
     Migrate,
     /// Rebuilds the certified tree (kept on the heap) from the stored listing
     Rebuild,
@@ -480,6 +532,8 @@ pub struct CanisterState {
     pub listing: StableBTreeMap<String, ListingEntry, VirtualMemory<DefaultMemoryImpl>>,
     /// Version of the format of `listing`, see `LISTING_VERSION`
     pub listing_version: StableCell<u32, VirtualMemory<DefaultMemoryImpl>>,
+    /// The registry as the last `pre_upgrade` left it, see `start_listing_build`
+    pub listing_watermark: StableCell<Option<ListingWatermark>, VirtualMemory<DefaultMemoryImpl>>,
     pub max_domains: u64,
     pub group_queue: GroupQueue,
     /// Time when `fetch_next_task` last found no task to dispatch, reset when a task or a task
@@ -495,24 +549,26 @@ pub struct CanisterState {
 
 impl CanisterState {
     pub fn new(memory_manager: &MemoryManager<DefaultMemoryImpl>) -> Self {
-        let listing_version = StableCell::init(memory_manager.get(LISTING_VERSION_MEMORY_ID), 0);
-        let mode = if *listing_version.get() < LISTING_VERSION {
-            ListingBuildMode::Migrate
-        } else {
-            ListingBuildMode::Rebuild
-        };
-
         Self {
             domains: StableBTreeMap::init(memory_manager.get(DOMAINS_MEMORY_ID)),
             last_change: StableCell::init(memory_manager.get(LAST_CHANGE_MEMORY_ID), 0),
             certificates: StableBTreeMap::init(memory_manager.get(CERTIFICATES_MEMORY_ID)),
             listing: StableBTreeMap::init(memory_manager.get(LISTING_MEMORY_ID)),
-            listing_version,
+            listing_version: StableCell::init(memory_manager.get(LISTING_VERSION_MEMORY_ID), 0),
+            listing_watermark: StableCell::init(
+                memory_manager.get(LISTING_WATERMARK_MEMORY_ID),
+                None,
+            ),
             max_domains: MAX_STORED_DOMAINS,
             group_queue: GroupQueue::default(),
             no_task_since: None,
             certified: CertifiedListing::new(),
-            listing_build: Some(ListingBuild { mode, cursor: None }),
+            // Computes the listing from the registry, as on a fresh install, unless
+            // `start_listing_build` (which `init` and `post_upgrade` call) decides otherwise
+            listing_build: Some(ListingBuild {
+                mode: ListingBuildMode::Migrate,
+                cursor: None,
+            }),
             dirty: BTreeSet::new(),
         }
     }
@@ -1397,9 +1453,53 @@ impl CanisterState {
         }
     }
 
-    /// Starts building the certified tree from scratch, as after an upgrade
-    #[cfg(any(test, feature = "bench"))]
-    pub fn start_listing_build(&mut self) {
+    /// The registry now, for `pre_upgrade` at `canister_version`
+    fn listing_watermark_at(&self, canister_version: u64) -> ListingWatermark {
+        ListingWatermark {
+            canister_version,
+            last_change: *self.last_change.get(),
+            domains: self.domains.len(),
+            certificates: self.certificates.len(),
+        }
+    }
+
+    /// Records the registry that the stored listing reflects, for `start_listing_build` after
+    /// the upgrade. Called in `pre_upgrade`, at `canister_version`.
+    pub fn save_listing_watermark(&mut self, canister_version: u64) {
+        let watermark = self.listing_watermark_at(canister_version);
+        self.listing_watermark.set(Some(watermark));
+    }
+
+    /// Starts building the certified tree from scratch, as on an install or an upgrade (in
+    /// `init` or `post_upgrade`, at `canister_version`).
+    ///
+    /// The stored listing is trusted (and the tree rebuilt from it) only if the `pre_upgrade`
+    /// right before recorded the registry as it is (see `save_listing_watermark`): no other
+    /// version ran in between. A version that doesn't maintain the listing (any before
+    /// certified queries, after a downgrade) leaves it out of date: registrations it added
+    /// would be missing, those it changed wouldn't match their certified hash, and those it
+    /// removed would stay listed. Then (or after an upgrade that skipped `pre_upgrade`) the
+    /// listing is computed anew from the registry.
+    pub fn start_listing_build(&mut self, canister_version: u64) {
+        let trusted = canister_version.checked_sub(1).is_some_and(|version| {
+            *self.listing_watermark.get() == Some(self.listing_watermark_at(version))
+        });
+
+        if !trusted {
+            self.discard_listing();
+        }
+
+        // Versions before certified queries set `last_change` to the current time, so they may
+        // have set it back, below what this one published (see `record_change`): clients
+        // would take the state for an older one than they have, and ignore it
+        if let Some(watermark) = *self.listing_watermark.get()
+            && *self.last_change.get() < watermark.last_change
+        {
+            self.last_change.set(watermark.last_change + 1);
+        }
+
+        // A migration that an upgrade interrupted starts over, and keeps what it stored,
+        // which `flush_listing` kept up to date since
         let mode = if *self.listing_version.get() < LISTING_VERSION {
             ListingBuildMode::Migrate
         } else {
@@ -1408,6 +1508,13 @@ impl CanisterState {
 
         self.certified = CertifiedListing::new();
         self.listing_build = Some(ListingBuild { mode, cursor: None });
+    }
+
+    /// Empties the stored listing, so that the build computes it anew from the registry. A
+    /// migration only visits the registered domains, so it would keep any other one listed.
+    fn discard_listing(&mut self) {
+        self.listing.clear_new();
+        self.listing_version.set(0);
     }
 
     /// Continues building the certified tree (see `ListingBuild`) until `max_entries` more
@@ -3056,8 +3163,8 @@ mod tests {
     /// Brings the listing & the certified tree up to date with entries that a test wrote into
     /// the registry directly (as a migration would), without changing `last_change`
     fn sync_listing(state: &mut CanisterState) {
-        state.listing_version.set(0);
-        state.start_listing_build();
+        // Without a recorded registry (see `start_listing_build`)
+        state.start_listing_build(0);
         assert!(state.build_listing_step(u64::MAX, usize::MAX));
     }
 
@@ -6694,16 +6801,16 @@ mod tests {
             }
 
             for migrate in [false, true] {
-                // An upgrade: the tree is rebuilt from the stored listing, or (on the first
-                // upgrade to a version that certifies it) the listing from the registry
+                // An upgrade: the tree is rebuilt from the stored listing, or (if another
+                // version ran since `pre_upgrade`) the listing from the registry
+                state.save_listing_watermark(10);
+                state.start_listing_build(if migrate { 12 } else { 11 });
                 if migrate {
-                    state.listing_version.set(0);
-                    let keys = state.listing.iter().map(|e| e.key().clone());
-                    for key in keys.collect::<Vec<_>>() {
-                        state.listing.remove(&key);
-                    }
+                    assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+                    assert!(state.listing.is_empty());
+                } else {
+                    assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
                 }
-                state.start_listing_build();
 
                 // The registry keeps changing while the build progresses in small steps
                 while !state.build_listing_step(u64::MAX, 1 + rng.below(3) as usize) {
@@ -6718,6 +6825,337 @@ mod tests {
                 check_listing(&state);
             }
         }
+    }
+
+    fn registrant(n: u8) -> Principal {
+        Principal::from_slice(&[n; 10])
+    }
+
+    /// Registers `domain` for `canister` with a certificate, through the methods that maintain
+    /// the listing
+    fn register(state: &mut CanisterState, domain: &str, canister: u8, now: UtcTimestamp) {
+        let mut entry = DomainEntry::new(None, now);
+        entry.canister_id = Some(registrant(canister));
+        entry.not_before = Some(now);
+        entry.not_after = Some(now + 90 * 86_400);
+        state.put_domain(domain.to_string(), entry);
+        state.put_certificate(
+            domain.to_string(),
+            CertificateEntry {
+                enc_cert: format!("cert-{domain}").into_bytes(),
+                enc_priv_key: vec![canister; 4],
+            },
+        );
+        state.flush_listing(now);
+    }
+
+    /// A canister after an upgrade at `canister_version`, with the stable `memory` that the
+    /// previous versions left (but none of their heap), as `post_upgrade` starts it
+    fn upgraded(memory: &DefaultMemoryImpl, canister_version: u64) -> CanisterState {
+        let mut state = CanisterState::new(&MemoryManager::init(memory.clone()));
+        state.start_listing_build(canister_version);
+        state
+    }
+
+    fn build_mode(state: &CanisterState) -> Option<ListingBuildMode> {
+        state.listing_build.as_ref().map(|b| b.mode)
+    }
+
+    /// A canister that maintains the listing, with a few registrations, right after its
+    /// `pre_upgrade` at canister version 10
+    fn before_upgrade(memory: &DefaultMemoryImpl) -> CanisterState {
+        let mut state = CanisterState::new(&MemoryManager::init(memory.clone()));
+        state.start_listing_build(1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+
+        let mut now = 1_000_000;
+        for (i, domain) in ["a.com", "b.com", "c.com", "d.com", "e.com"]
+            .iter()
+            .enumerate()
+        {
+            now += 10;
+            register(&mut state, domain, 1 + i as u8 % 2, now);
+        }
+        // Registered, but not listed
+        state.put_domain(
+            "pending.com".into(),
+            DomainEntry::new(Some(TaskKind::Issue), now),
+        );
+        state.flush_listing(now);
+        check_listing(&state);
+
+        state.save_listing_watermark(10);
+        state
+    }
+
+    /// Changes that a version which doesn't maintain the listing (any before certified
+    /// queries) makes to the registry. Like those versions, some don't advance `last_change`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LegacyChange {
+        None,
+        /// A new registration with a certificate
+        Register,
+        /// A canister retargeted by `try_add_task` of a bypass registration, which didn't
+        /// advance `last_change`
+        Retarget,
+        /// A renewed certificate
+        Renew,
+        /// A deleted registration
+        Delete,
+        /// A registration removed by `cleanup_stale_domains`, which didn't advance
+        /// `last_change`
+        Cleanup,
+        /// A registration removed, and another one added
+        Replace,
+    }
+
+    fn apply_legacy_change(state: &mut CanisterState, change: LegacyChange) {
+        let now = *state.last_change.get() + 60;
+        let insert_registered = |state: &mut CanisterState, domain: &str| {
+            let mut entry = DomainEntry::new(None, now);
+            entry.canister_id = Some(registrant(3));
+            entry.not_before = Some(now);
+            entry.not_after = Some(now + 90 * 86_400);
+            state.domains.insert(domain.to_string(), entry);
+            state.certificates.insert(
+                domain.to_string(),
+                CertificateEntry {
+                    enc_cert: b"legacy-cert".to_vec(),
+                    enc_priv_key: b"legacy-key".to_vec(),
+                },
+            );
+        };
+
+        match change {
+            LegacyChange::None => {}
+            LegacyChange::Register => {
+                insert_registered(state, "aa.com");
+                state.last_change.set(now);
+            }
+            LegacyChange::Retarget => {
+                let mut entry = state.domains.get(&"b.com".to_string()).unwrap();
+                entry.canister_id = Some(registrant(3));
+                entry.task = Some(TaskKind::Update);
+                state.domains.insert("b.com".into(), entry);
+            }
+            LegacyChange::Renew => {
+                state.certificates.insert(
+                    "c.com".into(),
+                    CertificateEntry {
+                        enc_cert: b"renewed".to_vec(),
+                        enc_priv_key: b"renewed-key".to_vec(),
+                    },
+                );
+                state.last_change.set(now);
+            }
+            LegacyChange::Delete => {
+                state.domains.remove(&"a.com".to_string());
+                state.certificates.remove(&"a.com".to_string());
+                state.last_change.set(now);
+            }
+            LegacyChange::Cleanup => {
+                state.domains.remove(&"e.com".to_string());
+                state.certificates.remove(&"e.com".to_string());
+            }
+            LegacyChange::Replace => {
+                state.domains.remove(&"d.com".to_string());
+                state.certificates.remove(&"d.com".to_string());
+                insert_registered(state, "dd.com");
+                state.last_change.set(now);
+            }
+        }
+    }
+
+    const LEGACY_CHANGES: [LegacyChange; 7] = [
+        LegacyChange::None,
+        LegacyChange::Register,
+        LegacyChange::Retarget,
+        LegacyChange::Renew,
+        LegacyChange::Delete,
+        LegacyChange::Cleanup,
+        LegacyChange::Replace,
+    ];
+
+    #[test]
+    fn test_listing_is_rebuilt_after_an_upgrade() {
+        let memory = DefaultMemoryImpl::default();
+        let state = before_upgrade(&memory);
+        let stored = stored_listing(&state);
+        drop(state);
+
+        // The upgrade increments the canister version once
+        let mut state = upgraded(&memory, 11);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
+        assert_eq!(
+            state.certified_listing_state(vec![]),
+            Err(CertifiedListingError::NotReady)
+        );
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+
+        // The stored listing is kept as it is, with the versions of its entries
+        assert_eq!(stored_listing(&state), stored);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_listing_is_computed_anew_after_another_version_ran() {
+        for change in LEGACY_CHANGES {
+            let memory = DefaultMemoryImpl::default();
+            let mut state = before_upgrade(&memory);
+            let stored = stored_listing(&state);
+
+            // A downgrade to a version that doesn't maintain the listing, which changes the
+            // registry directly, then an upgrade back: the canister version was incremented by
+            // both upgrades, and by every message in between
+            apply_legacy_change(&mut state, change);
+            drop(state);
+            let mut state = upgraded(&memory, 15);
+
+            assert_eq!(
+                build_mode(&state),
+                Some(ListingBuildMode::Migrate),
+                "{change:?}"
+            );
+            assert!(state.listing.is_empty(), "{change:?}");
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            assert_eq!(*state.listing_version.get(), LISTING_VERSION);
+
+            // Just like a listing computed from scratch from the registry
+            check_listing(&state);
+            if change != LegacyChange::None {
+                assert_ne!(
+                    leaves(&stored_listing(&state)),
+                    leaves(&stored),
+                    "{change:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_last_change_set_back_by_another_version_is_restored() {
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+
+        // A version that sets `last_change` to the current time, which is behind the one that
+        // `record_change` advanced past it
+        apply_legacy_change(&mut state, LegacyChange::Register);
+        state.last_change.set(published - 5);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
+
+        // A later one is kept
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+        apply_legacy_change(&mut state, LegacyChange::Register);
+        let set = *state.last_change.get();
+        drop(state);
+        assert!(set > published);
+        assert_eq!(*upgraded(&memory, 15).last_change.get(), set);
+    }
+
+    #[test]
+    fn test_listing_is_computed_anew_if_the_registry_changed_since_pre_upgrade() {
+        // Whatever the canister version tells, a registry of another `last_change` or size
+        // isn't trusted. (A retarget like those of earlier versions, which didn't advance
+        // `last_change`, is noticed by the canister version only.)
+        for change in LEGACY_CHANGES {
+            if matches!(change, LegacyChange::None | LegacyChange::Retarget) {
+                continue;
+            }
+
+            let memory = DefaultMemoryImpl::default();
+            let mut state = before_upgrade(&memory);
+            apply_legacy_change(&mut state, change);
+            drop(state);
+
+            let mut state = upgraded(&memory, 11);
+            assert_eq!(
+                build_mode(&state),
+                Some(ListingBuildMode::Migrate),
+                "{change:?}"
+            );
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            check_listing(&state);
+        }
+    }
+
+    #[test]
+    fn test_listing_is_computed_anew_without_pre_upgrade() {
+        // An upgrade that skips `pre_upgrade`, which leaves an earlier record: the registry
+        // changed since, through the methods that maintain the listing
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let now = *state.last_change.get() + 5;
+        register(&mut state, "f.com", 1, now);
+        drop(state);
+
+        let mut state = upgraded(&memory, 13);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+
+        // A fresh install has no record either
+        let mut state = upgraded(&DefaultMemoryImpl::default(), 1);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        assert_eq!(*state.listing_version.get(), LISTING_VERSION);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_interrupted_listing_computation_resumes_after_an_upgrade() {
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        apply_legacy_change(&mut state, LegacyChange::Delete);
+        drop(state);
+
+        // The computation from the registry is interrupted by another upgrade, after which
+        // the registry is as `pre_upgrade` left it
+        let mut state = upgraded(&memory, 15);
+        assert!(!state.build_listing_step(u64::MAX, 2));
+        let now = *state.last_change.get() + 5;
+        register(&mut state, "f.com", 1, now);
+        state.save_listing_watermark(20);
+        drop(state);
+
+        // The listing is completed, rather than trusted as it is
+        let mut state = upgraded(&memory, 21);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+        assert!(!state.listing.is_empty());
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        assert_eq!(*state.listing_version.get(), LISTING_VERSION);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_listing_watermark_storable_round_trip() {
+        let watermark = ListingWatermark {
+            canister_version: 1,
+            last_change: 2,
+            domains: 3,
+            certificates: u64::MAX,
+        };
+        let bytes = watermark.to_bytes();
+        assert_eq!(bytes.len(), LISTING_WATERMARK_SIZE as usize);
+        assert_eq!(&bytes[..8], &[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(ListingWatermark::from_bytes(bytes), watermark);
+
+        let stored = Some(watermark).to_bytes().into_owned();
+        assert_eq!(
+            Option::<ListingWatermark>::from_bytes(stored.into()),
+            Some(watermark)
+        );
     }
 
     #[test]

@@ -2,8 +2,11 @@ use std::time::Duration;
 
 use candid::Principal;
 use ic_cdk::{
-    api::{accept_message, data_certificate, in_replicated_execution, msg_caller, time},
-    init, inspect_message, post_upgrade, query, trap, update,
+    api::{
+        accept_message, canister_version, data_certificate, in_replicated_execution, msg_caller,
+        time,
+    },
+    init, inspect_message, post_upgrade, pre_upgrade, query, trap, update,
 };
 use ic_cdk_timers::{set_timer, set_timer_interval};
 use ic_custom_domains_canister_api::{
@@ -23,7 +26,7 @@ use crate::{
         UtcTimestamp, clear_expiring_domains, export_expiring_domains_as_http_response,
         refresh_expiring_domains, with_state, with_state_mut,
     },
-    storage::AUTHORIZED_PRINCIPAL,
+    storage::{AUTHORIZED_PRINCIPAL, STATE},
 };
 
 /// Interval of the refresh of the stats served by `http_request` for a registry too large for
@@ -109,10 +112,12 @@ fn init(init_arg: InitArg) {
         metrics.last_upgrade_time.set(get_time_secs() as i64);
     });
 
-    with_state_mut(|state| state.init_last_change(get_time_secs()));
-
-    // The certified tree is kept on the heap: build it (from the stored listing, or for the
-    // first time from the registry)
+    // The certified tree is kept on the heap: build it (from the stored listing, if it is up to
+    // date, or else from the registry)
+    with_state_mut(|state| {
+        state.init_last_change(get_time_secs());
+        state.start_listing_build(canister_version());
+    });
     build_listing(FIRST_LISTING_BUILD_STEP_INSTRUCTIONS);
 }
 
@@ -148,6 +153,15 @@ fn cleanup_stale_domains(start_key: Option<String>) {
             cleanup_stale_domains(Some(next_key))
         });
     }
+}
+
+/// Run before every upgrade, to any version: records the registry that the stored listing
+/// reflects, so that the next version can tell whether it's still up to date (see
+/// `CanisterState::start_listing_build`). It only rewrites a few bytes of stable memory that
+/// `init` or `post_upgrade` allocated, so that it can't make an upgrade fail.
+#[pre_upgrade]
+fn pre_upgrade() {
+    STATE.with(|s| s.borrow_mut().save_listing_watermark(canister_version()));
 }
 
 /// Run every time a canister is upgraded

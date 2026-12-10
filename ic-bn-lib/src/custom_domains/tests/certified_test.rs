@@ -1,15 +1,15 @@
 //! Certified queries of the custom-domains canister, end to end: `CanisterClient` reading the
 //! canister through PocketIC's HTTP gateway, verifying the canister's real data certificates.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::anyhow;
-use candid::{Encode, Principal};
+use candid::{Decode, Encode, Principal};
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
-    InitArg, IssueCertificateOutput, TaskKind as TaskKindApi, TaskOutcome as TaskOutcomeApi,
-    TaskOutput as TaskOutputApi, TaskResult as TaskResultApi,
-    certification::CERTIFIED_READS_METADATA,
+    InitArg, InputTask as InputTaskApi, IssueCertificateOutput, TaskKind as TaskKindApi,
+    TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi, TaskResult as TaskResultApi,
+    TryAddTaskResult, certification::CERTIFIED_READS_METADATA,
 };
 use pocket_ic::PocketIcBuilder;
 
@@ -296,6 +296,235 @@ async fn test_upgrade_from_canister_without_certified_reads() -> anyhow::Result<
     assert_eq!(client.read_mode(), ReadMode::Certified);
     assert_eq!(client.get_custom_domains().await?.len(), domains.len());
     assert_eq!(client.get_certificates().await?.len(), domains.len());
+
+    Ok(())
+}
+
+/// Another canister the domains point to
+fn other_target() -> Principal {
+    Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap()
+}
+
+/// Upgrades the canister to the WASM at the path in `wasm_path_env_var`, which may be an older
+/// version
+async fn install_version(
+    env: &TestEnv,
+    wasm_path_env_var: &str,
+    authorized_principal: Principal,
+) -> anyhow::Result<()> {
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            std::fs::read(std::env::var(wasm_path_env_var)?)?,
+            Encode!(&InitArg {
+                authorized_principal: Some(authorized_principal)
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|e| anyhow!("upgrade to {wasm_path_env_var} failed: {e:?}"))
+}
+
+/// Retargets `domain` to `canister_id` as a bypass registration does (which, before certified
+/// queries, didn't advance the last change time)
+async fn retarget(env: &TestEnv, domain: &str, canister_id: Principal) -> anyhow::Result<()> {
+    let task = InputTaskApi {
+        kind: TaskKindApi::Update,
+        domain: domain.to_string(),
+        wildcard: None,
+        canister_id: Some(canister_id),
+        validated_canister_id: None,
+    };
+    let result = env
+        .pic
+        .update_call(env.canister_id, env.sender, "try_add_task", Encode!(&task)?)
+        .await
+        .map_err(|e| anyhow!("try_add_task failed: {e}"))?;
+    Decode!(&result, TryAddTaskResult)?.map_err(|e| anyhow!("{e:?}"))
+}
+
+/// Completes every pending task successfully, as workers do: issues for `target()`, updates
+/// to `other_target()`
+async fn complete_tasks(env: &TestEnv) -> anyhow::Result<()> {
+    for _ in 0..20 {
+        let Some(task) = env.fetch_next_task().await?.map_err(|e| anyhow!("{e:?}"))? else {
+            return Ok(());
+        };
+
+        let now = env.pic.get_time().await.as_nanos_since_unix_epoch() / 1_000_000_000;
+        let output = match task.kind {
+            TaskKindApi::Issue | TaskKindApi::Renew => {
+                TaskOutputApi::Issue(IssueCertificateOutput {
+                    canister_id: target(),
+                    enc_cert: format!("CERT-{}", task.domain).into_bytes(),
+                    enc_priv_key: format!("KEY-{}", task.domain).into_bytes(),
+                    not_before: now,
+                    not_after: now + 20 * 365 * 86_400,
+                })
+            }
+            TaskKindApi::Update => TaskOutputApi::Update(other_target()),
+            TaskKindApi::Delete => TaskOutputApi::Delete,
+        };
+
+        env.submit_task_result(TaskResultApi {
+            domain: task.domain,
+            task_id: task.id,
+            task_kind: task.kind,
+            outcome: TaskOutcomeApi::Success(output),
+            duration_secs: 1,
+        })
+        .await?
+        .map_err(|e| anyhow!("{e:?}"))?;
+    }
+
+    Err(anyhow!("tasks keep coming"))
+}
+
+/// Refreshes `client` and checks that it read the domains (with the canisters they point to)
+/// with certified queries
+async fn assert_certified_domains(
+    client: &CanisterClient,
+    expected: &[(&str, Principal)],
+) -> anyhow::Result<()> {
+    client.refresh(true).await?;
+    assert_eq!(client.read_mode(), ReadMode::Certified);
+
+    let domains = client
+        .get_custom_domains()
+        .await?
+        .into_iter()
+        .map(|d| (d.name.to_string(), d.canister_id))
+        .collect::<BTreeMap<_, _>>();
+    let expected = expected
+        .iter()
+        .map(|(d, c)| Ok((FQDN::from_ascii_str(d)?.to_string(), *c)))
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+    assert_eq!(domains, expected);
+    assert_eq!(client.get_certificates().await?.len(), expected.len());
+
+    Ok(())
+}
+
+/// A canister downgraded to a version that doesn't maintain the certified listing, which
+/// changes the registry, and upgraded back computes the listing anew from the registry: the
+/// listing it stored before is out of date
+#[ignore]
+#[tokio::test]
+async fn test_upgrade_after_a_downgrade() -> anyhow::Result<()> {
+    init_logging();
+
+    let identity = test_identity();
+    let sender = identity.sender().map_err(|e| anyhow!(e))?;
+    let mut env = TestEnv::new(Some(sender), sender).await?;
+
+    let domains = ["a.example.com", "b.example.com", "c.example.com"];
+    seed(&env, &domains.map(String::from)).await?;
+    let client = live_client(&mut env, identity).await;
+    assert_certified_domains(
+        &client,
+        &[
+            ("a.example.com", target()),
+            ("b.example.com", target()),
+            ("c.example.com", target()),
+        ],
+    )
+    .await?;
+
+    // A retarget, which leaves the last change time and the number of registrations alone
+    install_version(&env, "LEGACY_CANISTER_WASM_PATH", sender).await?;
+    retarget(&env, "a.example.com", other_target()).await?;
+    install_version(&env, "CANISTER_WASM_PATH", sender).await?;
+    assert_certified_domains(
+        &client,
+        &[
+            ("a.example.com", other_target()),
+            ("b.example.com", target()),
+            ("c.example.com", target()),
+        ],
+    )
+    .await?;
+
+    // A registration added and another one deleted
+    install_version(&env, "LEGACY_CANISTER_WASM_PATH", sender).await?;
+    add_task(&env, "d.example.com", TaskKindApi::Issue).await?;
+    add_task(&env, "b.example.com", TaskKindApi::Delete).await?;
+    complete_tasks(&env).await?;
+    install_version(&env, "CANISTER_WASM_PATH", sender).await?;
+    assert_certified_domains(
+        &client,
+        &[
+            ("a.example.com", other_target()),
+            ("c.example.com", target()),
+            ("d.example.com", target()),
+        ],
+    )
+    .await?;
+
+    // Later upgrades rebuild the certified tree from the stored listing
+    install_version(&env, "CANISTER_WASM_PATH", sender).await?;
+    assert_certified_domains(
+        &client,
+        &[
+            ("a.example.com", other_target()),
+            ("c.example.com", target()),
+            ("d.example.com", target()),
+        ],
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// See `bench_listing_versions`
+async fn listing_versions(env: &TestEnv) -> anyhow::Result<(u64, u64)> {
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_listing_versions",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_listing_versions failed: {e}"))?;
+    Ok(Decode!(&result, u64, u64)?)
+}
+
+/// After an upgrade, the certified tree is rebuilt from the stored listing: `pre_upgrade`
+/// recorded the registry and the canister version, which the upgrade increments once. After a
+/// round trip through a version that doesn't maintain the listing, the listing is computed
+/// anew from the registry, even if that version changed nothing.
+#[ignore]
+#[tokio::test]
+async fn test_listing_is_rebuilt_only_after_a_direct_upgrade() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    // Two batches of registrations, listed by two changes
+    for start_index in [0u64, 10] {
+        env.pic
+            .update_call(
+                env.canister_id,
+                sender,
+                "bench_seed_listed",
+                Encode!(&10u64, &start_index, &100u64, &10u64)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_seed_listed failed: {e}"))?;
+    }
+    let (first, last) = listing_versions(&env).await?;
+    assert!(first < last);
+
+    install_version(&env, "BENCH_CANISTER_WASM_PATH", sender).await?;
+    assert_eq!(listing_versions(&env).await?, (first, last));
+
+    install_version(&env, "LEGACY_CANISTER_WASM_PATH", sender).await?;
+    install_version(&env, "BENCH_CANISTER_WASM_PATH", sender).await?;
+    let (min, max) = listing_versions(&env).await?;
+    assert_eq!(min, max);
+    assert!(min >= last);
 
     Ok(())
 }
