@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow};
@@ -65,6 +65,12 @@ const CERTIFIED_QUERY_ATTEMPTS: usize = 3;
 /// Attempts to download all registrations from one certified state, which a change during the
 /// download (between its pages) defeats
 const CERTIFIED_DOWNLOAD_ATTEMPTS: usize = 3;
+
+/// How often the periodic refresh downloads the registrations with certified queries although
+/// their certified state didn't change. Every change of the registrations changes their
+/// certified root hash, which every poll and refresh compares with the cached one, so this is
+/// only a safety net.
+const CERTIFIED_RESYNC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How the registrations are read from the canister
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +132,12 @@ pub struct CanisterClient {
     /// See `ReadMode`
     #[new(default)]
     read_mode: AtomicU8,
+    /// See `CERTIFIED_RESYNC_INTERVAL`
+    #[new(value = "CERTIFIED_RESYNC_INTERVAL")]
+    certified_resync_interval: Duration,
+    /// When the registrations were last downloaded with certified queries
+    #[new(default)]
+    last_certified_download: ArcSwapOption<Instant>,
     #[new(default)]
     certificates: ArcSwap<Vec<Pem>>,
     #[new(default)]
@@ -139,7 +151,9 @@ impl std::fmt::Debug for CanisterClient {
 }
 
 impl CanisterClient {
-    /// Fetches and caches the registrations if they changed, or with `force` in any case.
+    /// Fetches and caches the registrations if they changed. With `force` (the periodic
+    /// refresh), it also downloads them if they didn't, which for certified queries only
+    /// happens once per `CERTIFIED_RESYNC_INTERVAL`.
     ///
     /// They are read with certified queries, whose replies the client verifies against the
     /// canister's certified data, so that a single replica can't alter them. Update calls would
@@ -147,7 +161,8 @@ impl CanisterClient {
     /// it every few seconds and downloading the registry on every change would make costly.
     ///
     /// A canister that serves no certified queries (as its certified metadata proves, see
-    /// `check_read_mode`) is read with plain queries instead.
+    /// `check_read_mode`) is read with plain queries instead. Their replies can't be trusted
+    /// to tell every change, so `force` downloads the registrations in any case then.
     pub(crate) async fn refresh(&self, force: bool) -> Result<(), anyhow::Error> {
         let mode = match self.read_mode() {
             ReadMode::Certified => ReadMode::Certified,
@@ -158,6 +173,9 @@ impl CanisterClient {
 
         match mode {
             ReadMode::Certified => {
+                // The certified root hash tells every change of the registrations, so a full
+                // download that finds no change is only forced rarely
+                let force = force && self.certified_resync_due();
                 let result = self.refresh_certified(force).await;
                 if result.is_err() {
                     // E.g. a canister downgraded to a version without certified queries: check
@@ -169,6 +187,15 @@ impl CanisterClient {
             _ if force => self.update_cache(None).await,
             _ => self.update_cache_conditional().await,
         }
+    }
+
+    /// Whether the registrations should be downloaded with certified queries although their
+    /// certified state didn't change, see `CERTIFIED_RESYNC_INTERVAL`
+    fn certified_resync_due(&self) -> bool {
+        self.last_certified_download
+            .load()
+            .as_deref()
+            .is_none_or(|t| t.elapsed() >= self.certified_resync_interval)
     }
 
     pub(crate) fn read_mode(&self) -> ReadMode {
@@ -264,6 +291,8 @@ impl CanisterClient {
         self.custom_domains.store(Arc::new(custom_domains));
         self.last_change_time.store(last_change, Ordering::SeqCst);
         self.certified_root.store(Some(Arc::new(root)));
+        self.last_certified_download
+            .store(Some(Arc::new(Instant::now())));
 
         info!(
             "Cache updated from certified state of {last_change}: {} certs",
@@ -2297,12 +2326,38 @@ mod test {
         assert_eq!(count(&mock, "list_certificates_page_certified"), 2);
         // The metadata is not checked again once certified queries were found
         assert_eq!(count(&mock, "read_state"), 1);
+    }
 
-        // A full refresh downloads the registrations anyway
-        canister.program(&mock);
+    #[tokio::test]
+    async fn periodic_refresh_downloads_changes_and_resyncs_rarely() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        let mut client = certified_client(&mock, &canister).await;
+
+        // The certified state didn't change: nothing to download
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
+        client.refresh(true).await.unwrap();
+        assert_eq!(count(&mock, "get_certified_listing_state"), 2);
+        assert_eq!(count(&mock, "list_certificates_page_certified"), 2);
+
+        // It did: the registrations are downloaded
+        let changed = FakeCanister::new(&DOMAINS[..2], 600);
+        changed.program(&mock);
+        client.refresh(true).await.unwrap();
+        assert_eq!(count(&mock, "list_certificates_page_certified"), 3);
+        assert_eq!(cached_certs(&client), certs_of(&DOMAINS[..2]));
+
+        // Once a resync is due, they are downloaded although nothing changed
+        client.certified_resync_interval = Duration::ZERO;
+        changed.program(&mock);
         client.refresh(true).await.unwrap();
         assert_eq!(count(&mock, "list_certificates_page_certified"), 4);
-        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+        assert_eq!(cached_certs(&client), certs_of(&DOMAINS[..2]));
+
+        // But never by a poll
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(changed.state()));
+        client.refresh(false).await.unwrap();
+        assert_eq!(count(&mock, "list_certificates_page_certified"), 4);
     }
 
     #[tokio::test]
