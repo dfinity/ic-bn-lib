@@ -352,9 +352,23 @@ pub struct ListingBuild {
     pub cursor: Option<String>,
 }
 
-/// Maximum size of the certificates in a page of `list_certificates_page_certified` (unless
-/// its only registration is larger), well within the 3 MiB a query reply may take
+/// Maximum size of the registrations in a page of `list_certificates_page_certified` (unless
+/// its only registration is larger), as `certified_record_size` counts them: well within the
+/// 3 MiB a query reply may take, as the rest of it (the data certificate, the witness's
+/// boundary labels and pruned hashes) takes a few KB
 const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
+
+/// Bytes that a registration takes in a certified page besides its name, certificate and key:
+/// its canister ID (up to 29 bytes), its leaf in the witness (a 32-byte hash) and the Candid
+/// and CBOR framing of both
+const CERTIFIED_RECORD_OVERHEAD: usize = 128;
+
+/// Size of a registration in a certified page: its certificate and key, its name twice (it's
+/// also a label of the witness, and the canister doesn't bound it) and
+/// `CERTIFIED_RECORD_OVERHEAD`
+const fn certified_record_size(domain_len: usize, enc_cert_len: usize, key_len: usize) -> usize {
+    enc_cert_len + key_len + 2 * domain_len + CERTIFIED_RECORD_OVERHEAD
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -1695,9 +1709,9 @@ impl CanisterState {
 
     /// Like `list_certificates_page`, with the witness that certifies the page. It reads the
     /// listed registrations only, so a page is never cut short by registrations without a
-    /// certificate. It's cut short by the size of the certificates: it holds no more than
-    /// `MAX_CERTIFIED_PAGE_BYTES` of them, but always at least one registration, so that
-    /// listing always progresses.
+    /// certificate. It's cut short by the size of the registrations: it holds no more than
+    /// `MAX_CERTIFIED_PAGE_BYTES` of them (see `certified_record_size`), but always at least
+    /// one registration, so that listing always progresses.
     pub fn list_certificates_page_certified(
         &self,
         input: ListCertificatesPageInput,
@@ -1739,7 +1753,8 @@ impl CanisterState {
             };
 
             // A registration that would take the page over the size limit starts the next one
-            let record_size = cert.enc_cert.len() + cert.enc_priv_key.len();
+            let record_size =
+                certified_record_size(domain.len(), cert.enc_cert.len(), cert.enc_priv_key.len());
             if !items.is_empty() && size + record_size > MAX_CERTIFIED_PAGE_BYTES {
                 next_key = Some(domain.clone());
                 break;
@@ -7426,12 +7441,15 @@ mod tests {
 
     /// A built state with listed registrations of the given names & sizes (of the certificate
     /// and the key together)
+    /// A state with the registrations of the given names and sizes, as `certified_record_size`
+    /// counts them
     fn state_with_sized_registrations(registrations: &[(&str, usize)]) -> CanisterState {
         let mut state = create_test_empty_state();
         assert!(state.build_listing_step(u64::MAX, usize::MAX));
         let now = 1_000;
 
         for (domain, size) in registrations {
+            let size = size - certified_record_size(domain.len(), 0, 0);
             let mut entry = DomainEntry::new(None, now);
             entry.canister_id = Some(Principal::management_canister());
             entry.not_after = Some(now + 1_000);
@@ -7481,11 +7499,19 @@ mod tests {
             let size: usize = page
                 .items
                 .iter()
-                .map(|r| r.enc_cert.len() + r.enc_priv_key.len())
+                .map(|r| {
+                    certified_record_size(r.domain.len(), r.enc_cert.len(), r.enc_priv_key.len())
+                })
                 .sum();
             assert!(
                 page.items.len() == 1 || size <= MAX_CERTIFIED_PAGE_BYTES,
                 "page from {start:?} of {size} bytes"
+            );
+            // The whole reply, but the data certificate, takes little more
+            let encoded = candid::encode_one(&page).unwrap().len();
+            assert!(
+                page.items.len() == 1 || encoded <= MAX_CERTIFIED_PAGE_BYTES + 64 * 1024,
+                "page from {start:?} of {encoded} bytes encoded"
             );
 
             let domains = page.items.into_iter().map(|r| r.domain).collect();
@@ -7518,12 +7544,13 @@ mod tests {
         check_listing(&state);
 
         // Registrations of exactly the limit together fit in a page
+        let min = certified_record_size("a.com".len(), 0, 0);
         let state = state_with_sized_registrations(&[
             ("a.com", MAX / 2),
             ("b.com", MAX / 2),
-            ("c.com", 1),
-            ("d.com", MAX - 1),
-            ("e.com", 2),
+            ("c.com", min),
+            ("d.com", MAX - min),
+            ("e.com", min + 1),
         ]);
         assert_eq!(
             certified_pages(&state),
@@ -7540,7 +7567,7 @@ mod tests {
             ("a.com", MAX / 2 + 1),
             ("b.com", MAX / 2 + 1),
             ("c.com", MAX + 1),
-            ("d.com", 17),
+            ("d.com", min + 17),
         ]);
         assert_eq!(
             certified_pages(&state),
@@ -7550,6 +7577,29 @@ mod tests {
                 page(&["c.com"], Some("d.com")),
                 page(&["d.com"], None),
             ]
+        );
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_certified_pages_count_the_names() {
+        // Long names and tiny certificates: a page of `MAX_PAGE_LIMIT` of them would take over
+        // 3 MiB (each name is also a label of the witness), so pages are cut by size
+        let names = (0..MAX_PAGE_LIMIT)
+            .map(|i| format!("{i:04}.{}.com", "a".repeat(4_000)))
+            .collect::<Vec<_>>();
+        let registrations = names
+            .iter()
+            .map(|n| (n.as_str(), certified_record_size(n.len(), 4, 0)))
+            .collect::<Vec<_>>();
+        let state = state_with_sized_registrations(&registrations);
+
+        // `certified_pages` checks the size of each page, encoded too
+        let pages = certified_pages(&state);
+        assert!(pages.len() > 2, "{} pages", pages.len());
+        assert_eq!(
+            pages.into_iter().flat_map(|(d, _)| d).collect::<Vec<_>>(),
+            names
         );
         check_listing(&state);
     }
