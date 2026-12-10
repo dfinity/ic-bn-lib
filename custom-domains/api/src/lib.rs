@@ -62,8 +62,8 @@ pub const MAX_PAGE_LIMIT: u32 = 400;
 /// page of certificates and in its witness.
 pub const MAX_DOMAIN_LEN: usize = 255;
 
-/// Largest encrypted certificate and private key, together in bytes, that the canister stores
-/// and lists: far above real ones (a few KB), and small enough that any registration fits in a
+/// Largest encrypted certificate and private key, together in bytes, that the canister accepts:
+/// far above real ones (a few KB), and small enough that any registration it accepts fits in a
 /// page of certificates.
 pub const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
 

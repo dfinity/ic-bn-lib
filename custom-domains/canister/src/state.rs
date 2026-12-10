@@ -352,11 +352,13 @@ pub struct ListingBuild {
     pub cursor: Option<String>,
 }
 
-/// Maximum size of the registrations in a page of `list_certificates_page_certified`, as
-/// `certified_record_size` counts them: well within the 3 MiB a query reply may take, as the
-/// rest of it (the data certificate, the witness's two boundary labels, which are names of at
-/// most `MAX_DOMAIN_LEN` bytes, and its pruned hashes) takes a few KB. Any listed registration
-/// fits in a page (see `MAX_CERTIFICATE_BYTES`).
+/// Maximum size of the registrations in a page of `list_certificates_page_certified` (unless
+/// its only registration is larger), as `certified_record_size` counts them: well within the
+/// 3 MiB a query reply may take, as the rest of it (the data certificate, the witness's two
+/// boundary labels, which are names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes)
+/// takes a few KB. Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in
+/// a page. One accepted before may not, and then takes a page alone, which still fits in a
+/// reply: its certificate and key came in a single ingress message, of at most 2 MiB.
 const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
 
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
@@ -370,7 +372,7 @@ const fn certified_record_size(domain_len: usize, enc_cert_len: usize, key_len: 
     enc_cert_len + key_len + 2 * domain_len + CERTIFIED_RECORD_OVERHEAD
 }
 
-// Any listed registration fits in a certified page
+// Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a certified page
 const _: () = assert!(
     certified_record_size(MAX_DOMAIN_LEN, MAX_CERTIFICATE_BYTES, 0) <= MAX_CERTIFIED_PAGE_BYTES
 );
@@ -1853,8 +1855,7 @@ impl CanisterState {
             // `not_after` is only ever set alongside the certificate, so it's a reliable,
             // cheap proxy for "certificate issued" that avoids a `certificates` map lookup
             // for every entry scanned (as opposed to only the ones actually returned below).
-            // Names over `MAX_DOMAIN_LEN` and certificates over `MAX_CERTIFICATE_BYTES` aren't
-            // listed (see `leaf_of`).
+            // Names over `MAX_DOMAIN_LEN` aren't listed (see `leaf_of`).
             if domain_entry.not_after.is_some()
                 && domain.len() <= MAX_DOMAIN_LEN
                 && let Some(canister_id) = &domain_entry.canister_id
@@ -1867,10 +1868,6 @@ impl CanisterState {
                 let Some(cert_entry) = self.certificates.get(domain) else {
                     continue;
                 };
-                if cert_entry.enc_cert.len() + cert_entry.enc_priv_key.len() > MAX_CERTIFICATE_BYTES
-                {
-                    continue;
-                }
 
                 registered_domains.push(RegisteredDomain {
                     domain: domain.clone(),
@@ -1948,9 +1945,8 @@ fn leaf_of(
     entry: Option<&DomainEntry>,
     certificate: Option<&CertificateEntry>,
 ) -> Option<[u8; 32]> {
-    // A name over `MAX_DOMAIN_LEN` or a certificate over `MAX_CERTIFICATE_BYTES`, stored before
-    // they were enforced, is never listed: no CA issues such certificates, and they would leave
-    // pages of certificates unbounded
+    // A name over `MAX_DOMAIN_LEN`, registered before it was enforced, is never listed: no CA
+    // issues a certificate for one, and it would leave pages of certificates unbounded
     if domain.len() > MAX_DOMAIN_LEN {
         return None;
     }
@@ -1959,9 +1955,6 @@ fn leaf_of(
     let canister_id = entry.canister_id?;
     entry.not_after?;
     let certificate = certificate?;
-    if certificate.enc_cert.len() + certificate.enc_priv_key.len() > MAX_CERTIFICATE_BYTES {
-        return None;
-    }
 
     Some(leaf_hash(
         domain,
@@ -7547,10 +7540,15 @@ mod tests {
                 page.items.len() == 1 || size <= MAX_CERTIFIED_PAGE_BYTES,
                 "page from {start:?} of {size} bytes"
             );
-            // The whole reply, but the data certificate, takes little more
+            // The whole reply, but the data certificate, takes little more, and any page fits
+            // in a reply with it
             let encoded = candid::encode_one(&page).unwrap().len();
             assert!(
                 page.items.len() == 1 || encoded <= MAX_CERTIFIED_PAGE_BYTES + 64 * 1024,
+                "page from {start:?} of {encoded} bytes encoded"
+            );
+            assert!(
+                encoded <= 3 * 1024 * 1024 - 64 * 1024,
                 "page from {start:?} of {encoded} bytes encoded"
             );
 
@@ -7647,27 +7645,49 @@ mod tests {
     }
 
     #[test]
-    fn test_registrations_over_the_limits_are_never_listed() {
-        // As stored before the limits were enforced
+    fn test_names_over_the_limit_are_never_listed() {
+        // As registered before the limit was enforced
         let longest = format!("b{}.com", "b".repeat(MAX_DOMAIN_LEN - 5));
         let too_long = format!("c{}.com", "c".repeat(MAX_DOMAIN_LEN - 4));
         assert_eq!(longest.len(), MAX_DOMAIN_LEN);
         let min = certified_record_size(too_long.len(), 1, 0);
-        let largest = certified_record_size("e.com".len(), MAX_CERTIFICATE_BYTES, 0);
         let state = state_with_sized_registrations(&[
             ("a.com", min),
             (&longest, min),
             (&too_long, min),
             ("d.com", min),
-            ("e.com", largest),
-            ("f.com", largest + 1),
-            ("g.com", min),
         ]);
 
-        // Neither certified (nor plain, see `check_listing`) pages list them
+        // Neither certified (nor plain, see `check_listing`) pages list it
         assert_eq!(
             certified_pages(&state),
-            [page(&["a.com", &longest, "d.com", "e.com", "g.com"], None)]
+            [page(&["a.com", &longest, "d.com"], None)]
+        );
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_certificates_accepted_before_the_limit_are_still_listed() {
+        // As accepted before `MAX_CERTIFICATE_BYTES` was enforced, up to the 2 MiB of an ingress
+        // message: one that doesn't fit in a page with others takes a page alone, which still
+        // fits in a reply (see `certified_pages`)
+        let min = certified_record_size("a.com".len(), 1, 0);
+        let over = certified_record_size("b.com".len(), MAX_CERTIFICATE_BYTES + 1, 0);
+        let ingress = certified_record_size("c.com".len(), 2 * 1024 * 1024 - 1024, 0);
+        let state = state_with_sized_registrations(&[
+            ("a.com", min),
+            ("b.com", over),
+            ("c.com", ingress),
+            ("d.com", min),
+        ]);
+
+        assert_eq!(
+            certified_pages(&state),
+            [
+                page(&["a.com", "b.com"], Some("c.com")),
+                page(&["c.com"], Some("d.com")),
+                page(&["d.com"], None),
+            ]
         );
         check_listing(&state);
     }
