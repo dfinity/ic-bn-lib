@@ -97,8 +97,12 @@ impl std::fmt::Debug for CanisterClient {
 
 impl CanisterClient {
     /// Fetch and cache registrations if changes happened.
-    /// All data that ends up in the cache or decides whether to refresh it is obtained with
-    /// update (replicated) calls, so that it is certified by the subnet and not by a single replica.
+    ///
+    /// The change probe and the registrations are read with query calls. Update calls would have
+    /// the subnet vouch for the data instead of a single replica, but the canister pays for every
+    /// one of them: with thousands of registrations, a probe every few seconds and a full
+    /// download per change on every gateway, that drains its cycles within days. Queries are
+    /// to be replaced by certified queries (data certified by the canister and verified here).
     async fn update_cache_conditional(&self) -> Result<(), anyhow::Error> {
         let last_change = self.get_last_change_time().await?;
         let cached_timestamp = self.last_change_time.load(Ordering::SeqCst);
@@ -110,7 +114,7 @@ impl CanisterClient {
         self.update_cache(Some(last_change)).await
     }
 
-    /// Fetch and cache registrations using update calls
+    /// Fetch and cache registrations using query calls, see `update_cache_conditional()`
     async fn update_cache(&self, last_change: Option<u64>) -> Result<(), anyhow::Error> {
         // TODO update canister to send last change together with domains?
         let last_change = if let Some(v) = last_change {
@@ -120,7 +124,7 @@ impl CanisterClient {
         };
 
         let (certificates, custom_domains) = self
-            .fetch_data(true)
+            .fetch_data(false)
             .await
             .context("unable to fetch registrations data")?;
 
@@ -374,8 +378,9 @@ impl Repository for CanisterClient {
     }
 
     async fn get_last_change_time(&self) -> Result<UtcTimestamp, RepositoryError> {
+        // A query: it is polled every few seconds by every gateway, see `update_cache_conditional()`
         let response = self
-            .update::<(), UtcTimestamp, GetLastChangeTimeError>("get_last_change_time", &())
+            .query::<(), UtcTimestamp, GetLastChangeTimeError>("get_last_change_time", &())
             .await?;
 
         Ok(response)
@@ -1158,7 +1163,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn get_last_change_time_returns_the_certified_timestamp() {
+    async fn get_last_change_time_returns_the_canister_timestamp() {
         let mock = Mock::start().await;
         mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(12_345));
 
@@ -1167,20 +1172,29 @@ mod test {
 
         let state = mock.state();
         assert_eq!(state.methods(), ["get_last_change_time"]);
-        assert!(state.calls[0].update, "must be an update, not a query");
+        // Polled every few seconds by every gateway: an update would cost the canister cycles
+        assert!(!state.calls[0].update, "must be a query, not an update");
     }
 
     #[tokio::test]
     async fn update_reply_signed_by_another_key_is_rejected() {
         let mock = Mock::start().await;
-        mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(12_345));
+        mock.reply::<(), TryAddTaskError>("try_add_task", Ok(()));
 
         // The agent trusts a different root key than the one the mock signs with
         let client = client_at(&mock.url, Arc::new(PrefixCipher));
-        let err = client.get_last_change_time().await.unwrap_err();
+        let err = client
+            .try_add_task(InputTask::new(
+                TaskKind::Issue,
+                fqdn!("example.com"),
+                false,
+                None,
+            ))
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
-                .contains("Canister update get_last_change_time failed"),
+                .contains("Canister update try_add_task failed"),
             "unexpected error: {err}"
         );
     }
@@ -1503,7 +1517,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn update_cache_fills_both_caches_using_update_calls() {
+    async fn update_cache_fills_both_caches_using_queries() {
         let mock = Mock::start().await;
         program_refresh(&mock, 555);
 
@@ -1535,7 +1549,7 @@ mod test {
             state.methods(),
             ["get_last_change_time", "list_certificates_page"]
         );
-        assert!(state.calls.iter().all(|x| x.update), "must be update calls");
+        assert!(!state.calls.iter().any(|x| x.update), "must be queries");
     }
 
     #[tokio::test]
@@ -1548,7 +1562,7 @@ mod test {
 
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 77);
         assert_eq!(mock.methods(), ["list_certificates_page"]);
-        assert!(mock.state().calls[0].update);
+        assert!(!mock.state().calls[0].update);
     }
 
     #[tokio::test]
@@ -1630,7 +1644,7 @@ mod test {
 
         let state = mock.state();
         assert_eq!(state.methods(), ["get_last_change_time"]);
-        assert!(state.calls[0].update, "the change probe must be an update");
+        assert!(!state.calls[0].update, "the change probe must be a query");
         assert!(client.get_certificates().await.unwrap().is_empty());
     }
 
@@ -1649,7 +1663,7 @@ mod test {
             state.methods(),
             ["get_last_change_time", "list_certificates_page"]
         );
-        assert!(state.calls.iter().all(|x| x.update), "must be update calls");
+        assert!(!state.calls.iter().any(|x| x.update), "must be queries");
         assert_eq!(
             client.get_certificates().await.unwrap(),
             vec![Pem(b"CERT-AKEY-A".to_vec())]

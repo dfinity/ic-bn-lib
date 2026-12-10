@@ -28,7 +28,7 @@ use super::helpers::{TestEnv, init_logging};
 const INSTRUCTION_LIMIT: u64 = 40_000_000_000;
 
 /// Instruction limit enforced by the IC for a single execution of a query method, also when it
-/// is called as an update call (as `CanisterClient::all_registrations(true)` does)
+/// is called as an update call (as `CanisterClient::all_registrations(true)` can do)
 const QUERY_INSTRUCTION_LIMIT: u64 = 5_000_000_000;
 
 /// Mirrors `ic_custom_domains_canister::storage::MAX_STORED_DOMAINS`
