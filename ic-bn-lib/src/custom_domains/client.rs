@@ -305,15 +305,18 @@ impl CanisterClient {
                 ReadMode::PlainQueries
             }
 
-            Err(err) if current == ReadMode::Unknown => {
+            // Plain queries are only used while a fresh certified answer allows them: a
+            // replica may have replayed an older one, until its certificate expired. So they
+            // aren't used without one either, and the caches are kept until there is one.
+            Err(err) => {
+                if current != ReadMode::Unknown {
+                    warn!("{self:?}: unable to check the metadata of the canister: {err:#}");
+                    self.set_read_mode(ReadMode::Unknown);
+                }
+
                 return Err(
                     err.context("unable to find out whether the canister serves certified queries")
                 );
-            }
-
-            Err(err) => {
-                warn!("{self:?}: unable to check the metadata of the canister: {err:#}");
-                current
             }
         };
 
@@ -466,34 +469,34 @@ impl CanisterClient {
     async fn get_certified_state(&self) -> Result<(u64, [u8; 32]), anyhow::Error> {
         let mut error = None;
 
+        // A failed query (or an undecodable reply) may come from a single replica too
         for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
-            let state = self
-                .query::<(), CertifiedListingState, CertifiedListingError>(
-                    "get_certified_listing_state",
-                    &(),
-                )
-                .await?;
+            let verified = async {
+                let state = self
+                    .query::<(), CertifiedListingState, CertifiedListingError>(
+                        "get_certified_listing_state",
+                        &(),
+                    )
+                    .await?;
 
-            let verified = self
-                .verify_certificate(&state.certificate)
-                .and_then(|certified_data| {
-                    let witness = decode_tree(&state.witness)?;
-                    Ok(verify_state(&certified_data, &witness)?)
-                })
-                .and_then(|(last_change, root)| {
-                    if last_change != state.last_change {
-                        return Err(anyhow!(
-                            "certified last change time is {last_change}, the reply has {}",
-                            state.last_change
-                        ));
-                    }
-                    Ok((last_change, root))
-                });
+                let certified_data = self.verify_certificate(&state.certificate)?;
+                let witness = decode_tree(&state.witness)?;
+                let (last_change, root) = verify_state(&certified_data, &witness)?;
+                if last_change != state.last_change {
+                    return Err(anyhow!(
+                        "certified last change time is {last_change}, the reply has {}",
+                        state.last_change
+                    ));
+                }
+
+                Ok((last_change, root))
+            }
+            .await;
 
             match verified {
                 Ok(v) => return Ok(v),
                 Err(err) => {
-                    warn!("{self:?}: certified state doesn't verify: {err:#}");
+                    warn!("{self:?}: no verified certified state: {err:#}");
                     error = Some(err);
                 }
             }
@@ -501,7 +504,7 @@ impl CanisterClient {
 
         Err(error
             .unwrap_or_else(|| anyhow!("no attempt"))
-            .context("certified state doesn't verify"))
+            .context("no verified certified state"))
     }
 
     /// A verified page of registrations from `start_key`, and its certified `last_change` and
@@ -516,32 +519,35 @@ impl CanisterClient {
         };
         let mut error = None;
 
+        // A failed query (or an undecodable reply) may come from a single replica too
         for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
-            let page = self
-                .query::<_, CertifiedCertificatesPage, CertifiedListingError>(
-                    "list_certificates_page_certified",
-                    &input,
-                )
-                .await?;
+            let verified = async {
+                let page = self
+                    .query::<_, CertifiedCertificatesPage, CertifiedListingError>(
+                        "list_certificates_page_certified",
+                        &input,
+                    )
+                    .await?;
 
-            let verified = self
-                .verify_certificate(&page.certificate)
-                .and_then(|certified_data| {
-                    let witness = decode_tree(&page.witness)?;
-                    Ok(verify_page(
-                        &certified_data,
-                        &witness,
-                        start_key.as_deref(),
-                        &page.items,
-                        page.next_key.as_deref(),
-                        page.last_change,
-                    )?)
-                });
+                let certified_data = self.verify_certificate(&page.certificate)?;
+                let witness = decode_tree(&page.witness)?;
+                let root = verify_page(
+                    &certified_data,
+                    &witness,
+                    start_key.as_deref(),
+                    &page.items,
+                    page.next_key.as_deref(),
+                    page.last_change,
+                )?;
+
+                Ok::<_, anyhow::Error>((page, root))
+            }
+            .await;
 
             match verified {
-                Ok(root) => return Ok((page, root)),
+                Ok(v) => return Ok(v),
                 Err(err) => {
-                    warn!("{self:?}: page from {start_key:?} doesn't verify: {err:#}");
+                    warn!("{self:?}: no verified page from {start_key:?}: {err:#}");
                     error = Some(err);
                 }
             }
@@ -549,7 +555,7 @@ impl CanisterClient {
 
         Err(error
             .unwrap_or_else(|| anyhow!("no attempt"))
-            .context(format!("page from {start_key:?} doesn't verify")))
+            .context(format!("no verified page from {start_key:?}")))
     }
 
     /// All registrations, with their certified `last_change` and root hash, from verified pages
@@ -2665,7 +2671,7 @@ mod test {
 
         let err = client.refresh(false).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("doesn't verify"),
+            format!("{err:#}").contains("no verified page"),
             "unexpected error: {err:#}"
         );
         assert_eq!(cached_certs(&client), certs_of(DOMAINS));
@@ -2700,7 +2706,7 @@ mod test {
 
             let err = client.refresh(false).await.unwrap_err();
             assert!(
-                format!("{err:#}").contains("certified state doesn't verify"),
+                format!("{err:#}").contains("no verified certified state"),
                 "{case}: unexpected error: {err:#}"
             );
             assert!(cached_certs(&client).is_empty(), "{case}");
@@ -2988,5 +2994,61 @@ mod test {
         assert_eq!(client.read_mode(), ReadMode::Unknown);
         assert_eq!(count(&mock, "list_certificates_page"), 0);
         assert!(cached_certs(&client).is_empty());
+    }
+
+    #[tokio::test]
+    async fn plain_queries_need_a_fresh_certified_absence_of_the_metadata() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        let cached = cached_certs(&client);
+
+        // A full refresh can't check the metadata again: nothing is read with plain queries,
+        // and the caches are kept until a certified answer allows them again
+        mock.metadata(None);
+        program_refresh(&mock, 556);
+        let err = client.refresh(true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unable to find out"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+        assert_eq!(count(&mock, "list_certificates_page"), 1);
+        assert_eq!(cached_certs(&client), cached);
+
+        // The next poll checks again
+        mock.metadata(Some(None));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        assert_eq!(count(&mock, "read_state"), 3);
+    }
+
+    #[tokio::test]
+    async fn failed_certified_queries_are_retried() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        mock.metadata(Some(Some(b"1")));
+
+        // A replica answers each query with an error first
+        mock.reply::<CertifiedListingState, _>(
+            "get_certified_listing_state",
+            Err(CertifiedListingError::InternalError("forged".into())),
+        );
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
+        mock.reply::<CertifiedCertificatesPage, _>(
+            "list_certificates_page_certified",
+            Err(CertifiedListingError::NotReady),
+        );
+        canister.program_pages(&mock);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::Certified);
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+        assert_eq!(count(&mock, "get_certified_listing_state"), 2);
     }
 }
