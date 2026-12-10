@@ -230,12 +230,17 @@ pub struct CanisterClient {
     /// serving certified queries: an older certified absence of its metadata is a replay
     #[new(default)]
     certified_reads_seen_at: AtomicU64,
+    /// Time (ns since the epoch) of the newest accepted proof that the canister serves no
+    /// certified queries: an older certificate that shows it serving them is a replay
+    #[new(default)]
+    certified_reads_absent_at: AtomicU64,
     /// Time (ns since the epoch) until which plain queries may be used, see
     /// `PLAIN_QUERIES_PROOF_VALIDITY`
     #[new(default)]
     plain_queries_until: AtomicU64,
-    /// Highest `last_change` of certified registrations that the caches held: a replica may
-    /// replay an older certified state (while the agent takes its certificate), never accepted
+    /// Highest `last_change` of a verified certified state (of the probe or of a page), cached
+    /// or not: a replica may replay an older one (while the agent takes its certificate), which
+    /// is never accepted
     #[new(default)]
     certified_floor: AtomicU64,
     /// See `CERTIFIED_RESYNC_INTERVAL`
@@ -426,6 +431,7 @@ impl CanisterClient {
 
         match lookup_value(&certificate, path) {
             Ok(_) => {
+                self.check_newer_than_absence(time)?;
                 self.certified_reads_seen(time);
                 Ok(true)
             }
@@ -452,11 +458,29 @@ impl CanisterClient {
                 }
 
                 self.plain_queries_until.store(until, Ordering::SeqCst);
+                self.certified_reads_absent_at
+                    .fetch_max(time, Ordering::SeqCst);
                 Ok(false)
             }
 
             Err(err) => Err(anyhow!(err).context("unable to look up the canister's metadata")),
         }
+    }
+
+    /// Checks that a certificate of `time` that shows the canister serving certified queries
+    /// (its metadata, or its certified data) is newer than any accepted proof that it serves
+    /// none. A replica may replay one from before the canister was downgraded (while the agent
+    /// takes its certificate), and certified data outlives the downgrade.
+    fn check_newer_than_absence(&self, time: u64) -> Result<(), anyhow::Error> {
+        let absent = self.certified_reads_absent_at.load(Ordering::SeqCst);
+        if time <= absent {
+            return Err(anyhow!(
+                "a certificate of {time} ns shows certified queries, but their absence was \
+                 already certified at {absent} ns: a replay"
+            ));
+        }
+
+        Ok(())
     }
 
     /// Records that a verified certificate of `time` showed certified queries
@@ -476,10 +500,14 @@ impl CanisterClient {
         if last_change < floor {
             warn!(
                 "{self:?}: ignoring a certified state of {last_change}, \
-                 older than the cached one of {floor}"
+                 older than one already verified, of {floor}"
             );
             return Ok(());
         }
+
+        // Even if the download fails: any later state must be at least as new
+        self.certified_floor
+            .fetch_max(last_change, Ordering::SeqCst);
 
         let cached_root = self.certified_root.load_full();
         if !force
@@ -546,7 +574,9 @@ impl CanisterClient {
         .context("no certified data in the certificate")?;
 
         // Only a certificate of the canister's data counts
-        self.certified_reads_seen(certificate_time(&certificate)?);
+        let time = certificate_time(&certificate)?;
+        self.check_newer_than_absence(time)?;
+        self.certified_reads_seen(time);
 
         Ok(certified_data.to_vec())
     }
@@ -635,6 +665,8 @@ impl CanisterClient {
                         page.last_change
                     ));
                 }
+                self.certified_floor
+                    .fetch_max(page.last_change, Ordering::SeqCst);
 
                 Ok::<_, anyhow::Error>((page, root))
             }
@@ -3150,6 +3182,68 @@ mod test {
         assert_eq!(client.read_mode(), ReadMode::Certified);
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 556);
         assert_eq!(cached_certs(&client).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_verified_probe_raises_the_floor_even_if_its_download_fails() {
+        let mock = Mock::start().await;
+        let client = certified_client(&mock, &FakeCanister::new(DOMAINS, 500)).await;
+
+        // A state of 700 is verified, but its pages can't be fetched
+        let newest = FakeCanister::new(&DOMAINS[..1], 700);
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(newest.state()));
+        assert!(client.refresh(false).await.is_err());
+        let pages = count(&mock, "list_certificates_page_certified");
+
+        // A (valid) state of 600 replayed later is older than one already verified: nothing is
+        // downloaded
+        let replayed = FakeCanister::new(&DOMAINS[..2], 600);
+        replayed.program(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 500);
+        assert_eq!(count(&mock, "list_certificates_page_certified"), pages);
+    }
+
+    #[tokio::test]
+    async fn certified_queries_older_than_a_certified_absence_are_replays() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        let client = certified_client(&mock, &canister).await;
+
+        // Downgraded: a full refresh finds its metadata absent and uses plain queries
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+        client.refresh(true).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        let absent = client.certified_reads_absent_at.load(Ordering::SeqCst);
+
+        // A (valid) proof of certified queries from before the downgrade is a replay
+        mock.metadata(Some(Some(b"1")));
+        mock.metadata_time(Some(absent - 5_000_000_000));
+        let err = client.refresh(true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("a replay"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+
+        // And so is certified data of from before it, as the canister keeps it
+        mock.metadata_time(None);
+        let mut stale = FakeCanister::new(DOMAINS, 500);
+        stale.certificate_age = Duration::from_secs(10);
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<_, CertifiedListingError>(
+                "get_certified_listing_state",
+                Ok(stale.state()),
+            );
+        }
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("a replay"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
     }
 
     #[tokio::test]

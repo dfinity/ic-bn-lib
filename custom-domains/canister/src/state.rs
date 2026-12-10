@@ -1660,13 +1660,24 @@ impl CanisterState {
         true
     }
 
-    /// Sets the canister's certified data to the root of the certified state, once the
-    /// certified tree is built. Called at the end of every call that may change the state.
+    /// The canister's certified data: the root of the certified state once the certified tree
+    /// is built. Until then, a value that no witness can match (a hash tree's digest is a
+    /// SHA-256 hash): certified data outlives upgrades, so that of before (e.g. of the
+    /// version before an upgrade) may certify registrations that changed since.
+    #[cfg_attr(not(any(test, target_family = "wasm")), allow(dead_code))]
+    pub fn certified_data(&self) -> [u8; 32] {
+        if self.listing_build.is_some() {
+            return [0; 32];
+        }
+
+        self.certified.certified_data(*self.last_change.get())
+    }
+
+    /// Sets the canister's certified data (see `certified_data`). Called at the end of every
+    /// call that may change the state.
     pub fn certify(&self) {
         #[cfg(target_family = "wasm")]
-        if self.listing_build.is_none() {
-            ic_cdk::api::certified_data_set(self.certified.certified_data(*self.last_change.get()));
-        }
+        ic_cdk::api::certified_data_set(self.certified_data());
     }
 
     pub fn certified_listing_state(&self, certificate: Vec<u8>) -> GetCertifiedListingStateResult {
@@ -6931,6 +6942,27 @@ mod tests {
 
         assert!(state.build_listing_step(u64::MAX, usize::MAX));
         check_listing(&state);
+    }
+
+    #[test]
+    fn test_certified_data_matches_no_witness_while_building() {
+        let mut state = create_test_empty_state();
+        for i in 0..3 {
+            insert_registered(&mut state, &format!("d{i}.com"), 50_000);
+        }
+
+        // The certified data of before the build must not stay: certify nothing meanwhile
+        state.start_listing_build(0);
+        assert!(!state.build_listing_step(u64::MAX, 1));
+        assert_eq!(state.certified_data(), [0; 32]);
+
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let certified_data = state.certified_data();
+        assert_ne!(certified_data, [0; 32]);
+        assert_eq!(
+            certified_data,
+            state.certified.certified_data(*state.last_change.get())
+        );
     }
 
     #[test]
