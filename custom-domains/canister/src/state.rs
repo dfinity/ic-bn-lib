@@ -1489,18 +1489,19 @@ impl CanisterState {
             self.discard_listing();
         }
 
-        // Versions before certified queries set `last_change` to the current time, so they may
-        // have set it back, below what this one published (see `record_change`): clients
-        // would take the state for an older one than they have, and ignore it. They also
-        // changed registrations without always advancing it (e.g. a retarget), so an untrusted
-        // listing must get a `last_change` of its own too: at the same one as the state before,
-        // a replica could replay pages of that state (while they're fresh), which clients
-        // would take for the same one as the new state.
-        if !trusted
-            && let Some(watermark) = *self.listing_watermark.get()
-            && *self.last_change.get() <= watermark.last_change
-        {
-            self.last_change.set(watermark.last_change + 1);
+        // An untrusted listing gets a `last_change` of its own, past any that clients may have
+        // seen. Versions before certified queries changed registrations without always
+        // advancing it (e.g. a retarget), so at the same one as a state before, a replica could
+        // replay pages of that state (while they're fresh), which clients would take for the
+        // same one as the new state. They also set it to the current time, so they may have
+        // set it back below what this one published (see `record_change`), and clients would
+        // take the state for an older one than they have, and ignore it. The watermark covers
+        // the latter; without it (e.g. `pre_upgrade` was skipped) the current one still holds
+        // the highest that this version can know of.
+        if !trusted {
+            let published = self.listing_watermark.get().map_or(0, |w| w.last_change);
+            self.last_change
+                .set((*self.last_change.get()).max(published) + 1);
         }
 
         // A migration that an upgrade interrupted starts over, and keeps what it stored,
@@ -7058,7 +7059,7 @@ mod tests {
             published + 1
         );
 
-        // A later one is kept
+        // A later one is advanced past too
         let memory = DefaultMemoryImpl::default();
         let mut state = before_upgrade(&memory);
         let published = *state.last_change.get();
@@ -7066,7 +7067,29 @@ mod tests {
         let set = *state.last_change.get();
         drop(state);
         assert!(set > published);
-        assert_eq!(*upgraded(&memory, 15).last_change.get(), set);
+        assert_eq!(*upgraded(&memory, 15).last_change.get(), set + 1);
+
+        // A downgrade that skipped `pre_upgrade` leaves an older watermark: changes published
+        // after it, then a retarget that doesn't advance `last_change`. The new state still
+        // gets a later one than any published.
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let watermark = *state.last_change.get();
+        register(&mut state, "f.com", 1, watermark + 100);
+        let published = *state.last_change.get();
+        assert!(published > watermark);
+        apply_legacy_change(&mut state, LegacyChange::Retarget);
+        assert_eq!(*state.last_change.get(), published);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
 
         // An untrusted listing at the same `last_change` (a retarget, which didn't advance
         // it) gets a later one, so that pages of the state before can't pass for the new one
