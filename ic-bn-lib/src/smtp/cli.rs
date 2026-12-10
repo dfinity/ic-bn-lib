@@ -110,12 +110,14 @@ pub struct SmtpServerCli {
     /// a single SMTP client - an IPv4 address or an IPv6 /64 - across all of its
     /// sessions and destination canisters. Should be lower than the global one,
     /// so that a client can't take all of the upload capacity with canisters
-    /// that stall its uploads.
+    /// that stall its uploads. Also how many single-call deliveries of the
+    /// largest size a client may have in flight (smaller ones take less).
     #[clap(env, long, default_value = "4")]
     pub smtp_server_ic_upload_client_concurrency: usize,
 
-    /// For how long a canister that let an upload call run into the call timeout
-    /// is refused chunked uploads. Zero disables it.
+    /// For how long a canister is refused deliveries (single-call & chunked)
+    /// after a delivery call to it ran into the call timeout, or its calls took
+    /// as much time beyond half of the call timeout in total. Zero disables it.
     #[clap(env, long, default_value = "5m", value_parser = parse_duration)]
     pub smtp_server_ic_upload_stall_penalty: Duration,
 
