@@ -652,6 +652,46 @@ mod test {
 
     /// A lookup that stops waiting gives up its place, and a slot handed to one
     /// that stopped waiting before it took it comes back
+    /// Lookups that give up while waiting race with the slots being handed to
+    /// them on other threads: no slot may get lost, nor any network left behind
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_lookup_slots_cancel_races() {
+        const SLOTS: usize = 4;
+        let slots = Arc::new(LookupSlots::new(SLOTS));
+
+        // Rounds, as the races happen only some of the time
+        for _ in 0..20 {
+            let tasks = (0..4000u32)
+                .map(|i| {
+                    let slots = slots.clone();
+                    let network = IpAddr::V4(Ipv4Addr::new(10, 0, u8::try_from(i % 7).unwrap(), 0));
+                    // From giving up right away to waiting a little, so that slots are
+                    // handed to lookups just as they give up
+                    let wait = Duration::from_micros(u64::from(i % 50) * 20);
+
+                    tokio::spawn(async move {
+                        if let Ok(Some(slot)) =
+                            tokio::time::timeout(wait, slots.acquire(network)).await
+                        {
+                            tokio::task::yield_now().await;
+                            drop(slot);
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            for task in tasks {
+                task.await.unwrap();
+            }
+
+            assert_eq!(slots.available_permits(), SLOTS);
+            assert_eq!(slots.waiting(), 0);
+            let state = slots.lock();
+            assert!(state.networks.is_empty());
+            assert!(state.queue.is_empty());
+        }
+    }
+
     #[test]
     fn test_lookup_slots_cancel() {
         let slots = Arc::new(LookupSlots::new(1));
