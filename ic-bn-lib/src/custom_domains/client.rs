@@ -6,7 +6,7 @@
 use std::{
     str::FromStr,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -226,6 +226,12 @@ pub struct CanisterClient {
     /// See `ReadMode`
     #[new(default)]
     read_mode: AtomicU8,
+    /// Serializes the transitions of the read mode, so that concurrent callers apply them in
+    /// order: a metadata check's replay checks, the timestamps they update and the mode it
+    /// selects; a data certificate's replay check and record; the final check and publication
+    /// of a plain download. Never held across an `.await`.
+    #[new(default)]
+    transitions: Mutex<()>,
     /// Time (ns since the epoch) of the newest verified certificate that showed the canister
     /// serving certified queries: an older certified absence of its metadata is a replay
     #[new(default)]
@@ -361,7 +367,12 @@ impl CanisterClient {
     /// it. Only a certified proof that the metadata is absent makes the client fall back to
     /// plain queries: other errors keep the current mode.
     async fn check_read_mode(&self) -> Result<ReadMode, anyhow::Error> {
-        let result = self.serves_certified_queries().await;
+        let certificate = self.read_metadata().await;
+
+        // The replay checks, the timestamps they update and the mode they select are one
+        // transition: concurrent checks can't apply out of order
+        let _transition = self.transition();
+        let result = certificate.and_then(|c| self.metadata_serves_certified_queries(&c));
         let current = self.read_mode();
 
         let mode = match result {
@@ -401,6 +412,44 @@ impl CanisterClient {
         Ok(mode)
     }
 
+    fn transition(&self) -> MutexGuard<'_, ()> {
+        self.transitions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Paths of the canister's certified-reads metadata and of its module hash in the state tree
+    const fn metadata_paths(&self) -> ([&[u8]; 4], [&[u8]; 3]) {
+        (
+            [
+                b"canister".as_slice(),
+                self.canister_id.as_slice(),
+                b"metadata".as_slice(),
+                CERTIFIED_READS_METADATA.as_bytes(),
+            ],
+            [
+                b"canister".as_slice(),
+                self.canister_id.as_slice(),
+                b"module_hash".as_slice(),
+            ],
+        )
+    }
+
+    /// The certificate of the canister's certified-reads metadata (and its module hash), from a
+    /// `read_state` request, which the subnet certifies
+    async fn read_metadata(&self) -> Result<Certificate, anyhow::Error> {
+        let (path, module_hash_path) = self.metadata_paths();
+        let labels = |path: &[&[u8]]| path.iter().map(|x| Label::from_bytes(x)).collect();
+
+        self.agent
+            .read_state_raw(
+                vec![labels(&path), labels(&module_hash_path)],
+                self.canister_id,
+            )
+            .await
+            .context("unable to read the canister's metadata")
+    }
+
     /// Whether the canister's certified metadata says that it serves certified queries.
     ///
     /// Only the certificate's own proof counts: errors of its verification never do, although
@@ -408,37 +457,20 @@ impl CanisterClient {
     /// certificate lacks, which is looked up before the signature is checked). And a proof of
     /// absence must be newer than any certificate that showed certified queries: a replica may
     /// replay one from before the canister was upgraded, while it's within `ingress_expiry`.
-    async fn serves_certified_queries(&self) -> Result<bool, anyhow::Error> {
-        let path = [
-            b"canister".as_slice(),
-            self.canister_id.as_slice(),
-            b"metadata".as_slice(),
-            CERTIFIED_READS_METADATA.as_bytes(),
-        ];
-        let module_hash_path = [
-            b"canister".as_slice(),
-            self.canister_id.as_slice(),
-            b"module_hash".as_slice(),
-        ];
-        let labels = |path: &[&[u8]]| path.iter().map(|x| Label::from_bytes(x)).collect();
-
-        let certificate = self
-            .agent
-            .read_state_raw(
-                vec![labels(&path), labels(&module_hash_path)],
-                self.canister_id,
-            )
-            .await
-            .context("unable to read the canister's metadata")?;
-        let time = certificate_time(&certificate)?;
+    fn metadata_serves_certified_queries(
+        &self,
+        certificate: &Certificate,
+    ) -> Result<bool, anyhow::Error> {
+        let (path, module_hash_path) = self.metadata_paths();
+        let time = certificate_time(certificate)?;
 
         // The certificate must be one of the canister's subnet. The agent also accepts one of
         // the root subnet (it has no delegation, so no canister ranges are checked), which
         // proves the absence of the canister, and so of its metadata.
-        lookup_value(&certificate, module_hash_path)
+        lookup_value(certificate, module_hash_path)
             .context("the certificate doesn't cover the canister")?;
 
-        match lookup_value(&certificate, path) {
+        match lookup_value(certificate, path) {
             Ok(_) => {
                 self.check_newer_than_absence(time)?;
                 self.certified_reads_seen(time);
@@ -582,10 +614,14 @@ impl CanisterClient {
         )
         .context("no certified data in the certificate")?;
 
-        // Only a certificate of the canister's data counts
+        // Only a certificate of the canister's data counts. Checked and recorded as one
+        // transition, as concurrent metadata checks record absences.
         let time = certificate_time(&certificate)?;
-        self.check_newer_than_absence(time)?;
-        self.certified_reads_seen(time);
+        {
+            let _transition = self.transition();
+            self.check_newer_than_absence(time)?;
+            self.certified_reads_seen(time);
+        }
 
         Ok(certified_data.to_vec())
     }
@@ -805,11 +841,21 @@ impl CanisterClient {
 
         self.ensure_plain_queries().await?;
 
-        // Update cache
-        self.certificates.store(Arc::new(certificates));
-        self.custom_domains.store(Arc::new(custom_domains));
-        self.last_change_time.store(last_change, Ordering::SeqCst);
-        self.certified_root.store(None);
+        // Published only while plain queries are still allowed, as one transition (see
+        // `transitions`), so that a concurrent mode change can't slip in between
+        {
+            let _transition = self.transition();
+            if self.read_mode() != ReadMode::PlainQueries || self.plain_queries_expired() {
+                return Err(anyhow!(
+                    "plain queries aren't allowed anymore, discarding the download"
+                ));
+            }
+
+            self.certificates.store(Arc::new(certificates));
+            self.custom_domains.store(Arc::new(custom_domains));
+            self.last_change_time.store(last_change, Ordering::SeqCst);
+            self.certified_root.store(None);
+        }
 
         info!("Cache updated: {} certs", self.certificates.load().len());
         Ok(())
