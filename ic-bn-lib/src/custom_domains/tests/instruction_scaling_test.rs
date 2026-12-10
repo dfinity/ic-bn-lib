@@ -666,24 +666,36 @@ async fn seed_listed(env: &TestEnv, mut current: u64, target: u64) -> anyhow::Re
     Ok(())
 }
 
-/// Builds the certified tree anew in one step, as a rebuild after an upgrade or (if `migrate`)
-/// as the first upgrade to a version that certifies the listing does, and returns the
-/// instructions it took
-async fn measure_listing_build(env: &TestEnv, migrate: bool) -> anyhow::Result<u64> {
-    let result = env
-        .pic
-        .update_call(
-            env.canister_id,
-            env.sender,
-            "bench_listing_build_step",
-            Encode!(&true, &migrate, &u64::MAX)?,
-        )
-        .await
-        .map_err(|e| anyhow!("bench_listing_build_step failed: {e}"))?;
+/// Entries processed per call by `measure_listing_build`: a migration takes a few million
+/// instructions per entry, so that a call stays well within the update limit
+const LISTING_BUILD_STEP_ENTRIES: u64 = 2_000;
 
-    let (instructions, complete) = Decode!(&result, u64, bool)?;
-    assert!(complete, "the build must complete without an entry limit");
-    Ok(instructions)
+/// Builds the certified tree anew, as a rebuild after an upgrade or (if `migrate`) as the
+/// first upgrade to a version that certifies the listing does (storing the listing from an
+/// empty one), in steps of `LISTING_BUILD_STEP_ENTRIES`, and returns the instructions it took
+async fn measure_listing_build(env: &TestEnv, migrate: bool, listed: u64) -> anyhow::Result<u64> {
+    let mut total = 0;
+
+    for step in 0..=listed / LISTING_BUILD_STEP_ENTRIES {
+        let result = env
+            .pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_listing_build_step",
+                Encode!(&(step == 0), &migrate, &LISTING_BUILD_STEP_ENTRIES)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_listing_build_step failed: {e}"))?;
+
+        let (instructions, complete) = Decode!(&result, u64, bool)?;
+        total += instructions;
+        if complete {
+            return Ok(total);
+        }
+    }
+
+    Err(anyhow!("the build of {listed} entries didn't complete"))
 }
 
 /// Building the certified tree after an upgrade scales linearly with the listed registrations
@@ -705,8 +717,8 @@ async fn test_certified_listing_scaling() -> anyhow::Result<()> {
         seed_listed(&env, seeded, target).await?;
         seeded = target;
 
-        let rebuilt = measure_listing_build(&env, false).await?;
-        let migrated = measure_listing_build(&env, true).await?;
+        let rebuilt = measure_listing_build(&env, false, target).await?;
+        let migrated = measure_listing_build(&env, true, target).await?;
         info!("{target} listed: rebuild {rebuilt}, migration {migrated} instructions");
 
         rebuild.push((target as f64, rebuilt as f64));

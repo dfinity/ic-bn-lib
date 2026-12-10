@@ -176,13 +176,16 @@ fn seed_listed(
 
 /// Runs one step of building the certified tree (see `CanisterState::build_listing_step`), of
 /// at most `max_entries` entries, and returns the instructions it took and whether the build is
-/// complete. If `restart`, it starts the build anew first, as after an upgrade, and as after
-/// the first upgrade to a version that certifies the listing if `migrate`.
+/// complete. If `restart`, it starts the build anew first (which isn't measured), as after an
+/// upgrade, and if `migrate`, as after the first upgrade to a version that certifies the
+/// listing, which stores it for the first time.
 #[update]
 fn bench_listing_build_step(restart: bool, migrate: bool, max_entries: u64) -> (u64, bool) {
     with_state_mut(|state| {
         if restart {
             if migrate {
+                // No listing is stored yet, so that the migration stores every entry
+                state.listing.clear_new();
                 state.listing_version.set(0);
             }
             state.start_listing_build();
