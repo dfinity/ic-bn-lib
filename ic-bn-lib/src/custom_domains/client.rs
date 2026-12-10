@@ -570,13 +570,23 @@ impl CanisterClient {
             let mut state = None;
             let mut legacy = 0;
 
-            for _ in 0..MAX_PAGES {
+            // Each verified page holds exactly the certified registrations from its start key up
+            // to its next key, which is after the start key: so the download moves forward
+            // through them, with at most a page per registration and a last one. Pages are cut
+            // by size too, so a big registry may take more than `MAX_PAGES`.
+            for _ in 0..=MAX_REGISTRATIONS {
                 let (page, root) = self.get_certified_page(start_key.clone()).await?;
 
                 // The registrations changed during the download: start it again
                 let page_state = (page.last_change, root);
                 if state.get_or_insert(page_state) != &page_state {
                     continue 'download;
+                }
+
+                if registrations.len() + page.items.len() > MAX_REGISTRATIONS {
+                    return Err(anyhow!(
+                        "Too many registrations (more than {MAX_REGISTRATIONS})"
+                    ));
                 }
 
                 for reg in page.items {
@@ -598,7 +608,8 @@ impl CanisterClient {
             }
 
             return Err(anyhow!(
-                "Too many pages of registrations (more than {MAX_PAGES})"
+                "Too many pages of registrations (more than {})",
+                MAX_REGISTRATIONS + 1
             ));
         }
 
@@ -3050,5 +3061,35 @@ mod test {
         assert_eq!(client.read_mode(), ReadMode::Certified);
         assert_eq!(cached_certs(&client), certs_of(DOMAINS));
         assert_eq!(count(&mock, "get_certified_listing_state"), 2);
+    }
+
+    #[tokio::test]
+    async fn certified_downloads_are_bounded_by_registrations_not_pages() {
+        let names = (0..=MAX_REGISTRATIONS)
+            .map(|i| format!("d{i:05}.example.com"))
+            .collect::<Vec<_>>();
+        let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+
+        // More pages than `MAX_PAGES` (pages are cut by size too) are fine
+        let mut canister = FakeCanister::new(&names[..MAX_PAGES * 3], 500);
+        canister.page_size = 2;
+        let mock = Mock::start().await;
+        let client = certified_client(&mock, &canister).await;
+        assert_eq!(cached_certs(&client).len(), MAX_PAGES * 3);
+        assert!(count(&mock, "list_certificates_page_certified") > MAX_PAGES);
+
+        // More registrations than `MAX_REGISTRATIONS` aren't
+        let mut canister = FakeCanister::new(&names, 500);
+        canister.page_size = 400;
+        let mock = Mock::start().await;
+        mock.metadata(Some(Some(b"1")));
+        canister.program(&mock);
+        let client = mock.client(Arc::new(PrefixCipher));
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Too many registrations"),
+            "unexpected error: {err:#}"
+        );
+        assert!(cached_certs(&client).is_empty());
     }
 }
