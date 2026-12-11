@@ -246,6 +246,14 @@ pub struct CanisterClient {
     /// canister serves none, it keeps its certified data (certified data outlives upgrades), so
     /// replicas could certify that old data at times newer than any absence this client saw,
     /// or before it started.
+    ///
+    /// Later proofs don't raise it. So a running client that missed a whole downgrade and
+    /// re-upgrade (it saw no absence in between) can still take a replayed certificate of the
+    /// data kept during the downgrade: that is, for at most the agent's `ingress_expiry`
+    /// (3 min) after the re-upgrade, the bound of any replay of an older state. It is never
+    /// taken once a newer state was verified (`certified_floor`). Raising it with every proof
+    /// (one per full refresh) would make the data certificates of replicas that lag behind
+    /// the proof fail as replays, and so refreshes fail routinely.
     #[new(default)]
     certified_reads_enabled_at: AtomicU64,
     /// Time (ns since the epoch) until which plain queries may be used, see
