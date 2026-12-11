@@ -528,3 +528,96 @@ async fn test_listing_is_rebuilt_only_after_a_direct_upgrade() -> anyhow::Result
 
     Ok(())
 }
+
+async fn build_progress(env: &TestEnv) -> anyhow::Result<(bool, u64)> {
+    let reply = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_listing_build_progress",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_listing_build_progress failed: {e}"))?;
+    Ok(Decode!(&reply, bool, u64)?)
+}
+
+/// Loading a snapshot into an uninstalled canister doesn't restore its global timer, and
+/// `ic-cdk-timers` doesn't set it again, so a listing build in progress in the snapshot (as
+/// every other timer) wouldn't go on: certified queries would answer `NotReady` for good. The
+/// next authorized update call sets the global timer again.
+#[ignore]
+#[tokio::test]
+async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+    let controller = Some(env.controller);
+
+    const LISTED: u64 = 1_000;
+    env.pic
+        .update_call(
+            env.canister_id,
+            sender,
+            "bench_seed_listed",
+            Encode!(&LISTED, &0u64, &100u64, &10u64)?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_seed_listed failed: {e}"))?;
+
+    // A build of 10 entries per message, in progress in the snapshot
+    env.pic
+        .update_call(
+            env.canister_id,
+            sender,
+            "bench_start_listing_build",
+            Encode!(&10u64)?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_start_listing_build failed: {e}"))?;
+    env.pic
+        .stop_canister(env.canister_id, controller)
+        .await
+        .map_err(|e| anyhow!("stop_canister failed: {e}"))?;
+    let snapshot = env
+        .pic
+        .take_canister_snapshot(env.canister_id, controller, None)
+        .await
+        .map_err(|e| anyhow!("take_canister_snapshot failed: {e}"))?;
+
+    env.pic
+        .uninstall_canister(env.canister_id, controller)
+        .await
+        .map_err(|e| anyhow!("uninstall_canister failed: {e}"))?;
+    env.pic
+        .load_canister_snapshot(env.canister_id, controller, snapshot.id)
+        .await
+        .map_err(|e| anyhow!("load_canister_snapshot failed: {e}"))?;
+    env.pic
+        .start_canister(env.canister_id, controller)
+        .await
+        .map_err(|e| anyhow!("start_canister failed: {e}"))?;
+
+    // No timer runs: the build makes no progress
+    let (building, built) = build_progress(&env).await?;
+    assert!(building && built < LISTED, "{built} of {LISTED} built");
+    env.ticks(100).await;
+    assert_eq!(build_progress(&env).await?, (true, built));
+
+    // Until an authorized update call
+    let added = env
+        .try_add_task("resume.example.com".to_string(), TaskKindApi::Issue)
+        .await?;
+    assert!(added.is_ok(), "{added:?}");
+    for _ in 0..1_000 {
+        if !build_progress(&env).await?.0 {
+            break;
+        }
+        env.ticks(1).await;
+    }
+    assert_eq!(build_progress(&env).await?, (false, LISTED));
+
+    Ok(())
+}

@@ -69,6 +69,23 @@ pub fn get_time_secs() -> UtcTimestamp {
     time() / 1_000_000_000
 }
 
+/// Sets the global timer to fire right away if it's inactive. Loading a snapshot into an
+/// uninstalled canister leaves it inactive (the IC doesn't restore it), and `ic-cdk-timers`
+/// never sets it again (its state, restored from the snapshot, records that it did), so no
+/// timer would run anymore: neither the interval timers nor a listing build (certified queries
+/// answer `NotReady` until it ends). The interval timers are always pending, so between
+/// messages the global timer is inactive only then. Once it fires, `ic-cdk-timers` runs the
+/// timers that are due and sets it again.
+pub fn rearm_global_timer() {
+    #[cfg(target_family = "wasm")]
+    {
+        let previous = ic_cdk::api::global_timer_set(time());
+        if previous != 0 {
+            ic_cdk::api::global_timer_set(previous);
+        }
+    }
+}
+
 /// Fails closed: if no principal is configured, nobody is authorized.
 /// The anonymous principal is never authorized.
 fn is_authorized_caller() -> bool {
@@ -201,6 +218,7 @@ async fn has_next_task() -> HasNextTaskResult {
 #[update]
 async fn fetch_next_task() -> FetchTaskResult {
     validate_caller(FetchTaskError::Unauthorized)?;
+    rearm_global_timer();
     let now = get_time_secs();
     with_state_mut(|state| state.fetch_next_task_with_metrics(now))
 }
@@ -208,6 +226,7 @@ async fn fetch_next_task() -> FetchTaskResult {
 #[update]
 async fn submit_task_result(result: TaskResult) -> SubmitTaskResult {
     validate_caller(SubmitTaskError::Unauthorized)?;
+    rearm_global_timer();
     let now = get_time_secs();
     with_state_mut(|state| state.submit_task_result_with_metrics(result, now))
 }
@@ -215,6 +234,7 @@ async fn submit_task_result(result: TaskResult) -> SubmitTaskResult {
 #[update]
 async fn try_add_task(task: InputTask) -> TryAddTaskResult {
     validate_caller(TryAddTaskError::Unauthorized)?;
+    rearm_global_timer();
     let now = get_time_secs();
     with_state_mut(|state| state.try_add_task_with_metrics(task, now))
 }

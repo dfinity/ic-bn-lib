@@ -6,6 +6,8 @@
 //! the caller inject arbitrary synthetic domain entries directly into stable storage,
 //! bypassing every validation `try_add_task` normally applies.
 
+use std::time::Duration;
+
 use candid::{CandidType, Principal};
 use ic_cdk::{
     api::{canister_version, instruction_counter},
@@ -202,6 +204,37 @@ fn bench_listing_build_step(restart: bool, migrate: bool, max_entries: u64) -> (
         let start = instruction_counter();
         let complete = state.build_listing_step(u64::MAX, max_entries as usize);
         (instruction_counter() - start, complete)
+    })
+}
+
+/// Starts a rebuild of the listing, as `post_upgrade` does, but continued by timers of
+/// `max_entries` entries each, so that it spans many messages
+#[update]
+fn bench_start_listing_build(max_entries: u64) {
+    with_state_mut(|state| {
+        let version = canister_version();
+        state.save_listing_watermark(version);
+        state.start_listing_build(version + 1);
+    });
+    continue_listing_build(max_entries as usize);
+}
+
+fn continue_listing_build(max_entries: usize) {
+    if !with_state_mut(|state| state.build_listing_step(u64::MAX, max_entries)) {
+        ic_cdk_timers::set_timer(Duration::ZERO, async move {
+            continue_listing_build(max_entries)
+        });
+    }
+}
+
+/// Whether a listing build is in progress, and the number of entries of the certified tree
+#[update]
+fn bench_listing_build_progress() -> (bool, u64) {
+    with_state(|state| {
+        (
+            state.listing_build.is_some(),
+            state.certified.iter().count() as u64,
+        )
     })
 }
 
