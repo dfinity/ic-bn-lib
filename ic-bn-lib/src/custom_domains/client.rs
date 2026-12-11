@@ -370,6 +370,18 @@ impl CanisterClient {
             && now_ns() >= self.plain_queries_until.load(Ordering::SeqCst)
     }
 
+    /// Checks that plain queries are still allowed, for their replies to be taken (cached or
+    /// returned). The caller holds `transitions`, so that a concurrent change of the read mode
+    /// comes entirely before the check or after it.
+    fn check_plain_queries_still_allowed(&self) -> Result<(), anyhow::Error> {
+        if self.read_mode() != ReadMode::PlainQueries || self.plain_queries_expired() {
+            return Err(anyhow!(
+                "plain queries aren't allowed anymore, discarding the download"
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_mode(&self) -> ReadMode {
         self.read_mode.load(Ordering::SeqCst).into()
     }
@@ -897,11 +909,7 @@ impl CanisterClient {
         // `transitions`), so that a concurrent mode change can't slip in between
         {
             let _transition = self.transition();
-            if self.read_mode() != ReadMode::PlainQueries || self.plain_queries_expired() {
-                return Err(anyhow!(
-                    "plain queries aren't allowed anymore, discarding the download"
-                ));
-            }
+            self.check_plain_queries_still_allowed()?;
 
             self.certificates.store(Arc::new(certificates));
             self.custom_domains.store(Arc::new(custom_domains));
@@ -1255,13 +1263,20 @@ impl Repository for CanisterClient {
 
             // A long download outlives the proof that allowed plain queries, and another caller
             // may find meanwhile that the canister serves certified queries (see `refresh`):
-            // checked once a page is ready, right before it's taken (the last one, returned).
-            // `refresh` checks them again while publishing the cache.
-            if !use_update {
+            // checked once a page is ready, and the page taken (the last one, returned) as one
+            // transition (see `transitions`). `refresh` checks again while publishing the cache.
+            let _transition = if use_update {
+                None
+            } else {
                 self.ensure_plain_queries()
                     .await
                     .map_err(RepositoryError::InternalError)?;
-            }
+
+                let transition = self.transition();
+                self.check_plain_queries_still_allowed()
+                    .map_err(RepositoryError::InternalError)?;
+                Some(transition)
+            };
 
             registered_domains.extend(registrations);
             start_key = response.next_key;
@@ -1347,7 +1362,7 @@ mod test {
     use std::{
         collections::{HashMap, VecDeque},
         net::SocketAddr,
-        sync::Mutex,
+        sync::{Mutex, atomic::AtomicBool},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -1449,6 +1464,21 @@ mod test {
 
         fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
             std::thread::sleep(Duration::from_millis(300));
+            PrefixCipher.decrypt(encrypted_data, aad)
+        }
+    }
+
+    /// Like `PrefixCipher`, recording that it decrypted something
+    #[derive(Debug, Default)]
+    struct SignalingCipher(Arc<AtomicBool>);
+
+    impl CiphersCertificates for SignalingCipher {
+        fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+            PrefixCipher.encrypt(data, aad)
+        }
+
+        fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+            self.0.store(true, Ordering::SeqCst);
             PrefixCipher.decrypt(encrypted_data, aad)
         }
     }
@@ -2304,6 +2334,48 @@ mod test {
             "unexpected error: {err:?}"
         );
         assert_eq!(client.read_mode(), ReadMode::Certified);
+    }
+
+    // Holds a transition open on purpose, while the download runs on another thread
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_registrations_are_taken_as_one_transition() {
+        let mock = Mock::start().await;
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("a.example.com", "A")],
+                None,
+            )),
+        );
+
+        let decrypted = Arc::new(AtomicBool::new(false));
+        let client = Arc::new(mock.client(Arc::new(SignalingCipher(decrypted.clone()))));
+        authorize_plain_queries(&client);
+
+        // A transition is in progress while the (last) page is decrypted, and finds that the
+        // canister serves certified queries: the page isn't taken
+        let transition = client.transition();
+        let download = tokio::spawn({
+            let client = client.clone();
+            async move { client.all_registrations(false).await }
+        });
+        while !decrypted.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !download.is_finished(),
+            "the page is taken during the transition"
+        );
+        client.set_read_mode(ReadMode::Certified);
+        drop(transition);
+
+        let err = download.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:?}").contains("aren't allowed anymore"),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[tokio::test]
