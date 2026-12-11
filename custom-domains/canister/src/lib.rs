@@ -23,15 +23,12 @@ use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 use crate::{
     metrics::{METRICS, export_metrics_as_http_response, refresh_domain_stats},
     state::{
-        UtcTimestamp, clear_expiring_domains, export_expiring_domains_as_http_response,
-        refresh_expiring_domains, with_state, with_state_mut,
+        DOMAIN_STATS_REFRESH_INTERVAL, UtcTimestamp, clear_expiring_domains,
+        export_expiring_domains_as_http_response, refresh_expiring_domains, with_state,
+        with_state_mut,
     },
     storage::{AUTHORIZED_PRINCIPAL, STATE},
 };
-
-/// Interval of the refresh of the stats served by `http_request` for a registry too large for
-/// a query to scan
-const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
 
 /// Instructions that building the certified tree may take in `init`/`post_upgrade`, which may
 /// take up to 300B (with deterministic time slicing), leaving room for the rest of the upgrade
@@ -75,7 +72,9 @@ pub fn get_time_secs() -> UtcTimestamp {
 /// timer would run anymore: neither the interval timers nor a listing build (certified queries
 /// answer `NotReady` until it ends). The interval timers are always pending, so between
 /// messages the global timer is inactive only then. Once it fires, `ic-cdk-timers` runs the
-/// timers that are due and sets it again.
+/// timers that are due and sets it again. An idle canister gets no update call, so
+/// `has_next_task` reports a task while the timers seem stopped, for a worker to call
+/// `fetch_next_task` (see `CanisterState::timers_stalled`).
 pub fn rearm_global_timer() {
     #[cfg(target_family = "wasm")]
     {
@@ -132,7 +131,9 @@ fn init(init_arg: InitArg) {
     // The certified tree is kept on the heap: build it (from the stored listing, if it is up to
     // date, or else from the registry)
     with_state_mut(|state| {
-        state.init_last_change(get_time_secs());
+        let now = get_time_secs();
+        state.record_timers_ran(now);
+        state.init_last_change(now);
         state.start_listing_build(canister_version());
     });
     build_listing(FIRST_LISTING_BUILD_STEP_INSTRUCTIONS);
@@ -141,7 +142,10 @@ fn init(init_arg: InitArg) {
 /// Continues building the certified tree with at most `max_instructions` instructions, and if
 /// it's not complete then, in a new message. The certified methods answer `NotReady` until then.
 fn build_listing(max_instructions: u64) {
-    if !with_state_mut(|state| state.build_listing_step(max_instructions, usize::MAX)) {
+    if !with_state_mut(|state| {
+        state.record_timers_ran(get_time_secs());
+        state.build_listing_step(max_instructions, usize::MAX)
+    }) {
         set_timer(Duration::ZERO, async {
             build_listing(LISTING_BUILD_STEP_INSTRUCTIONS)
         });
@@ -152,6 +156,7 @@ fn build_listing(max_instructions: u64) {
 /// list of those domains. Listing them takes another full scan, which runs in a new message, as
 /// a full scan may take a large part of the instruction limit of one.
 fn refresh_domain_snapshots() {
+    with_state_mut(|state| state.record_timers_ran(get_time_secs()));
     if refresh_domain_stats(get_time_secs()) == Some(0) {
         clear_expiring_domains();
     } else {

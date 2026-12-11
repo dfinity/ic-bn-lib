@@ -546,7 +546,8 @@ async fn build_progress(env: &TestEnv) -> anyhow::Result<(bool, u64)> {
 /// Loading a snapshot into an uninstalled canister doesn't restore its global timer, and
 /// `ic-cdk-timers` doesn't set it again, so a listing build in progress in the snapshot (as
 /// every other timer) wouldn't go on: certified queries would answer `NotReady` for good. The
-/// next authorized update call sets the global timer again.
+/// next authorized update call sets the global timer again, and an idle canister has
+/// `has_next_task` ask for one (a worker's `fetch_next_task`) once its timers seem stopped.
 #[ignore]
 #[tokio::test]
 async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Result<()> {
@@ -606,11 +607,14 @@ async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Resu
     env.ticks(100).await;
     assert_eq!(build_progress(&env).await?, (true, built));
 
-    // Until an authorized update call
-    let added = env
-        .try_add_task("resume.example.com".to_string(), TaskKindApi::Issue)
-        .await?;
-    assert!(added.is_ok(), "{added:?}");
+    // Until a worker's poll: the canister reports a task once the build made no progress for
+    // a minute, and the worker's `fetch_next_task` (an update call) sets the timer again
+    env.pic.advance_time(Duration::from_secs(61)).await;
+    env.ticks(1).await; // for queries to see the time
+    let pending = env.has_next_task().await?;
+    assert_eq!(pending, Ok(true));
+    let fetched = env.fetch_next_task().await?;
+    assert!(fetched.is_ok(), "{fetched:?}");
     for _ in 0..1_000 {
         if !build_progress(&env).await?.0 {
             break;

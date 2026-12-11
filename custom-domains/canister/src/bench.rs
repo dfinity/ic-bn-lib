@@ -220,7 +220,10 @@ fn bench_start_listing_build(max_entries: u64) {
 }
 
 fn continue_listing_build(max_entries: usize) {
-    if !with_state_mut(|state| state.build_listing_step(u64::MAX, max_entries)) {
+    if !with_state_mut(|state| {
+        state.record_timers_ran(crate::get_time_secs());
+        state.build_listing_step(u64::MAX, max_entries)
+    }) {
         ic_cdk_timers::set_timer(Duration::ZERO, async move {
             continue_listing_build(max_entries)
         });

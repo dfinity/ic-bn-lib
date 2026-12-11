@@ -69,6 +69,20 @@ const QUERY_SCAN_INSTRUCTION_BUDGET: u64 = 2_500_000_000;
 /// `has_next_task`) once no task was found, unless a task was submitted in the meantime
 const NO_TASK_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// Interval of the refresh of the stats served by `http_request` for a registry too large for
+/// a query to scan. The most frequent of the periodic timers, which are always pending: it
+/// also shows that timers run (see `CanisterState::timers_stalled`).
+pub const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
+
+/// Time after the last run of a timer when timers are taken to have stopped (see
+/// `CanisterState::timers_stalled`): two intervals of the most frequent periodic one
+const TIMERS_STALLED_AFTER: Duration =
+    Duration::from_secs(2 * DOMAIN_STATS_REFRESH_INTERVAL.as_secs());
+
+/// Like `TIMERS_STALLED_AFTER`, while the certified tree is being built: its steps run back to
+/// back, and the certified methods answer `NotReady` until it's complete
+const LISTING_BUILD_STALLED_AFTER: Duration = Duration::from_mins(1);
+
 /// Maximum length (in bytes) of the message of a stored task failure reason
 const MAX_FAILURE_REASON_LEN: usize = 512;
 
@@ -565,6 +579,9 @@ pub struct CanisterState {
     /// Time when `fetch_next_task` last found no task to dispatch, reset when a task or a task
     /// result is submitted (kept on the heap only)
     pub no_task_since: Option<UtcTimestamp>,
+    /// Time when a timer last ran, or `init`/`post_upgrade` set them, if ever (kept on the heap
+    /// only: a loaded snapshot restores the one from before it was taken), see `timers_stalled`
+    pub timers_ran_at: Option<UtcTimestamp>,
     /// The certified tree of the listing (kept on the heap only)
     pub certified: CertifiedListing,
     /// Progress of building `certified`, `None` once it's complete
@@ -593,6 +610,7 @@ impl CanisterState {
             max_domains: MAX_STORED_DOMAINS,
             group_queue: GroupQueue::default(),
             no_task_since: None,
+            timers_ran_at: None,
             certified: CertifiedListing::new(),
             // Computes the listing from the registry, as on a fresh install, unless
             // `start_listing_build` (which `init` and `post_upgrade` call) decides otherwise
@@ -609,7 +627,15 @@ impl CanisterState {
     /// `NO_TASK_RECHECK_INTERVAL` ago and no task was submitted since. Until then, only tasks
     /// that became due over time (renewals, retries after back-off, expired leases) can be
     /// pending, and they are dispatched at most that much later.
+    ///
+    /// It also returns true while the timers seem to have stopped (see `timers_stalled`), so
+    /// that the caller's `fetch_next_task`, an update call, sets them again (see
+    /// `rearm_global_timer`): an idle canister gets no other update call.
     pub fn has_next_task(&self, now: UtcTimestamp) -> HasNextTaskResult {
+        if self.timers_stalled(now) {
+            return Ok(true);
+        }
+
         let mut checked_all = self.domains.len() <= MAX_QUERY_SCANNED_ENTRIES;
         if checked_all {
             for (scanned, entry) in (0..).zip(self.domains.values()) {
@@ -627,6 +653,28 @@ impl CanisterState {
             && self.no_task_since.is_none_or(|since| {
                 now >= since.saturating_add(NO_TASK_RECHECK_INTERVAL.as_secs())
             }))
+    }
+
+    /// Records that a timer ran, or that `init`/`post_upgrade` set the timers
+    pub fn record_timers_ran(&mut self, now: UtcTimestamp) {
+        self.timers_ran_at = Some(now);
+    }
+
+    /// Whether the timers seem to have stopped: none ran for `TIMERS_STALLED_AFTER`, or for
+    /// `LISTING_BUILD_STALLED_AFTER` while the certified tree is being built. Loading a
+    /// snapshot into an uninstalled canister stops them until an update call sets them again
+    /// (see `rearm_global_timer`). Never, if no timer was ever recorded.
+    pub fn timers_stalled(&self, now: UtcTimestamp) -> bool {
+        let Some(ran_at) = self.timers_ran_at else {
+            return false;
+        };
+
+        let stalled_after = if self.listing_build.is_some() {
+            LISTING_BUILD_STALLED_AFTER
+        } else {
+            TIMERS_STALLED_AFTER
+        };
+        now >= ran_at.saturating_add(stalled_after.as_secs())
     }
 
     pub fn fetch_next_task_with_metrics(&mut self, now: UtcTimestamp) -> FetchTaskResult {
@@ -2986,6 +3034,33 @@ mod tests {
             state.domains.remove(&key);
         }
         assert_eq!(state.has_next_task(now), Ok(false));
+    }
+
+    #[test]
+    fn test_has_next_task_while_timers_are_stalled() {
+        let mut state = create_test_empty_state();
+        let now = 1_000_000;
+
+        // No timer run recorded: never stalled
+        assert!(!state.timers_stalled(u64::MAX));
+
+        // While the certified tree is being built, its steps run back to back
+        state.record_timers_ran(now);
+        assert!(state.listing_build.is_some());
+        let build_stalled_at = now + LISTING_BUILD_STALLED_AFTER.as_secs();
+        assert_eq!(state.has_next_task(build_stalled_at - 1), Ok(false));
+        assert_eq!(state.has_next_task(build_stalled_at), Ok(true));
+
+        // Once it's complete, only the periodic timers are pending
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let stalled_at = now + TIMERS_STALLED_AFTER.as_secs();
+        assert_eq!(state.has_next_task(build_stalled_at), Ok(false));
+        assert_eq!(state.has_next_task(stalled_at - 1), Ok(false));
+        assert_eq!(state.has_next_task(stalled_at), Ok(true));
+
+        // A timer run ends it
+        state.record_timers_ran(stalled_at);
+        assert_eq!(state.has_next_task(stalled_at), Ok(false));
     }
 
     #[test]
