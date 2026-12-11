@@ -1187,6 +1187,10 @@ impl Repository for CanisterClient {
         Ok(response)
     }
 
+    /// With `use_update`, reads the registrations with update calls. Otherwise with plain
+    /// queries, which a single replica could forge: only while a recent certified proof that
+    /// the canister serves no certified queries allows them (see `refresh`), and with an error
+    /// in any other read mode (certified queries are read into the cache, see `refresh`).
     async fn all_registrations(
         &self,
         use_update: bool,
@@ -1194,8 +1198,21 @@ impl Repository for CanisterClient {
         let mut registered_domains = vec![];
         let mut start_key = None;
         let mut legacy = 0;
-        // Plain queries are used only while a recent proof allows them (see `refresh`)
-        let plain_queries = !use_update && self.read_mode() == ReadMode::PlainQueries;
+
+        if !use_update {
+            let mode = self.read_mode();
+            if mode != ReadMode::PlainQueries {
+                return Err(RepositoryError::InternalError(anyhow!(
+                    "plain queries aren't allowed ({mode:?}): only a recent certified proof \
+                     that the canister serves no certified queries allows them"
+                )));
+            }
+
+            // Renews the proof if it isn't recent anymore
+            self.ensure_plain_queries()
+                .await
+                .map_err(RepositoryError::InternalError)?;
+        }
 
         for _ in 0..MAX_PAGES {
             let input = ListCertificatesPageInput {
@@ -1225,7 +1242,7 @@ impl Repository for CanisterClient {
             .map_err(RepositoryError::InternalError)?;
 
             // A long download outlives the proof that allowed plain queries (see `refresh`)
-            if plain_queries {
+            if !use_update {
                 self.ensure_plain_queries()
                     .await
                     .map_err(RepositoryError::InternalError)?;
@@ -2166,6 +2183,7 @@ mod test {
         );
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         let domains = client.all_registrations(false).await.unwrap();
 
         assert_eq!(domains.len(), 2);
@@ -2220,6 +2238,29 @@ mod test {
     }
 
     #[tokio::test]
+    async fn all_registrations_without_update_fails_closed_unless_plain_queries_are_allowed() {
+        for mode in [ReadMode::Unknown, ReadMode::Certified] {
+            let mock = Mock::start().await;
+            mock.reply::<_, ListCertificatesPageError>(
+                "list_certificates_page",
+                Ok(CertificatesPage::new(
+                    vec![api_domain("a.example.com", "A")],
+                    None,
+                )),
+            );
+
+            let client = mock.client(Arc::new(PrefixCipher));
+            client.set_read_mode(mode);
+            let err = client.all_registrations(false).await.unwrap_err();
+            assert!(
+                err.to_string().contains("plain queries aren't allowed"),
+                "unexpected error ({mode:?}): {err}"
+            );
+            assert!(mock.state().calls.is_empty(), "{mode:?}: no query is sent");
+        }
+    }
+
+    #[tokio::test]
     async fn all_registrations_propagates_decryption_failures() {
         let mock = Mock::start().await;
         mock.reply::<_, ListCertificatesPageError>(
@@ -2231,6 +2272,7 @@ mod test {
         );
 
         let client = mock.client(Arc::new(FailingCipher));
+        authorize_plain_queries(&client);
         let err = client.all_registrations(false).await.unwrap_err();
 
         assert!(
@@ -2251,6 +2293,7 @@ mod test {
         );
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         let err = client.all_registrations(false).await.unwrap_err();
 
         assert!(
@@ -2537,6 +2580,7 @@ mod test {
             );
 
             let client = mock.client(Arc::new(PrefixCipher));
+            authorize_plain_queries(&client);
             let err = client.all_registrations(false).await.unwrap_err();
             assert!(
                 err.to_string().contains("Failed to decrypt data"),
@@ -2559,6 +2603,7 @@ mod test {
         }
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         let err = client.all_registrations(false).await.unwrap_err();
         assert!(
             err.to_string().contains("Too many pages"),
@@ -2585,6 +2630,7 @@ mod test {
         );
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         let err = client.all_registrations(false).await.unwrap_err();
         assert!(
             err.to_string().contains("which is not after it"),
@@ -2634,6 +2680,7 @@ mod test {
         }
 
         let client = mock.client(Arc::new(PrefixCipher));
+        authorize_plain_queries(&client);
         let err = client.all_registrations(false).await.unwrap_err();
         assert!(
             err.to_string().contains("Too many registrations"),
