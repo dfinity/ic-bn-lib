@@ -1241,13 +1241,6 @@ impl Repository for CanisterClient {
             )
             .map_err(RepositoryError::InternalError)?;
 
-            // A long download outlives the proof that allowed plain queries (see `refresh`)
-            if !use_update {
-                self.ensure_plain_queries()
-                    .await
-                    .map_err(RepositoryError::InternalError)?;
-            }
-
             if registered_domains.len() + response.items.len() > MAX_REGISTRATIONS {
                 return Err(RepositoryError::InternalError(anyhow!(
                     "Too many registrations (more than {MAX_REGISTRATIONS})"
@@ -1259,6 +1252,16 @@ impl Repository for CanisterClient {
                 .into_iter()
                 .map(|reg| self.decrypt_registration(reg, &mut legacy))
                 .collect::<Result<Vec<_>, _>>()?;
+
+            // A long download outlives the proof that allowed plain queries, and another caller
+            // may find meanwhile that the canister serves certified queries (see `refresh`):
+            // checked once a page is ready, right before it's taken (the last one, returned).
+            // `refresh` checks them again while publishing the cache.
+            if !use_update {
+                self.ensure_plain_queries()
+                    .await
+                    .map_err(RepositoryError::InternalError)?;
+            }
 
             registered_domains.extend(registrations);
             start_key = response.next_key;
@@ -1432,6 +1435,21 @@ mod test {
 
         fn decrypt(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, CipherError> {
             Err(CipherError::DecryptionFailed("no key".into()))
+        }
+    }
+
+    /// Like `PrefixCipher`, but each decryption takes 300 ms
+    #[derive(Debug)]
+    struct SlowCipher;
+
+    impl CiphersCertificates for SlowCipher {
+        fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+            PrefixCipher.encrypt(data, aad)
+        }
+
+        fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+            std::thread::sleep(Duration::from_millis(300));
+            PrefixCipher.decrypt(encrypted_data, aad)
         }
     }
 
@@ -2258,6 +2276,34 @@ mod test {
             );
             assert!(mock.state().calls.is_empty(), "{mode:?}: no query is sent");
         }
+    }
+
+    #[tokio::test]
+    async fn plain_registrations_are_checked_once_decrypted() {
+        let mock = Mock::start().await;
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("a.example.com", "A")],
+                None,
+            )),
+        );
+        // The canister serves certified queries by the time the proof is renewed
+        mock.metadata(Some(Some(b"1")));
+
+        // The proof that allows plain queries expires while the (last) page is decrypted
+        let client = mock.client(Arc::new(SlowCipher));
+        authorize_plain_queries(&client);
+        client
+            .plain_queries_until
+            .store(now_ns() + 100_000_000, Ordering::SeqCst);
+
+        let err = client.all_registrations(false).await.unwrap_err();
+        assert!(
+            format!("{err:?}").contains("expired during the download"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(client.read_mode(), ReadMode::Certified);
     }
 
     #[tokio::test]
