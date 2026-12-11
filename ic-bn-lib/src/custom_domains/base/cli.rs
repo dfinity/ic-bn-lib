@@ -43,8 +43,10 @@ pub struct CustomDomainsCli {
     #[clap(env, long, value_parser = parse_duration, default_value = "5s")]
     pub custom_domains_canister_poll_interval: Duration,
 
-    /// How frequently to perform the full sync of the certificates from the canister irrespecive
-    /// of the the changes timestamp
+    /// How frequently to sync the certificates from the canister irrespective of the change
+    /// timestamp. With a canister that serves certified queries, they are only downloaded if
+    /// their certified state changed (and once a day in any case); otherwise they are downloaded
+    /// every time.
     #[clap(env, long, value_parser = parse_duration, default_value = "5m")]
     pub custom_domains_canister_refresh_interval: Duration,
 

@@ -1,24 +1,31 @@
 use std::{
-    borrow::Cow, cell::RefCell, collections::HashMap, hash::Hash, ops::Bound as RangeBound,
+    borrow::Cow,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    hash::Hash,
+    ops::Bound as RangeBound,
     time::Duration,
 };
 
 use candid::Principal;
 use ic_custom_domains_canister_api::{
     CERT_EXPIRATION_ALERT_THRESHOLD, CERTIFICATE_VALIDITY_FRACTION, CertificatesPage,
-    DEFAULT_PAGE_LIMIT, DomainEntry as DomainEntryApi, DomainStatus, DomainsPage,
-    EXPIRED_DOMAIN_EXPIRATION_TIME, FetchTaskError, FetchTaskResult, GetDomainEntryResult,
+    CertifiedCertificatesPage, CertifiedListingError, CertifiedListingState, DEFAULT_PAGE_LIMIT,
+    DomainEntry as DomainEntryApi, DomainStatus, DomainsPage, EXPIRED_DOMAIN_EXPIRATION_TIME,
+    FetchTaskError, FetchTaskResult, GetCertifiedListingStateResult, GetDomainEntryResult,
     GetDomainStatusResult, GetLastChangeTimeResult, HasNextTaskResult, InputTask,
-    ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageInput,
-    ListDomainsPageResult, ListedDomainEntry, MAX_PAGE_LIMIT, MAX_TASK_FAILURES,
-    MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY, RegisteredDomain, RegistrationStatus,
-    ScheduledTask, SubmitTaskError, SubmitTaskResult, TASK_TIMEOUT, TaskFailReason, TaskKind,
-    TaskOutcome, TaskOutput, TaskResult, TryAddTaskError, TryAddTaskResult,
-    UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    ListCertificatesPageCertifiedResult, ListCertificatesPageInput, ListCertificatesPageResult,
+    ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry, MAX_CERTIFICATE_BYTES,
+    MAX_DOMAIN_LEN, MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
+    RegisteredDomain, RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult,
+    TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
+    TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    certification::{CertifiedListing, encode_tree, leaf_hash},
 };
 use ic_http_types::{HttpResponse, HttpResponseBuilder};
 use ic_stable_structures::{
-    DefaultMemoryImpl, StableBTreeMap, StableCell, Storable, memory_manager::VirtualMemory,
+    DefaultMemoryImpl, StableBTreeMap, StableCell, Storable,
+    memory_manager::{MemoryManager, VirtualMemory},
     storable::Bound,
 };
 use serde::{Deserialize, Serialize};
@@ -30,7 +37,11 @@ use crate::{
         FAILURE_STATUS, FETCH_NEXT_TASK_FUNC, METRICS, SUBMIT_TASK_RESULT_FUNC, SUCCESS_STATUS,
         TRY_ADD_TASK_FUNC,
     },
-    storage::STATE,
+    storage::{
+        CERTIFICATES_MEMORY_ID, DOMAINS_MEMORY_ID, LAST_CHANGE_MEMORY_ID, LISTING_MEMORY_ID,
+        LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS,
+        PUBLISHED_LAST_CHANGE_MEMORY_ID, STATE,
+    },
 };
 
 /// Timestamp representing seconds in UTC since the UNIX epoch (January 1, 1970).
@@ -57,6 +68,20 @@ const QUERY_SCAN_INSTRUCTION_BUDGET: u64 = 2_500_000_000;
 /// Time after which a registry too large for a query to scan is checked for tasks again (see
 /// `has_next_task`) once no task was found, unless a task was submitted in the meantime
 const NO_TASK_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Interval of the refresh of the stats served by `http_request` for a registry too large for
+/// a query to scan. The most frequent of the periodic timers, which are always pending: it
+/// also shows that timers run (see `CanisterState::timers_stalled`).
+pub const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
+
+/// Time after the last run of a timer when timers are taken to have stopped (see
+/// `CanisterState::timers_stalled`): two intervals of the most frequent periodic one
+const TIMERS_STALLED_AFTER: Duration =
+    Duration::from_secs(2 * DOMAIN_STATS_REFRESH_INTERVAL.as_secs());
+
+/// Like `TIMERS_STALLED_AFTER`, while the certified tree is being built: its steps run back to
+/// back, and the certified methods answer `NotReady` until it's complete
+const LISTING_BUILD_STALLED_AFTER: Duration = Duration::from_mins(1);
 
 /// Maximum length (in bytes) of the message of a stored task failure reason
 const MAX_FAILURE_REASON_LEN: usize = 512;
@@ -226,6 +251,145 @@ impl Storable for CertificateEntry {
         from_slice(&bytes).expect("CertificateEntry deserialization failed")
     }
 }
+
+/// Version of the format of the stored `listing` (of its leaf hashes). A canister that finds an
+/// older one (0: none is complete) computes it from the registry after an upgrade.
+pub const LISTING_VERSION: u32 = 1;
+
+/// A listed registration, as certified (see `ic_custom_domains_canister_api::certification`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListingEntry {
+    /// Leaf hash of the registration in the certified tree
+    pub leaf: [u8; 32],
+    /// `last_change` of the change that left the registration in this state
+    pub version: UtcTimestamp,
+}
+
+const LISTING_ENTRY_SIZE: u32 = 40;
+
+impl Storable for ListingEntry {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: LISTING_ENTRY_SIZE,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(LISTING_ENTRY_SIZE as usize);
+        bytes.extend_from_slice(&self.leaf);
+        bytes.extend_from_slice(&self.version.to_be_bytes());
+        bytes
+    }
+
+    fn from_bytes(bytes: std::borrow::Cow<[u8]>) -> Self {
+        let (leaf, version) = bytes.split_at(32);
+        Self {
+            leaf: leaf.try_into().expect("ListingEntry has a 32-byte leaf"),
+            version: UtcTimestamp::from_be_bytes(
+                version
+                    .try_into()
+                    .expect("ListingEntry has an 8-byte version"),
+            ),
+        }
+    }
+}
+
+/// The registry as `pre_upgrade` left it, from which `CanisterState::start_listing_build`
+/// finds out whether the stored listing still reflects the registry after the upgrade
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListingWatermark {
+    /// Canister version in `pre_upgrade`. The upgrade increments it once, and so does every
+    /// other upgrade and every message execution (but a non-replicated query) in between.
+    pub canister_version: u64,
+    pub last_change: UtcTimestamp,
+    /// Number of `domains`
+    pub domains: u64,
+    /// Number of `certificates`
+    pub certificates: u64,
+}
+
+const LISTING_WATERMARK_SIZE: u32 = 32;
+
+impl Storable for ListingWatermark {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: LISTING_WATERMARK_SIZE,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        [
+            self.canister_version,
+            self.last_change,
+            self.domains,
+            self.certificates,
+        ]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect()
+    }
+
+    fn from_bytes(bytes: std::borrow::Cow<[u8]>) -> Self {
+        let (fields, _) = bytes.as_chunks::<8>();
+        let field = |i: usize| u64::from_be_bytes(fields[i]);
+
+        Self {
+            canister_version: field(0),
+            last_change: field(1),
+            domains: field(2),
+            certificates: field(3),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingBuildMode {
+    /// Computes the listing from the registry, for a stored listing of an older version (or
+    /// none, see `CanisterState::start_listing_build`)
+    Migrate,
+    /// Rebuilds the certified tree (kept on the heap) from the stored listing
+    Rebuild,
+}
+
+/// Progress of building the certified tree after an install or an upgrade. Until it ends,
+/// the certified methods answer `NotReady`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingBuild {
+    pub mode: ListingBuildMode,
+    /// Next key to process: every key before it is processed
+    pub cursor: Option<String>,
+}
+
+/// Maximum size of the registrations in a page of `list_certificates_page_certified` (unless
+/// its only registration is larger), as `certified_record_size` counts them: well within the
+/// 3 MiB a query reply may take, as the rest of it (the data certificate, the witness's two
+/// boundary labels, which are names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes)
+/// takes a few KB. Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in
+/// a page. One accepted before may not, and then takes a page alone, which still fits in a
+/// reply: its certificate and key came in a single ingress message, of at most 2 MiB.
+const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
+
+/// Bytes that a registration takes in a certified page besides its name, certificate and key:
+/// its canister ID (up to 29 bytes), its leaf in the witness (a 32-byte hash) and the Candid
+/// and CBOR framing of both
+const CERTIFIED_RECORD_OVERHEAD: usize = 128;
+
+/// Size of a registration in a certified page: its certificate and key, its name twice (it's
+/// also a label of the witness) and `CERTIFIED_RECORD_OVERHEAD`
+const fn certified_record_size(domain_len: usize, enc_cert_len: usize, key_len: usize) -> usize {
+    enc_cert_len + key_len + 2 * domain_len + CERTIFIED_RECORD_OVERHEAD
+}
+
+// Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a certified page
+const _: () = assert!(
+    certified_record_size(MAX_DOMAIN_LEN, MAX_CERTIFICATE_BYTES, 0) <= MAX_CERTIFIED_PAGE_BYTES
+);
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -399,21 +563,79 @@ pub struct CanisterState {
     pub domains: StableBTreeMap<String, DomainEntry, VirtualMemory<DefaultMemoryImpl>>,
     pub last_change: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
     pub certificates: StableBTreeMap<String, CertificateEntry, VirtualMemory<DefaultMemoryImpl>>,
+    /// The listed registrations (those that `list_certificates_page` returns) and their leaf
+    /// hashes, from which the certified tree is rebuilt after an upgrade
+    pub listing: StableBTreeMap<String, ListingEntry, VirtualMemory<DefaultMemoryImpl>>,
+    /// Version of the format of `listing`, see `LISTING_VERSION`
+    pub listing_version: StableCell<u32, VirtualMemory<DefaultMemoryImpl>>,
+    /// The registry as the last `pre_upgrade` left it, see `start_listing_build`
+    pub listing_watermark: StableCell<Option<ListingWatermark>, VirtualMemory<DefaultMemoryImpl>>,
+    /// The highest `last_change` that a version maintaining the listing ever set (see
+    /// `set_last_change`). Versions before certified queries don't know of it, so it survives
+    /// them, even if `pre_upgrade` was skipped or they set `last_change` back.
+    pub published_last_change: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
     pub max_domains: u64,
     pub group_queue: GroupQueue,
     /// Time when `fetch_next_task` last found no task to dispatch, reset when a task or a task
     /// result is submitted (kept on the heap only)
     pub no_task_since: Option<UtcTimestamp>,
+    /// Time when a timer last ran, or `init`/`post_upgrade` set them, if ever (kept on the heap
+    /// only: a loaded snapshot restores the one from before it was taken), see `timers_stalled`
+    pub timers_ran_at: Option<UtcTimestamp>,
+    /// The certified tree of the listing (kept on the heap only)
+    pub certified: CertifiedListing,
+    /// Progress of building `certified`, `None` once it's complete
+    pub listing_build: Option<ListingBuild>,
+    /// Domains whose listing may have changed in the current call, see `flush_listing`, with
+    /// their leaf hash before it if the stored listing doesn't tell it (see `listing_stored`)
+    dirty: BTreeMap<String, Option<Option<[u8; 32]>>>,
 }
 
 impl CanisterState {
+    pub fn new(memory_manager: &MemoryManager<DefaultMemoryImpl>) -> Self {
+        Self {
+            domains: StableBTreeMap::init(memory_manager.get(DOMAINS_MEMORY_ID)),
+            last_change: StableCell::init(memory_manager.get(LAST_CHANGE_MEMORY_ID), 0),
+            certificates: StableBTreeMap::init(memory_manager.get(CERTIFICATES_MEMORY_ID)),
+            listing: StableBTreeMap::init(memory_manager.get(LISTING_MEMORY_ID)),
+            listing_version: StableCell::init(memory_manager.get(LISTING_VERSION_MEMORY_ID), 0),
+            listing_watermark: StableCell::init(
+                memory_manager.get(LISTING_WATERMARK_MEMORY_ID),
+                None,
+            ),
+            published_last_change: StableCell::init(
+                memory_manager.get(PUBLISHED_LAST_CHANGE_MEMORY_ID),
+                0,
+            ),
+            max_domains: MAX_STORED_DOMAINS,
+            group_queue: GroupQueue::default(),
+            no_task_since: None,
+            timers_ran_at: None,
+            certified: CertifiedListing::new(),
+            // Computes the listing from the registry, as on a fresh install, unless
+            // `start_listing_build` (which `init` and `post_upgrade` call) decides otherwise
+            listing_build: Some(ListingBuild {
+                mode: ListingBuildMode::Migrate,
+                cursor: None,
+            }),
+            dirty: BTreeMap::new(),
+        }
+    }
     /// Processes all domains and returns true if next task exists. If a query can't check all
     /// of them (see `query_scan_exhausted`), it returns true so that the caller falls back to
     /// `fetch_next_task`, which scans them all, unless that found no task less than
     /// `NO_TASK_RECHECK_INTERVAL` ago and no task was submitted since. Until then, only tasks
     /// that became due over time (renewals, retries after back-off, expired leases) can be
     /// pending, and they are dispatched at most that much later.
+    ///
+    /// It also returns true while the timers seem to have stopped (see `timers_stalled`), so
+    /// that the caller's `fetch_next_task`, an update call, sets them again (see
+    /// `rearm_global_timer`): an idle canister gets no other update call.
     pub fn has_next_task(&self, now: UtcTimestamp) -> HasNextTaskResult {
+        if self.timers_stalled(now) {
+            return Ok(true);
+        }
+
         let mut checked_all = self.domains.len() <= MAX_QUERY_SCANNED_ENTRIES;
         if checked_all {
             for (scanned, entry) in (0..).zip(self.domains.values()) {
@@ -431,6 +653,28 @@ impl CanisterState {
             && self.no_task_since.is_none_or(|since| {
                 now >= since.saturating_add(NO_TASK_RECHECK_INTERVAL.as_secs())
             }))
+    }
+
+    /// Records that a timer ran, or that `init`/`post_upgrade` set the timers
+    pub fn record_timers_ran(&mut self, now: UtcTimestamp) {
+        self.timers_ran_at = Some(now);
+    }
+
+    /// Whether the timers seem to have stopped: none ran for `TIMERS_STALLED_AFTER`, or for
+    /// `LISTING_BUILD_STALLED_AFTER` while the certified tree is being built. Loading a
+    /// snapshot into an uninstalled canister stops them until an update call sets them again
+    /// (see `rearm_global_timer`). Never, if no timer was ever recorded.
+    pub fn timers_stalled(&self, now: UtcTimestamp) -> bool {
+        let Some(ran_at) = self.timers_ran_at else {
+            return false;
+        };
+
+        let stalled_after = if self.listing_build.is_some() {
+            LISTING_BUILD_STALLED_AFTER
+        } else {
+            TIMERS_STALLED_AFTER
+        };
+        now >= ran_at.saturating_add(stalled_after.as_secs())
     }
 
     pub fn fetch_next_task_with_metrics(&mut self, now: UtcTimestamp) -> FetchTaskResult {
@@ -455,6 +699,12 @@ impl CanisterState {
     }
 
     pub fn fetch_next_task(&mut self, now: UtcTimestamp) -> FetchTaskResult {
+        let result = self.fetch_next_task_inner(now);
+        self.flush_listing(now);
+        result
+    }
+
+    fn fetch_next_task_inner(&mut self, now: UtcTimestamp) -> FetchTaskResult {
         let mut domains_to_update = Vec::new();
         // The oldest pending task of each group, by (not renewal-critical, task_created_at), and
         // the number of its pending tasks
@@ -503,7 +753,7 @@ impl CanisterState {
 
         // Update all domains with renewal tasks created
         for (domain, domain_entry) in domains_to_update {
-            self.domains.insert(domain, domain_entry);
+            self.put_domain(domain, domain_entry);
         }
 
         // Groups no longer waiting leave the queue, and groups now waiting join its back, in the
@@ -568,7 +818,7 @@ impl CanisterState {
                 let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
                 domain_entry.taken_at = Some(now);
                 domain_entry.last_task_id = task_id;
-                self.domains.insert(domain.clone(), domain_entry.clone());
+                self.put_domain(domain.clone(), domain_entry.clone());
 
                 let enc_cert = self.certificates.get(&domain).map(|cert| cert.enc_cert);
 
@@ -763,8 +1013,7 @@ impl CanisterState {
                     next_key = Some(domain);
                     break;
                 }
-                let listed = domain_entry.canister_id.is_some() && domain_entry.not_after.is_some();
-                domains_to_remove.push((domain, listed));
+                domains_to_remove.push(domain);
                 continue;
             }
 
@@ -781,19 +1030,16 @@ impl CanisterState {
         }
 
         for (domain, domain_entry) in domains_to_update {
-            self.domains.insert(domain, domain_entry);
+            self.put_domain(domain, domain_entry);
         }
 
         // Remove expired/unregistered domains, along with any associated certificate
         // data so it doesn't linger orphaned in the certificates map.
-        let mut listed_removed = false;
-        for (domain, listed) in domains_to_remove {
-            self.domains.remove(&domain);
-            listed_removed |= self.certificates.remove(&domain).is_some() && listed;
+        for domain in domains_to_remove {
+            self.remove_domain(&domain);
+            self.remove_certificate(&domain);
         }
-        if listed_removed {
-            self.record_change(now);
-        }
+        self.flush_listing(now);
 
         // Only a sweep that reached the end of the registry counts as a completed cleanup
         if next_key.is_none() {
@@ -832,6 +1078,12 @@ impl CanisterState {
     }
 
     fn try_add_task(&mut self, task: InputTask, now: UtcTimestamp) -> TryAddTaskResult {
+        let result = self.try_add_task_inner(task, now);
+        self.flush_listing(now);
+        result
+    }
+
+    fn try_add_task_inner(&mut self, task: InputTask, now: UtcTimestamp) -> TryAddTaskResult {
         let domain = task.domain;
         let mut domain_entry = match self.domains.get(&domain) {
             Some(mut entry) => {
@@ -875,8 +1127,8 @@ impl CanisterState {
                     && registration_expired(&entry, now)
                     && !task_leased(&entry, now)
                 {
-                    self.domains.remove(&domain);
-                    self.certificates.remove(&domain);
+                    self.remove_domain(&domain);
+                    self.remove_certificate(&domain);
                     return Ok(());
                 }
 
@@ -964,10 +1216,9 @@ impl CanisterState {
                 {
                     entry.bypass_validation = true;
                     // Retargeting a registered domain changes what `list_certificates_page`
-                    // returns right away
+                    // returns right away (`flush_listing` records the change)
                     if entry.not_after.is_some() && entry.canister_id != Some(canister_id) {
                         entry.canister_changed_at = Some(now);
-                        self.record_change(now);
                     }
                     entry.canister_id = Some(canister_id);
                 }
@@ -978,6 +1229,14 @@ impl CanisterState {
                 // Only `Issue` task can create new domain entry
                 if task.kind != TaskKind::Issue {
                     return Err(TryAddTaskError::DomainNotFound(domain));
+                }
+
+                // Names are bounded, and so are pages of certificates (see
+                // `MAX_CERTIFIED_PAGE_BYTES`)
+                if domain.len() > MAX_DOMAIN_LEN {
+                    return Err(TryAddTaskError::InternalError(format!(
+                        "Domain name longer than {MAX_DOMAIN_LEN} bytes"
+                    )));
                 }
 
                 // The capacity limit only applies to new entries, so that existing domains
@@ -1000,7 +1259,7 @@ impl CanisterState {
 
         // Upsert the domain entry
         domain_entry.bound_failure_reasons();
-        self.domains.insert(domain, domain_entry);
+        self.put_domain(domain, domain_entry);
         self.no_task_since = None;
 
         Ok(())
@@ -1046,6 +1305,16 @@ impl CanisterState {
         task_result: TaskResult,
         now: UtcTimestamp,
     ) -> SubmitTaskResult {
+        let result = self.submit_task_result_inner(task_result, now);
+        self.flush_listing(now);
+        result
+    }
+
+    fn submit_task_result_inner(
+        &mut self,
+        task_result: TaskResult,
+        now: UtcTimestamp,
+    ) -> SubmitTaskResult {
         let domain = task_result.domain.clone();
         let task_id = task_result.task_id;
 
@@ -1061,6 +1330,16 @@ impl CanisterState {
         };
         if current_task_id != Some(task_id) || entry.task != Some(task_result.task_kind) {
             return Err(SubmitTaskError::NonExistingTaskSubmitted(task_id));
+        }
+
+        // Certificates are bounded, and so are pages of certificates (see
+        // `MAX_CERTIFIED_PAGE_BYTES`)
+        if let TaskOutcome::Success(TaskOutput::Issue(output)) = &task_result.outcome
+            && output.enc_cert.len() + output.enc_priv_key.len() > MAX_CERTIFICATE_BYTES
+        {
+            return Err(SubmitTaskError::InternalError(format!(
+                "Certificate and key larger than {MAX_CERTIFICATE_BYTES} bytes"
+            )));
         }
 
         // A result may make a task dispatchable (e.g. a renewal replaced by a failed `Delete`)
@@ -1079,7 +1358,8 @@ impl CanisterState {
                 entry.task_created_at = None;
 
                 // `last_change` is only advanced when what `list_certificates_page` returns
-                // changes, as each advance makes every consumer re-download the whole registry
+                // changes (see `flush_listing`), as each advance makes every consumer
+                // re-download the whole registry
                 match output {
                     TaskOutput::Issue(output) => {
                         // A renewal revalidates the mapping, and may change it too
@@ -1091,30 +1371,23 @@ impl CanisterState {
                         entry.canister_id = Some(output.canister_id);
                         entry.not_before = Some(output.not_before);
                         entry.not_after = Some(output.not_after);
-                        self.certificates.insert(
+                        self.put_certificate(
                             domain.clone(),
                             CertificateEntry {
                                 enc_cert: output.enc_cert,
                                 enc_priv_key: output.enc_priv_key,
                             },
                         );
-                        self.record_change(now);
                     }
                     TaskOutput::Delete => {
-                        self.domains.remove(&domain);
-                        if self.certificates.remove(&domain).is_some()
-                            && entry.canister_id.is_some()
-                            && entry.not_after.is_some()
-                        {
-                            self.record_change(now);
-                        }
+                        self.remove_domain(&domain);
+                        self.remove_certificate(&domain);
                         return Ok(());
                     }
                     TaskOutput::Update(canister_id) => {
                         if entry.canister_id != Some(canister_id) {
                             entry.canister_id = Some(canister_id);
                             entry.canister_changed_at = Some(now);
-                            self.record_change(now);
                         }
                     }
                 }
@@ -1155,7 +1428,7 @@ impl CanisterState {
 
         // Update the domain entry
         entry.bound_failure_reasons();
-        self.domains.insert(domain, entry);
+        self.put_domain(domain, entry);
 
         Ok(())
     }
@@ -1164,7 +1437,426 @@ impl CanisterState {
     /// change, including several within the same second
     fn record_change(&mut self, now: UtcTimestamp) {
         let last_change = now.max(self.last_change.get().saturating_add(1));
+        self.set_last_change(last_change);
+    }
+
+    /// Sets `last_change`, which clients may see from now on: it's kept in
+    /// `published_last_change` too
+    fn set_last_change(&mut self, last_change: UtcTimestamp) {
         self.last_change.set(last_change);
+        if last_change > *self.published_last_change.get() {
+            self.published_last_change.set(last_change);
+        }
+    }
+
+    /// Starts `last_change` on a fresh install at the install time, rather than at 0: clients
+    /// that cached the state of an earlier install would take a lower value for an old reply.
+    pub fn init_last_change(&mut self, now: UtcTimestamp) {
+        if *self.last_change.get() == 0 {
+            self.set_last_change(now);
+        }
+    }
+
+    // The registry is only changed through these, which record the registrations that the
+    // change may have added to, changed in or removed from the listing (see `listed_leaf`).
+
+    /// Inserts or replaces a registry entry
+    pub(crate) fn put_domain(&mut self, domain: String, entry: DomainEntry) {
+        // What `listed_leaf` takes from an entry
+        let listed_fields = |e: &DomainEntry| (e.canister_id, e.not_after.is_some());
+
+        let fields = listed_fields(&entry);
+        let previous = self.domains.insert(domain.clone(), entry);
+        if previous.as_ref().map(listed_fields) != Some(fields) {
+            self.mark_dirty(&domain, |state| {
+                leaf_of(
+                    &domain,
+                    previous.as_ref(),
+                    state.certificates.get(&domain).as_ref(),
+                )
+            });
+        }
+    }
+
+    fn remove_domain(&mut self, domain: &String) {
+        if let Some(previous) = self.domains.remove(domain) {
+            self.mark_dirty(domain, |state| {
+                leaf_of(
+                    domain,
+                    Some(&previous),
+                    state.certificates.get(domain).as_ref(),
+                )
+            });
+        }
+    }
+
+    pub(crate) fn put_certificate(&mut self, domain: String, certificate: CertificateEntry) {
+        let previous = self.certificates.insert(domain.clone(), certificate);
+        self.mark_dirty(&domain, |state| {
+            leaf_of(
+                &domain,
+                state.domains.get(&domain).as_ref(),
+                previous.as_ref(),
+            )
+        });
+    }
+
+    /// Returns whether there was a certificate
+    fn remove_certificate(&mut self, domain: &String) -> bool {
+        let Some(previous) = self.certificates.remove(domain) else {
+            return false;
+        };
+
+        self.mark_dirty(domain, |state| {
+            leaf_of(domain, state.domains.get(domain).as_ref(), Some(&previous))
+        });
+        true
+    }
+
+    /// Records that the registration of `domain` changed in the current call (see
+    /// `flush_listing`), along with its leaf hash before the change (`leaf_before`, from the
+    /// registry before the change and the state otherwise) if the stored listing doesn't tell
+    /// it (see `listing_stored`). Only the first change of a call counts.
+    fn mark_dirty(&mut self, domain: &String, leaf_before: impl FnOnce(&Self) -> Option<[u8; 32]>) {
+        if !self.dirty.contains_key(domain) {
+            let before = (!self.listing_stored(domain)).then(|| leaf_before(self));
+            self.dirty.insert(domain.clone(), before);
+        }
+    }
+
+    /// Whether the stored listing tells how `domain` is listed: always, except while a migration
+    /// computes it, for the domains that it didn't process yet
+    fn listing_stored(&self, domain: &str) -> bool {
+        match &self.listing_build {
+            Some(ListingBuild {
+                mode: ListingBuildMode::Migrate,
+                cursor,
+            }) => cursor.as_deref().is_some_and(|cursor| domain < cursor),
+            _ => true,
+        }
+    }
+
+    /// Leaf hash of the registration of `domain`, if `list_certificates_page` lists it
+    fn listed_leaf(&self, domain: &String) -> Option<[u8; 32]> {
+        leaf_of(
+            domain,
+            self.domains.get(domain).as_ref(),
+            self.certificates.get(domain).as_ref(),
+        )
+    }
+
+    /// Whether the certified tree covers `domain` yet: always, once it's built
+    fn certified_covers(&self, domain: &str) -> bool {
+        self.listing_build.as_ref().is_none_or(|build| {
+            build
+                .cursor
+                .as_deref()
+                .is_some_and(|cursor| domain < cursor)
+        })
+    }
+
+    /// Brings the listing and the certified tree up to date with the registrations changed
+    /// since the last call (see `put_domain` & co), and if any of them changed, advances
+    /// `last_change` once and records it as their version. Runs at the end of every method
+    /// that changes the registry, so that `last_change` changes exactly when the listing does.
+    pub fn flush_listing(&mut self, now: UtcTimestamp) {
+        let changed: Vec<(String, Option<[u8; 32]>, bool)> = std::mem::take(&mut self.dirty)
+            .into_iter()
+            .filter_map(|(domain, before)| {
+                let leaf = self.listed_leaf(&domain);
+                let stored = self.listing.get(&domain).map(|e| e.leaf);
+                // As it was listed before: as stored, unless a migration didn't reach it yet
+                // (then it isn't stored, but `list_certificates_page` may have listed it)
+                let before = before.unwrap_or(stored);
+                (leaf != stored || leaf != before).then_some((domain, leaf, leaf != before))
+            })
+            .collect();
+
+        if changed.is_empty() {
+            return;
+        }
+
+        if changed
+            .iter()
+            .any(|(_, _, listing_changed)| *listing_changed)
+        {
+            self.record_change(now);
+        }
+        let version = *self.last_change.get();
+
+        for (domain, leaf, _) in changed {
+            // Not yet covered entries are added by the build, from the stored listing
+            let covered = self.certified_covers(&domain);
+
+            match leaf {
+                Some(leaf) => {
+                    if covered {
+                        self.certified.upsert(&domain, leaf);
+                    }
+                    self.listing.insert(domain, ListingEntry { leaf, version });
+                }
+                None => {
+                    if covered {
+                        self.certified.remove(&domain);
+                    }
+                    self.listing.remove(&domain);
+                }
+            }
+        }
+    }
+
+    /// The registry now, for `pre_upgrade` at `canister_version`
+    fn listing_watermark_at(&self, canister_version: u64) -> ListingWatermark {
+        ListingWatermark {
+            canister_version,
+            last_change: *self.last_change.get(),
+            domains: self.domains.len(),
+            certificates: self.certificates.len(),
+        }
+    }
+
+    /// Records the registry that the stored listing reflects, for `start_listing_build` after
+    /// the upgrade. Called in `pre_upgrade`, at `canister_version`.
+    pub fn save_listing_watermark(&mut self, canister_version: u64) {
+        let watermark = self.listing_watermark_at(canister_version);
+        self.listing_watermark.set(Some(watermark));
+    }
+
+    /// Starts building the certified tree from scratch, as on an install or an upgrade (in
+    /// `init` or `post_upgrade`, at `canister_version`).
+    ///
+    /// The stored listing is trusted (and the tree rebuilt from it) only if the `pre_upgrade`
+    /// right before recorded the registry as it is (see `save_listing_watermark`): no other
+    /// version ran in between. A version that doesn't maintain the listing (any before
+    /// certified queries, after a downgrade) leaves it out of date: registrations it added
+    /// would be missing, those it changed wouldn't match their certified hash, and those it
+    /// removed would stay listed. Then (or after an upgrade that skipped `pre_upgrade`) the
+    /// listing is computed anew from the registry.
+    pub fn start_listing_build(&mut self, canister_version: u64) {
+        let trusted = canister_version.checked_sub(1).is_some_and(|version| {
+            *self.listing_watermark.get() == Some(self.listing_watermark_at(version))
+        });
+
+        if !trusted {
+            self.discard_listing();
+        }
+
+        // An untrusted listing gets a `last_change` of its own, past any that clients may have
+        // seen. Versions before certified queries changed registrations without always
+        // advancing it (e.g. a retarget), so at the same one as a state before, a replica could
+        // replay pages of that state (while they're fresh), which clients would take for the
+        // same one as the new state. They also set it to the current time, so they may have
+        // set it back below what this one published (see `record_change`), and clients would
+        // take the state for an older one than they have, and ignore it. The watermark covers
+        // the latter, and `published_last_change` covers both even without it (e.g.
+        // `pre_upgrade` was skipped).
+        if !trusted {
+            let published = self
+                .listing_watermark
+                .get()
+                .map_or(0, |w| w.last_change)
+                .max(*self.published_last_change.get());
+            self.set_last_change((*self.last_change.get()).max(published) + 1);
+        }
+
+        // A migration that an upgrade interrupted starts over, and keeps what it stored,
+        // which `flush_listing` kept up to date since
+        let mode = if *self.listing_version.get() < LISTING_VERSION {
+            ListingBuildMode::Migrate
+        } else {
+            ListingBuildMode::Rebuild
+        };
+
+        self.certified = CertifiedListing::new();
+        self.listing_build = Some(ListingBuild { mode, cursor: None });
+    }
+
+    /// Empties the stored listing, so that the build computes it anew from the registry. A
+    /// migration only visits the registered domains, so it would keep any other one listed.
+    fn discard_listing(&mut self) {
+        self.listing.clear_new();
+        self.listing_version.set(0);
+    }
+
+    /// Continues building the certified tree (see `ListingBuild`) until `max_entries` more
+    /// entries are processed or `max_instructions` more instructions are used. Returns whether
+    /// the build is complete. The registry may change between steps (see `flush_listing`).
+    pub fn build_listing_step(&mut self, max_instructions: u64, max_entries: usize) -> bool {
+        const BATCH: usize = 256;
+
+        let Some(ListingBuild { mode, mut cursor }) = self.listing_build.clone() else {
+            return true;
+        };
+
+        let instructions_limit = instructions_used().saturating_add(max_instructions);
+        let version = *self.last_change.get();
+        let mut processed = 0;
+
+        loop {
+            // A batch of keys from the cursor on, and the one after it
+            let mut keys = match mode {
+                ListingBuildMode::Migrate => keys_from(&self.domains, cursor.as_ref(), BATCH + 1),
+                ListingBuildMode::Rebuild => keys_from(&self.listing, cursor.as_ref(), BATCH + 1),
+            };
+            let next = (keys.len() > BATCH).then(|| keys.pop()).flatten();
+
+            for key in keys {
+                if processed >= max_entries || instructions_used() >= instructions_limit {
+                    self.listing_build = Some(ListingBuild {
+                        mode,
+                        cursor: Some(key),
+                    });
+                    return false;
+                }
+
+                match mode {
+                    ListingBuildMode::Migrate => match self.listed_leaf(&key) {
+                        Some(leaf) => {
+                            self.certified.upsert(&key, leaf);
+                            // An entry stored by `flush_listing` (or by a migration that an
+                            // upgrade interrupted) is up to date, and keeps its version
+                            if self.listing.get(&key).map(|e| e.leaf) != Some(leaf) {
+                                self.listing.insert(key, ListingEntry { leaf, version });
+                            }
+                        }
+                        None => {
+                            self.listing.remove(&key);
+                        }
+                    },
+                    ListingBuildMode::Rebuild => {
+                        if let Some(entry) = self.listing.get(&key) {
+                            self.certified.upsert(&key, entry.leaf);
+                        }
+                    }
+                }
+
+                processed += 1;
+            }
+
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        if mode == ListingBuildMode::Migrate {
+            self.listing_version.set(LISTING_VERSION);
+        }
+        self.listing_build = None;
+
+        true
+    }
+
+    /// The canister's certified data: the root of the certified state once the certified tree
+    /// is built. Until then, a value that no witness can match (a hash tree's digest is a
+    /// SHA-256 hash): certified data outlives upgrades, so that of before (e.g. of the
+    /// version before an upgrade) may certify registrations that changed since.
+    #[cfg_attr(not(any(test, target_family = "wasm")), allow(dead_code))]
+    pub fn certified_data(&self) -> [u8; 32] {
+        if self.listing_build.is_some() {
+            return [0; 32];
+        }
+
+        self.certified.certified_data(*self.last_change.get())
+    }
+
+    /// Sets the canister's certified data (see `certified_data`). Called at the end of every
+    /// call that may change the state.
+    pub fn certify(&self) {
+        #[cfg(target_family = "wasm")]
+        ic_cdk::api::certified_data_set(self.certified_data());
+    }
+
+    pub fn certified_listing_state(&self, certificate: Vec<u8>) -> GetCertifiedListingStateResult {
+        if self.listing_build.is_some() {
+            return Err(CertifiedListingError::NotReady);
+        }
+
+        let last_change = *self.last_change.get();
+        Ok(CertifiedListingState {
+            last_change,
+            certificate,
+            witness: encode_tree(&self.certified.state_witness(last_change)),
+        })
+    }
+
+    /// Like `list_certificates_page`, with the witness that certifies the page. It reads the
+    /// listed registrations only, so a page is never cut short by registrations without a
+    /// certificate. It's cut short by the size of the registrations: it holds no more than
+    /// `MAX_CERTIFIED_PAGE_BYTES` of them (see `certified_record_size`), but always at least
+    /// one registration, so that listing always progresses.
+    pub fn list_certificates_page_certified(
+        &self,
+        input: ListCertificatesPageInput,
+        certificate: Vec<u8>,
+    ) -> ListCertificatesPageCertifiedResult {
+        if self.listing_build.is_some() {
+            return Err(CertifiedListingError::NotReady);
+        }
+
+        let limit = input
+            .limit
+            .filter(|&lim| lim > 0)
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .min(MAX_PAGE_LIMIT) as usize;
+
+        let range = match &input.start_key {
+            Some(start_key) => self.listing.range(start_key..),
+            None => self.listing.range(..),
+        };
+
+        let mut items = Vec::new();
+        let mut size = 0;
+        let mut next_key = None;
+
+        for entry in range {
+            let domain = entry.key();
+            if items.len() >= limit {
+                next_key = Some(domain.clone());
+                break;
+            }
+
+            let (Some(canister_id), Some(cert)) = (
+                self.domains.get(domain).and_then(|e| e.canister_id),
+                self.certificates.get(domain),
+            ) else {
+                return Err(CertifiedListingError::InternalError(format!(
+                    "listed domain {domain} is not registered"
+                )));
+            };
+
+            // A registration that would take the page over the size limit starts the next one
+            let record_size =
+                certified_record_size(domain.len(), cert.enc_cert.len(), cert.enc_priv_key.len());
+            if !items.is_empty() && size + record_size > MAX_CERTIFIED_PAGE_BYTES {
+                next_key = Some(domain.clone());
+                break;
+            }
+
+            size += record_size;
+            items.push(RegisteredDomain {
+                domain: domain.clone(),
+                canister_id,
+                enc_cert: cert.enc_cert,
+                enc_priv_key: cert.enc_priv_key,
+            });
+        }
+
+        let last_change = *self.last_change.get();
+        let witness = self.certified.page_witness(
+            input.start_key.as_deref(),
+            items.last().map(|r| r.domain.as_str()),
+            next_key.as_deref(),
+            last_change,
+        );
+
+        Ok(CertifiedCertificatesPage {
+            items,
+            next_key,
+            last_change,
+            certificate,
+            witness: encode_tree(&witness),
+        })
     }
 
     pub fn get_last_change_time(&self) -> GetLastChangeTimeResult {
@@ -1211,7 +1903,9 @@ impl CanisterState {
             // `not_after` is only ever set alongside the certificate, so it's a reliable,
             // cheap proxy for "certificate issued" that avoids a `certificates` map lookup
             // for every entry scanned (as opposed to only the ones actually returned below).
+            // Names over `MAX_DOMAIN_LEN` aren't listed (see `leaf_of`).
             if domain_entry.not_after.is_some()
+                && domain.len() <= MAX_DOMAIN_LEN
                 && let Some(canister_id) = &domain_entry.canister_id
             {
                 if count >= limit {
@@ -1289,6 +1983,46 @@ impl CanisterState {
 /// within the instruction limit of a query execution
 fn query_scan_exhausted(scanned: u64) -> bool {
     scanned >= MAX_QUERY_SCANNED_ENTRIES || instructions_used() >= QUERY_SCAN_INSTRUCTION_BUDGET
+}
+
+/// Leaf hash of the registration of `domain` with `entry` and `certificate`, if
+/// `list_certificates_page` lists it: if it has a certificate (`not_after` is only ever set along
+/// with it) and a canister
+fn leaf_of(
+    domain: &str,
+    entry: Option<&DomainEntry>,
+    certificate: Option<&CertificateEntry>,
+) -> Option<[u8; 32]> {
+    // A name over `MAX_DOMAIN_LEN`, registered before it was enforced, is never listed: no CA
+    // issues a certificate for one, and it would leave pages of certificates unbounded
+    if domain.len() > MAX_DOMAIN_LEN {
+        return None;
+    }
+
+    let entry = entry?;
+    let canister_id = entry.canister_id?;
+    entry.not_after?;
+    let certificate = certificate?;
+
+    Some(leaf_hash(
+        domain,
+        &canister_id,
+        &certificate.enc_cert,
+        &certificate.enc_priv_key,
+    ))
+}
+
+/// Up to `n` keys of `map` from `from` (inclusive) on
+fn keys_from<V: Storable>(
+    map: &StableBTreeMap<String, V, VirtualMemory<DefaultMemoryImpl>>,
+    from: Option<&String>,
+    n: usize,
+) -> Vec<String> {
+    let range = match from {
+        Some(from) => map.range(from..),
+        None => map.range(..),
+    };
+    range.take(n).map(|entry| entry.key().clone()).collect()
 }
 
 #[cfg(target_family = "wasm")]
@@ -1454,8 +2188,15 @@ pub fn with_state<R>(f: impl FnOnce(&CanisterState) -> R) -> R {
     STATE.with(|s| f(&s.borrow()))
 }
 
+/// Runs `f` on the state in a call that may change it (an update call, a timer, init or
+/// post_upgrade), then certifies the state that the following queries read
 pub fn with_state_mut<R>(f: impl FnOnce(&mut CanisterState) -> R) -> R {
-    STATE.with(|s| f(&mut s.borrow_mut()))
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let result = f(&mut state);
+        state.certify();
+        result
+    })
 }
 
 thread_local! {
@@ -1520,12 +2261,9 @@ fn domain_entry_to_api(entry: DomainEntry, cert: Option<CertificateEntry>) -> Do
 
 #[cfg(test)]
 mod tests {
-    use crate::storage::MAX_STORED_DOMAINS;
-
     use super::*;
     use candid::Principal;
     use ic_custom_domains_canister_api::{IssueCertificateOutput, TaskKind as TaskKindApi};
-    use ic_stable_structures::memory_manager::{MemoryId, MemoryManager};
 
     /// Mirrors the `DomainEntry` layout *before* the `wildcard` field was added, so we can
     /// produce stable-storage bytes exactly as a pre-upgrade canister would have written them.
@@ -1832,44 +2570,12 @@ mod tests {
     }
 
     fn create_test_empty_state() -> CanisterState {
-        let memory_manager = MemoryManager::init(DefaultMemoryImpl::default());
-        let domains_memory = memory_manager.get(MemoryId::new(0));
-        let last_change_memory = memory_manager.get(MemoryId::new(1));
-        let certs_memory = memory_manager.get(MemoryId::new(2));
-
-        let domains = StableBTreeMap::init(domains_memory);
-        let last_change = StableCell::init(last_change_memory, 0);
-        let certificates = StableBTreeMap::init(certs_memory);
-
-        CanisterState {
-            domains,
-            last_change,
-            certificates,
-            max_domains: MAX_STORED_DOMAINS,
-            group_queue: GroupQueue::default(),
-            no_task_since: None,
-        }
+        CanisterState::new(&MemoryManager::init(DefaultMemoryImpl::default()))
     }
 
     /// Create a test CanisterState with sample data
     fn create_test_populated_state() -> CanisterState {
-        let memory_manager = MemoryManager::init(DefaultMemoryImpl::default());
-        let domains_memory = memory_manager.get(MemoryId::new(0));
-        let last_change_memory = memory_manager.get(MemoryId::new(1));
-        let certs_memory = memory_manager.get(MemoryId::new(2));
-
-        let domains = StableBTreeMap::init(domains_memory);
-        let last_change = StableCell::init(last_change_memory, 0);
-        let certificates = StableBTreeMap::init(certs_memory);
-
-        let mut state = CanisterState {
-            domains,
-            last_change,
-            certificates,
-            max_domains: MAX_STORED_DOMAINS,
-            group_queue: GroupQueue::default(),
-            no_task_since: None,
-        };
+        let mut state = CanisterState::new(&MemoryManager::init(DefaultMemoryImpl::default()));
 
         let canister_id_1 = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
         let canister_id_2 = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
@@ -1940,6 +2646,7 @@ mod tests {
             },
         );
 
+        sync_listing(&mut state);
         state
     }
 
@@ -2227,23 +2934,7 @@ mod tests {
 
     #[test]
     fn test_list_certificates_page_empty_state() {
-        let memory_manager = MemoryManager::init(DefaultMemoryImpl::default());
-        let domains_memory = memory_manager.get(MemoryId::new(0));
-        let last_change_memory = memory_manager.get(MemoryId::new(1));
-        let certs_memory = memory_manager.get(MemoryId::new(2));
-
-        let domains = StableBTreeMap::init(domains_memory);
-        let last_change = StableCell::init(last_change_memory, 0);
-        let certificates = StableBTreeMap::init(certs_memory);
-
-        let state = CanisterState {
-            domains,
-            last_change,
-            certificates,
-            max_domains: MAX_STORED_DOMAINS,
-            group_queue: GroupQueue::default(),
-            no_task_since: None,
-        };
+        let state = CanisterState::new(&MemoryManager::init(DefaultMemoryImpl::default()));
 
         let input = ListCertificatesPageInput {
             start_key: None,
@@ -2343,6 +3034,33 @@ mod tests {
             state.domains.remove(&key);
         }
         assert_eq!(state.has_next_task(now), Ok(false));
+    }
+
+    #[test]
+    fn test_has_next_task_while_timers_are_stalled() {
+        let mut state = create_test_empty_state();
+        let now = 1_000_000;
+
+        // No timer run recorded: never stalled
+        assert!(!state.timers_stalled(u64::MAX));
+
+        // While the certified tree is being built, its steps run back to back
+        state.record_timers_ran(now);
+        assert!(state.listing_build.is_some());
+        let build_stalled_at = now + LISTING_BUILD_STALLED_AFTER.as_secs();
+        assert_eq!(state.has_next_task(build_stalled_at - 1), Ok(false));
+        assert_eq!(state.has_next_task(build_stalled_at), Ok(true));
+
+        // Once it's complete, only the periodic timers are pending
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let stalled_at = now + TIMERS_STALLED_AFTER.as_secs();
+        assert_eq!(state.has_next_task(build_stalled_at), Ok(false));
+        assert_eq!(state.has_next_task(stalled_at - 1), Ok(false));
+        assert_eq!(state.has_next_task(stalled_at), Ok(true));
+
+        // A timer run ends it
+        state.record_timers_ran(stalled_at);
+        assert_eq!(state.has_next_task(stalled_at), Ok(false));
     }
 
     #[test]
@@ -2645,6 +3363,38 @@ mod tests {
         state
             .certificates
             .insert(domain.to_string(), CertificateEntry::default());
+        sync_domain(state, domain);
+    }
+
+    /// Like `sync_listing`, for a single domain
+    fn sync_domain(state: &mut CanisterState, domain: &str) {
+        let domain = domain.to_string();
+        let covered = state.certified_covers(&domain);
+        match state.listed_leaf(&domain) {
+            Some(leaf) => {
+                let version = *state.last_change.get();
+                state
+                    .listing
+                    .insert(domain.clone(), ListingEntry { leaf, version });
+                if covered {
+                    state.certified.upsert(&domain, leaf);
+                }
+            }
+            None => {
+                state.listing.remove(&domain);
+                if covered {
+                    state.certified.remove(&domain);
+                }
+            }
+        }
+    }
+
+    /// Brings the listing & the certified tree up to date with entries that a test wrote into
+    /// the registry directly (as a migration would), without changing `last_change`
+    fn sync_listing(state: &mut CanisterState) {
+        // Without a recorded registry (see `start_listing_build`)
+        state.start_listing_build(0);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
     }
 
     #[test]
@@ -5418,6 +6168,7 @@ mod tests {
         let mut domain = DomainEntry::new(Some(TaskKind::Update), now);
         domain.taken_at = Some(task_id);
         domain.canister_id = Some(canister_id);
+        domain.not_after = Some(now + 1000);
         state.domains.insert("test.com".to_string(), domain);
         state.certificates.insert(
             "test.com".to_string(),
@@ -5426,6 +6177,7 @@ mod tests {
                 enc_priv_key: b"old_private_key".to_vec(),
             },
         );
+        sync_listing(&mut state);
 
         let task_result = TaskResult {
             domain: "test.com".to_string(),
@@ -5476,6 +6228,7 @@ mod tests {
                 enc_priv_key: b"private_key_data".to_vec(),
             },
         );
+        sync_listing(&mut state);
 
         let task_result = TaskResult {
             domain: "test.com".to_string(),
@@ -6002,5 +6755,1107 @@ mod tests {
             Err(TryAddTaskError::AnotherTaskInProgress(_))
         ));
         assert!(state.domains.get(&"leased.com".to_string()).is_some());
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Certified listing
+    // ---------------------------------------------------------------------------------------
+
+    use ic_custom_domains_canister_api::certification::{decode_tree, verify_page};
+
+    /// Deterministic pseudo-random numbers (xorshift64*)
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn pick<T: Copy>(&mut self, v: &[T]) -> T {
+            v[self.below(v.len() as u64) as usize]
+        }
+    }
+
+    const PROP_DOMAINS: &[&str] = &[
+        "a.com", "a.com.x", "b.org", "c.net", "d.io", "E.dev", "f.app", "zz.top",
+    ];
+
+    fn prop_canisters() -> [Principal; 3] {
+        [1, 2, 3].map(|n| Principal::from_slice(&[n; 10]))
+    }
+
+    /// One random operation on the registry, through the canister's methods
+    fn random_step(state: &mut CanisterState, rng: &mut Rng, now: &mut u64) {
+        let canisters = prop_canisters();
+
+        match rng.below(10) {
+            0..=2 => {
+                let kind = rng.pick(&[
+                    TaskKind::Issue,
+                    TaskKind::Issue,
+                    TaskKind::Update,
+                    TaskKind::Delete,
+                ]);
+                // Bypass registrations name their canister, and may retarget it
+                let canister_id = (rng.below(4) == 0).then(|| rng.pick(&canisters));
+                let _ = state.try_add_task(
+                    InputTask {
+                        kind,
+                        domain: rng.pick(PROP_DOMAINS).to_string(),
+                        wildcard: None,
+                        canister_id,
+                        validated_canister_id: None,
+                    },
+                    *now,
+                );
+            }
+
+            3..=6 => {
+                let Ok(Some(task)) = state.fetch_next_task(*now) else {
+                    return;
+                };
+
+                let outcome = if rng.below(4) == 0 {
+                    TaskOutcome::Failure(TaskFailReason::GenericFailure("x".into()))
+                } else {
+                    TaskOutcome::Success(match task.kind {
+                        TaskKind::Issue | TaskKind::Renew => {
+                            TaskOutput::Issue(IssueCertificateOutput {
+                                canister_id: task.canister_id.unwrap_or(rng.pick(&canisters)),
+                                enc_cert: vec![rng.below(3) as u8; 4],
+                                enc_priv_key: vec![7; 2],
+                                not_before: *now,
+                                not_after: *now + 90 * 86_400,
+                            })
+                        }
+                        TaskKind::Update => TaskOutput::Update(rng.pick(&canisters)),
+                        TaskKind::Delete => TaskOutput::Delete,
+                    })
+                };
+
+                let _ = state.submit_task_result(
+                    TaskResult {
+                        domain: task.domain,
+                        task_id: task.id,
+                        task_kind: task.kind,
+                        outcome,
+                        duration_secs: 1,
+                    },
+                    *now,
+                );
+            }
+
+            7 => {
+                let _ = state.cleanup_stale_domains(*now, None);
+            }
+
+            _ => *now += rng.pick(&[1, 60, 3_600, 30 * 86_400, 80 * 86_400]),
+        }
+    }
+
+    /// The listing as the registry defines it
+    fn expected_listing(state: &CanisterState) -> Vec<(String, [u8; 32])> {
+        state
+            .domains
+            .iter()
+            .filter_map(|e| {
+                let domain = e.key().clone();
+                state.listed_leaf(&domain).map(|leaf| (domain, leaf))
+            })
+            .collect()
+    }
+
+    fn stored_listing(state: &CanisterState) -> Vec<(String, ListingEntry)> {
+        state
+            .listing
+            .iter()
+            .map(|e| (e.key().clone(), e.value()))
+            .collect()
+    }
+
+    fn leaves(listing: &[(String, ListingEntry)]) -> Vec<(String, [u8; 32])> {
+        listing.iter().map(|(d, e)| (d.clone(), e.leaf)).collect()
+    }
+
+    type Record = (String, Principal, Vec<u8>, Vec<u8>);
+
+    fn records(items: Vec<RegisteredDomain>) -> Vec<Record> {
+        items
+            .into_iter()
+            .map(|r| (r.domain, r.canister_id, r.enc_cert, r.enc_priv_key))
+            .collect()
+    }
+
+    /// Pages through the certified listing, verifying every page as a client does
+    fn verified_listing(state: &CanisterState, limit: u32) -> Vec<Record> {
+        let certified_data = state.certified.certified_data(*state.last_change.get());
+        let mut start = None;
+        let mut out = vec![];
+
+        loop {
+            let page = state
+                .list_certificates_page_certified(
+                    ListCertificatesPageInput {
+                        start_key: start.clone(),
+                        limit: Some(limit),
+                    },
+                    vec![],
+                )
+                .unwrap();
+
+            let witness = decode_tree(&page.witness).unwrap();
+            let root = verify_page(
+                &certified_data,
+                &witness,
+                start.as_deref(),
+                &page.items,
+                page.next_key.as_deref(),
+                page.last_change,
+            )
+            .unwrap_or_else(|e| panic!("page from {start:?}: {e}"));
+            assert_eq!(root, state.certified.root());
+
+            out.extend(records(page.items));
+            match page.next_key {
+                Some(next) => start = Some(next),
+                None => return out,
+            }
+        }
+    }
+
+    fn uncertified_listing(state: &CanisterState) -> Vec<Record> {
+        let mut start = None;
+        let mut out = vec![];
+
+        loop {
+            let page = state
+                .list_certificates_page(ListCertificatesPageInput {
+                    start_key: start.clone(),
+                    limit: Some(3),
+                })
+                .unwrap();
+
+            out.extend(records(page.items));
+            match page.next_key {
+                Some(next) => start = Some(next),
+                None => return out,
+            }
+        }
+    }
+
+    /// Checks that the stored listing, the certified tree and the certified pages all match
+    /// what the registry defines (and `list_certificates_page` returns)
+    fn check_listing(state: &CanisterState) {
+        let expected = expected_listing(state);
+        assert_eq!(leaves(&stored_listing(state)), expected, "stored listing");
+
+        // The tree's root depends on its history, so compare its contents
+        let certified = state
+            .certified
+            .iter()
+            .map(|(d, l)| (d.to_string(), *l))
+            .collect::<Vec<_>>();
+        assert_eq!(certified, expected, "certified tree");
+
+        let plain = uncertified_listing(state);
+        for limit in [1, 2, 100] {
+            assert_eq!(verified_listing(state, limit), plain, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn test_listing_follows_the_registry() {
+        let mut changes = 0;
+
+        for seed in 1..=40u64 {
+            let mut state = create_test_empty_state();
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut now = 1_000_000;
+
+            for step in 0..400 {
+                let before = stored_listing(&state);
+                let before_change = *state.last_change.get();
+
+                random_step(&mut state, &mut rng, &mut now);
+
+                let after = stored_listing(&state);
+                let after_change = *state.last_change.get();
+                let changed = leaves(&before) != leaves(&after);
+
+                // `last_change` moves exactly when the listing does, and versions its changes
+                assert_eq!(
+                    after_change != before_change,
+                    changed,
+                    "seed {seed} step {step}"
+                );
+                if changed {
+                    changes += 1;
+                    assert!(after_change > before_change);
+                    for (domain, entry) in &after {
+                        let previous = before.iter().find(|(d, _)| d == domain);
+                        if previous.map(|(_, e)| e.leaf) != Some(entry.leaf) {
+                            assert_eq!(entry.version, after_change, "{domain}");
+                        }
+                    }
+                }
+
+                check_listing(&state);
+            }
+        }
+
+        // The operations must have exercised the listing
+        assert!(changes > 500, "only {changes} changes");
+    }
+
+    #[test]
+    fn test_migration_records_removals_of_domains_it_did_not_reach() {
+        let mut state = create_test_empty_state();
+        let now = 1_000;
+        let canister_id = Principal::from_slice(&[1; 10]);
+
+        // Registered by a version that kept no listing, the second with a `Delete` underway
+        for (domain, task) in [("a.com", None), ("b.com", Some(TaskKind::Delete))] {
+            let mut entry = DomainEntry::new(task, now);
+            entry.canister_id = Some(canister_id);
+            entry.not_after = Some(now + 1_000);
+            entry.taken_at = task.map(|_| 7);
+            state.domains.insert(domain.to_string(), entry);
+            state.certificates.insert(
+                domain.to_string(),
+                CertificateEntry {
+                    enc_cert: domain.as_bytes().to_vec(),
+                    enc_priv_key: vec![1],
+                },
+            );
+        }
+
+        // The migration only processes "a.com" for now: "b.com" isn't in the stored listing
+        state.start_listing_build(0);
+        assert!(!state.build_listing_step(u64::MAX, 1));
+        assert!(state.listing.get(&"b.com".to_string()).is_none());
+        let before = *state.last_change.get();
+
+        // `list_certificates_page` listed "b.com": removing it is a change for its clients
+        state
+            .submit_task_result(
+                TaskResult {
+                    domain: "b.com".to_string(),
+                    task_id: 7,
+                    task_kind: TaskKind::Delete,
+                    outcome: TaskOutcome::Success(TaskOutput::Delete),
+                    duration_secs: 1,
+                },
+                now + 10,
+            )
+            .unwrap();
+        assert!(
+            *state.last_change.get() > before,
+            "the removal must advance last_change"
+        );
+
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_certified_data_matches_no_witness_while_building() {
+        let mut state = create_test_empty_state();
+        for i in 0..3 {
+            insert_registered(&mut state, &format!("d{i}.com"), 50_000);
+        }
+
+        // The certified data of before the build must not stay: certify nothing meanwhile
+        state.start_listing_build(0);
+        assert!(!state.build_listing_step(u64::MAX, 1));
+        assert_eq!(state.certified_data(), [0; 32]);
+
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let certified_data = state.certified_data();
+        assert_ne!(certified_data, [0; 32]);
+        assert_eq!(
+            certified_data,
+            state.certified.certified_data(*state.last_change.get())
+        );
+    }
+
+    #[test]
+    fn test_listing_build_resumes_across_changes() {
+        for seed in 1..=20u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            let mut state = create_test_empty_state();
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            let mut now = 1_000_000;
+
+            for _ in 0..300 {
+                random_step(&mut state, &mut rng, &mut now);
+            }
+
+            for migrate in [false, true] {
+                // An upgrade: the tree is rebuilt from the stored listing, or (if another
+                // version ran since `pre_upgrade`) the listing from the registry
+                state.save_listing_watermark(10);
+                state.start_listing_build(if migrate { 12 } else { 11 });
+                if migrate {
+                    assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+                    assert!(state.listing.is_empty());
+                } else {
+                    assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
+                }
+
+                // The registry keeps changing while the build progresses in small steps
+                while !state.build_listing_step(u64::MAX, 1 + rng.below(3) as usize) {
+                    assert_eq!(
+                        state.certified_listing_state(vec![]),
+                        Err(CertifiedListingError::NotReady)
+                    );
+                    random_step(&mut state, &mut rng, &mut now);
+                }
+
+                assert_eq!(*state.listing_version.get(), LISTING_VERSION);
+                check_listing(&state);
+            }
+        }
+    }
+
+    fn registrant(n: u8) -> Principal {
+        Principal::from_slice(&[n; 10])
+    }
+
+    /// Registers `domain` for `canister` with a certificate, through the methods that maintain
+    /// the listing
+    fn register(state: &mut CanisterState, domain: &str, canister: u8, now: UtcTimestamp) {
+        let mut entry = DomainEntry::new(None, now);
+        entry.canister_id = Some(registrant(canister));
+        entry.not_before = Some(now);
+        entry.not_after = Some(now + 90 * 86_400);
+        state.put_domain(domain.to_string(), entry);
+        state.put_certificate(
+            domain.to_string(),
+            CertificateEntry {
+                enc_cert: format!("cert-{domain}").into_bytes(),
+                enc_priv_key: vec![canister; 4],
+            },
+        );
+        state.flush_listing(now);
+    }
+
+    /// A canister after an upgrade at `canister_version`, with the stable `memory` that the
+    /// previous versions left (but none of their heap), as `post_upgrade` starts it
+    fn upgraded(memory: &DefaultMemoryImpl, canister_version: u64) -> CanisterState {
+        let mut state = CanisterState::new(&MemoryManager::init(memory.clone()));
+        state.start_listing_build(canister_version);
+        state
+    }
+
+    fn build_mode(state: &CanisterState) -> Option<ListingBuildMode> {
+        state.listing_build.as_ref().map(|b| b.mode)
+    }
+
+    /// A canister that maintains the listing, with a few registrations, right after its
+    /// `pre_upgrade` at canister version 10
+    fn before_upgrade(memory: &DefaultMemoryImpl) -> CanisterState {
+        let mut state = CanisterState::new(&MemoryManager::init(memory.clone()));
+        state.start_listing_build(1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+
+        let mut now = 1_000_000;
+        for (i, domain) in ["a.com", "b.com", "c.com", "d.com", "e.com"]
+            .iter()
+            .enumerate()
+        {
+            now += 10;
+            register(&mut state, domain, 1 + i as u8 % 2, now);
+        }
+        // Registered, but not listed
+        state.put_domain(
+            "pending.com".into(),
+            DomainEntry::new(Some(TaskKind::Issue), now),
+        );
+        state.flush_listing(now);
+        check_listing(&state);
+
+        state.save_listing_watermark(10);
+        state
+    }
+
+    /// Changes that a version which doesn't maintain the listing (any before certified
+    /// queries) makes to the registry. Like those versions, some don't advance `last_change`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LegacyChange {
+        None,
+        /// A new registration with a certificate
+        Register,
+        /// A canister retargeted by `try_add_task` of a bypass registration, which didn't
+        /// advance `last_change`
+        Retarget,
+        /// A renewed certificate
+        Renew,
+        /// A deleted registration
+        Delete,
+        /// A registration removed by `cleanup_stale_domains`, which didn't advance
+        /// `last_change`
+        Cleanup,
+        /// A registration removed, and another one added
+        Replace,
+    }
+
+    fn apply_legacy_change(state: &mut CanisterState, change: LegacyChange) {
+        let now = *state.last_change.get() + 60;
+        let insert_registered = |state: &mut CanisterState, domain: &str| {
+            let mut entry = DomainEntry::new(None, now);
+            entry.canister_id = Some(registrant(3));
+            entry.not_before = Some(now);
+            entry.not_after = Some(now + 90 * 86_400);
+            state.domains.insert(domain.to_string(), entry);
+            state.certificates.insert(
+                domain.to_string(),
+                CertificateEntry {
+                    enc_cert: b"legacy-cert".to_vec(),
+                    enc_priv_key: b"legacy-key".to_vec(),
+                },
+            );
+        };
+
+        match change {
+            LegacyChange::None => {}
+            LegacyChange::Register => {
+                insert_registered(state, "aa.com");
+                state.last_change.set(now);
+            }
+            LegacyChange::Retarget => {
+                let mut entry = state.domains.get(&"b.com".to_string()).unwrap();
+                entry.canister_id = Some(registrant(3));
+                entry.task = Some(TaskKind::Update);
+                state.domains.insert("b.com".into(), entry);
+            }
+            LegacyChange::Renew => {
+                state.certificates.insert(
+                    "c.com".into(),
+                    CertificateEntry {
+                        enc_cert: b"renewed".to_vec(),
+                        enc_priv_key: b"renewed-key".to_vec(),
+                    },
+                );
+                state.last_change.set(now);
+            }
+            LegacyChange::Delete => {
+                state.domains.remove(&"a.com".to_string());
+                state.certificates.remove(&"a.com".to_string());
+                state.last_change.set(now);
+            }
+            LegacyChange::Cleanup => {
+                state.domains.remove(&"e.com".to_string());
+                state.certificates.remove(&"e.com".to_string());
+            }
+            LegacyChange::Replace => {
+                state.domains.remove(&"d.com".to_string());
+                state.certificates.remove(&"d.com".to_string());
+                insert_registered(state, "dd.com");
+                state.last_change.set(now);
+            }
+        }
+    }
+
+    const LEGACY_CHANGES: [LegacyChange; 7] = [
+        LegacyChange::None,
+        LegacyChange::Register,
+        LegacyChange::Retarget,
+        LegacyChange::Renew,
+        LegacyChange::Delete,
+        LegacyChange::Cleanup,
+        LegacyChange::Replace,
+    ];
+
+    #[test]
+    fn test_listing_is_rebuilt_after_an_upgrade() {
+        let memory = DefaultMemoryImpl::default();
+        let state = before_upgrade(&memory);
+        let stored = stored_listing(&state);
+        drop(state);
+
+        // The upgrade increments the canister version once
+        let mut state = upgraded(&memory, 11);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
+        assert_eq!(
+            state.certified_listing_state(vec![]),
+            Err(CertifiedListingError::NotReady)
+        );
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+
+        // The stored listing is kept as it is, with the versions of its entries
+        assert_eq!(stored_listing(&state), stored);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_listing_is_computed_anew_after_another_version_ran() {
+        for change in LEGACY_CHANGES {
+            let memory = DefaultMemoryImpl::default();
+            let mut state = before_upgrade(&memory);
+            let stored = stored_listing(&state);
+
+            // A downgrade to a version that doesn't maintain the listing, which changes the
+            // registry directly, then an upgrade back: the canister version was incremented by
+            // both upgrades, and by every message in between
+            apply_legacy_change(&mut state, change);
+            drop(state);
+            let mut state = upgraded(&memory, 15);
+
+            assert_eq!(
+                build_mode(&state),
+                Some(ListingBuildMode::Migrate),
+                "{change:?}"
+            );
+            assert!(state.listing.is_empty(), "{change:?}");
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            assert_eq!(*state.listing_version.get(), LISTING_VERSION);
+
+            // Just like a listing computed from scratch from the registry
+            check_listing(&state);
+            if change != LegacyChange::None {
+                assert_ne!(
+                    leaves(&stored_listing(&state)),
+                    leaves(&stored),
+                    "{change:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_last_change_set_back_by_another_version_is_restored() {
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+
+        // A version that sets `last_change` to the current time, which is behind the one that
+        // `record_change` advanced past it
+        apply_legacy_change(&mut state, LegacyChange::Register);
+        state.last_change.set(published - 5);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
+
+        // A later one is advanced past too
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+        apply_legacy_change(&mut state, LegacyChange::Register);
+        let set = *state.last_change.get();
+        drop(state);
+        assert!(set > published);
+        assert_eq!(*upgraded(&memory, 15).last_change.get(), set + 1);
+
+        // A downgrade that skipped `pre_upgrade` leaves an older watermark: changes published
+        // after it, then a retarget that doesn't advance `last_change`. The new state still
+        // gets a later one than any published.
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let watermark = *state.last_change.get();
+        register(&mut state, "f.com", 1, watermark + 100);
+        let published = *state.last_change.get();
+        assert!(published > watermark);
+        apply_legacy_change(&mut state, LegacyChange::Retarget);
+        assert_eq!(*state.last_change.get(), published);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
+
+        // A downgrade that skipped `pre_upgrade`, then a legacy write that sets `last_change`
+        // back below what was published (but above the watermark): the new state still gets a
+        // later one than any published
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let watermark = *state.last_change.get();
+        register(&mut state, "f.com", 1, watermark + 100);
+        let published = *state.last_change.get();
+        apply_legacy_change(&mut state, LegacyChange::Retarget);
+        state.last_change.set(published - 1);
+        assert!(published - 1 > watermark);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
+
+        // An untrusted listing at the same `last_change` (a retarget, which didn't advance
+        // it) gets a later one, so that pages of the state before can't pass for the new one
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+        apply_legacy_change(&mut state, LegacyChange::Retarget);
+        assert_eq!(*state.last_change.get(), published);
+        drop(state);
+
+        let mut state = upgraded(&memory, 15);
+        assert_eq!(*state.last_change.get(), published + 1);
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+        assert_eq!(
+            state.certified_listing_state(vec![]).unwrap().last_change,
+            published + 1
+        );
+
+        // While a direct upgrade keeps it
+        let memory = DefaultMemoryImpl::default();
+        let state = before_upgrade(&memory);
+        let published = *state.last_change.get();
+        drop(state);
+        assert_eq!(*upgraded(&memory, 11).last_change.get(), published);
+    }
+
+    #[test]
+    fn test_listing_is_computed_anew_if_the_registry_changed_since_pre_upgrade() {
+        // Whatever the canister version tells, a registry of another `last_change` or size
+        // isn't trusted. (A retarget like those of earlier versions, which didn't advance
+        // `last_change`, is noticed by the canister version only.)
+        for change in LEGACY_CHANGES {
+            if matches!(change, LegacyChange::None | LegacyChange::Retarget) {
+                continue;
+            }
+
+            let memory = DefaultMemoryImpl::default();
+            let mut state = before_upgrade(&memory);
+            apply_legacy_change(&mut state, change);
+            drop(state);
+
+            let mut state = upgraded(&memory, 11);
+            assert_eq!(
+                build_mode(&state),
+                Some(ListingBuildMode::Migrate),
+                "{change:?}"
+            );
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            check_listing(&state);
+        }
+    }
+
+    #[test]
+    fn test_listing_is_computed_anew_without_pre_upgrade() {
+        // An upgrade that skips `pre_upgrade`, which leaves an earlier record: the registry
+        // changed since, through the methods that maintain the listing
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let now = *state.last_change.get() + 5;
+        register(&mut state, "f.com", 1, now);
+        drop(state);
+
+        let mut state = upgraded(&memory, 13);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        check_listing(&state);
+
+        // A fresh install has no record either
+        let mut state = upgraded(&DefaultMemoryImpl::default(), 1);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        assert_eq!(*state.listing_version.get(), LISTING_VERSION);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_interrupted_listing_computation_resumes_after_an_upgrade() {
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        apply_legacy_change(&mut state, LegacyChange::Delete);
+        drop(state);
+
+        // The computation from the registry is interrupted by another upgrade, after which
+        // the registry is as `pre_upgrade` left it
+        let mut state = upgraded(&memory, 15);
+        assert!(!state.build_listing_step(u64::MAX, 2));
+        let now = *state.last_change.get() + 5;
+        register(&mut state, "f.com", 1, now);
+        state.save_listing_watermark(20);
+        drop(state);
+
+        // The listing is completed, rather than trusted as it is
+        let mut state = upgraded(&memory, 21);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
+        assert!(!state.listing.is_empty());
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        assert_eq!(*state.listing_version.get(), LISTING_VERSION);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_listing_watermark_storable_round_trip() {
+        let watermark = ListingWatermark {
+            canister_version: 1,
+            last_change: 2,
+            domains: 3,
+            certificates: u64::MAX,
+        };
+        let bytes = watermark.to_bytes();
+        assert_eq!(bytes.len(), LISTING_WATERMARK_SIZE as usize);
+        assert_eq!(&bytes[..8], &[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(ListingWatermark::from_bytes(bytes), watermark);
+
+        let stored = Some(watermark).to_bytes().into_owned();
+        assert_eq!(
+            Option::<ListingWatermark>::from_bytes(stored.into()),
+            Some(watermark)
+        );
+    }
+
+    #[test]
+    fn test_certified_state_witness_matches_certified_data() {
+        let mut state = create_test_populated_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let last_change = *state.last_change.get();
+
+        let reply = state.certified_listing_state(b"cert".to_vec()).unwrap();
+        assert_eq!(reply.last_change, last_change);
+        assert_eq!(reply.certificate, b"cert");
+
+        let witness = decode_tree(&reply.witness).unwrap();
+        assert_eq!(
+            ic_custom_domains_canister_api::certification::verify_state(
+                &state.certified.certified_data(last_change),
+                &witness
+            ),
+            Ok((last_change, state.certified.root()))
+        );
+    }
+
+    /// A built state with listed registrations of the given names & sizes (of the certificate
+    /// and the key together)
+    /// A state with the registrations of the given names and sizes, as `certified_record_size`
+    /// counts them
+    fn state_with_sized_registrations(registrations: &[(&str, usize)]) -> CanisterState {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let now = 1_000;
+
+        for (domain, size) in registrations {
+            let size = size - certified_record_size(domain.len(), 0, 0);
+            let mut entry = DomainEntry::new(None, now);
+            entry.canister_id = Some(Principal::management_canister());
+            entry.not_after = Some(now + 1_000);
+            state.put_domain(domain.to_string(), entry);
+            state.put_certificate(
+                domain.to_string(),
+                CertificateEntry {
+                    enc_cert: vec![1; size - size / 4],
+                    enc_priv_key: vec![2; size / 4],
+                },
+            );
+        }
+        state.flush_listing(now);
+
+        state
+    }
+
+    /// The domains of each certified page, however high the item limit, verified as a client
+    /// does, with the `next_key` of each
+    fn certified_pages(state: &CanisterState) -> Vec<(Vec<String>, Option<String>)> {
+        let certified_data = state.certified.certified_data(*state.last_change.get());
+        let mut start = None;
+        let mut pages = vec![];
+
+        loop {
+            let page = state
+                .list_certificates_page_certified(
+                    ListCertificatesPageInput {
+                        start_key: start.clone(),
+                        limit: Some(MAX_PAGE_LIMIT),
+                    },
+                    vec![],
+                )
+                .unwrap();
+
+            let witness = decode_tree(&page.witness).unwrap();
+            verify_page(
+                &certified_data,
+                &witness,
+                start.as_deref(),
+                &page.items,
+                page.next_key.as_deref(),
+                page.last_change,
+            )
+            .unwrap_or_else(|e| panic!("page from {start:?}: {e}"));
+
+            let size: usize = page
+                .items
+                .iter()
+                .map(|r| {
+                    certified_record_size(r.domain.len(), r.enc_cert.len(), r.enc_priv_key.len())
+                })
+                .sum();
+            assert!(
+                page.items.len() == 1 || size <= MAX_CERTIFIED_PAGE_BYTES,
+                "page from {start:?} of {size} bytes"
+            );
+            // The whole reply, but the data certificate, takes little more, and any page fits
+            // in a reply with it
+            let encoded = candid::encode_one(&page).unwrap().len();
+            assert!(
+                page.items.len() == 1 || encoded <= MAX_CERTIFIED_PAGE_BYTES + 64 * 1024,
+                "page from {start:?} of {encoded} bytes encoded"
+            );
+            assert!(
+                encoded <= 3 * 1024 * 1024 - 64 * 1024,
+                "page from {start:?} of {encoded} bytes encoded"
+            );
+
+            let domains = page.items.into_iter().map(|r| r.domain).collect();
+            pages.push((domains, page.next_key.clone()));
+            match page.next_key {
+                Some(next) => start = Some(next),
+                None => return pages,
+            }
+        }
+    }
+
+    fn page(domains: &[&str], next_key: Option<&str>) -> (Vec<String>, Option<String>) {
+        (
+            domains.iter().map(|d| d.to_string()).collect(),
+            next_key.map(str::to_string),
+        )
+    }
+
+    #[test]
+    fn test_certified_pages_are_cut_by_size() {
+        const MAX: usize = MAX_CERTIFIED_PAGE_BYTES;
+        let min = certified_record_size("a.com".len(), 0, 0);
+        let largest = certified_record_size("a.com".len(), MAX_CERTIFICATE_BYTES, 0);
+
+        // A registration that would take a page over the limit starts the next page
+        let state = state_with_sized_registrations(&[("a.com", largest), ("b.com", largest)]);
+        assert_eq!(
+            certified_pages(&state),
+            [page(&["a.com"], Some("b.com")), page(&["b.com"], None)]
+        );
+        check_listing(&state);
+
+        // Registrations of exactly the limit together fit in a page
+        let state = state_with_sized_registrations(&[
+            ("a.com", MAX / 2),
+            ("b.com", MAX / 2),
+            ("c.com", MAX / 3),
+            ("d.com", MAX / 3),
+            ("e.com", MAX / 3),
+            ("f.com", min),
+        ]);
+        assert_eq!(
+            certified_pages(&state),
+            [
+                page(&["a.com", "b.com"], Some("c.com")),
+                page(&["c.com", "d.com", "e.com"], Some("f.com")),
+                page(&["f.com"], None),
+            ]
+        );
+        check_listing(&state);
+
+        // Pages of a single registration each, while each is over half the limit
+        let state = state_with_sized_registrations(&[
+            ("a.com", MAX / 2 + 1),
+            ("b.com", MAX / 2 + 1),
+            ("c.com", MAX / 2 + 1),
+            ("d.com", min + 17),
+        ]);
+        assert_eq!(
+            certified_pages(&state),
+            [
+                page(&["a.com"], Some("b.com")),
+                page(&["b.com"], Some("c.com")),
+                page(&["c.com", "d.com"], None),
+            ]
+        );
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_certified_pages_count_the_names() {
+        // Names of the longest length: their certificates alone fit in a page, but not with
+        // their names (each is also a label of the witness), so pages are cut by size
+        let names = (0..MAX_PAGE_LIMIT)
+            .map(|i| format!("{i:04}.{}.com", "a".repeat(MAX_DOMAIN_LEN - 9)))
+            .collect::<Vec<_>>();
+        assert!(names.iter().all(|n| n.len() == MAX_DOMAIN_LEN));
+        assert!(names.len() * 3_500 <= MAX_CERTIFIED_PAGE_BYTES);
+        let registrations = names
+            .iter()
+            .map(|n| (n.as_str(), certified_record_size(n.len(), 3_500, 0)))
+            .collect::<Vec<_>>();
+        let state = state_with_sized_registrations(&registrations);
+
+        // `certified_pages` checks the size of each page, encoded too
+        let pages = certified_pages(&state);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(
+            pages.into_iter().flat_map(|(d, _)| d).collect::<Vec<_>>(),
+            names
+        );
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_names_over_the_limit_are_never_listed() {
+        // As registered before the limit was enforced
+        let longest = format!("b{}.com", "b".repeat(MAX_DOMAIN_LEN - 5));
+        let too_long = format!("c{}.com", "c".repeat(MAX_DOMAIN_LEN - 4));
+        assert_eq!(longest.len(), MAX_DOMAIN_LEN);
+        let min = certified_record_size(too_long.len(), 1, 0);
+        let state = state_with_sized_registrations(&[
+            ("a.com", min),
+            (&longest, min),
+            (&too_long, min),
+            ("d.com", min),
+        ]);
+
+        // Neither certified (nor plain, see `check_listing`) pages list it
+        assert_eq!(
+            certified_pages(&state),
+            [page(&["a.com", &longest, "d.com"], None)]
+        );
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_certificates_accepted_before_the_limit_are_still_listed() {
+        // As accepted before `MAX_CERTIFICATE_BYTES` was enforced, up to the 2 MiB of an ingress
+        // message: one that doesn't fit in a page with others takes a page alone, which still
+        // fits in a reply (see `certified_pages`)
+        let min = certified_record_size("a.com".len(), 1, 0);
+        let over = certified_record_size("b.com".len(), MAX_CERTIFICATE_BYTES + 1, 0);
+        let ingress = certified_record_size("c.com".len(), 2 * 1024 * 1024 - 1024, 0);
+        let state = state_with_sized_registrations(&[
+            ("a.com", min),
+            ("b.com", over),
+            ("c.com", ingress),
+            ("d.com", min),
+        ]);
+
+        assert_eq!(
+            certified_pages(&state),
+            [
+                page(&["a.com", "b.com"], Some("c.com")),
+                page(&["c.com"], Some("d.com")),
+                page(&["d.com"], None),
+            ]
+        );
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_submit_task_result_rejects_certificates_over_the_limit() {
+        let mut state = create_test_empty_state();
+        let now = 1_000;
+
+        for (domain, size, accepted) in [
+            ("largest.com", MAX_CERTIFICATE_BYTES, true),
+            ("too-large.com", MAX_CERTIFICATE_BYTES + 1, false),
+        ] {
+            state
+                .try_add_task(input_task(domain, TaskKind::Issue), now)
+                .unwrap();
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            assert_eq!(task.domain, domain);
+
+            let result = state.submit_task_result(
+                TaskResult {
+                    domain: domain.to_string(),
+                    outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                        canister_id: Principal::anonymous(),
+                        enc_cert: vec![1; size - 100],
+                        enc_priv_key: vec![2; 100],
+                        not_before: now,
+                        not_after: now + 90 * 24 * 3600,
+                    })),
+                    task_id: task.id,
+                    task_kind: task.kind,
+                    duration_secs: 1,
+                },
+                now,
+            );
+            if accepted {
+                assert!(result.is_ok(), "{domain}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(SubmitTaskError::InternalError(_))),
+                    "{domain}: {result:?}"
+                );
+            }
+
+            let domain = domain.to_string();
+            assert_eq!(state.certificates.contains_key(&domain), accepted);
+            let entry = state.domains.get(&domain).unwrap();
+            assert_eq!(entry.not_after.is_some(), accepted);
+        }
+    }
+
+    #[test]
+    fn test_try_add_task_rejects_names_over_the_limit() {
+        let mut state = create_test_empty_state();
+        let issue = |domain: &str| InputTask {
+            domain: domain.to_string(),
+            kind: TaskKind::Issue,
+            wildcard: None,
+            canister_id: None,
+            validated_canister_id: None,
+        };
+
+        let longest = format!("{}.com", "a".repeat(MAX_DOMAIN_LEN - 4));
+        assert_eq!(longest.len(), MAX_DOMAIN_LEN);
+        assert!(state.try_add_task(issue(&longest), 1_000).is_ok());
+        assert!(state.domains.contains_key(&longest));
+
+        let too_long = format!("b{longest}");
+        assert!(matches!(
+            state.try_add_task(issue(&too_long), 1_000),
+            Err(TryAddTaskError::InternalError(_))
+        ));
+        assert!(!state.domains.contains_key(&too_long));
+    }
+
+    #[test]
+    fn test_init_last_change_only_sets_a_fresh_install() {
+        let mut state = create_test_empty_state();
+        state.init_last_change(500);
+        assert_eq!(*state.last_change.get(), 500);
+        state.init_last_change(900);
+        assert_eq!(*state.last_change.get(), 500);
+    }
+
+    #[test]
+    fn test_listing_entry_storable_round_trip() {
+        let entry = ListingEntry {
+            leaf: [0xab; 32],
+            version: 0x0102_0304_0506_0708,
+        };
+        let bytes = entry.to_bytes();
+        assert_eq!(bytes.len(), LISTING_ENTRY_SIZE as usize);
+        assert_eq!(&bytes[32..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ListingEntry::from_bytes(bytes), entry);
     }
 }

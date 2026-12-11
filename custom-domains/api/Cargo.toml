@@ -1,6 +1,6 @@
 [package]
 name = "ic-custom-domains-canister-api"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 description = "Custom Domains Canister API"
 repository.workspace = true
@@ -11,6 +11,9 @@ documentation = "https://docs.rs/ic-custom-domains-canister-api"
 [dependencies]
 candid = { workspace = true }
 derive-new = { workspace = true }
+ic-certification = { workspace = true }
 serde = { workspace = true }
+serde_cbor_2 = { workspace = true }
+sha2 = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }

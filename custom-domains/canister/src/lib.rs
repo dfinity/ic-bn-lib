@@ -2,14 +2,18 @@ use std::time::Duration;
 
 use candid::Principal;
 use ic_cdk::{
-    api::{accept_message, in_replicated_execution, msg_caller, time},
-    init, inspect_message, post_upgrade, query, trap, update,
+    api::{
+        accept_message, canister_version, data_certificate, in_replicated_execution, msg_caller,
+        time,
+    },
+    init, inspect_message, post_upgrade, pre_upgrade, query, trap, update,
 };
 use ic_cdk_timers::{set_timer, set_timer_interval};
 use ic_custom_domains_canister_api::{
-    FetchTaskError, FetchTaskResult, GetDomainEntryError, GetDomainEntryResult,
-    GetDomainStatusError, GetDomainStatusResult, GetLastChangeTimeError, GetLastChangeTimeResult,
-    HasNextTaskError, HasNextTaskResult, InitArg, InputTask, ListCertificatesPageError,
+    CertifiedListingError, FetchTaskError, FetchTaskResult, GetCertifiedListingStateResult,
+    GetDomainEntryError, GetDomainEntryResult, GetDomainStatusError, GetDomainStatusResult,
+    GetLastChangeTimeError, GetLastChangeTimeResult, HasNextTaskError, HasNextTaskResult, InitArg,
+    InputTask, ListCertificatesPageCertifiedResult, ListCertificatesPageError,
     ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageError,
     ListDomainsPageInput, ListDomainsPageResult, STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError,
     SubmitTaskResult, TaskResult, TryAddTaskError, TryAddTaskResult,
@@ -19,15 +23,28 @@ use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 use crate::{
     metrics::{METRICS, export_metrics_as_http_response, refresh_domain_stats},
     state::{
-        UtcTimestamp, clear_expiring_domains, export_expiring_domains_as_http_response,
-        refresh_expiring_domains, with_state, with_state_mut,
+        DOMAIN_STATS_REFRESH_INTERVAL, UtcTimestamp, clear_expiring_domains,
+        export_expiring_domains_as_http_response, refresh_expiring_domains, with_state,
+        with_state_mut,
     },
-    storage::AUTHORIZED_PRINCIPAL,
+    storage::{AUTHORIZED_PRINCIPAL, STATE},
 };
 
-/// Interval of the refresh of the stats served by `http_request` for a registry too large for
-/// a query to scan
-const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
+/// Instructions that building the certified tree may take in `init`/`post_upgrade`, which may
+/// take up to 300B (with deterministic time slicing), leaving room for the rest of the upgrade
+const FIRST_LISTING_BUILD_STEP_INSTRUCTIONS: u64 = 100_000_000_000;
+
+/// Instructions that each later step of the build may take, in a timer, which runs as an
+/// update message (limited to 40B instructions)
+const LISTING_BUILD_STEP_INSTRUCTIONS: u64 = 10_000_000_000;
+
+/// Public metadata section (`icp:public <name>`, see `CERTIFIED_READS_METADATA`) that tells
+/// clients, through a `read_state` request that the subnet certifies, that this version serves
+/// certified queries
+#[cfg(target_family = "wasm")]
+#[unsafe(link_section = "icp:public custom_domains:certified_reads")]
+#[used]
+static CERTIFIED_READS_METADATA: [u8; 1] = *b"1";
 
 #[cfg(feature = "bench")]
 mod bench;
@@ -47,6 +64,25 @@ fn inspect_message() {
 
 pub fn get_time_secs() -> UtcTimestamp {
     time() / 1_000_000_000
+}
+
+/// Sets the global timer to fire right away if it's inactive. Loading a snapshot into an
+/// uninstalled canister leaves it inactive (the IC doesn't restore it), and `ic-cdk-timers`
+/// never sets it again (its state, restored from the snapshot, records that it did), so no
+/// timer would run anymore: neither the interval timers nor a listing build (certified queries
+/// answer `NotReady` until it ends). The interval timers are always pending, so between
+/// messages the global timer is inactive only then. Once it fires, `ic-cdk-timers` runs the
+/// timers that are due and sets it again. An idle canister gets no update call, so
+/// `has_next_task` reports a task while the timers seem stopped, for a worker to call
+/// `fetch_next_task` (see `CanisterState::timers_stalled`).
+pub fn rearm_global_timer() {
+    #[cfg(target_family = "wasm")]
+    {
+        let previous = ic_cdk::api::global_timer_set(time());
+        if previous != 0 {
+            ic_cdk::api::global_timer_set(previous);
+        }
+    }
 }
 
 /// Fails closed: if no principal is configured, nobody is authorized.
@@ -91,12 +127,36 @@ fn init(init_arg: InitArg) {
         let metrics = cell.borrow();
         metrics.last_upgrade_time.set(get_time_secs() as i64);
     });
+
+    // The certified tree is kept on the heap: build it (from the stored listing, if it is up to
+    // date, or else from the registry)
+    with_state_mut(|state| {
+        let now = get_time_secs();
+        state.record_timers_ran(now);
+        state.init_last_change(now);
+        state.start_listing_build(canister_version());
+    });
+    build_listing(FIRST_LISTING_BUILD_STEP_INSTRUCTIONS);
+}
+
+/// Continues building the certified tree with at most `max_instructions` instructions, and if
+/// it's not complete then, in a new message. The certified methods answer `NotReady` until then.
+fn build_listing(max_instructions: u64) {
+    if !with_state_mut(|state| {
+        state.record_timers_ran(get_time_secs());
+        state.build_listing_step(max_instructions, usize::MAX)
+    }) {
+        set_timer(Duration::ZERO, async {
+            build_listing(LISTING_BUILD_STEP_INSTRUCTIONS)
+        });
+    }
 }
 
 /// Refreshes the domain stats and, unless they show that no domain is nearing expiration, the
 /// list of those domains. Listing them takes another full scan, which runs in a new message, as
 /// a full scan may take a large part of the instruction limit of one.
 fn refresh_domain_snapshots() {
+    with_state_mut(|state| state.record_timers_ran(get_time_secs()));
     if refresh_domain_stats(get_time_secs()) == Some(0) {
         clear_expiring_domains();
     } else {
@@ -115,6 +175,15 @@ fn cleanup_stale_domains(start_key: Option<String>) {
             cleanup_stale_domains(Some(next_key))
         });
     }
+}
+
+/// Run before every upgrade, to any version: records the registry that the stored listing
+/// reflects, so that the next version can tell whether it's still up to date (see
+/// `CanisterState::start_listing_build`). It only rewrites a few bytes of stable memory that
+/// `init` or `post_upgrade` allocated, so that it can't make an upgrade fail.
+#[pre_upgrade]
+fn pre_upgrade() {
+    STATE.with(|s| s.borrow_mut().save_listing_watermark(canister_version()));
 }
 
 /// Run every time a canister is upgraded
@@ -154,6 +223,7 @@ async fn has_next_task() -> HasNextTaskResult {
 #[update]
 async fn fetch_next_task() -> FetchTaskResult {
     validate_caller(FetchTaskError::Unauthorized)?;
+    rearm_global_timer();
     let now = get_time_secs();
     with_state_mut(|state| state.fetch_next_task_with_metrics(now))
 }
@@ -161,6 +231,7 @@ async fn fetch_next_task() -> FetchTaskResult {
 #[update]
 async fn submit_task_result(result: TaskResult) -> SubmitTaskResult {
     validate_caller(SubmitTaskError::Unauthorized)?;
+    rearm_global_timer();
     let now = get_time_secs();
     with_state_mut(|state| state.submit_task_result_with_metrics(result, now))
 }
@@ -168,6 +239,7 @@ async fn submit_task_result(result: TaskResult) -> SubmitTaskResult {
 #[update]
 async fn try_add_task(task: InputTask) -> TryAddTaskResult {
     validate_caller(TryAddTaskError::Unauthorized)?;
+    rearm_global_timer();
     let now = get_time_secs();
     with_state_mut(|state| state.try_add_task_with_metrics(task, now))
 }
@@ -182,6 +254,27 @@ async fn get_last_change_time() -> GetLastChangeTimeResult {
 async fn list_certificates_page(input: ListCertificatesPageInput) -> ListCertificatesPageResult {
     validate_caller(ListCertificatesPageError::Unauthorized)?;
     with_state(|state| state.list_certificates_page(input))
+}
+
+/// `last_change` with the data certificate & a witness that certify it, along with the root
+/// hash of the listed registrations (see `ic_custom_domains_canister_api::certification`).
+/// Only a query call gets a data certificate.
+#[query]
+fn get_certified_listing_state() -> GetCertifiedListingStateResult {
+    validate_caller(CertifiedListingError::Unauthorized)?;
+    let certificate = data_certificate().ok_or(CertifiedListingError::CertificateUnavailable)?;
+    with_state(|state| state.certified_listing_state(certificate))
+}
+
+/// Like `list_certificates_page`, with the data certificate & a witness that certify the page.
+/// Only a query call gets a data certificate.
+#[query]
+fn list_certificates_page_certified(
+    input: ListCertificatesPageInput,
+) -> ListCertificatesPageCertifiedResult {
+    validate_caller(CertifiedListingError::Unauthorized)?;
+    let certificate = data_certificate().ok_or(CertifiedListingError::CertificateUnavailable)?;
+    with_state(|state| state.list_certificates_page_certified(input, certificate))
 }
 
 #[query]

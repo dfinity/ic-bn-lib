@@ -403,7 +403,10 @@ async fn download_certificates_and_validate(
     ctx: &TestContext,
     domains: Vec<String>,
 ) -> anyhow::Result<()> {
-    let registered_domains = ctx.canister_repository.all_registrations(false).await?;
+    // Update calls, trusted in any read mode: the client reads the canister's certified
+    // queries into its cache only (see `certified_test`), and plain queries only while the
+    // canister is proven to serve none
+    let registered_domains = ctx.canister_repository.all_registrations(true).await?;
     let mut domains_set: HashSet<String> = HashSet::from_iter(domains);
     for registered_domain in registered_domains {
         let domain = extract_domain_from_cert(registered_domain.cert)?;
@@ -444,8 +447,9 @@ async fn wildcard_domain_e2e(ctx: &TestContext) -> anyhow::Result<()> {
     wait_for_all_tasks_completion(&ctx.canister_repository).await?;
     verify_domains_registration(ctx, &vec![domain.clone()]).await?;
 
-    // Download the freshly issued certificate and verify both SANs are present
-    let registered_domains = ctx.canister_repository.all_registrations(false).await?;
+    // Download the freshly issued certificate and verify both SANs are present (with update
+    // calls, see `download_certificates_and_validate`)
+    let registered_domains = ctx.canister_repository.all_registrations(true).await?;
     let registered = registered_domains
         .into_iter()
         .find(|r| r.domain == domain)

@@ -16,7 +16,7 @@ use anyhow::anyhow;
 use candid::{CandidType, Decode, Encode, Principal};
 use ic_custom_domains_canister_api::{
     CertificatesPage, DEFAULT_PAGE_LIMIT, InitArg, ListCertificatesPageError,
-    ListCertificatesPageInput, STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
+    ListCertificatesPageInput, MAX_PAGE_LIMIT, STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
 };
 use serde::Deserialize;
 use tracing::info;
@@ -64,6 +64,8 @@ enum BenchMethod {
     ListCertificatesPage(Option<String>),
     MetricsHttpRequest,
     ExpiredDomainsHttpRequest,
+    ListCertificatesPageCertified(Option<String>, Option<u32>),
+    CertifiedListingState,
 }
 
 const METHODS: [(&str, BenchMethod); 4] = [
@@ -534,6 +536,8 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
     seed_up_to(&env, LIVE_DOMAINS, EXHAUSTED_DOMAINS).await?;
     seed_expired(&env, NEVER_ISSUED_DOMAINS, false).await?;
     seed_expired(&env, ISSUED_DOMAINS, true).await?;
+    // The issued ones are listed, so the passes remove them from the listing as well
+    assert_eq!(listed_count(&env).await?, ISSUED_DOMAINS);
 
     let mut remaining = NEVER_ISSUED_DOMAINS + ISSUED_DOMAINS;
     let mut start_key = None;
@@ -561,8 +565,24 @@ async fn test_cleanup_of_expired_domains_stays_within_budget() -> anyhow::Result
     }
     assert_eq!(remaining, 0, "a sweep left expired domains");
     assert_eq!(domain_count(&env).await?, LIVE_DOMAINS);
+    assert_eq!(listed_count(&env).await?, 0);
 
     Ok(())
+}
+
+/// Number of listed registrations (see `bench_listing_size`)
+async fn listed_count(env: &TestEnv) -> anyhow::Result<u64> {
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_listing_size",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_listing_size failed: {e}"))?;
+    Ok(Decode!(&result, u64, u64)?.0)
 }
 
 /// Seeds `count` live entries that `cleanup_stale_domains` has to rewrite, keyed like those of
@@ -630,6 +650,155 @@ async fn test_cleanup_timer_continues_until_expired_domains_are_gone() -> anyhow
     info!("cleanup timer ran for {ticks} ticks");
 
     assert_eq!(domain_count(&env).await?, LIVE_DOMAINS);
+
+    Ok(())
+}
+
+/// Listed registrations seeded per `bench_seed_listed` call: listing each takes a few million
+/// instructions, so that a call stays well within the update limit
+const LISTED_SEED_CHUNK: u64 = 2_000;
+
+/// Size of the certificate & key of the seeded listed registrations, like an encrypted RSA chain
+/// & key (more than the usual ECDSA ones)
+const LISTED_CERT_LEN: u64 = 6_000;
+const LISTED_KEY_LEN: u64 = 1_800;
+
+/// Instructions that building the certified tree may take in `post_upgrade` and in each later
+/// step, in a timer (mirrors the canister's `*_LISTING_BUILD_STEP_INSTRUCTIONS`)
+const FIRST_BUILD_STEP_BUDGET: f64 = 100_000_000_000.0;
+const BUILD_STEP_BUDGET: f64 = 10_000_000_000.0;
+
+async fn seed_listed(env: &TestEnv, mut current: u64, target: u64) -> anyhow::Result<()> {
+    while current < target {
+        let chunk = (target - current).min(LISTED_SEED_CHUNK);
+        let arg = Encode!(&chunk, &current, &LISTED_CERT_LEN, &LISTED_KEY_LEN)?;
+
+        env.pic
+            .update_call(env.canister_id, env.sender, "bench_seed_listed", arg)
+            .await
+            .map_err(|e| anyhow!("bench_seed_listed failed: {e}"))?;
+
+        current += chunk;
+    }
+
+    Ok(())
+}
+
+/// Entries processed per call by `measure_listing_build`: a migration takes a few million
+/// instructions per entry, so that a call stays well within the update limit
+const LISTING_BUILD_STEP_ENTRIES: u64 = 2_000;
+
+/// Builds the certified tree anew, as a rebuild after an upgrade or (if `migrate`) as the
+/// first upgrade to a version that certifies the listing does (storing the listing from an
+/// empty one), in steps of `LISTING_BUILD_STEP_ENTRIES`, and returns the instructions it took
+async fn measure_listing_build(env: &TestEnv, migrate: bool, listed: u64) -> anyhow::Result<u64> {
+    let mut total = 0;
+
+    for step in 0..=listed / LISTING_BUILD_STEP_ENTRIES {
+        let result = env
+            .pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_listing_build_step",
+                Encode!(&(step == 0), &migrate, &LISTING_BUILD_STEP_ENTRIES)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_listing_build_step failed: {e}"))?;
+
+        let (instructions, complete) = Decode!(&result, u64, bool)?;
+        total += instructions;
+        if complete {
+            return Ok(total);
+        }
+    }
+
+    Err(anyhow!("the build of {listed} entries didn't complete"))
+}
+
+/// Building the certified tree after an upgrade scales linearly with the listed registrations
+/// and (being resumable) completes in a bounded number of timer steps even at capacity; certified
+/// pages stay within the query budget
+#[ignore]
+#[tokio::test]
+async fn test_certified_listing_scaling() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    let mut rebuild = vec![];
+    let mut migrate = vec![];
+    let mut seeded = 0;
+
+    for target in [2_000, 10_000, 20_000] {
+        seed_listed(&env, seeded, target).await?;
+        seeded = target;
+
+        let rebuilt = measure_listing_build(&env, false, target).await?;
+        let migrated = measure_listing_build(&env, true, target).await?;
+        info!("{target} listed: rebuild {rebuilt}, migration {migrated} instructions");
+
+        rebuild.push((target as f64, rebuilt as f64));
+        migrate.push((target as f64, migrated as f64));
+    }
+
+    let (rebuild_per_entry, _) = linear_fit(&rebuild);
+    let (migrate_per_entry, _) = linear_fit(&migrate);
+    let capacity = MAX_STORED_DOMAINS as f64;
+    info!(
+        "per listed registration: rebuild {rebuild_per_entry:.0}, migration \
+         {migrate_per_entry:.0} instructions; at {capacity} listed, a rebuild takes {:.0} \
+         timer steps after post_upgrade, a migration {:.0}",
+        (rebuild_per_entry.mul_add(capacity, -FIRST_BUILD_STEP_BUDGET) / BUILD_STEP_BUDGET)
+            .max(0.0),
+        (migrate_per_entry.mul_add(capacity, -FIRST_BUILD_STEP_BUDGET) / BUILD_STEP_BUDGET)
+            .max(0.0),
+    );
+
+    // A full registry is rebuilt within ~100 timer steps (minutes), and migrated within ~400
+    assert!(
+        rebuild_per_entry * capacity < 100.0 * BUILD_STEP_BUDGET,
+        "rebuild: {rebuild_per_entry:.0} instructions per entry"
+    );
+    assert!(
+        migrate_per_entry * capacity < 400.0 * BUILD_STEP_BUDGET,
+        "migration: {migrate_per_entry:.0} instructions per entry"
+    );
+    // A registry like the production one (~5k listed) migrates within post_upgrade's budget,
+    // so the certified methods are available right after the first upgrade
+    assert!(
+        migrate_per_entry * 10_000.0 < FIRST_BUILD_STEP_BUDGET,
+        "migration: {migrate_per_entry:.0} instructions per entry"
+    );
+
+    // Certified pages and state stay well within a query's budget
+    let page = measure(
+        &env,
+        BenchMethod::ListCertificatesPageCertified(None, Some(MAX_PAGE_LIMIT)),
+    )
+    .await?;
+    let state = measure(&env, BenchMethod::CertifiedListingState).await?;
+    info!("certified page of {MAX_PAGE_LIMIT}: {page}, certified state: {state} instructions");
+    assert!(page < QUERY_BUDGET, "certified page: {page} instructions");
+    assert!(state < 10_000_000, "certified state: {state} instructions");
+
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_listing_size",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_listing_size failed: {e}"))?;
+    let (listed, heap) = Decode!(&result, u64, u64)?;
+    assert_eq!(listed, seeded);
+    info!(
+        "heap: {heap} bytes with {listed} listed registrations ({} per registration)",
+        heap / listed
+    );
 
     Ok(())
 }

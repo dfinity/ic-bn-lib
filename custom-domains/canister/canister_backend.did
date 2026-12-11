@@ -342,6 +342,50 @@ type ListCertificatesPageResult = variant {
   Err: ListCertificatesPageError;
 };
 
+// Errors of the certified queries
+type CertifiedListingError = variant {
+  // Indicates an unauthorized operation
+  Unauthorized;
+  // The certified data is still being built after an upgrade
+  NotReady;
+  // No data certificate: the method was not called as a query
+  CertificateUnavailable;
+  // Internal processing error
+  InternalError: text;
+};
+
+// `last_change` and the root hash of the registrations listed by `list_certificates_page`,
+// with what certifies them
+type CertifiedListingState = record {
+  // Same as `get_last_change_time` returns
+  last_change: UtcTimestamp;
+  // IC data certificate (CBOR) of the canister's certified data
+  certificate: blob;
+  // Witness (CBOR hash tree) of `last_change` and of the root hash of the registrations
+  witness: blob;
+};
+
+type GetCertifiedListingStateResult = variant {
+  Ok: CertifiedListingState;
+  Err: CertifiedListingError;
+};
+
+// A page of certificates like `CertificatesPage`, with what certifies it
+type CertifiedCertificatesPage = record {
+  items: vec RegisteredDomain;
+  next_key: opt text;
+  last_change: UtcTimestamp;
+  // IC data certificate (CBOR) of the canister's certified data
+  certificate: blob;
+  // Witness (CBOR hash tree) of the page
+  witness: blob;
+};
+
+type ListCertificatesPageCertifiedResult = variant {
+  Ok: CertifiedCertificatesPage;
+  Err: CertifiedListingError;
+};
+
 // Input parameters for paginated domain entry listing
 type ListDomainsPageInput = record {
   // Optional starting point for pagination (domain name to start from, inclusive)
@@ -430,6 +474,22 @@ service: (InitArg) -> {
   // Maximum limit: 400 domains per page
   // Minimum limit: 1 domain per page
   list_certificates_page: (input: ListCertificatesPageInput) -> (ListCertificatesPageResult) query;
+
+  // Returns `last_change` (as `get_last_change_time` does) with the IC data certificate and a
+  // witness that certify it, along with the root hash of the listed registrations.
+  // The certified data of the canister is the root hash of:
+  //   fork(labeled("domains", <tree of domain => leaf hash>), labeled("last_change", leaf(<u64 BE>)))
+  // where the leaf hash is that of `ic_custom_domains_canister_api::certification::leaf_hash`.
+  // Only a query call gets a data certificate.
+  get_certified_listing_state: () -> (GetCertifiedListingStateResult) query;
+
+  // Like `list_certificates_page`, with the IC data certificate and a witness that certify the
+  // page: it reveals every listed domain from `start_key` up to `next_key` (or to the end),
+  // so that a client can check that the page holds exactly the certified registrations.
+  // It reads the listed domains only, so pages hold `limit` items, unless the certificates
+  // they would hold exceed 1.5 MB (each holds at least one item). Only a query call gets a
+  // data certificate.
+  list_certificates_page_certified: (input: ListCertificatesPageInput) -> (ListCertificatesPageCertifiedResult) query;
 
   // Retrieves a paginated list of all domain entries (content of CanisterState domains).
   //

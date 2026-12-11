@@ -27,6 +27,8 @@ thread_local! {
 pub struct CanisterMetrics {
     pub registry: Registry, // Prometheus registry
     pub canister_api_calls: CounterVec,
+    pub certified_listing_entries: IntGauge,
+    pub certified_listing_ready: IntGauge,
     pub cycle_balance: Gauge,
     pub domains_nearing_expiration: IntGauge,
     pub domains_total: GaugeVec,
@@ -51,6 +53,18 @@ impl CanisterMetrics {
             "canister_api_calls",
             "Total number of API calls made to the canister by status, task_kind, and error (in case of failure).",
             &["method", "status", "task_kind", "error"],
+            &registry,
+        )?;
+
+        let certified_listing_entries = register_int_gauge_with_registry!(
+            "certified_listing_entries",
+            "Number of registrations in the certified listing.",
+            &registry,
+        )?;
+
+        let certified_listing_ready = register_int_gauge_with_registry!(
+            "certified_listing_ready",
+            "Whether the certified listing is built (1), or still being built after an upgrade (0).",
             &registry,
         )?;
 
@@ -102,6 +116,8 @@ impl CanisterMetrics {
         Ok(Self {
             registry,
             canister_api_calls,
+            certified_listing_entries,
+            certified_listing_ready,
             cycle_balance,
             domains_nearing_expiration,
             domains_total,
@@ -142,6 +158,11 @@ pub fn recompute_metrics(now: UtcTimestamp) {
         let mut cell = cell.borrow_mut();
         cell.stable_memory_size.borrow_mut().set(memory);
         cell.cycle_balance.set(canister_cycle_balance() as f64);
+
+        let (entries, ready) =
+            with_state(|state| (state.listing.len(), state.listing_build.is_none()));
+        cell.certified_listing_entries.set(entries as i64);
+        cell.certified_listing_ready.set(ready.into());
 
         // If the registry is too large for a query to scan (see `query_scan_exhausted`), the
         // stats last stored by `refresh_domain_stats` are exported instead
@@ -207,6 +228,16 @@ mod test {
             &["method", "status", "task_kind", "error"],
         ),
         (
+            "certified_listing_entries",
+            "Number of registrations in the certified listing.",
+            &[],
+        ),
+        (
+            "certified_listing_ready",
+            "Whether the certified listing is built (1), or still being built after an upgrade (0).",
+            &[],
+        ),
+        (
             "cycle_balance",
             "Amount of funds available in the canister.",
             &[],
@@ -251,6 +282,8 @@ mod test {
     /// The metrics that carry no labels and are therefore always exported, even before
     /// anything has been observed.
     const SCALAR_METRICS: &[&str] = &[
+        "certified_listing_entries",
+        "certified_listing_ready",
         "cycle_balance",
         "domains_nearing_expiration",
         "last_stale_domains_cleanup_time",
@@ -261,6 +294,8 @@ mod test {
     fn collectors(m: &CanisterMetrics) -> Vec<&dyn Collector> {
         vec![
             &m.canister_api_calls,
+            &m.certified_listing_entries,
+            &m.certified_listing_ready,
             &m.cycle_balance,
             &m.domains_nearing_expiration,
             &m.domains_total,
@@ -285,6 +320,8 @@ mod test {
         m.canister_api_calls
             .with_label_values(&[FETCH_NEXT_TASK_FUNC, SUCCESS_STATUS, "", ""])
             .inc_by(2.0);
+        m.certified_listing_entries.set(5);
+        m.certified_listing_ready.set(1);
         m.cycle_balance.set(1234.0);
         m.domains_nearing_expiration.set(3);
         m.domains_total.with_label_values(&["registered"]).set(7.0);
@@ -386,6 +423,12 @@ mod test {
 # TYPE canister_api_calls counter
 canister_api_calls{error=\"\",method=\"fetch_next_task\",status=\"success\",task_kind=\"\"} 2
 canister_api_calls{error=\"domain_not_found\",method=\"try_add_task\",status=\"failure\",task_kind=\"issue\"} 1
+# HELP certified_listing_entries Number of registrations in the certified listing.
+# TYPE certified_listing_entries gauge
+certified_listing_entries 5
+# HELP certified_listing_ready Whether the certified listing is built (1), or still being built after an upgrade (0).
+# TYPE certified_listing_ready gauge
+certified_listing_ready 1
 # HELP cycle_balance Amount of funds available in the canister.
 # TYPE cycle_balance gauge
 cycle_balance 1234

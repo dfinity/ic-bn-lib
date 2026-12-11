@@ -6,8 +6,14 @@
 //! the caller inject arbitrary synthetic domain entries directly into stable storage,
 //! bypassing every validation `try_add_task` normally applies.
 
+use std::time::Duration;
+
 use candid::{CandidType, Principal};
-use ic_cdk::{api::instruction_counter, call::Call, update};
+use ic_cdk::{
+    api::{canister_version, instruction_counter},
+    call::Call,
+    update,
+};
 use ic_custom_domains_canister_api::{
     EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
     TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
@@ -19,8 +25,8 @@ use crate::{
     get_time_secs,
     metrics::export_metrics_as_http_response,
     state::{
-        CertificateEntry, DomainEntry, export_expiring_domains_as_http_response, with_state,
-        with_state_mut,
+        CanisterState, CertificateEntry, DomainEntry, export_expiring_domains_as_http_response,
+        with_state, with_state_mut,
     },
 };
 
@@ -36,6 +42,11 @@ pub enum BenchMethod {
     MetricsHttpRequest,
     /// What `http_request` runs for `/expired_domains`
     ExpiredDomainsHttpRequest,
+    /// `list_certificates_page_certified` from the given start key, with the given limit
+    /// (the default if none), without the data certificate (there's none in an update call)
+    ListCertificatesPageCertified(Option<String>, Option<u32>),
+    /// `get_certified_listing_state`, without the data certificate
+    CertifiedListingState,
 }
 
 /// Inserts `count` synthetic domain entries (keyed `bench-{start_index..start_index+count}.test`)
@@ -113,26 +124,151 @@ fn bench_seed_exhausted_domains(count: u64, start_index: u64, reason_len: u64) {
 #[update]
 fn bench_seed_certified_domain(name: String, expiring: bool) {
     let now = get_time_secs();
+    let validity = if expiring { 1_000 } else { 1_000_000_000 };
 
     with_state_mut(|state| {
-        let mut entry = DomainEntry::new(None, now);
-        entry.canister_id = Some(Principal::management_canister());
-        entry.not_before = Some(now.saturating_sub(1_000_000));
-        entry.not_after = Some(now + if expiring { 1_000 } else { 1_000_000_000 });
-        state.domains.insert(name.clone(), entry);
-        let cert = CertificateEntry {
-            enc_cert: vec![0xff; 8192],
-            enc_priv_key: vec![0xff; 512],
-        };
-        state.certificates.insert(name, cert);
+        seed_listed(state, name, now, validity, 8192, 512);
+        state.flush_listing(now);
     });
+}
+
+/// Inserts `count` registrations with a certificate and a canister (keyed
+/// `bench-listed-{start_index..start_index+count}.test`), with a certificate and a key of
+/// `cert_len` and `key_len` bytes, through the same path as task results, so that they are
+/// listed and certified. Listing each costs about 2.5M instructions (for 8.7 KB of blobs), so
+/// keep `count` within a few thousands per call.
+#[update]
+fn bench_seed_listed(count: u64, start_index: u64, cert_len: u64, key_len: u64) {
+    let now = get_time_secs();
+
+    with_state_mut(|state| {
+        for i in 0..count {
+            seed_listed(
+                state,
+                format!("bench-listed-{}.test", start_index + i),
+                now,
+                1_000_000_000,
+                cert_len as usize,
+                key_len as usize,
+            );
+        }
+        state.flush_listing(now);
+    });
+}
+
+/// Stores a registration that `list_certificates_page` lists, with blobs whose high-valued bytes
+/// CBOR encodes in two bytes each, like most bytes of a ciphertext
+fn seed_listed(
+    state: &mut CanisterState,
+    name: String,
+    now: u64,
+    validity: u64,
+    cert_len: usize,
+    key_len: usize,
+) {
+    let mut entry = DomainEntry::new(None, now);
+    entry.canister_id = Some(Principal::management_canister());
+    entry.not_before = Some(now.saturating_sub(1_000_000));
+    entry.not_after = Some(now + validity);
+    state.put_domain(name.clone(), entry);
+    state.put_certificate(
+        name,
+        CertificateEntry {
+            enc_cert: vec![0xff; cert_len],
+            enc_priv_key: vec![0xff; key_len],
+        },
+    );
+}
+
+/// Runs one step of building the certified tree (see `CanisterState::build_listing_step`), of
+/// at most `max_entries` entries, and returns the instructions it took and whether the build is
+/// complete. If `restart`, it starts the build anew first (which isn't measured), as after an
+/// upgrade, and if `migrate`, as after the first upgrade to a version that certifies the
+/// listing, which stores it for the first time.
+#[update]
+fn bench_listing_build_step(restart: bool, migrate: bool, max_entries: u64) -> (u64, bool) {
+    with_state_mut(|state| {
+        if restart {
+            // As `pre_upgrade` and `post_upgrade` do. Without the registry recorded by the
+            // former, the latter discards the stored listing, and the migration stores every
+            // entry anew, as when none is stored yet.
+            let version = canister_version();
+            if migrate {
+                state.listing_watermark.set(None);
+            } else {
+                state.save_listing_watermark(version);
+            }
+            state.start_listing_build(version + 1);
+        }
+
+        let start = instruction_counter();
+        let complete = state.build_listing_step(u64::MAX, max_entries as usize);
+        (instruction_counter() - start, complete)
+    })
+}
+
+/// Starts a rebuild of the listing, as `post_upgrade` does, but continued by timers of
+/// `max_entries` entries each, so that it spans many messages
+#[update]
+fn bench_start_listing_build(max_entries: u64) {
+    with_state_mut(|state| {
+        let version = canister_version();
+        state.save_listing_watermark(version);
+        state.start_listing_build(version + 1);
+    });
+    continue_listing_build(max_entries as usize);
+}
+
+fn continue_listing_build(max_entries: usize) {
+    if !with_state_mut(|state| {
+        state.record_timers_ran(crate::get_time_secs());
+        state.build_listing_step(u64::MAX, max_entries)
+    }) {
+        ic_cdk_timers::set_timer(Duration::ZERO, async move {
+            continue_listing_build(max_entries)
+        });
+    }
+}
+
+/// Whether a listing build is in progress, and the number of entries of the certified tree
+#[update]
+fn bench_listing_build_progress() -> (bool, u64) {
+    with_state(|state| {
+        (
+            state.listing_build.is_some(),
+            state.certified.iter().count() as u64,
+        )
+    })
+}
+
+/// The lowest and the highest version of the entries of the stored listing (see
+/// `ListingEntry`): a build that computes the listing from the registry sets them to the
+/// `last_change` of the build, while a rebuild from the stored listing keeps them
+#[update]
+fn bench_listing_versions() -> (u64, u64) {
+    with_state(|state| {
+        state.listing.values().fold((u64::MAX, 0), |(min, max), e| {
+            (min.min(e.version), max.max(e.version))
+        })
+    })
+}
+
+/// Number of listed registrations and size of the WASM heap, in bytes
+#[update]
+fn bench_listing_size() -> (u64, u64) {
+    #[cfg(target_family = "wasm")]
+    let heap = core::arch::wasm32::memory_size::<0>() as u64 * 65536;
+    #[cfg(not(target_family = "wasm"))]
+    let heap = 0;
+    (with_state(|state| state.listing.len()), heap)
 }
 
 /// Inserts `count` domain entries that `cleanup_stale_domains` has to remove. They are either
 /// never-issued entries whose registration has expired, like abandoned registrations (keyed
-/// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, entries whose
+/// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, listed entries whose
 /// certificate expired `EXPIRED_DOMAIN_EXPIRATION_TIME` ago, whose removal also deletes their
-/// stored certificate (keyed `bench-cert-expired-{start_index..start_index+count}.test`).
+/// stored certificate and their listing (keyed `bench-cert-expired-{start_index..start_index+count}.test`).
+/// Listing each takes ~2.5M instructions, so keep `count` within a few thousands then.
 #[update]
 fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
     let now = get_time_secs();
@@ -149,19 +285,22 @@ fn bench_seed_expired_domains(count: u64, start_index: u64, issued: bool) {
                 continue;
             }
 
+            // Listed (and certified), so that removing them updates the listing too
             let domain = format!("bench-cert-expired-{}.test", start_index + i);
             let mut entry = DomainEntry::new(None, created_at);
+            entry.canister_id = Some(Principal::management_canister());
             entry.not_before = Some(not_after.saturating_sub(1_000_000));
             entry.not_after = Some(not_after);
-            state.domains.insert(domain.clone(), entry);
+            state.put_domain(domain.clone(), entry);
             // Sized like an encrypted certificate chain and private key, with high-valued bytes,
             // which CBOR encodes in two bytes each like most bytes of a ciphertext
             let cert = CertificateEntry {
                 enc_cert: vec![0xff; 8192],
                 enc_priv_key: vec![0xff; 512],
             };
-            state.certificates.insert(domain, cert);
+            state.put_certificate(domain, cert);
         }
+        state.flush_listing(now);
     });
 }
 
@@ -213,6 +352,13 @@ fn bench_measure(method: BenchMethod) -> u64 {
         }
         BenchMethod::ExpiredDomainsHttpRequest => {
             let _ = export_expiring_domains_as_http_response(now);
+        }
+        BenchMethod::ListCertificatesPageCertified(start_key, limit) => {
+            let input = ListCertificatesPageInput { start_key, limit };
+            let _ = with_state(|state| state.list_certificates_page_certified(input, vec![]));
+        }
+        BenchMethod::CertifiedListingState => {
+            let _ = with_state(|state| state.certified_listing_state(vec![]));
         }
     }
 
