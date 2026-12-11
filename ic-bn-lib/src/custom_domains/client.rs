@@ -240,10 +240,12 @@ pub struct CanisterClient {
     /// certified queries: an older certificate that shows it serving them is a replay
     #[new(default)]
     certified_reads_absent_at: AtomicU64,
-    /// Time (ns since the epoch) of the first proof that the canister serves certified queries
-    /// again after a proof that it served none (e.g. it was upgraded again after a downgrade).
-    /// Data certificates must be at least as new: while it served none, replicas could certify
-    /// the certified data it kept (certified data outlives upgrades), newer than the absence.
+    /// Time (ns since the epoch) of the first proof this client got that the canister serves
+    /// certified queries, and of the first one after a proof that it served none (e.g. it was
+    /// upgraded again after a downgrade). Data certificates must be at least as new: while a
+    /// canister serves none, it keeps its certified data (certified data outlives upgrades), so
+    /// replicas could certify that old data at times newer than any absence this client saw,
+    /// or before it started.
     #[new(default)]
     certified_reads_enabled_at: AtomicU64,
     /// Time (ns since the epoch) until which plain queries may be used, see
@@ -480,10 +482,11 @@ impl CanisterClient {
             Ok(_) => {
                 self.check_newer_than_absence(time)?;
 
-                // Certified queries are served again since their absence (see
+                // The first proof, or the first since an absence (see
                 // `certified_reads_enabled_at`). Checked under `transitions`, by `check_read_mode`.
                 let absent = self.certified_reads_absent_at.load(Ordering::SeqCst);
-                if self.certified_reads_enabled_at.load(Ordering::SeqCst) < absent {
+                let enabled = self.certified_reads_enabled_at.load(Ordering::SeqCst);
+                if enabled == 0 || enabled < absent {
                     self.certified_reads_enabled_at
                         .store(time, Ordering::SeqCst);
                 }
@@ -657,7 +660,7 @@ impl CanisterClient {
             if time < enabled {
                 return Err(anyhow!(
                     "a certificate of {time} ns, older than the proof of {enabled} ns that \
-                     certified queries are served again: a replay"
+                     the canister serves certified queries: a replay"
                 ));
             }
 
@@ -1571,6 +1574,13 @@ mod test {
         }
     }
 
+    /// Age of the `read_state` certificates that show the metadata, served by default. The data
+    /// certificates of a `FakeCanister` are made when its replies are programmed, before the
+    /// client reads the metadata: in reality they are made after, and must not be older than it
+    /// (see `certified_reads_enabled_at`). Proofs of absence don't lag: they must be newer than
+    /// any data certificate seen before.
+    const METADATA_LAG: Duration = Duration::from_secs(10);
+
     // ic_agent's DER prefix for BLS12-381 public keys and its state-root domain separator
     // (not exported by the crate), needed to build certificates it accepts for update calls.
     const DER_PREFIX: &[u8; 37] = b"\x30\x81\x82\x30\x1d\x06\x0d\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x01\x02\x01\x06\x0c\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x02\x01\x03\x61\x00";
@@ -1737,10 +1747,16 @@ mod test {
                 return metadata.map_or_else(
                     || (StatusCode::BAD_REQUEST, "read_state is not mocked").into_response(),
                     |metadata| {
+                        // Proofs of presence lag (see `METADATA_LAG`)
+                        let lag = if metadata.is_some() {
+                            METADATA_LAG
+                        } else {
+                            Duration::ZERO
+                        };
                         read_state_reply(
                             Principal::from_text(&canister).unwrap(),
                             metadata,
-                            time.unwrap_or_else(now_ns),
+                            time.unwrap_or_else(|| now_ns() - lag.as_nanos() as u64),
                         )
                     },
                 );
@@ -3301,6 +3317,9 @@ mod test {
         // meantime: the download is discarded, as a replica could have forged its pages since
         program_slow_plain_download(&mock, &client, 557);
         mock.metadata(Some(Some(b"1")));
+        mock.metadata_time(Some(
+            client.certified_reads_absent_at.load(Ordering::SeqCst) + 1,
+        ));
         let err = client.refresh(false).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("expired during the download"),
@@ -3534,7 +3553,7 @@ mod test {
         }
         let err = client.refresh(true).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("served again: a replay"),
+            format!("{err:#}").contains(": a replay"),
             "unexpected error: {err:#}"
         );
         assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
@@ -3546,6 +3565,43 @@ mod test {
         client.refresh(false).await.unwrap();
         assert_eq!(client.read_mode(), ReadMode::Certified);
         assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_client_takes_no_certificate_older_than_its_first_proof() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(Some(b"1")));
+        let proof = now_ns();
+        mock.metadata_time(Some(proof));
+
+        // A replica replays a certificate of the certified data that the canister kept during a
+        // downgrade, made before it was upgraded again: before the proof, but recent enough
+        let mut replayed = FakeCanister::new(DOMAINS, 500);
+        replayed.certificate_time = Some(proof - 1_000_000_000);
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<_, CertifiedListingError>(
+                "get_certified_listing_state",
+                Ok(replayed.state()),
+            );
+        }
+        let client = mock.client(Arc::new(PrefixCipher));
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains(": a replay"),
+            "unexpected error: {err:#}"
+        );
+        assert!(cached_certs(&client).is_empty());
+
+        // Certificates as new as the proof are taken
+        let mut upgraded = FakeCanister::new(&[DOMAINS, &["d.example.com"]].concat(), 600);
+        upgraded.certificate_time = Some(proof);
+        upgraded.program(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::Certified);
+        assert_eq!(
+            cached_certs(&client),
+            certs_of(&[DOMAINS, &["d.example.com"]].concat())
+        );
     }
 
     #[tokio::test]
