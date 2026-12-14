@@ -268,7 +268,8 @@ impl CertificatesPage {
 pub struct ListCertificatesPageInput {
     /// Optional starting point for pagination (domain name to start from)
     pub start_key: Option<String>,
-    /// Maximum number of items to return per page
+    /// Maximum number of items to return per page. A page may hold fewer, so that it fits in
+    /// a reply: follow `next_key` until it's `None`.
     pub limit: Option<u32>,
 }
 
