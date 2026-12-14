@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use candid::{CandidType, Decode, Deserialize, Encode, Principal};
+use candid::{CandidType, Deserialize, Encode, Principal, de::DecoderConfig};
 use derive_new::new;
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
@@ -1034,7 +1034,7 @@ impl CanisterClient {
                 RepositoryError::InternalError(anyhow!("Canister query {method} failed: {err}"))
             })?;
 
-        let response = Decode!(&result, Result<R, E>).map_err(|err| {
+        let response = decode_reply::<Result<R, E>>(&result).map_err(|err| {
             RepositoryError::InternalError(anyhow!("Failed to decode {method} response: {err}"))
         })?;
 
@@ -1072,7 +1072,7 @@ impl CanisterClient {
                 RepositoryError::InternalError(anyhow!("Canister update {method} failed: {err}"))
             })?;
 
-        let response = Decode!(&result, Result<R, E>).map_err(|err| {
+        let response = decode_reply::<Result<R, E>>(&result).map_err(|err| {
             RepositoryError::InternalError(anyhow!("Failed to decode {method} response: {err}"))
         })?;
 
@@ -1085,6 +1085,37 @@ impl CanisterClient {
             })
         })
     }
+}
+
+/// The largest reply a canister can send: a query reply is at most 3 MiB, an update reply less
+const MAX_REPLY_BYTES: usize = 3 * 1024 * 1024;
+/// Limit on the work spent skipping data that the client doesn't decode (e.g. extra fields).
+/// Fields that a newer canister adds to a reply must cost less than this in total, or clients
+/// without them reject the reply: e.g. a 32-byte hash on each of `MAX_PAGE_LIMIT` registrations
+/// fits (see `newer_replies_with_small_extra_fields_decode`).
+const REPLY_SKIPPING_QUOTA: usize = 100_000;
+/// Limit on the Candid decoding work for one reply. A legit reply costs at most about 4 times
+/// its byte length, as each byte of a blob costs 4 (see `legit_replies_fit_the_decoding_quota`):
+/// this leaves twice that, plus the cost of skipped data, which counts 50 times here.
+const REPLY_DECODING_QUOTA: usize = 8 * MAX_REPLY_BYTES + 50 * REPLY_SKIPPING_QUOTA;
+
+/// Decodes a canister reply with bounded decoding work.
+///
+/// A query reply comes from a single replica and is decoded before its certificate (if any)
+/// can be checked. Plain `Decode!` applies no quota, so a few bytes could then demand
+/// an unbounded amount of work (e.g. a huge `vec null` in an extra field) and block the client.
+fn decode_reply<R>(bytes: &[u8]) -> Result<R, candid::Error>
+where
+    R: CandidType + for<'de> Deserialize<'de>,
+{
+    let mut config = DecoderConfig::new();
+    config
+        .set_decoding_quota(REPLY_DECODING_QUOTA)
+        .set_skipping_quota(REPLY_SKIPPING_QUOTA)
+        // Don't hex-dump the whole reply into the error
+        .set_full_error_message(false);
+
+    candid::decode_one_with_config(bytes, &config)
 }
 
 #[async_trait]
@@ -1384,10 +1415,12 @@ mod test {
         response::{IntoResponse, Response},
     };
     use axum_server::tls_rustls::RustlsConfig;
+    use candid::{Decode, de::IDLDeserialize};
     use fqdn::fqdn;
     use ic_custom_domains_canister_api::{
-        RegisteredDomain as RegisteredDomainApi, RegistrationStatus as RegistrationStatusApi,
-        TaskKind as TaskKindApi, TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi,
+        MAX_DOMAIN_LEN, RegisteredDomain as RegisteredDomainApi,
+        RegistrationStatus as RegistrationStatusApi, TaskKind as TaskKindApi,
+        TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi,
     };
     use ic_transport_types::{
         Envelope, EnvelopeContent, QueryResponse, RejectCode, RejectResponse, ReplyResponse,
@@ -1954,6 +1987,203 @@ mod test {
             format!("{client:?}"),
             format!("CanisterClient({CANISTER_ID})")
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Reply decoding
+    // ---------------------------------------------------------------------------------------
+
+    /// What decoding the reply costs (see `DecoderConfig::set_decoding_quota`)
+    fn decoding_cost<R: CandidType + for<'de> Deserialize<'de>>(bytes: &[u8]) -> (usize, usize) {
+        let mut config = DecoderConfig::new();
+        config
+            .set_decoding_quota(usize::MAX)
+            .set_skipping_quota(usize::MAX);
+        let mut de = IDLDeserialize::new_with_config(bytes, &config).unwrap();
+        de.get_value::<R>().unwrap();
+        de.done().unwrap();
+        let cost = de.get_config().compute_cost(&config);
+        (cost.decoding_quota.unwrap(), cost.skipping_quota.unwrap())
+    }
+
+    /// `count` registrations with the longest domains, with `blob_bytes` of blobs in total
+    fn largest_items(count: usize, blob_bytes: usize) -> Vec<RegisteredDomainApi> {
+        let blob = blob_bytes / count / 2;
+        (0..count)
+            .map(|i| RegisteredDomainApi {
+                domain: format!("{i:04}{}", "a".repeat(MAX_DOMAIN_LEN - 4)),
+                canister_id: principal!(CANISTER_ID),
+                enc_cert: vec![1; blob],
+                enc_priv_key: vec![2; blob],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn legit_replies_fit_the_decoding_quota() {
+        // The certificate and witness of a certified page: real ones are smaller
+        const PROOF_BYTES: usize = 128 * 1024;
+
+        let mut costs = vec![];
+        for count in [1, MAX_PAGE_LIMIT as usize] {
+            let blob_bytes =
+                MAX_REPLY_BYTES - 2 * PROOF_BYTES - (count + 1) * (MAX_DOMAIN_LEN + 128);
+
+            let plain = Encode!(&Ok::<_, ListCertificatesPageError>(CertificatesPage {
+                items: largest_items(count, blob_bytes + 2 * PROOF_BYTES),
+                next_key: Some("a".repeat(MAX_DOMAIN_LEN)),
+            }))
+            .unwrap();
+            assert!(plain.len() <= MAX_REPLY_BYTES, "{}", plain.len());
+            costs.push((
+                plain.len(),
+                decoding_cost::<Result<CertificatesPage, ListCertificatesPageError>>(&plain),
+            ));
+
+            let certified = Encode!(&Ok::<_, CertifiedListingError>(CertifiedCertificatesPage {
+                items: largest_items(count, blob_bytes),
+                next_key: Some("a".repeat(MAX_DOMAIN_LEN)),
+                last_change: u64::MAX,
+                certificate: vec![3; PROOF_BYTES],
+                witness: vec![4; PROOF_BYTES],
+            }))
+            .unwrap();
+            assert!(certified.len() <= MAX_REPLY_BYTES, "{}", certified.len());
+            costs.push((
+                certified.len(),
+                decoding_cost::<Result<CertifiedCertificatesPage, CertifiedListingError>>(
+                    &certified,
+                ),
+            ));
+        }
+
+        for (len, (decoding, skipping)) in costs {
+            assert_eq!(skipping, 0);
+            assert!(
+                decoding <= 4 * MAX_REPLY_BYTES,
+                "a reply of {len} bytes costs {decoding}"
+            );
+            // With room for skipped fields, and headroom
+            assert!(2 * decoding + 50 * REPLY_SKIPPING_QUOTA <= REPLY_DECODING_QUOTA);
+        }
+    }
+
+    #[test]
+    fn newer_replies_with_small_extra_fields_decode() {
+        #[derive(CandidType, Deserialize)]
+        struct NewerRegisteredDomain {
+            domain: String,
+            canister_id: Principal,
+            enc_cert: Vec<u8>,
+            enc_priv_key: Vec<u8>,
+            hash: Option<Vec<u8>>,
+        }
+        #[derive(CandidType, Deserialize)]
+        struct NewerPage {
+            items: Vec<NewerRegisteredDomain>,
+            next_key: Option<String>,
+            last_change: u64,
+            certificate: Vec<u8>,
+            witness: Vec<u8>,
+            version: Option<u64>,
+        }
+
+        let page = NewerPage {
+            items: largest_items(MAX_PAGE_LIMIT as usize, 1_000_000)
+                .into_iter()
+                .map(|x| NewerRegisteredDomain {
+                    domain: x.domain,
+                    canister_id: x.canister_id,
+                    enc_cert: x.enc_cert,
+                    enc_priv_key: x.enc_priv_key,
+                    hash: Some(vec![5; 32]),
+                })
+                .collect(),
+            next_key: None,
+            last_change: 1,
+            certificate: vec![3; 1000],
+            witness: vec![4; 1000],
+            version: Some(1),
+        };
+        let reply = Encode!(&Ok::<_, CertifiedListingError>(page)).unwrap();
+
+        let (_, skipping) =
+            decoding_cost::<Result<CertifiedCertificatesPage, CertifiedListingError>>(&reply);
+        assert!(
+            skipping > 0 && skipping <= REPLY_SKIPPING_QUOTA,
+            "{skipping}"
+        );
+
+        let page = decode_reply::<Result<CertifiedCertificatesPage, CertifiedListingError>>(&reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.items.len(), MAX_PAGE_LIMIT as usize);
+    }
+
+    /// A reply of a valid certified state with an extra field: a `vec null` of `len` elements,
+    /// which takes no bytes but `len` steps to decode
+    fn state_with_vec_null(len: u64) -> Vec<u8> {
+        #[derive(CandidType)]
+        struct Crafted {
+            last_change: u64,
+            certificate: Vec<u8>,
+            witness: Vec<u8>,
+            padding: Vec<()>,
+        }
+
+        let state = FakeCanister::new(DOMAINS, 1).state();
+        let encode = |len: usize| {
+            let crafted = Crafted {
+                last_change: state.last_change,
+                certificate: state.certificate.clone(),
+                witness: state.witness.clone(),
+                padding: vec![(); len],
+            };
+            Encode!(&Ok::<_, CertifiedListingError>(crafted)).unwrap()
+        };
+
+        // Encodings of one and two elements differ only in the length (a single LEB128 byte):
+        // replace it with `len`
+        let (one, two) = (encode(1), encode(2));
+        let diff = (0..one.len())
+            .filter(|&i| one[i] != two[i])
+            .collect::<Vec<_>>();
+        assert_eq!((diff.len(), one.len()), (1, two.len()));
+
+        let mut reply = one[..diff[0]].to_vec();
+        reply.extend_from_slice(&leb128(len));
+        reply.extend_from_slice(&one[diff[0] + 1..]);
+        reply
+    }
+
+    #[test]
+    fn replies_that_take_unbounded_work_to_decode_are_rejected() {
+        let reply = state_with_vec_null(1 << 50);
+
+        // Without a quota, this would take days: fail rather than hang if it doesn't stop
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                decode_reply::<Result<CertifiedListingState, CertifiedListingError>>(&reply)
+                    .map(|_| ()),
+            );
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("decoding didn't stop")
+            .unwrap_err();
+        // The cause shows only in the debug form
+        assert!(
+            format!("{err:?}").contains("cost exceeds the limit"),
+            "{err:?}"
+        );
+
+        // A few elements decode
+        decode_reply::<Result<CertifiedListingState, CertifiedListingError>>(&state_with_vec_null(
+            1000,
+        ))
+        .unwrap()
+        .unwrap();
     }
 
     // ---------------------------------------------------------------------------------------
@@ -3098,6 +3328,27 @@ mod test {
         assert_eq!(count(&mock, "list_certificates_page_certified"), 2);
         // The metadata is not checked again once certified queries were found
         assert_eq!(count(&mock, "read_state"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_certified_state_too_costly_to_decode_is_retried() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        let client = certified_client(&mock, &canister).await;
+        let before = count(&mock, "get_certified_listing_state");
+
+        // A reply that would take unbounded work to decode (from a malicious replica), then
+        // a valid one
+        mock.push(
+            "get_certified_listing_state",
+            Reply::Candid(state_with_vec_null(1 << 50)),
+        );
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
+        assert_eq!(
+            client.get_certified_state().await.unwrap(),
+            (500, canister.root())
+        );
+        assert_eq!(count(&mock, "get_certified_listing_state"), before + 2);
     }
 
     #[tokio::test]
