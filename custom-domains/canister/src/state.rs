@@ -382,7 +382,8 @@ const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
 /// and not with an ingress message (at most 2 MiB): by an authorized canister on the same
 /// subnet, whose calls may carry up to 10 MiB. No query could return it, so listing it would
 /// make every full download fail. It stays registered, unlisted, until its renewal replaces
-/// its certificate with one within `MAX_CERTIFICATE_BYTES`.
+/// its certificate with one within `MAX_CERTIFICATE_BYTES` (its tasks leave the certificate
+/// out, see `fetch_next_task`).
 const MAX_LISTED_RECORD_BYTES: usize = 3 * 1024 * 1024 - 128 * 1024;
 
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
@@ -830,7 +831,16 @@ impl CanisterState {
                 domain_entry.last_task_id = task_id;
                 self.put_domain(domain.clone(), domain_entry.clone());
 
-                let enc_cert = self.certificates.get(&domain).map(|cert| cert.enc_cert);
+                // The current certificate, for the worker to revoke once it's replaced. One
+                // over `MAX_CERTIFICATE_BYTES` (stored before it was enforced, and not a real
+                // certificate) is left out: one over 2 MiB would make the reply too large for
+                // an update call, so every fetch would fail with this task first in line, and
+                // the renewal that replaces it (see `MAX_LISTED_RECORD_BYTES`) never come.
+                let enc_cert = self
+                    .certificates
+                    .get(&domain)
+                    .map(|cert| cert.enc_cert)
+                    .filter(|enc_cert| enc_cert.len() <= MAX_CERTIFICATE_BYTES);
 
                 Ok(Some(ScheduledTask::new(
                     domain_entry.task.unwrap(),
@@ -7826,6 +7836,89 @@ mod tests {
             assert!(state.domains.contains_key(&domain.to_string()));
             assert!(state.certificates.contains_key(&domain.to_string()));
         }
+    }
+
+    #[test]
+    fn test_tasks_leave_out_certificates_over_the_limit() {
+        // Stored before `MAX_CERTIFICATE_BYTES` was enforced: a certificate over it isn't sent
+        // with the domain's tasks, as it could make the reply too large. So the renewal of one
+        // too large to be listed can replace it, and the registration is listed again.
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let now = 1_000;
+        let not_after = now + 90 * 24 * 3600;
+
+        let sizes = [
+            ("a.com", MAX_CERTIFICATE_BYTES),
+            ("b.com", MAX_CERTIFICATE_BYTES + 1),
+            ("c.com", 3 * 1024 * 1024),
+        ];
+        for (domain, size) in sizes {
+            let mut entry = DomainEntry::new(None, now);
+            entry.canister_id = Some(Principal::management_canister());
+            entry.not_before = Some(now);
+            entry.not_after = Some(not_after);
+            state.put_domain(domain.to_string(), entry);
+            state.put_certificate(
+                domain.to_string(),
+                CertificateEntry {
+                    enc_cert: vec![1; size],
+                    enc_priv_key: vec![2; 100],
+                },
+            );
+        }
+        state.flush_listing(now);
+        assert_eq!(
+            certified_pages(&state),
+            [page(&["a.com"], Some("b.com")), page(&["b.com"], None),]
+        );
+
+        // Their renewals are due
+        let later = not_after - 24 * 3600;
+        let mut tasks = (0..sizes.len())
+            .map(|_| state.fetch_next_task(later).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        tasks.sort_by(|a, b| a.domain.cmp(&b.domain));
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|t| (t.domain.as_str(), t.kind, t.enc_cert.as_ref().map(Vec::len)))
+                .collect::<Vec<_>>(),
+            [
+                ("a.com", TaskKind::Renew, Some(MAX_CERTIFICATE_BYTES)),
+                ("b.com", TaskKind::Renew, None),
+                ("c.com", TaskKind::Renew, None),
+            ]
+        );
+
+        // The renewal of the one too large to be listed lists it again
+        let task = &tasks[2];
+        state
+            .submit_task_result(
+                TaskResult {
+                    domain: task.domain.clone(),
+                    outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                        canister_id: Principal::management_canister(),
+                        enc_cert: vec![3; 1000],
+                        enc_priv_key: vec![4; 100],
+                        not_before: later,
+                        not_after: later + 90 * 24 * 3600,
+                    })),
+                    task_id: task.id,
+                    task_kind: task.kind,
+                    duration_secs: 1,
+                },
+                later,
+            )
+            .unwrap();
+        assert_eq!(
+            certified_pages(&state),
+            [
+                page(&["a.com"], Some("b.com")),
+                page(&["b.com", "c.com"], None),
+            ]
+        );
+        check_listing(&state);
     }
 
     #[test]

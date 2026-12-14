@@ -126,6 +126,9 @@ pub struct ScheduledTask {
     pub kind: TaskKind,
     pub domain: String,
     pub id: TaskId,
+    /// The domain's current certificate, if any, for the worker to revoke once it's replaced
+    /// or deleted. Left out if it's over `MAX_CERTIFICATE_BYTES`, as stored before that was
+    /// enforced: it could make the reply too large.
     pub enc_cert: Option<Vec<u8>>,
     // Whether to also include a `*.domain` wildcard SAN in the certificate
     pub wildcard: Option<bool>,
