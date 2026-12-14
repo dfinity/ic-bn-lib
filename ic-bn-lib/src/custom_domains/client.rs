@@ -3550,15 +3550,18 @@ mod test {
         // A (valid) proof of certified queries from before the downgrade is a replay
         mock.metadata(Some(Some(b"1")));
         mock.metadata_time(Some(absent - 5_000_000_000));
+        let states = count(&mock, "get_certified_listing_state");
         let err = client.refresh(true).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("a replay"),
+            format!("{err:#}").contains("their absence was already certified"),
             "unexpected error: {err:#}"
         );
+        assert_eq!(count(&mock, "get_certified_listing_state"), states);
         assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
 
-        // And so is certified data of from before it, as the canister keeps it
-        mock.metadata_time(None);
+        // And so is certified data of from before it, as the canister keeps it, even with a
+        // newer proof
+        mock.metadata_time(Some(absent + 1));
         let mut stale = FakeCanister::new(DOMAINS, 500);
         stale.certificate_age = Duration::from_secs(10);
         for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
@@ -3569,8 +3572,13 @@ mod test {
         }
         let err = client.refresh(false).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("a replay"),
+            format!("{err:#}").contains("their absence was already certified"),
             "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            count(&mock, "get_certified_listing_state"),
+            states + CERTIFIED_QUERY_ATTEMPTS,
+            "the data certificates are checked"
         );
         assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
     }
@@ -3736,7 +3744,7 @@ mod test {
         }
         let err = client.refresh(true).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains(": a replay"),
+            format!("{err:#}").contains("older than the proof of"),
             "unexpected error: {err:#}"
         );
         assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
@@ -3770,7 +3778,7 @@ mod test {
         let client = mock.client(Arc::new(PrefixCipher));
         let err = client.refresh(false).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains(": a replay"),
+            format!("{err:#}").contains("older than the proof of"),
             "unexpected error: {err:#}"
         );
         assert!(cached_certs(&client).is_empty());
@@ -3926,7 +3934,7 @@ mod test {
 
         let err = client.refresh(false).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("a replay"),
+            format!("{err:#}").contains("but certified queries were already seen"),
             "unexpected error: {err:#}"
         );
         assert_eq!(client.read_mode(), ReadMode::Unknown);
