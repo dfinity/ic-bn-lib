@@ -1567,7 +1567,9 @@ impl CanisterState {
     /// Brings the listing and the certified tree up to date with the registrations changed
     /// since the last call (see `put_domain` & co), and if any of them changed, advances
     /// `last_change` once and records it as their version. Runs at the end of every method
-    /// that changes the registry, so that `last_change` changes exactly when the listing does.
+    /// that changes the registry, so that every change of the listing advances `last_change`.
+    /// Besides, only an upgrade that has to compute the listing anew advances it (see
+    /// `start_listing_build`), and only `init_last_change` sets it on an install.
     pub fn flush_listing(&mut self, now: UtcTimestamp) {
         let changed: Vec<(String, Option<[u8; 32]>, bool)> = std::mem::take(&mut self.dirty)
             .into_iter()
@@ -7021,7 +7023,8 @@ mod tests {
                 let after_change = *state.last_change.get();
                 let changed = leaves(&before) != leaves(&after);
 
-                // `last_change` moves exactly when the listing does, and versions its changes
+                // Without upgrades, `last_change` moves exactly when the listing does, and
+                // versions its changes
                 assert_eq!(
                     after_change != before_change,
                     changed,
