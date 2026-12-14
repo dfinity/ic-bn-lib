@@ -297,11 +297,13 @@ pub struct RegisteredDomain {
 #[derive(CandidType, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
 pub struct CertifiedListingState {
     /// Time of the last change of the listed registrations (as `get_last_change_time` returns).
-    /// Every change of the listed registrations advances it, and so does an upgrade that has
-    /// to compute the listing anew (e.g. after a downgrade), past any value published before,
-    /// whether or not the listing changed. A fresh install starts it at the install time. Only
-    /// a reinstall or a loaded snapshot can set it back: to the install time, or to the value
-    /// in the snapshot.
+    /// A version that serves certified queries advances it on every change of the listed
+    /// registrations, and on an upgrade that has to compute the listing anew (e.g. after a
+    /// downgrade), whether or not the listing changed: then past any value published before, as
+    /// a version without certified queries may have changed registrations without advancing
+    /// it, or set it back. A fresh install starts it at the install time. So the certified
+    /// states only show it growing, except across a reinstall or a loaded snapshot, which can
+    /// set it back: to the install time, or to the value in the snapshot.
     pub last_change: UtcTimestamp,
     /// IC data certificate (CBOR) of the canister's certified data
     pub certificate: Vec<u8>,

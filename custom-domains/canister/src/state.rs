@@ -371,17 +371,18 @@ pub struct ListingBuild {
 /// 3 MiB a query reply may take, as the rest of it (the data certificate, the witness's two
 /// boundary labels, which are names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes)
 /// takes a few KB. Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in
-/// a page. One accepted before may not, and then takes a page alone, which still fits in a
-/// reply: its certificate and key came in a single ingress message, of at most 2 MiB (unless
-/// too large for any reply, see `MAX_LISTED_RECORD_BYTES`).
+/// a page. One accepted before may not: then it takes a page alone, which still fits in a
+/// reply, unless the registration is too large for any reply, and then it isn't listed (see
+/// `MAX_LISTED_RECORD_BYTES`).
 const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
 
 /// Largest registration (see `certified_record_size`) that's listed: one that takes a certified
 /// page alone must still fit in a query reply (at most 3 MiB), with the data certificate and the
 /// witness. A larger one can only have been stored before `MAX_CERTIFICATE_BYTES` was enforced,
-/// by an authorized canister (inter-canister calls carry up to 10 MiB): no query could return
-/// it, so listing it would make every full download fail. It stays registered, unlisted, until
-/// its renewal replaces its certificate with one within `MAX_CERTIFICATE_BYTES`.
+/// and not with an ingress message (at most 2 MiB): by an authorized canister on the same
+/// subnet, whose calls may carry up to 10 MiB. No query could return it, so listing it would
+/// make every full download fail. It stays registered, unlisted, until its renewal replaces
+/// its certificate with one within `MAX_CERTIFICATE_BYTES`.
 const MAX_LISTED_RECORD_BYTES: usize = 3 * 1024 * 1024 - 128 * 1024;
 
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
@@ -7775,9 +7776,9 @@ mod tests {
 
     #[test]
     fn test_certificates_accepted_before_the_limit_are_still_listed() {
-        // As accepted before `MAX_CERTIFICATE_BYTES` was enforced, up to the 2 MiB of an ingress
-        // message: one that doesn't fit in a page with others takes a page alone, which still
-        // fits in a reply (see `certified_pages`)
+        // As accepted before `MAX_CERTIFICATE_BYTES` was enforced, e.g. up to the 2 MiB of an
+        // ingress message: one that doesn't fit in a page with others takes a page alone, which
+        // still fits in a reply (see `certified_pages`)
         let min = certified_record_size("a.com".len(), 1, 0);
         let over = certified_record_size("b.com".len(), MAX_CERTIFICATE_BYTES + 1, 0);
         let ingress = certified_record_size("c.com".len(), 2 * 1024 * 1024 - 1024, 0);
