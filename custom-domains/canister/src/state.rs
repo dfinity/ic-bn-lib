@@ -372,8 +372,17 @@ pub struct ListingBuild {
 /// boundary labels, which are names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes)
 /// takes a few KB. Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in
 /// a page. One accepted before may not, and then takes a page alone, which still fits in a
-/// reply: its certificate and key came in a single ingress message, of at most 2 MiB.
+/// reply: its certificate and key came in a single ingress message, of at most 2 MiB (unless
+/// too large for any reply, see `MAX_LISTED_RECORD_BYTES`).
 const MAX_CERTIFIED_PAGE_BYTES: usize = 1_500_000;
+
+/// Largest registration (see `certified_record_size`) that's listed: one that takes a certified
+/// page alone must still fit in a query reply (at most 3 MiB), with the data certificate and the
+/// witness. A larger one can only have been stored before `MAX_CERTIFICATE_BYTES` was enforced,
+/// by an authorized canister (inter-canister calls carry up to 10 MiB): no query could return
+/// it, so listing it would make every full download fail. It stays registered, unlisted, until
+/// its renewal replaces its certificate with one within `MAX_CERTIFICATE_BYTES`.
+const MAX_LISTED_RECORD_BYTES: usize = 3 * 1024 * 1024 - 128 * 1024;
 
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
 /// its canister ID (up to 29 bytes), its leaf in the witness (a 32-byte hash) and the Candid
@@ -1916,6 +1925,9 @@ impl CanisterState {
                 let Some(cert_entry) = self.certificates.get(domain) else {
                     continue;
                 };
+                if !fits_in_a_reply(domain, &cert_entry) {
+                    continue;
+                }
 
                 registered_domains.push(RegisteredDomain {
                     domain: domain.clone(),
@@ -2003,6 +2015,13 @@ fn leaf_of(
     let canister_id = entry.canister_id?;
     entry.not_after?;
     let certificate = certificate?;
+    if !fits_in_a_reply(domain, certificate) {
+        #[cfg(target_family = "wasm")]
+        ic_cdk::println!(
+            "not listing {domain}: its certificate and key are too large for a query reply"
+        );
+        return None;
+    }
 
     Some(leaf_hash(
         domain,
@@ -2010,6 +2029,16 @@ fn leaf_of(
         &certificate.enc_cert,
         &certificate.enc_priv_key,
     ))
+}
+
+/// Whether the registration of `domain` with `certificate` fits in a query reply, alone in a
+/// certified page (see `MAX_LISTED_RECORD_BYTES`)
+fn fits_in_a_reply(domain: &str, certificate: &CertificateEntry) -> bool {
+    certified_record_size(
+        domain.len(),
+        certificate.enc_cert.len(),
+        certificate.enc_priv_key.len(),
+    ) <= MAX_LISTED_RECORD_BYTES
 }
 
 /// Up to `n` keys of `map` from `from` (inclusive) on
@@ -7765,6 +7794,34 @@ mod tests {
             ]
         );
         check_listing(&state);
+    }
+
+    #[test]
+    fn test_registrations_too_large_for_a_reply_are_not_listed() {
+        // Stored before `MAX_CERTIFICATE_BYTES` was enforced, by an authorized canister: one
+        // too large for any reply isn't listed (in any listing), but stays registered
+        let min = certified_record_size("a.com".len(), 1, 0);
+        let state = state_with_sized_registrations(&[
+            ("a.com", min),
+            ("b.com", MAX_LISTED_RECORD_BYTES),
+            ("c.com", MAX_LISTED_RECORD_BYTES + 1),
+            ("d.com", 10 * 1024 * 1024),
+            ("e.com", min),
+        ]);
+
+        assert_eq!(
+            certified_pages(&state),
+            [
+                page(&["a.com"], Some("b.com")),
+                page(&["b.com"], Some("e.com")),
+                page(&["e.com"], None),
+            ]
+        );
+        check_listing(&state);
+        for domain in ["c.com", "d.com"] {
+            assert!(state.domains.contains_key(&domain.to_string()));
+            assert!(state.certificates.contains_key(&domain.to_string()));
+        }
     }
 
     #[test]

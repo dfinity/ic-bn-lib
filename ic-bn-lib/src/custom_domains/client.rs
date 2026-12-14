@@ -116,6 +116,13 @@ const MAX_REGISTRATIONS: usize = 1_000_000;
 #[cfg(test)]
 const MAX_REGISTRATIONS: usize = 1_000;
 
+/// Upper bound on the registrations of a certified download whose pages came from different
+/// states (see `all_registrations_certified`): together, they can hold more than any single
+/// state, by the changes made during the download (e.g. a registration removed from a page
+/// already downloaded, and another added to a page to come). Each page is still verified, so
+/// only genuine changes add up to it.
+const MAX_MIXED_STATE_REGISTRATIONS: usize = 2 * MAX_REGISTRATIONS;
+
 /// Associated data names binding an encrypted blob to its role in a record
 const FIELD_CERT: &str = "cert";
 const FIELD_PRIV_KEY: &str = "priv_key";
@@ -818,7 +825,7 @@ impl CanisterClient {
             // to its next key, which is after the start key: so the download moves forward
             // through them, with at most a page per registration and a last one. Pages are cut
             // by size too, so a big registry may take more than `MAX_PAGES`.
-            for _ in 0..=MAX_REGISTRATIONS {
+            for _ in 0..=MAX_MIXED_STATE_REGISTRATIONS {
                 let (page, root) = self.get_certified_page(start_key.clone(), min).await?;
                 min = min.max(page.last_change);
 
@@ -833,10 +840,13 @@ impl CanisterClient {
                 }
                 state = Some(page_state);
 
-                if registrations.len() + page.items.len() > MAX_REGISTRATIONS {
-                    return Err(anyhow!(
-                        "Too many registrations (more than {MAX_REGISTRATIONS})"
-                    ));
+                let max = if consistent {
+                    MAX_REGISTRATIONS
+                } else {
+                    MAX_MIXED_STATE_REGISTRATIONS
+                };
+                if registrations.len() + page.items.len() > max {
+                    return Err(anyhow!("Too many registrations (more than {max})"));
                 }
 
                 for reg in page.items {
@@ -863,7 +873,7 @@ impl CanisterClient {
 
             return Err(anyhow!(
                 "Too many pages of registrations (more than {})",
-                MAX_REGISTRATIONS + 1
+                MAX_MIXED_STATE_REGISTRATIONS + 1
             ));
         }
 
@@ -4116,5 +4126,57 @@ mod test {
             "unexpected error: {err:#}"
         );
         assert!(cached_certs(&client).is_empty());
+    }
+
+    #[tokio::test]
+    async fn downloads_across_states_may_hold_more_than_any_state() {
+        // States of 500 to 800, each of `MAX_REGISTRATIONS`: each removes the first registration
+        // of the one before, and adds another at the end
+        let base = (0..MAX_REGISTRATIONS)
+            .map(|i| format!("d{i:05}.example.com"))
+            .collect::<Vec<_>>();
+        let states = (0..=CERTIFIED_DOWNLOAD_ATTEMPTS)
+            .map(|i| {
+                let added = (0..i).map(|j| {
+                    format!(
+                        "d{:05}{}.example.com",
+                        MAX_REGISTRATIONS - 1,
+                        (b'a' + j as u8) as char
+                    )
+                });
+                let names = base[i..].iter().cloned().chain(added).collect::<Vec<_>>();
+                assert_eq!(names.len(), MAX_REGISTRATIONS);
+                let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+                let mut canister = FakeCanister::new(&names, 500 + 100 * i as u64);
+                canister.page_size = 600;
+                canister
+            })
+            .collect::<Vec<_>>();
+
+        // Every download sees a change between its two pages: the first from a state, which
+        // has the registration that the second, from the next state, doesn't
+        let mock = Mock::start().await;
+        mock.metadata(Some(Some(b"1")));
+        mock.reply::<_, CertifiedListingError>(
+            "get_certified_listing_state",
+            Ok(states[0].state()),
+        );
+        for (i, pair) in states.windows(2).enumerate() {
+            let next_key = format!("d{:05}.example.com", 600 + i);
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[0].page(None)),
+            );
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[1].page(Some(&next_key))),
+            );
+        }
+
+        // The last download holds one more registration than any state, and is taken
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        assert_eq!(cached_certs(&client).len(), MAX_REGISTRATIONS + 1);
+        assert!(client.certified_root.load().is_none());
     }
 }
