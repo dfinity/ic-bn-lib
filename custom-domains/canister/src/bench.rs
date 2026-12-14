@@ -43,9 +43,10 @@ pub enum BenchMethod {
     /// What `http_request` runs for `/expired_domains`
     ExpiredDomainsHttpRequest,
     /// `list_certificates_page_certified` from the given start key, with the given limit
-    /// (the default if none), without the data certificate (there's none in an update call)
+    /// (the default if none), and the encoding of its reply, with a stand-in for the data
+    /// certificate (see `BENCH_DATA_CERTIFICATE_LEN`)
     ListCertificatesPageCertified(Option<String>, Option<u32>),
-    /// `get_certified_listing_state`, without the data certificate
+    /// `get_certified_listing_state` and the encoding of its reply, as above
     CertifiedListingState,
 }
 
@@ -320,6 +321,10 @@ fn bench_domain_count() -> u64 {
     with_state(|state| state.domains.len())
 }
 
+/// Size of the stand-in for the data certificate of a certified query's reply (there's none in
+/// an update call): more than a mainnet one with its subnet delegation takes
+const BENCH_DATA_CERTIFICATE_LEN: usize = 8 * 1024;
+
 /// Runs `method` once against the current state and returns the number of WASM instructions
 /// it consumed (via `ic_cdk::api::instruction_counter`), isolated from the seeding cost above.
 #[update]
@@ -355,10 +360,15 @@ fn bench_measure(method: BenchMethod) -> u64 {
         }
         BenchMethod::ListCertificatesPageCertified(start_key, limit) => {
             let input = ListCertificatesPageInput { start_key, limit };
-            let _ = with_state(|state| state.list_certificates_page_certified(input, vec![]));
+            let certificate = vec![0; BENCH_DATA_CERTIFICATE_LEN];
+            let page =
+                with_state(|state| state.list_certificates_page_certified(input, certificate));
+            std::hint::black_box(candid::encode_one(page).ok());
         }
         BenchMethod::CertifiedListingState => {
-            let _ = with_state(|state| state.certified_listing_state(vec![]));
+            let certificate = vec![0; BENCH_DATA_CERTIFICATE_LEN];
+            let listing_state = with_state(|state| state.certified_listing_state(certificate));
+            std::hint::black_box(candid::encode_one(listing_state).ok());
         }
     }
 
