@@ -225,7 +225,10 @@ async fn fetch_next_task() -> FetchTaskResult {
     validate_caller(FetchTaskError::Unauthorized)?;
     rearm_global_timer();
     let now = get_time_secs();
-    with_state_mut(|state| state.fetch_next_task_with_metrics(now))
+    with_state_mut(|state| {
+        state.record_timers_rearmed(now);
+        state.fetch_next_task_with_metrics(now)
+    })
 }
 
 #[update]
@@ -233,7 +236,10 @@ async fn submit_task_result(result: TaskResult) -> SubmitTaskResult {
     validate_caller(SubmitTaskError::Unauthorized)?;
     rearm_global_timer();
     let now = get_time_secs();
-    with_state_mut(|state| state.submit_task_result_with_metrics(result, now))
+    with_state_mut(|state| {
+        state.record_timers_rearmed(now);
+        state.submit_task_result_with_metrics(result, now)
+    })
 }
 
 #[update]
@@ -241,7 +247,10 @@ async fn try_add_task(task: InputTask) -> TryAddTaskResult {
     validate_caller(TryAddTaskError::Unauthorized)?;
     rearm_global_timer();
     let now = get_time_secs();
-    with_state_mut(|state| state.try_add_task_with_metrics(task, now))
+    with_state_mut(|state| {
+        state.record_timers_rearmed(now);
+        state.try_add_task_with_metrics(task, now)
+    })
 }
 
 #[query]

@@ -593,6 +593,9 @@ pub struct CanisterState {
     /// Time when a timer last ran, or `init`/`post_upgrade` set them, if ever (kept on the heap
     /// only: a loaded snapshot restores the one from before it was taken), see `timers_stalled`
     pub timers_ran_at: Option<UtcTimestamp>,
+    /// Time when an update call last set the timers again while they seemed stopped, see
+    /// `record_timers_rearmed` (kept on the heap only)
+    pub stalled_timers_rearmed_at: Option<UtcTimestamp>,
     /// The certified tree of the listing (kept on the heap only)
     pub certified: CertifiedListing,
     /// Progress of building `certified`, `None` once it's complete
@@ -622,6 +625,7 @@ impl CanisterState {
             group_queue: GroupQueue::default(),
             no_task_since: None,
             timers_ran_at: None,
+            stalled_timers_rearmed_at: None,
             certified: CertifiedListing::new(),
             // Computes the listing from the registry, as on a fresh install, unless
             // `start_listing_build` (which `init` and `post_upgrade` call) decides otherwise
@@ -641,9 +645,12 @@ impl CanisterState {
     ///
     /// It also returns true while the timers seem to have stopped (see `timers_stalled`), so
     /// that the caller's `fetch_next_task`, an update call, sets them again (see
-    /// `rearm_global_timer`): an idle canister gets no other update call.
+    /// `rearm_global_timer`): an idle canister gets no other update call. Once an update call
+    /// did, not again until `NO_TASK_RECHECK_INTERVAL` later if no timer ran since: timers
+    /// that fail every time would otherwise get a `fetch_next_task`, and its scan of the
+    /// registry, on every poll of every worker.
     pub fn has_next_task(&self, now: UtcTimestamp) -> HasNextTaskResult {
-        if self.timers_stalled(now) {
+        if self.timers_stalled(now) && !self.stalled_timers_rearmed_recently(now) {
             return Ok(true);
         }
 
@@ -669,6 +676,23 @@ impl CanisterState {
     /// Records that a timer ran, or that `init`/`post_upgrade` set the timers
     pub fn record_timers_ran(&mut self, now: UtcTimestamp) {
         self.timers_ran_at = Some(now);
+    }
+
+    /// Records that an update call set the timers again (see `rearm_global_timer`), which
+    /// counts if they seemed to have stopped (see `has_next_task`)
+    pub fn record_timers_rearmed(&mut self, now: UtcTimestamp) {
+        if self.timers_stalled(now) {
+            self.stalled_timers_rearmed_at = Some(now);
+        }
+    }
+
+    /// Whether an update call set the timers again while they seemed stopped, less than
+    /// `NO_TASK_RECHECK_INTERVAL` ago, and no timer ran since
+    fn stalled_timers_rearmed_recently(&self, now: UtcTimestamp) -> bool {
+        self.stalled_timers_rearmed_at.is_some_and(|at| {
+            self.timers_ran_at.is_none_or(|ran_at| at > ran_at)
+                && now < at.saturating_add(NO_TASK_RECHECK_INTERVAL.as_secs())
+        })
     }
 
     /// Whether the timers seem to have stopped: none ran for `TIMERS_STALLED_AFTER`, or for
@@ -3093,16 +3117,38 @@ mod tests {
         assert_eq!(state.has_next_task(build_stalled_at - 1), Ok(false));
         assert_eq!(state.has_next_task(build_stalled_at), Ok(true));
 
+        // Once an update call set them again, not until `NO_TASK_RECHECK_INTERVAL` later:
+        // timers that fail every time must not get a `fetch_next_task` on every poll
+        state.record_timers_rearmed(build_stalled_at);
+        let recheck_at = build_stalled_at + NO_TASK_RECHECK_INTERVAL.as_secs();
+        assert_eq!(state.has_next_task(build_stalled_at), Ok(false));
+        assert_eq!(state.has_next_task(recheck_at - 1), Ok(false));
+        assert_eq!(state.has_next_task(recheck_at), Ok(true));
+
+        // Unless a timer ran since: a new stall is reported at once
+        let ran_at = build_stalled_at + 10;
+        state.record_timers_ran(ran_at);
+        let stalled_again_at = ran_at + LISTING_BUILD_STALLED_AFTER.as_secs();
+        assert!(stalled_again_at < recheck_at);
+        assert_eq!(state.has_next_task(stalled_again_at - 1), Ok(false));
+        assert_eq!(state.has_next_task(stalled_again_at), Ok(true));
+
         // Once it's complete, only the periodic timers are pending
         assert!(state.build_listing_step(u64::MAX, usize::MAX));
-        let stalled_at = now + TIMERS_STALLED_AFTER.as_secs();
-        assert_eq!(state.has_next_task(build_stalled_at), Ok(false));
+        let stalled_at = ran_at + TIMERS_STALLED_AFTER.as_secs();
+        assert_eq!(state.has_next_task(stalled_again_at), Ok(false));
         assert_eq!(state.has_next_task(stalled_at - 1), Ok(false));
         assert_eq!(state.has_next_task(stalled_at), Ok(true));
 
-        // A timer run ends it
-        state.record_timers_ran(stalled_at);
+        // An update call before they stalled doesn't count
+        state.record_timers_rearmed(stalled_at - 1);
+        assert_eq!(state.has_next_task(stalled_at), Ok(true));
+        state.record_timers_rearmed(stalled_at);
         assert_eq!(state.has_next_task(stalled_at), Ok(false));
+
+        // A timer run ends it
+        state.record_timers_ran(stalled_at + 1);
+        assert_eq!(state.has_next_task(stalled_at + 1), Ok(false));
     }
 
     #[test]
