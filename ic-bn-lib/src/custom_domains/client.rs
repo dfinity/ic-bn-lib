@@ -83,7 +83,9 @@ const CERTIFIED_RESYNC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum ReadMode {
-    /// Not found out yet
+    /// Not found out yet, or not anymore: the last check of the canister's metadata failed, or
+    /// a refresh with certified queries did (see `check_read_mode`). Nothing is read then until
+    /// a check of the metadata succeeds, and the caches are kept.
     Unknown = 0,
     /// Certified queries, verified against the canister's certified data
     Certified = 1,
@@ -400,7 +402,10 @@ impl CanisterClient {
     /// Finds out whether the canister serves certified queries from its public metadata, which
     /// a `read_state` request returns certified by the subnet, so a single replica can't fake
     /// it. Only a certified proof that the metadata is absent makes the client fall back to
-    /// plain queries: other errors keep the current mode.
+    /// plain queries. On any other error, the mode becomes `ReadMode::Unknown` until a check
+    /// succeeds: plain queries need a fresh certified absence, and a canister that served
+    /// certified queries may have been downgraded since, with certified data that still
+    /// certifies its registrations of before. The caches are kept meanwhile.
     async fn check_read_mode(&self) -> Result<ReadMode, anyhow::Error> {
         let certificate = self.read_metadata().await;
 
@@ -4139,6 +4144,26 @@ mod test {
         assert_eq!(client.read_mode(), ReadMode::Certified);
         assert_eq!(count(&mock, "read_state"), 2);
         assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+
+        // A full refresh can't check the metadata: nothing is read until a check succeeds, and
+        // the caches are kept
+        mock.metadata(None);
+        canister.program(&mock);
+        let queried = count(&mock, "get_certified_listing_state");
+        let err = client.refresh(true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unable to find out"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+        assert_eq!(count(&mock, "get_certified_listing_state"), queried);
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+
+        // The next poll checks again
+        mock.metadata(Some(Some(b"1")));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::Certified);
+        assert_eq!(count(&mock, "read_state"), 4);
     }
 
     #[test]
