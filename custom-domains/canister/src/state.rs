@@ -374,27 +374,33 @@ pub struct ListingBuild {
 /// names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes) takes a few KB. Any
 /// registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a page. One accepted
 /// before may not: then it takes a page alone, which still fits in a reply, unless the
-/// registration is too large for one, and then it isn't listed (see `MAX_LISTED_RECORD_BYTES`).
+/// registration is too large for one: then it isn't listed (see `MAX_LISTED_RECORD_BYTES`), or
+/// left out of the pages of update calls (see `MAX_UPDATE_PAGE_RECORD_BYTES`).
 const MAX_PAGE_BYTES: usize = 1_500_000;
 
-/// Largest registration (its certificate, key and name) that's listed: one that takes a page
-/// of `list_certificates_page` alone must still fit in the reply to an update call (at most
-/// 2 MiB), with `PLAIN_PAGE_OVERHEAD`. A certified page with it then fits in a query reply (at
-/// most 3 MiB). A larger one can only have been stored before `MAX_CERTIFICATE_BYTES` was
-/// enforced, and not with an ingress message: one of at most 2 MiB also holds the task result's
-/// other fields and Candid framing (over 200 bytes) and the message's envelope (its signature,
-/// public key, sender and CBOR framing: over 200 bytes too), more than `PLAIN_PAGE_OVERHEAD`.
-/// Only an authorized canister on the same subnet could have stored it, as its calls may carry
-/// up to 10 MiB. Listing it would make every full download that calls `list_certificates_page`
-/// as an update fail. It stays registered, unlisted, until its renewal replaces its certificate
+/// Largest registration (see `certified_record_size`) that's listed: one that takes a page alone
+/// must still fit in a query reply (at most 3 MiB), with the data certificate and the witness.
+/// A larger one can only have been stored before `MAX_CERTIFICATE_BYTES` was enforced, and not
+/// with an ingress message (at most 2 MiB): by an authorized canister on the same subnet, whose
+/// calls may carry up to 10 MiB. No query could return it, so listing it would make every full
+/// download fail. It stays registered, unlisted, until its renewal replaces its certificate
 /// with one within `MAX_CERTIFICATE_BYTES` (its tasks leave the certificate out, see
 /// `fetch_next_task`).
-const MAX_LISTED_RECORD_BYTES: usize = 2 * 1024 * 1024 - PLAIN_PAGE_OVERHEAD;
+const MAX_LISTED_RECORD_BYTES: usize = 3 * 1024 * 1024 - 128 * 1024;
+
+/// Largest registration (its certificate, key and name) in a page of `list_certificates_page`
+/// called as an update: alone in a page, it must still fit in the reply (at most 2 MiB, against
+/// 3 MiB for a query), with `PLAIN_PAGE_OVERHEAD`. A larger one is listed, but left out of
+/// such pages: only queries return it. It can't have come with an ingress message either: one
+/// of at most 2 MiB also holds the task result's other fields and Candid framing (over 200
+/// bytes) and the message's envelope (its signature, public key, sender and CBOR framing: over
+/// 200 bytes too), more than `PLAIN_PAGE_OVERHEAD`.
+const MAX_UPDATE_PAGE_RECORD_BYTES: usize = 2 * 1024 * 1024 - PLAIN_PAGE_OVERHEAD;
 
 /// Bytes that a page of `list_certificates_page` with a single registration takes besides the
 /// registration's certificate, key and name, at most: the Candid framing, its canister ID and
 /// the page's next key (a name of at most `MAX_DOMAIN_LEN` bytes). See
-/// `test_listed_registrations_fit_in_an_update_reply`.
+/// `test_update_pages_fit_in_an_update_reply`.
 const PLAIN_PAGE_OVERHEAD: usize = 400;
 
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
@@ -409,10 +415,10 @@ const fn certified_record_size(domain_len: usize, enc_cert_len: usize, key_len: 
 }
 
 // Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a page (of
-// either listing) and is listed
+// either listing), and in the pages of update calls too
 const _: () = assert!(
     certified_record_size(MAX_DOMAIN_LEN, MAX_CERTIFICATE_BYTES, 0) <= MAX_PAGE_BYTES
-        && MAX_CERTIFICATE_BYTES + MAX_DOMAIN_LEN <= MAX_LISTED_RECORD_BYTES
+        && MAX_CERTIFICATE_BYTES + MAX_DOMAIN_LEN <= MAX_UPDATE_PAGE_RECORD_BYTES
 );
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, IntoStaticStr)]
@@ -1925,12 +1931,28 @@ impl CanisterState {
     /// A page of the registrations with an issued certificate, from `input.start_key`: at most
     /// `input.limit` of them (see `DEFAULT_PAGE_LIMIT` and `MAX_PAGE_LIMIT`), and at most
     /// `MAX_PAGE_BYTES` of them (see `certified_record_size`), but at least one, so that
-    /// the page fits in the reply to an update call as well as a query. Like
-    /// `list_certificates_page_certified`, it leaves out registrations that `leaf_of` doesn't
-    /// list.
+    /// the page fits in a query reply. Like `list_certificates_page_certified`, it leaves out
+    /// registrations that `leaf_of` doesn't list.
     pub fn list_certificates_page(
         &self,
         input: ListCertificatesPageInput,
+    ) -> ListCertificatesPageResult {
+        self.list_certificates_page_within(input, false)
+    }
+
+    /// Like `list_certificates_page`, for an update call: the page fits in its reply, as it
+    /// also leaves out registrations too large for it (see `MAX_UPDATE_PAGE_RECORD_BYTES`)
+    pub fn list_certificates_page_for_update(
+        &self,
+        input: ListCertificatesPageInput,
+    ) -> ListCertificatesPageResult {
+        self.list_certificates_page_within(input, true)
+    }
+
+    fn list_certificates_page_within(
+        &self,
+        input: ListCertificatesPageInput,
+        update: bool,
     ) -> ListCertificatesPageResult {
         let limit = input
             .limit
@@ -1983,6 +2005,14 @@ impl CanisterState {
                     continue;
                 };
                 if !fits_in_a_reply(domain, &cert_entry) {
+                    continue;
+                }
+                if update && !fits_in_an_update_reply(domain, &cert_entry) {
+                    #[cfg(target_family = "wasm")]
+                    ic_cdk::println!(
+                        "leaving {domain} out of a page of an update call: its certificate and \
+                         key are too large for the reply"
+                    );
                     continue;
                 }
 
@@ -2100,11 +2130,21 @@ fn leaf_of(
     ))
 }
 
-/// Whether the registration of `domain` with `certificate` fits in a reply, alone in a page
-/// (see `MAX_LISTED_RECORD_BYTES`)
+/// Whether the registration of `domain` with `certificate` fits in a query reply, alone in a
+/// certified page (see `MAX_LISTED_RECORD_BYTES`)
 fn fits_in_a_reply(domain: &str, certificate: &CertificateEntry) -> bool {
+    certified_record_size(
+        domain.len(),
+        certificate.enc_cert.len(),
+        certificate.enc_priv_key.len(),
+    ) <= MAX_LISTED_RECORD_BYTES
+}
+
+/// Whether the registration of `domain` with `certificate` fits in the reply to an update call,
+/// alone in a page of `list_certificates_page` (see `MAX_UPDATE_PAGE_RECORD_BYTES`)
+fn fits_in_an_update_reply(domain: &str, certificate: &CertificateEntry) -> bool {
     certificate.enc_cert.len() + certificate.enc_priv_key.len() + domain.len()
-        <= MAX_LISTED_RECORD_BYTES
+        <= MAX_UPDATE_PAGE_RECORD_BYTES
 }
 
 /// Up to `n` keys of `map` from `from` (inclusive) on
@@ -7665,8 +7705,6 @@ mod tests {
         );
     }
 
-    /// A built state with listed registrations of the given names & sizes (of the certificate
-    /// and the key together)
     /// A state with the registrations of the given names and sizes, as `certified_record_size`
     /// counts them
     fn state_with_sized_registrations(registrations: &[(&str, usize)]) -> CanisterState {
@@ -7883,17 +7921,34 @@ mod tests {
             ]
         );
         check_listing(&state);
+
+        // Including in the pages of update calls: any registration that came in an ingress
+        // message fits in their reply (see `MAX_UPDATE_PAGE_RECORD_BYTES`)
+        assert_eq!(
+            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, true)),
+            ["a.com", "b.com", "c.com", "d.com"]
+        );
     }
 
-    /// The encoded replies of `list_certificates_page` from the start, with `limit`
-    fn plain_page_replies(state: &CanisterState, limit: u32) -> Vec<(CertificatesPage, usize)> {
+    /// The pages of `list_certificates_page` from the start, with `limit`, as a query or an
+    /// update call returns them, and the length of each encoded reply
+    fn plain_page_replies(
+        state: &CanisterState,
+        limit: u32,
+        update: bool,
+    ) -> Vec<(CertificatesPage, usize)> {
         let mut start_key = None;
         let mut pages = vec![];
         loop {
-            let reply = state.list_certificates_page(ListCertificatesPageInput {
+            let input = ListCertificatesPageInput {
                 start_key: start_key.clone(),
                 limit: Some(limit),
-            });
+            };
+            let reply = if update {
+                state.list_certificates_page_for_update(input)
+            } else {
+                state.list_certificates_page(input)
+            };
             let len = candid::encode_one(&reply).unwrap().len();
             let page = reply.unwrap();
             start_key = page.next_key.clone();
@@ -7924,12 +7979,20 @@ mod tests {
         state.flush_listing(now);
     }
 
+    /// The domains of all the pages
+    fn domains_of(pages: &[(CertificatesPage, usize)]) -> Vec<&str> {
+        pages
+            .iter()
+            .flat_map(|(page, _)| page.items.iter().map(|item| item.domain.as_str()))
+            .collect()
+    }
+
     #[test]
-    fn test_listed_registrations_fit_in_an_update_reply() {
+    fn test_update_pages_fit_in_an_update_reply() {
         const MAX_UPDATE_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
-        // The largest registration that's listed, with the shortest and longest names, alone
-        // in a page with the longest next key
+        // The largest registration in the pages of update calls, with the shortest and longest
+        // names, alone in a page with the longest next key
         let longest = |c: char| format!("{}.com", c.to_string().repeat(MAX_DOMAIN_LEN - 4));
         for (domain, next) in [
             ("a.com".to_string(), longest('b')),
@@ -7940,12 +8003,12 @@ mod tests {
             insert_sized_certificates(
                 &mut state,
                 &[
-                    (&domain, MAX_LISTED_RECORD_BYTES - domain.len()),
+                    (&domain, MAX_UPDATE_PAGE_RECORD_BYTES - domain.len()),
                     (&next, 1),
                 ],
             );
 
-            let pages = plain_page_replies(&state, MAX_PAGE_LIMIT);
+            let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, true);
             assert_eq!(pages.len(), 2);
             let (page, len) = &pages[0];
             assert_eq!(page.items.len(), 1);
@@ -7953,6 +8016,23 @@ mod tests {
             assert!(len <= &MAX_UPDATE_REPLY_BYTES, "{}: {len}", domain.len());
             check_listing(&state);
         }
+
+        // A larger one is listed, and returned by queries, but left out of those pages
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        insert_sized_certificates(
+            &mut state,
+            &[("a.com", MAX_UPDATE_PAGE_RECORD_BYTES - 4), ("b.com", 1)],
+        );
+        assert_eq!(
+            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, false)),
+            ["a.com", "b.com"]
+        );
+        assert_eq!(
+            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, true)),
+            ["b.com"]
+        );
+        check_listing(&state);
     }
 
     #[test]
@@ -7970,13 +8050,17 @@ mod tests {
             .collect::<Vec<_>>();
         insert_sized_certificates(&mut state, &registrations);
 
-        let pages = plain_page_replies(&state, MAX_PAGE_LIMIT);
+        let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, true);
         assert_eq!(
             pages
                 .iter()
                 .map(|(page, _)| page.items.len())
                 .collect::<Vec<_>>(),
             [1; 6]
+        );
+        assert_eq!(
+            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, false)),
+            domains_of(&pages)
         );
         for (_, len) in &pages {
             assert!(*len <= MAX_UPDATE_REPLY_BYTES, "{len}");
@@ -7991,7 +8075,7 @@ mod tests {
             .collect::<Vec<_>>();
         insert_sized_certificates(&mut state, &registrations);
 
-        let pages = plain_page_replies(&state, MAX_PAGE_LIMIT);
+        let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, true);
         assert_eq!(
             pages
                 .iter()
@@ -8008,15 +8092,12 @@ mod tests {
     #[test]
     fn test_registrations_too_large_for_a_reply_are_not_listed() {
         // Stored before `MAX_CERTIFICATE_BYTES` was enforced, by an authorized canister: one
-        // too large for the reply to an update call, alone in a page, isn't listed (in any
-        // listing), but stays registered
+        // too large for any reply isn't listed (in any listing), but stays registered
         let min = certified_record_size("a.com".len(), 1, 0);
-        // With a certificate, key and name of `bytes`
-        let sized = |bytes: usize| certified_record_size(5, bytes - 5, 0);
         let state = state_with_sized_registrations(&[
             ("a.com", min),
-            ("b.com", sized(MAX_LISTED_RECORD_BYTES)),
-            ("c.com", sized(MAX_LISTED_RECORD_BYTES + 1)),
+            ("b.com", MAX_LISTED_RECORD_BYTES),
+            ("c.com", MAX_LISTED_RECORD_BYTES + 1),
             ("d.com", 10 * 1024 * 1024),
             ("e.com", min),
         ]);
@@ -8034,6 +8115,17 @@ mod tests {
             assert!(state.domains.contains_key(&domain.to_string()));
             assert!(state.certificates.contains_key(&domain.to_string()));
         }
+
+        // The largest one listed fits in a query reply, but not in the reply to an update call,
+        // whose pages leave it out
+        assert_eq!(
+            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, false)),
+            ["a.com", "b.com", "e.com"]
+        );
+        assert_eq!(
+            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, true)),
+            ["a.com", "e.com"]
+        );
     }
 
     #[test]

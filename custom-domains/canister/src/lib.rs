@@ -262,7 +262,12 @@ async fn get_last_change_time() -> GetLastChangeTimeResult {
 #[query]
 async fn list_certificates_page(input: ListCertificatesPageInput) -> ListCertificatesPageResult {
     validate_caller(ListCertificatesPageError::Unauthorized)?;
-    with_state(|state| state.list_certificates_page(input))
+    // Called as an update, its reply may take less than a query's
+    if in_replicated_execution() {
+        with_state(|state| state.list_certificates_page_for_update(input))
+    } else {
+        with_state(|state| state.list_certificates_page(input))
+    }
 }
 
 /// `last_change` with the data certificate & a witness that certify it, along with the root

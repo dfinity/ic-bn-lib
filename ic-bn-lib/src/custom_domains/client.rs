@@ -104,9 +104,12 @@ impl From<u8> for ReadMode {
     }
 }
 
-/// Upper bound on the number of pages fetched by `all_registrations()`
+/// Upper bound on the number of pages fetched by `all_registrations()`: a page per stored
+/// registration (see `MAX_REGISTRATIONS`) and a last one. Each page reads at least one of them,
+/// but may hold few: pages are cut by size (the canister's `MAX_PAGE_BYTES`) and by the entries
+/// that a call may read, not only by count.
 #[cfg(not(test))]
-const MAX_PAGES: usize = 10_000;
+const MAX_PAGES: usize = MAX_REGISTRATIONS + 1;
 #[cfg(test)]
 const MAX_PAGES: usize = 5;
 
@@ -828,8 +831,7 @@ impl CanisterClient {
 
             // Each verified page holds exactly the certified registrations from its start key up
             // to its next key, which is after the start key: so the download moves forward
-            // through them, with at most a page per registration and a last one. Pages are cut
-            // by size too, so a big registry may take more than `MAX_PAGES`.
+            // through them, with at most a page per registration and a last one.
             for _ in 0..=MAX_MIXED_STATE_REGISTRATIONS {
                 let (page, root) = self.get_certified_page(start_key.clone(), min).await?;
                 min = min.max(page.last_change);
@@ -1241,10 +1243,13 @@ impl Repository for CanisterClient {
         Ok(response)
     }
 
-    /// With `use_update`, reads the registrations with update calls. Otherwise with plain
-    /// queries, which a single replica could forge: only while a recent certified proof that
-    /// the canister serves no certified queries allows them (see `refresh`), and with an error
-    /// in any other read mode (certified queries are read into the cache, see `refresh`).
+    /// With `use_update`, reads the registrations with update calls, whose pages leave out the
+    /// ones too large for their reply: only legacy ones, stored by a canister on the same
+    /// subnet (see the canister's `MAX_UPDATE_PAGE_RECORD_BYTES`), which queries return.
+    /// Otherwise with plain queries, which a single replica could forge: only while a recent
+    /// certified proof that the canister serves no certified queries allows them (see
+    /// `refresh`), and with an error in any other read mode (certified queries are read into the
+    /// cache, see `refresh`).
     async fn all_registrations(
         &self,
         use_update: bool,
