@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use candid::Principal;
 use fqdn::{FQDN, fqdn};
 use futures::{StreamExt, stream::FuturesUnordered};
-use hickory_resolver::proto::rr::{Name, Record, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata::CAA};
 use reqwest::{Method, Request, Url};
-use tracing::{Span, debug, info, instrument};
+use tracing::{Span, debug, info, instrument, warn};
 
 use crate::{
     custom_domains::base::traits::validation::{ValidatesDomains, ValidationError},
@@ -46,6 +46,10 @@ pub struct Validator {
     resolver: Arc<dyn Resolves>,
     delegation_domain: FQDN,
     validation_domains: Vec<FQDN>,
+    /// The CA's issuer domain names in CAA records, see `with_caa_issuers`
+    caa_issuers: Vec<String>,
+    /// URL of the ACME account, see `with_caa_account_uri`
+    caa_account_uri: Option<String>,
 }
 
 impl std::fmt::Debug for Validator {
@@ -82,6 +86,26 @@ impl ValidatesDomains for Validator {
         info!("Beginning deletion validation");
         self.validate_no_canister_id_record(domain).await?;
         info!("Deletion validation succeeded");
+        Ok(())
+    }
+
+    #[instrument(level = "info", skip_all, fields(domain = %domain, wildcard = wildcard))]
+    async fn validate_caa(&self, domain: &FQDN, wildcard: bool) -> Result<(), ValidationError> {
+        if self.caa_issuers.is_empty() {
+            return Ok(());
+        }
+
+        let Some(records) = self.relevant_caa_records(domain).await else {
+            return Ok(());
+        };
+
+        let name = domain.to_string();
+        let names = [(false, name.clone()), (true, format!("*.{name}"))];
+        for (wildcard_name, name) in names.into_iter().filter(|(w, _)| !*w || wildcard) {
+            if !self.caa_allows_issuance(&records, wildcard_name) {
+                return Err(ValidationError::CaaForbidsIssuance { name });
+            }
+        }
         Ok(())
     }
 }
@@ -131,6 +155,124 @@ impl Validator {
             resolver: Arc::new(resolver),
             delegation_domain,
             validation_domains,
+            caa_issuers: Vec::new(),
+            caa_account_uri: None,
+        })
+    }
+
+    /// Sets the issuer domain names that identify the CA in CAA records (RFC 8659), e.g.
+    /// `letsencrypt.org` for Let's Encrypt. `validate_caa` fails for names whose CAA records
+    /// don't allow any of them to issue certificates (e.g. only another CA), so that no order
+    /// is created for them, which the CA would refuse. None (the default) disables the check.
+    pub fn with_caa_issuers(mut self, issuers: Vec<String>) -> Self {
+        self.caa_issuers = issuers
+            .into_iter()
+            .map(|issuer| caa_domain_name(&issuer))
+            .filter(|issuer| !issuer.is_empty())
+            .collect();
+        self
+    }
+
+    /// Sets the URL of the ACME account that orders certificates, for the `accounturi`
+    /// parameter of CAA records (RFC 8657): one that names another account doesn't allow the
+    /// CA to issue for this one. Without it, the parameter is ignored.
+    pub fn with_caa_account_uri(mut self, account_uri: Option<String>) -> Self {
+        self.caa_account_uri = account_uri;
+        self
+    }
+
+    /// The Relevant RRset of CAA records of `domain` (RFC 8659, section 3), which applies to
+    /// `*.domain` too: that of the closest of the domain and its ancestors (but the root) that
+    /// has some. `None` if there's none, or if a lookup fails before one is found: a DNS error
+    /// doesn't block issuance by itself, so that a failure of our own resolver can't make
+    /// registrations fail (the CA may refuse such a name, which its registrant's order budget
+    /// bounds in the canister).
+    async fn relevant_caa_records(&self, domain: &FQDN) -> Option<Vec<CAA>> {
+        let name = domain.to_string();
+        let mut name = name.trim_end_matches('.');
+        while !name.is_empty() {
+            let fqdn = format!("{name}.");
+            debug!("looking up CAA records at '{fqdn}'");
+
+            match self.resolver.resolve(RecordType::CAA, &fqdn).await {
+                Ok(records) => {
+                    // Records at the name, or at the names its CNAMEs lead to (the resolver
+                    // follows them)
+                    let caa = owned_records(&records, &fqdn, RecordType::CAA)
+                        .ok()?
+                        .into_iter()
+                        .filter_map(|record| match &record.data {
+                            RData::CAA(caa) => Some(caa.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if !caa.is_empty() {
+                        return Some(caa);
+                    }
+                }
+                Err(err) if is_error_negative_lookup(&err) => {}
+                Err(err) => {
+                    warn!("unable to look up CAA records at '{fqdn}', not checking them: {err}");
+                    return None;
+                }
+            }
+
+            name = name.split_once('.').map_or("", |(_, parent)| parent);
+        }
+
+        None
+    }
+
+    /// Whether the Relevant RRset of CAA `records` allows the CA to issue a certificate for the
+    /// name, or for the wildcard name (RFC 8659, section 4)
+    fn caa_allows_issuance(&self, records: &[CAA], wildcard: bool) -> bool {
+        // A critical property that the CA may not know forbids issuance
+        if records.iter().any(|caa| {
+            caa.issuer_critical
+                && !["issue", "issuewild", "iodef"]
+                    .iter()
+                    .any(|tag| caa.tag.eq_ignore_ascii_case(tag))
+        }) {
+            return false;
+        }
+
+        let tagged = |tag: &str| -> Vec<&CAA> {
+            records
+                .iter()
+                .filter(|caa| caa.tag.eq_ignore_ascii_case(tag))
+                .collect()
+        };
+        // For a wildcard name, `issuewild` properties replace the `issue` ones, if any
+        let properties = match wildcard.then(|| tagged("issuewild")) {
+            Some(issuewild) if !issuewild.is_empty() => issuewild,
+            _ => tagged("issue"),
+        };
+        // Without any, CAA doesn't restrict issuance
+        if properties.is_empty() {
+            return true;
+        }
+
+        properties.iter().any(|caa| {
+            // A malformed value, or an empty issuer (`;`), allows no CA
+            let Ok((Some(issuer), parameters)) = caa.value_as_issue() else {
+                return false;
+            };
+            self.caa_issuers
+                .contains(&caa_domain_name(&issuer.to_ascii()))
+                && parameters.iter().all(|parameter| {
+                    let value = parameter.value();
+                    match parameter.key().to_ascii_lowercase().as_str() {
+                        // Only DNS-01 is used to validate custom domains
+                        "validationmethods" => value
+                            .split(',')
+                            .any(|method| method.trim().eq_ignore_ascii_case("dns-01")),
+                        "accounturi" => self
+                            .caa_account_uri
+                            .as_ref()
+                            .is_none_or(|account_uri| account_uri == value),
+                        _ => true,
+                    }
+                })
         })
     }
 
@@ -424,6 +566,12 @@ impl Validator {
     }
 }
 
+/// An issuer domain name as CAA records are compared with it: in lower case, without a trailing
+/// dot
+fn caa_domain_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// Parses the given name to compare the records' owners with it
 fn dns_name(name: &str) -> Result<Name, ValidationError> {
     Ok(Name::from_utf8(name).context(format!("unable to parse '{name}' as DNS name"))?)
@@ -458,7 +606,7 @@ mod test {
                 op::{Query, ResponseCode},
                 rr::{
                     Name, RData, Record,
-                    rdata::{A, CNAME, TXT},
+                    rdata::{A, CNAME, TXT, caa::KeyValue},
                 },
             },
         },
@@ -473,6 +621,8 @@ mod test {
             resolver,
             delegation_domain: fqdn!("icp2.io"),
             validation_domains: vec![fqdn!("icp0.io")],
+            caa_issuers: Vec::new(),
+            caa_account_uri: None,
         }
     }
 
@@ -609,6 +759,348 @@ mod test {
             .unwrap()
             .into();
         resp.error_for_status().unwrap_err()
+    }
+
+    // ---- validate_caa ----
+
+    const ACCOUNT: &str = "https://acme.test/acct/1";
+
+    fn caa(tag: &str, issuer: Option<&str>, parameters: &[(&str, &str)]) -> CAA {
+        let issuer = issuer.map(|x| Name::from_ascii(x).unwrap());
+        let parameters = parameters
+            .iter()
+            .map(|(k, v)| KeyValue::new(*k, *v))
+            .collect();
+        match tag {
+            "issue" => CAA::new_issue(false, issuer, parameters),
+            "issuewild" => CAA::new_issuewild(false, issuer, parameters),
+            _ => unreachable!(),
+        }
+    }
+
+    fn other_caa(tag: &str, critical: bool) -> CAA {
+        let mut caa = CAA::new_iodef(critical, "mailto:caa@example.com".parse().unwrap());
+        caa.tag = tag.into();
+        caa
+    }
+
+    /// A resolver with the CAA records of the given names (none at other names), whose lookups
+    /// of the names in `failing` fail
+    fn caa_resolver(
+        zone: Vec<(&'static str, CAA)>,
+        failing: &'static [&'static str],
+    ) -> MockResolver {
+        MockResolver::new(move |record_type, name| {
+            assert_eq!(record_type, RecordType::CAA);
+            if failing.contains(&name) {
+                return Err(NetError::Timeout);
+            }
+            let records: Vec<_> = zone
+                .iter()
+                .filter(|(owner, _)| *owner == name)
+                .map(|(owner, caa)| {
+                    Record::from_rdata(
+                        Name::from_ascii(owner).unwrap(),
+                        300,
+                        RData::CAA(caa.clone()),
+                    )
+                })
+                .collect();
+            if records.is_empty() {
+                Err(negative_lookup_error(name, record_type))
+            } else {
+                Ok(records)
+            }
+        })
+    }
+
+    /// The Relevant RRset of CAA records (the closest of the name and its ancestors that has
+    /// some, which applies to the wildcard name too) is checked as RFC 8659 tells, for the
+    /// CA's issuer domain name and the ACME account
+    #[tokio::test]
+    async fn caa_records_allow_or_forbid_issuance_by_the_ca() {
+        let le = || caa("issue", Some("letsencrypt.org"), &[]);
+        let other = || caa("issue", Some("other-ca.example"), &[]);
+        let name = "www.example.com";
+        let wild = "*.www.example.com";
+
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(
+            &str,
+            Vec<(&'static str, CAA)>,
+            &'static [&'static str],
+            bool,
+            Option<&str>,
+        )> = vec![
+            ("no records", vec![], &[], true, None),
+            (
+                "the CA at the parent",
+                vec![("example.com.", le())],
+                &[],
+                true,
+                None,
+            ),
+            (
+                "another CA at the parent",
+                vec![("example.com.", other())],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "another CA at the TLD",
+                vec![("com.", other())],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "the closest records apply",
+                vec![("www.example.com.", le()), ("example.com.", other())],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "the closest records apply, excluding the CA",
+                vec![("www.example.com.", other()), ("example.com.", le())],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "one of several CAs",
+                vec![("example.com.", other()), ("example.com.", le())],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "case and trailing dot",
+                vec![("example.com.", caa("issue", Some("LetsEncrypt.ORG."), &[]))],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "no CA at all",
+                vec![("example.com.", caa("issue", None, &[]))],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "issuewild doesn't apply to the name",
+                vec![(
+                    "example.com.",
+                    caa("issuewild", Some("other-ca.example"), &[]),
+                )],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "issuewild excludes the CA from the wildcard",
+                vec![
+                    ("example.com.", le()),
+                    ("example.com.", caa("issuewild", None, &[])),
+                ],
+                &[],
+                true,
+                Some(wild),
+            ),
+            (
+                "issuewild excludes the CA from the wildcard, which isn't requested",
+                vec![
+                    ("example.com.", le()),
+                    ("example.com.", caa("issuewild", None, &[])),
+                ],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "issuewild allows the CA for the wildcard only",
+                vec![
+                    ("example.com.", other()),
+                    (
+                        "example.com.",
+                        caa("issuewild", Some("letsencrypt.org"), &[]),
+                    ),
+                ],
+                &[],
+                true,
+                Some(name),
+            ),
+            (
+                "issue applies to the wildcard",
+                vec![("example.com.", le())],
+                &[],
+                true,
+                None,
+            ),
+            (
+                "iodef only",
+                vec![("example.com.", other_caa("iodef", false))],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "an unknown property",
+                vec![("example.com.", other_caa("future", false))],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "an unknown critical property",
+                vec![
+                    ("example.com.", le()),
+                    ("example.com.", other_caa("future", true)),
+                ],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "DNS-01 allowed",
+                vec![(
+                    "example.com.",
+                    caa(
+                        "issue",
+                        Some("letsencrypt.org"),
+                        &[("validationmethods", "http-01,dns-01")],
+                    ),
+                )],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "DNS-01 not allowed",
+                vec![(
+                    "example.com.",
+                    caa(
+                        "issue",
+                        Some("letsencrypt.org"),
+                        &[("validationmethods", "http-01")],
+                    ),
+                )],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "our account",
+                vec![(
+                    "example.com.",
+                    caa("issue", Some("letsencrypt.org"), &[("accounturi", ACCOUNT)]),
+                )],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "another account",
+                vec![(
+                    "example.com.",
+                    caa(
+                        "issue",
+                        Some("letsencrypt.org"),
+                        &[("accounturi", "https://acme.test/acct/2")],
+                    ),
+                )],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "a malformed value",
+                vec![("example.com.", {
+                    let mut caa = le();
+                    caa.value = b"letsencrypt.org; =x".to_vec();
+                    caa
+                })],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "a failed lookup doesn't block issuance",
+                vec![("example.com.", other())],
+                &["www.example.com."],
+                false,
+                None,
+            ),
+            (
+                "a failed lookup after the records doesn't matter",
+                vec![("www.example.com.", other())],
+                &["example.com."],
+                false,
+                Some(name),
+            ),
+        ];
+
+        for (case, zone, failing, wildcard, forbidden) in cases {
+            let validator = mk_validator(
+                Arc::new(UnusedClient),
+                Arc::new(caa_resolver(zone, failing)),
+            )
+            .with_caa_issuers(vec!["letsencrypt.org".into()])
+            .with_caa_account_uri(Some(ACCOUNT.into()));
+            let result = validator
+                .validate_caa(&fqdn!("www.example.com"), wildcard)
+                .await;
+            match (result, forbidden) {
+                (Ok(()), None) => {}
+                (Err(ValidationError::CaaForbidsIssuance { name }), Some(forbidden)) => {
+                    assert_eq!(name, forbidden, "{case}")
+                }
+                (result, _) => panic!("{case}: {result:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn caa_is_not_checked_without_issuers() {
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(UnusedResolver));
+        validator
+            .validate_caa(&fqdn!("www.example.com"), true)
+            .await
+            .unwrap();
+
+        // Nor with only empty ones
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(UnusedResolver))
+            .with_caa_issuers(vec![String::new(), " . ".into()]);
+        validator
+            .validate_caa(&fqdn!("www.example.com"), true)
+            .await
+            .unwrap();
+    }
+
+    /// The records at the name that a CNAME of the queried one leads to are its own (the
+    /// resolver follows the CNAMEs)
+    #[tokio::test]
+    async fn caa_records_at_a_cname_target_apply() {
+        let resolver = MockResolver::new(|_, name| match name {
+            "www.example.com." => Ok(vec![
+                cname_record("www.example.com.", "cdn.example.net."),
+                Record::from_rdata(
+                    Name::from_ascii("cdn.example.net.").unwrap(),
+                    300,
+                    RData::CAA(caa("issue", Some("other-ca.example"), &[])),
+                ),
+            ]),
+            name => Err(negative_lookup_error(name, RecordType::CAA)),
+        });
+        let validator = mk_validator(Arc::new(UnusedClient), Arc::new(resolver))
+            .with_caa_issuers(vec!["letsencrypt.org".into()]);
+        let err = validator
+            .validate_caa(&fqdn!("www.example.com"), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ValidationError::CaaForbidsIssuance { .. }));
     }
 
     // ---- validate_cname_delegation ----
@@ -1151,6 +1643,8 @@ mod test {
             resolver: Arc::new(UnusedResolver),
             delegation_domain: fqdn!("icp2.io"),
             validation_domains: vec![fqdn!("icp0.io"), fqdn!("ic0.app")],
+            caa_issuers: Vec::new(),
+            caa_account_uri: None,
         };
 
         validator
@@ -1169,6 +1663,8 @@ mod test {
             resolver: Arc::new(UnusedResolver),
             delegation_domain: fqdn!("icp2.io"),
             validation_domains: vec![fqdn!("icp0.io"), fqdn!("ic0.app")],
+            caa_issuers: Vec::new(),
+            caa_account_uri: None,
         };
 
         let err = validator
@@ -1204,6 +1700,8 @@ mod test {
             resolver: Arc::new(UnusedResolver),
             delegation_domain: fqdn!("icp2.io"),
             validation_domains: vec![fqdn!("icp0.io"), fqdn!("ic0.app")],
+            caa_issuers: Vec::new(),
+            caa_account_uri: None,
         };
 
         tokio::time::timeout(
@@ -1223,6 +1721,8 @@ mod test {
             resolver: Arc::new(UnusedResolver),
             delegation_domain: fqdn!("icp2.io"),
             validation_domains: vec![fqdn!("icp0.io"), fqdn!("a.icp0.io")],
+            caa_issuers: Vec::new(),
+            caa_account_uri: None,
         };
 
         let start = tokio::time::Instant::now();
@@ -1595,6 +2095,8 @@ mod test {
                 resolver: resolver.clone(),
                 delegation_domain,
                 validation_domains: vec![fqdn!("icp0.io")],
+                caa_issuers: Vec::new(),
+                caa_account_uri: None,
             };
 
             for name in ["_acme-challenge", "_canister-id"] {

@@ -37,13 +37,16 @@ use crate::{
         FAILURE_STATUS, FETCH_NEXT_TASK_FUNC, METRICS, SUBMIT_TASK_RESULT_FUNC, SUCCESS_STATUS,
         TRY_ADD_TASK_FUNC,
     },
+    order_budget::OrderBudget,
     registry::{Registrant, Registry},
     storage::{
         CERTIFICATES_MEMORY_ID, DOMAINS_MEMORY_ID, LAST_CHANGE_MEMORY_ID, LISTING_MEMORY_ID,
         LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS,
         PUBLISHED_LAST_CHANGE_MEMORY_ID, STATE,
     },
-    task_index::{GroupTasks, Name, Schedule, TaskIndex, TaskSchedule},
+    task_index::{
+        CLASSES, GroupTasks, Name, OrderNeed, Schedule, TaskIndex, TaskSchedule, classes,
+    },
 };
 
 /// Timestamp representing seconds in UTC since the UNIX epoch (January 1, 1970).
@@ -120,6 +123,32 @@ const MAX_UNISSUED_PER_DOMAIN: u32 = 100;
 /// `MAX_UNISSUED_PER_DOMAIN`, so this bound holds once every gateway sends it.
 const MAX_UNISSUED_PER_CANISTER: u32 = 1_000;
 
+/// Retry delay of an `Issue`/`Renew` task after its first order that failed at the CA. It
+/// doubles with every further one, up to `MAX_ORDER_RETRY_DELAY`, so that names that the CA
+/// refuses (e.g. as their CAA records exclude it) aren't ordered again on the schedule of other
+/// failures. Let's Encrypt allows 5 failed authorizations per name and account every hour.
+const ORDER_RETRY_DELAY: Duration = Duration::from_mins(10);
+
+/// Upper bound of the retry delay of a task after orders that failed at the CA. A renewal is
+/// never given up on, and it is tried at least this often.
+const MAX_ORDER_RETRY_DELAY: Duration = Duration::from_hours(6);
+
+/// Number of orders failed at the CA after which a task of a domain that never had a
+/// certificate is given up on, like after `MAX_TASK_FAILURES` other failures. Its registrant
+/// may submit it again, which its order budget bounds (see `OrderBudget`).
+const MAX_ORDER_FAILURES: u32 = 5;
+
+/// Most tasks that one call of `fetch_next_task` holds back for their registrants' order budgets
+/// (see `OrderBudget::hold_back`), each of which it stores: if it reaches this many, it
+/// dispatches none, and the next calls go on. Each task is held back until a time of its own, so
+/// this only bounds the calls right after many tasks of exhausted budgets became due.
+const MAX_HELD_BACK_PER_FETCH: usize = 100;
+
+/// Longest time that a task is held back after the CA rate-limited its names (e.g. the 34 hours
+/// after which Let's Encrypt allows another certificate for the same names), whatever retry
+/// time it gave
+const MAX_RATE_LIMIT_DEFERRAL: Duration = Duration::from_hours(48);
+
 /// Minimum time after a change of a domain's canister mapping before another `Update` task is
 /// accepted for it. Each change advances `last_change`, which makes every consumer re-download
 /// the whole registry, so the rate at which a single domain can cause that is bounded.
@@ -153,33 +182,32 @@ pub(crate) fn task_group(entry: &DomainEntry) -> TaskGroup {
     }
 }
 
-/// Round-robin queues of the task groups waiting for a dispatch, one for each class of tasks:
-/// renewal-critical ones (see `renewal_critical`) and the others, which take turns (see
-/// `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`). A group joins the back of a class's queue when one of
-/// its tasks of that class is queued, goes to its back again after each turn in that class if
-/// it has other tasks of it waiting, and leaves it otherwise. A group's places in the two
-/// queues are independent: with a single place, a turn in one class would send its tasks of the
-/// other to the back as well, and as the classes alternate, groups with tasks of both could
-/// get turns in only one of them. Kept apart from the domain entries, so that removing or
-/// retargeting an entry doesn't change its group's place. It is not kept across upgrades, which
-/// only resets the order.
+/// Round-robin queues of the task groups waiting for a dispatch, one for each class of tasks (see
+/// `task_index::class`): renewal-critical ones (see `renewal_critical`) and the others, which
+/// take turns (see `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`), by what they order at the CA, which
+/// the order budget may not allow at the time (see `OrderBudget::allowed`). A group joins the
+/// back of a class's queue when one of its tasks of that class is queued, goes to its back again
+/// after each turn in that class if it has other tasks of it waiting, and leaves it otherwise. A
+/// group's places in the queues are independent: with a single place, a turn in one class would
+/// send its tasks of the others to the back as well, and as the classes alternate (or the order
+/// budget allows one now and then), groups with tasks of several could get turns in only one of
+/// them. Kept apart from the domain entries, so that removing or retargeting an entry doesn't
+/// change its group's place. It is not kept across upgrades, which only resets the order.
 #[derive(Debug, Default)]
 pub struct GroupQueue {
     /// Sequence number of the last group to join a queue
     last_seq: u64,
     /// The sequence number each waiting group last joined the queue of a class with (its place
-    /// in it), by whether the class is that of renewal-critical tasks, and group
-    groups: HashMap<(bool, TaskGroup), u64>,
-    /// The groups in the queue of renewal-critical tasks, by place
-    critical: BTreeSet<(u64, TaskGroup)>,
-    /// The groups in the queue of other tasks, by place
-    other: BTreeSet<(u64, TaskGroup)>,
+    /// in it), by class and group
+    groups: HashMap<(usize, TaskGroup), u64>,
+    /// The groups in the queue of each class, by place
+    by_class: [BTreeSet<(u64, TaskGroup)>; CLASSES],
     /// Groups now waiting in a class that `update` didn't place in its queue yet, by their
-    /// oldest task of the class, whether it is that of renewal-critical tasks, and group: they
-    /// join the back of the queue in this order
-    joining: BTreeSet<((UtcTimestamp, Name), bool, TaskGroup)>,
+    /// oldest task of the class, the class, and group: they join the back of the queue in this
+    /// order
+    joining: BTreeSet<((UtcTimestamp, Name), usize, TaskGroup)>,
     /// The oldest task of the class of each group in `joining`, by class and group
-    joining_oldest: HashMap<(bool, TaskGroup), (UtcTimestamp, Name)>,
+    joining_oldest: HashMap<(usize, TaskGroup), (UtcTimestamp, Name)>,
 }
 
 impl GroupQueue {
@@ -193,109 +221,104 @@ impl GroupQueue {
         while instructions_used() < instruction_limit
             && let Some(group) = index.pop_touched_group()
         {
-            for critical in [true, false] {
-                let oldest = self.update_group(critical, group.clone(), index);
-                self.set_joining(critical, group.clone(), oldest);
+            let tasks = index.waiting(&group);
+            for class in 0..CLASSES {
+                let oldest = self.update_group(class, &group, tasks);
+                self.set_joining(class, &group, oldest);
             }
         }
 
         while instructions_used() < instruction_limit
-            && let Some((_, critical, group)) = self.joining.pop_first()
+            && let Some((_, class, group)) = self.joining.pop_first()
         {
-            self.joining_oldest.remove(&(critical, group.clone()));
+            self.joining_oldest.remove(&(class, group.clone()));
             // Its tasks may have changed since it was found joining, if a later call has yet to
             // update it
             if index
                 .waiting(&group)
-                .is_some_and(|tasks| !tasks_of_class(tasks, critical).is_empty())
+                .is_some_and(|tasks| !tasks.by_class[class].is_empty())
             {
-                self.join(critical, group);
+                self.join(class, group);
             }
         }
     }
 
-    /// Makes `group` join the queue of renewal-critical tasks or of the others (`critical`) in
-    /// the order of its oldest task of the class `oldest`, or not (`None`)
+    /// Makes `group` join the queue of `class` in the order of its oldest task of the class
+    /// `oldest`, or not (`None`)
     fn set_joining(
         &mut self,
-        critical: bool,
-        group: TaskGroup,
+        class: usize,
+        group: &TaskGroup,
         oldest: Option<(UtcTimestamp, Name)>,
     ) {
-        if let Some(previous) = self.joining_oldest.remove(&(critical, group.clone())) {
-            self.joining.remove(&(previous, critical, group.clone()));
+        if let Some(previous) = self.joining_oldest.remove(&(class, group.clone())) {
+            self.joining.remove(&(previous, class, group.clone()));
         }
         if let Some(oldest) = oldest {
             self.joining_oldest
-                .insert((critical, group.clone()), oldest.clone());
-            self.joining.insert((oldest, critical, group));
+                .insert((class, group.clone()), oldest.clone());
+            self.joining.insert((oldest, class, group.clone()));
         }
     }
 
-    /// Updates the place of `group` in the queue of renewal-critical tasks or of the others
-    /// (`critical`) as its waiting tasks in `index` tell: it leaves the queue if it has none of
-    /// the class. Returns its oldest task of the class if it has some and isn't in the queue,
-    /// for the caller to place it at the back.
+    /// Updates the place of `group` in the queue of `class` as its waiting `tasks` tell: it
+    /// leaves the queue if it has none of the class. Returns its oldest task of the class if it
+    /// has some and isn't in the queue, for the caller to place it at the back.
     fn update_group(
         &mut self,
-        critical: bool,
-        group: TaskGroup,
-        index: &TaskIndex,
+        class: usize,
+        group: &TaskGroup,
+        tasks: Option<&GroupTasks>,
     ) -> Option<(UtcTimestamp, Name)> {
-        let oldest = index
-            .waiting(&group)
-            .and_then(|tasks| tasks_of_class(tasks, critical).first());
-        match (self.groups.contains_key(&(critical, group.clone())), oldest) {
-            (true, None) => self.remove(critical, &group),
+        let oldest = tasks.and_then(|tasks| tasks.by_class[class].first());
+        match (self.groups.contains_key(&(class, group.clone())), oldest) {
+            (true, None) => self.remove(class, group),
             (false, Some(oldest)) => return Some(oldest.clone()),
             (true, Some(_)) | (false, None) => {}
         }
         None
     }
 
-    /// The queue of renewal-critical tasks or of the others (`critical`)
-    fn queue_mut(&mut self, critical: bool) -> &mut BTreeSet<(u64, TaskGroup)> {
-        if critical {
-            &mut self.critical
-        } else {
-            &mut self.other
-        }
-    }
-
-    /// Places `group` at the back of the queue of the class
-    fn join(&mut self, critical: bool, group: TaskGroup) {
+    /// Places `group` at the back of the queue of `class`
+    fn join(&mut self, class: usize, group: TaskGroup) {
         self.last_seq += 1;
         let seq = self.last_seq;
-        self.queue_mut(critical).insert((seq, group.clone()));
-        self.groups.insert((critical, group), seq);
+        self.by_class[class].insert((seq, group.clone()));
+        self.groups.insert((class, group), seq);
     }
 
-    /// Moves `group` to the back of the queue of the class
-    fn requeue(&mut self, critical: bool, group: &TaskGroup) {
-        if let Some(seq) = self.groups.get_mut(&(critical, group.clone())) {
+    /// Moves `group` to the back of the queue of `class`
+    fn requeue(&mut self, class: usize, group: &TaskGroup) {
+        if let Some(seq) = self.groups.get_mut(&(class, group.clone())) {
             self.last_seq += 1;
             let old = std::mem::replace(seq, self.last_seq);
-            let seq = self.last_seq;
-            let queue = self.queue_mut(critical);
+            let queue = &mut self.by_class[class];
             queue.remove(&(old, group.clone()));
-            queue.insert((seq, group.clone()));
+            queue.insert((self.last_seq, group.clone()));
         }
     }
 
-    /// Removes `group` from the queue of the class
-    fn remove(&mut self, critical: bool, group: &TaskGroup) {
-        if let Some(seq) = self.groups.remove(&(critical, group.clone())) {
-            self.queue_mut(critical).remove(&(seq, group.clone()));
+    /// Removes `group` from the queue of `class`
+    fn remove(&mut self, class: usize, group: &TaskGroup) {
+        if let Some(seq) = self.groups.remove(&(class, group.clone())) {
+            self.by_class[class].remove(&(seq, group.clone()));
         }
     }
-}
 
-/// The waiting renewal-critical tasks of a group, or the others (`critical`)
-fn tasks_of_class(tasks: &GroupTasks, critical: bool) -> &BTreeSet<(UtcTimestamp, Name)> {
-    if critical {
-        &tasks.critical
-    } else {
-        &tasks.other
+    /// Whether a group waits in the queue of one of the `classes`
+    fn has_waiting(&self, mut classes: impl Iterator<Item = usize>) -> bool {
+        classes.any(|class| !self.by_class[class].is_empty())
+    }
+
+    /// The group first in the queue of one of the `classes` (the one that got its place there
+    /// first), with its place and the class
+    fn first(&self, classes: impl Iterator<Item = usize>) -> Option<(u64, TaskGroup, usize)> {
+        classes
+            .filter_map(|class| {
+                let (place, group) = self.by_class[class].first()?;
+                Some((*place, group.clone(), class))
+            })
+            .min_by_key(|(place, _, _)| *place)
     }
 }
 
@@ -327,6 +350,21 @@ impl DispatchPeriod {
     pub(crate) fn starved(&self, expires_at: UtcTimestamp, now: UtcTimestamp) -> bool {
         self.ongoing(now) && self.since < expires_at
     }
+}
+
+/// Replaces the task of `entry` by a renewal created at `now`. It starts with a fresh retry
+/// budget and back-off, so failures of earlier tasks can't delay it.
+fn start_renewal(entry: &mut DomainEntry, now: UtcTimestamp) {
+    entry.task = Some(TaskKind::Renew);
+    entry.task_created_at = Some(now);
+    // Not taken until dispatched (the replaced task's lease may have expired)
+    entry.taken_at = None;
+    entry.last_fail_time = None;
+    entry.failures_count = 0;
+    entry.last_failure_reason = None;
+    entry.rate_limit_failures_count = 0;
+    entry.order_failures_count = 0;
+    entry.deferred_until = None;
 }
 
 /// A task still taken had its lease expire without a result (e.g. the worker failed before
@@ -406,6 +444,21 @@ pub struct DomainEntry {
     /// `same_update`).
     #[serde(default)]
     pub validated_canister_id: Option<Principal>,
+    /// Number of failures of the current task (counted in `failures_count` or
+    /// `rate_limit_failures_count` too) whose attempt created an order at the CA, as the worker
+    /// reported (see `ORDER_RETRY_DELAY` and `MAX_ORDER_FAILURES`). Only stored if not zero, so
+    /// that other entries are stored as before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub order_failures_count: u32,
+    /// The current `Issue`/`Renew` task is not dispatched before this time: when it was due,
+    /// its registrant had no budget left for orders (see `OrderBudget`), or the CA rate-limited
+    /// its names until then. Only stored if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_until: Option<UtcTimestamp>,
+}
+
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Failure history and scheduling priority of a task
@@ -416,6 +469,10 @@ pub struct RetryState {
     pub last_failure_reason: Option<TaskFailReason>,
     pub failures_count: u32,
     pub rate_limit_failures_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub order_failures_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_until: Option<UtcTimestamp>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -801,6 +858,9 @@ pub struct CanisterState {
     pub consecutive_renewal_dispatches: u32,
     /// The ongoing period of dispatches, if any (kept on the heap only), see `DispatchPeriod`
     pub dispatching: Option<DispatchPeriod>,
+    /// What the dispatched tasks may still order at the CA (kept on the heap only), see
+    /// `OrderBudget`
+    pub order_budget: OrderBudget,
     /// Time when a timer last ran, or `init`/`post_upgrade` set them, if ever (kept on the heap
     /// only: a loaded snapshot restores the one from before it was taken), see `timers_stalled`
     pub timers_ran_at: Option<UtcTimestamp>,
@@ -839,6 +899,7 @@ impl CanisterState {
             group_queue: GroupQueue::default(),
             consecutive_renewal_dispatches: 0,
             dispatching: None,
+            order_budget: OrderBudget::default(),
             timers_ran_at: None,
             stalled_timers_rearmed_at: None,
             listing_build_ran_at: None,
@@ -853,8 +914,9 @@ impl CanisterState {
         }
     }
     /// Returns true if a task may be waiting for a dispatch, as the index of the tasks tells
-    /// (see `TaskIndex::may_have_task`), without reading the registry: one is waiting, or
-    /// `fetch_next_task` has to evaluate changes that may make one wait.
+    /// (see `TaskIndex::may_have_task`), without reading the registry: one is waiting that may
+    /// be dispatched now (see `OrderBudget::allowed`), or `fetch_next_task` has to evaluate
+    /// changes that may make one wait.
     ///
     /// It also returns true while the timers seem to have stopped (see `timers_stalled`), so
     /// that the caller's `fetch_next_task`, an update call, sets them again (see
@@ -867,10 +929,11 @@ impl CanisterState {
             return Ok(true);
         }
 
-        Ok(self
-            .domains
-            .tasks()
-            .may_have_task(now, self.dispatching.as_ref()))
+        Ok(self.domains.tasks().may_have_task(
+            now,
+            self.dispatching.as_ref(),
+            &self.order_budget.allowed(now),
+        ))
     }
 
     /// Records that a timer ran, or that `init`/`post_upgrade` set the timers
@@ -994,9 +1057,11 @@ impl CanisterState {
             return Ok(None);
         }
 
+        let mut held_back = 0;
         loop {
-            // Every discrepancy that `defer` handles below takes its share of the instructions
-            if instructions_used() >= discrepancies_limit {
+            // Every discrepancy that `defer` handles below, and every task held back for its
+            // registrant's budget, takes its share of the instructions
+            if instructions_used() >= discrepancies_limit || held_back >= MAX_HELD_BACK_PER_FETCH {
                 return Ok(None);
             }
 
@@ -1011,15 +1076,14 @@ impl CanisterState {
             // registrations). Within each, schedule the oldest task of the group first in the
             // class's queue: groups take turns, so however many tasks one group (e.g. a
             // registrant's canister) has pending, the others' tasks don't wait behind them.
-            let critical = !self.group_queue.critical.is_empty()
-                && (self.group_queue.other.is_empty()
+            // Only tasks whose orders the CA allows now are dispatched (see
+            // `OrderBudget::allowed`), the others keep their places.
+            let allowed = self.order_budget.allowed(now);
+            let critical = self.group_queue.has_waiting(classes(true, &allowed))
+                && (!self.group_queue.has_waiting(classes(false, &allowed))
                     || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
-            let by_place = if critical {
-                &self.group_queue.critical
-            } else {
-                &self.group_queue.other
-            };
-            let Some((place, group)) = by_place.first().cloned() else {
+            let Some((place, group, class)) = self.group_queue.first(classes(critical, &allowed))
+            else {
                 // No task is waiting (unless the index or the queue isn't up to date yet), so
                 // none can be starved
                 if self.domains.tasks().is_settled(now) && self.group_queue.joining.is_empty() {
@@ -1031,16 +1095,16 @@ impl CanisterState {
                 .domains
                 .tasks()
                 .waiting(&group)
-                .map(|tasks| tasks_of_class(tasks, critical));
+                .map(|tasks| &tasks.by_class[class]);
             let pending = tasks.map_or(0, BTreeSet::len);
             let Some((_, domain)) = tasks.and_then(BTreeSet::first) else {
                 // Its place wasn't updated yet (see `GroupQueue::update`): it has no task of
                 // the class waiting
                 debug_assert_eq!(
-                    self.group_queue.groups.get(&(critical, group.clone())),
+                    self.group_queue.groups.get(&(class, group.clone())),
                     Some(&place)
                 );
-                self.group_queue.remove(critical, &group);
+                self.group_queue.remove(class, &group);
                 continue;
             };
             let domain = domain.to_string();
@@ -1063,15 +1127,32 @@ impl CanisterState {
                 continue;
             };
 
+            // A new certificate is only ordered within the budget of its registrant: otherwise
+            // the task waits until the budget allows it (see `OrderBudget::hold_back`), and the
+            // next one is dispatched
+            let need = order_need(&domain_entry);
+            let registrant =
+                (need == OrderNeed::New).then(|| Registrant::of_task(&domain, &domain_entry));
+            if let Some(registrant) = &registrant
+                && self.order_budget.next_order_at(registrant, now) > now
+            {
+                domain_entry.deferred_until = Some(self.order_budget.hold_back(registrant, now));
+                self.put_domain(domain, domain_entry);
+                held_back += 1;
+                continue;
+            }
+            self.order_budget.take(need, registrant.as_ref(), now);
+            domain_entry.deferred_until = None;
+
             // Requeue its expired lease as it was when it was chosen
             requeue_expired_lease(&mut domain_entry, now);
 
             // After its turn, the group goes to the back of the class's queue if it has other
             // tasks of the class waiting, and leaves it otherwise
             if pending > 1 {
-                self.group_queue.requeue(critical, &group);
+                self.group_queue.requeue(class, &group);
             } else {
-                self.group_queue.remove(critical, &group);
+                self.group_queue.remove(class, &group);
             }
 
             self.record_dispatch(critical, now);
@@ -1141,14 +1222,7 @@ impl CanisterState {
             return;
         }
 
-        entry.task = Some(TaskKind::Renew);
-        entry.task_created_at = Some(now);
-        // Not taken until dispatched (the replaced task's lease may have expired)
-        entry.taken_at = None;
-        entry.last_fail_time = None;
-        entry.failures_count = 0;
-        entry.last_failure_reason = None;
-        entry.rate_limit_failures_count = 0;
+        start_renewal(&mut entry, now);
         self.put_domain(domain, entry);
     }
 
@@ -1295,6 +1369,11 @@ impl CanisterState {
         let mut domains_to_remove = Vec::new();
         let mut next_key = None;
         let mut domains_to_update = Vec::new();
+
+        // Keep the order budgets of recent registrants only, as their number is unbounded
+        if start_key.is_none() {
+            self.order_budget.prune(now);
+        }
 
         let domains_iter = match &start_key {
             Some(start_key) => self
@@ -1566,6 +1645,8 @@ impl CanisterState {
                         last_failure_reason: entry.last_failure_reason.clone(),
                         failures_count: entry.failures_count,
                         rate_limit_failures_count: entry.rate_limit_failures_count,
+                        order_failures_count: entry.order_failures_count,
+                        deferred_until: entry.deferred_until,
                     });
 
                 // An `Issue`/`Update` without one (from an older client) clears the validated
@@ -1585,10 +1666,13 @@ impl CanisterState {
                 // Set the task field
                 entry.task = Some(task.kind);
                 // Reset failure counts on task to make sure it gets retried if it was failing before
+                // (its registrant's order budget isn't, see `OrderBudget`)
                 entry.last_fail_time = None;
                 entry.failures_count = 0;
                 entry.last_failure_reason = None;
                 entry.rate_limit_failures_count = 0;
+                entry.order_failures_count = 0;
+                entry.deferred_until = None;
                 entry.task_created_at = Some(now);
 
                 // Bypass, once granted, can only be revoked by deleting and
@@ -1755,6 +1839,43 @@ impl CanisterState {
             )));
         }
 
+        // What the attempt took from the orders that the CA allows (see `OrderBudget`): the
+        // CA rate-limited the whole account, the attempt created no order (as the worker tells,
+        // or as validation, which comes first, failed), or it did (if unknown, as older workers
+        // don't tell, it may have)
+        let need = order_need(&entry);
+        let registrant = (need == OrderNeed::New).then(|| Registrant::of_task(&domain, &entry));
+        let account_rate_limit = match (&task_result.outcome, &task_result.rate_limit) {
+            (TaskOutcome::Failure(TaskFailReason::RateLimited), Some(limit))
+                if limit.account_wide && need != OrderNeed::None =>
+            {
+                Some(limit.retry_at)
+            }
+            _ => None,
+        };
+        let order_spent = account_rate_limit.is_none()
+            && task_result.order_created != Some(false)
+            && !matches!(
+                task_result.outcome,
+                TaskOutcome::Failure(TaskFailReason::ValidationFailed(_))
+            );
+        let order_failed = task_result.order_created == Some(true)
+            && matches!(task_result.outcome, TaskOutcome::Failure(_));
+        if !order_spent {
+            self.order_budget.give_back(need, registrant.as_ref(), now);
+        }
+        if let Some(registrant) = &registrant {
+            match (&task_result.outcome, order_spent, order_failed) {
+                (TaskOutcome::Success(_), true, _) => {
+                    self.order_budget.record_success(registrant, now)
+                }
+                (TaskOutcome::Failure(_), _, true) => {
+                    self.order_budget.record_failure(registrant, now)
+                }
+                _ => {}
+            }
+        }
+
         // Handle task result based on the outcome
         match task_result.outcome {
             TaskOutcome::Success(output) => {
@@ -1765,6 +1886,8 @@ impl CanisterState {
                 entry.failures_count = 0;
                 entry.last_fail_time = None;
                 entry.rate_limit_failures_count = 0;
+                entry.order_failures_count = 0;
+                entry.deferred_until = None;
                 entry.task_created_at = None;
 
                 // `last_change` is only advanced when what `list_certificates_page` returns
@@ -1813,6 +1936,17 @@ impl CanisterState {
                 entry.last_failure_reason = renewal.last_failure_reason;
                 entry.failures_count = renewal.failures_count;
                 entry.rate_limit_failures_count = renewal.rate_limit_failures_count;
+                entry.order_failures_count = renewal.order_failures_count;
+                entry.deferred_until = renewal.deferred_until;
+            }
+
+            // The CA rate-limited the whole account, which the task isn't to blame for: no task
+            // that would create such an order is dispatched until the CA allows it (see
+            // `OrderBudget::pause`), and the task waits for its turn as if it wasn't dispatched
+            TaskOutcome::Failure(failure) if let Some(retry_at) = account_rate_limit => {
+                self.order_budget.pause(need, retry_at, now);
+                entry.last_failure_reason = Some(failure);
+                entry.taken_at = None;
             }
 
             TaskOutcome::Failure(failure) => {
@@ -1822,6 +1956,21 @@ impl CanisterState {
                 } else {
                     entry.failures_count += 1;
                 }
+
+                // Orders that the CA refused are retried more slowly, and fewer times (see
+                // `ORDER_RETRY_DELAY` and `MAX_ORDER_FAILURES`)
+                if order_failed && need != OrderNeed::None {
+                    entry.order_failures_count = entry.order_failures_count.saturating_add(1);
+                }
+
+                // Names that the CA rate-limited are not ordered again before it allows it
+                entry.deferred_until = task_result
+                    .rate_limit
+                    .as_ref()
+                    .filter(|_| failure == TaskFailReason::RateLimited && need != OrderNeed::None)
+                    .and_then(|limit| limit.retry_at)
+                    .filter(|at| *at > now)
+                    .map(|at| at.min(now.saturating_add(MAX_RATE_LIMIT_DEFERRAL.as_secs())));
 
                 entry.last_failure_reason = Some(failure);
                 entry.taken_at = None;
@@ -2589,7 +2738,8 @@ fn task_leased(entry: &DomainEntry, now: UtcTimestamp) -> bool {
 
 /// Whether the never-issued entry's registration expired (see `registration_expired`) only
 /// because the workers were busy with other tasks: its `Issue` task was never dispatched (since
-/// it was last submitted), while tasks kept being dispatched since before its expiration (see
+/// it was last submitted), nor held back for its registrant's order budget (see
+/// `deferred_until`), while tasks kept being dispatched since before its expiration (see
 /// `DispatchPeriod`), i.e. since a dispatch that it lost while it was still eligible. A period
 /// starting at its expiration doesn't count, as the registration was excluded from its first
 /// dispatch already. It is dispatched in its turn, which starts a new expiration window.
@@ -2603,6 +2753,8 @@ fn registration_starved(
         && entry.task == Some(TaskKind::Issue)
         && entry.taken_at.is_none()
         && entry.last_fail_time.is_none()
+        // Held back for its registrant's budget when it got its turn
+        && entry.deferred_until.is_none()
         && dispatching.is_some_and(|period| {
             period.starved(
                 entry
@@ -2688,8 +2840,10 @@ pub(crate) fn schedule_of(entry: &DomainEntry) -> Schedule {
         .saturating_add(entry.rate_limit_failures_count)
         .saturating_add(u32::from(entry.taken_at.is_some()));
 
+    let order = order_need(entry);
     Schedule::Task(TaskSchedule {
         group: task_group(entry),
+        order,
         // As `requeue_expired_lease` requeues it
         queued_at: lease_end.or(entry.task_created_at),
         // See `handle_existing_task`
@@ -2698,7 +2852,11 @@ pub(crate) fn schedule_of(entry: &DomainEntry) -> Schedule {
             (None, Some(last_fail_time)) => (!retries_exhausted(entry))
                 .then(|| last_fail_time.saturating_add(retry_delay(entry))),
             (None, None) => Some(0),
-        },
+        }
+        .map(|at| match entry.deferred_until {
+            Some(deferred_until) if order != OrderNeed::None => at.max(deferred_until),
+            _ => at,
+        }),
         // See `renewal_critical`
         critical_at: renewal_due_at
             .filter(|_| task != TaskKind::Delete && failures < MAX_TASK_FAILURES),
@@ -2716,18 +2874,34 @@ pub(crate) fn schedule_of(entry: &DomainEntry) -> Schedule {
         starvable: entry.not_after.is_none()
             && task == TaskKind::Issue
             && entry.taken_at.is_none()
-            && entry.last_fail_time.is_none(),
+            && entry.last_fail_time.is_none()
+            && entry.deferred_until.is_none(),
     })
 }
 
-/// Whether a domain entry's failures reached the retry limit. Rate-limited attempts are
-/// capped too for domains that never had a certificate issued. Renewals of issued
+/// What dispatching the task of `entry` takes from the orders that the CA allows: an `Issue`
+/// orders a new certificate, which may be for other names than a certificate the entry has
+/// (its `wildcard` may differ), a `Renew` of an entry with a certificate orders it again for
+/// the same names, and an `Update`/`Delete` orders nothing
+pub(crate) fn order_need(entry: &DomainEntry) -> OrderNeed {
+    match entry.task {
+        Some(TaskKind::Renew) if entry.not_after.is_some() => OrderNeed::Renewal,
+        Some(TaskKind::Issue | TaskKind::Renew) => OrderNeed::New,
+        Some(TaskKind::Update | TaskKind::Delete) | None => OrderNeed::None,
+    }
+}
+
+/// Whether a domain entry's failures reached the retry limit. Rate-limited attempts, and orders
+/// that failed at the CA (see `MAX_ORDER_FAILURES`), are capped too for domains that never had
+/// a certificate issued. Renewals of issued
 /// certificates are never given up on, only backed off, as they must keep being attempted
 /// until the domain is cleaned up.
 fn retries_exhausted(entry: &DomainEntry) -> bool {
     !(entry.task == Some(TaskKind::Renew) && entry.not_after.is_some())
         && (entry.failures_count >= MAX_TASK_FAILURES
-            || (entry.not_after.is_none() && entry.rate_limit_failures_count >= MAX_TASK_FAILURES))
+            || (entry.not_after.is_none()
+                && (entry.rate_limit_failures_count >= MAX_TASK_FAILURES
+                    || entry.order_failures_count >= MAX_ORDER_FAILURES)))
 }
 
 /// Whether a domain entry's failure history currently permits starting/retrying a task.
@@ -2742,15 +2916,26 @@ fn retry_allowed(entry: &DomainEntry, now: UtcTimestamp) -> bool {
     }
 }
 
-/// Exponential back-off of a failed task: the delay doubles with every consecutive failure
+/// Exponential back-off of a failed task: the delay doubles with every consecutive failure, and
+/// from a longer one with every order that failed at the CA (see `ORDER_RETRY_DELAY`)
 fn retry_delay(entry: &DomainEntry) -> u64 {
+    let back_off = |failures: u32, min: Duration, max: Duration| {
+        min.as_secs()
+            .saturating_mul(1u64 << failures.saturating_sub(1).min(16))
+            .min(max.as_secs())
+    };
     let failures = entry
         .failures_count
         .saturating_add(entry.rate_limit_failures_count);
-    MIN_TASK_RETRY_DELAY
-        .as_secs()
-        .saturating_mul(1u64 << failures.saturating_sub(1).min(16))
-        .min(MAX_TASK_RETRY_DELAY.as_secs())
+    let delay = back_off(failures, MIN_TASK_RETRY_DELAY, MAX_TASK_RETRY_DELAY);
+    match entry.order_failures_count {
+        0 => delay,
+        order_failures => delay.max(back_off(
+            order_failures,
+            ORDER_RETRY_DELAY,
+            MAX_ORDER_RETRY_DELAY,
+        )),
+    }
 }
 
 /// Whether the entry's task gets most dispatches (see `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`) as
@@ -2778,6 +2963,11 @@ fn handle_existing_task(
     task: TaskKind,
     now: UtcTimestamp,
 ) -> Option<TaskKind> {
+    // Case 0: An order held back until a later time (see `deferred_until`)
+    if order_need(entry) != OrderNeed::None && entry.deferred_until.is_some_and(|at| now < at) {
+        return None;
+    }
+
     // Case 1: Task is currently being executed by a worker
     if let Some(taken_at) = entry.taken_at {
         // Reclaim task if it has been running longer than timeout
@@ -2917,10 +3107,13 @@ fn domain_entry_to_api(entry: DomainEntry, cert: Option<CertificateEntry>) -> Do
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task_index::TaskState;
+    use crate::{
+        order_budget::{OrderLimits, Rate},
+        task_index::{self, TaskState},
+    };
     use candid::Principal;
     use ic_custom_domains_canister_api::{
-        FetchTaskError, IssueCertificateOutput, TaskKind as TaskKindApi,
+        FetchTaskError, IssueCertificateOutput, RateLimit, TaskKind as TaskKindApi,
     };
 
     /// Mirrors the `DomainEntry` layout *before* the `wildcard` field was added, so we can
@@ -3095,10 +3288,16 @@ mod tests {
                 last_failure_reason: Some(TaskFailReason::Timeout { duration_secs: 30 }),
                 failures_count: 0,
                 rate_limit_failures_count: 1,
+                // Only stored if set, see below
+                order_failures_count: 0,
+                deferred_until: None,
             }),
             last_task_id: u64::MAX,
             canister_changed_at: Some(1_700_000_000),
             validated_canister_id: Some(Principal::from_slice(&[0xab; 29])),
+            // Only stored if set, see below
+            order_failures_count: 0,
+            deferred_until: None,
         };
         assert_stored_as(
             &entry,
@@ -3117,6 +3316,85 @@ mod tests {
                 "6e69737465725f6964581dababababababababababababababababababababababababababababab",
             ),
         );
+
+        // With the fields that are only stored if set
+        let entry = DomainEntry {
+            order_failures_count: 3,
+            deferred_until: Some(1_700_000_600),
+            replaced_renewal: Some(RetryState {
+                order_failures_count: 1,
+                deferred_until: Some(7),
+                ..entry.replaced_renewal.clone().unwrap()
+            }),
+            ..entry
+        };
+        assert_stored_as(
+            &entry,
+            concat!(
+                "b3647461736b6644656c6574656e6c6173745f6661696c5f74696d6517736c6173745f6661696c75",
+                "72655f726561736f6e6b526174654c696d697465646e6661696c757265735f636f756e7418187819",
+                "726174655f6c696d69745f6661696c757265735f636f756e741affffffff6b63616e69737465725f",
+                "6964406a637265617465645f617418ff6874616b656e5f61741901006f7461736b5f637265617465",
+                "645f617419ffff6a6e6f745f6265666f72651a00010000696e6f745f61667465721b000000010000",
+                "00006877696c6463617264f5716279706173735f76616c69646174696f6ef5707265706c61636564",
+                "5f72656e6577616ca76f7461736b5f637265617465645f61741bffffffffffffffff6e6c6173745f",
+                "6661696c5f74696d65f6736c6173745f6661696c7572655f726561736f6ea16754696d656f7574a1",
+                "6d6475726174696f6e5f73656373181e6e6661696c757265735f636f756e74007819726174655f6c",
+                "696d69745f6661696c757265735f636f756e7401746f726465725f6661696c757265735f636f756e",
+                "74016e64656665727265645f756e74696c076c6c6173745f7461736b5f69641bffffffffffffffff",
+                "7363616e69737465725f6368616e6765645f61741a6553f1007576616c6964617465645f63616e69",
+                "737465725f6964581dababababababababababababababababababababababababababababab746f",
+                "726465725f6661696c757265735f636f756e74036e64656665727265645f756e74696c1a6553f358",
+            ),
+        );
+
+        // The previous version reads them, without the fields it doesn't know
+        let previous: DomainEntryBeforeOrderFields = from_slice(&entry.to_bytes()).unwrap();
+        assert_eq!(previous.task, entry.task);
+        assert_eq!(previous.failures_count, entry.failures_count);
+        assert_eq!(previous.validated_canister_id, entry.validated_canister_id);
+        let renewal = previous.replaced_renewal.unwrap();
+        assert_eq!(renewal.rate_limit_failures_count, 1);
+    }
+
+    /// `DomainEntry` before `order_failures_count` and `deferred_until` were added, as that
+    /// version reads it
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct DomainEntryBeforeOrderFields {
+        task: Option<TaskKind>,
+        last_fail_time: Option<UtcTimestamp>,
+        last_failure_reason: Option<TaskFailReason>,
+        failures_count: u32,
+        rate_limit_failures_count: u32,
+        canister_id: Option<Principal>,
+        created_at: UtcTimestamp,
+        taken_at: Option<UtcTimestamp>,
+        task_created_at: Option<UtcTimestamp>,
+        not_before: Option<UtcTimestamp>,
+        not_after: Option<UtcTimestamp>,
+        #[serde(default)]
+        wildcard: bool,
+        #[serde(default)]
+        bypass_validation: bool,
+        #[serde(default)]
+        replaced_renewal: Option<RetryStateBeforeOrderFields>,
+        #[serde(default)]
+        last_task_id: u64,
+        #[serde(default)]
+        canister_changed_at: Option<UtcTimestamp>,
+        #[serde(default)]
+        validated_canister_id: Option<Principal>,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct RetryStateBeforeOrderFields {
+        task_created_at: Option<UtcTimestamp>,
+        last_fail_time: Option<UtcTimestamp>,
+        last_failure_reason: Option<TaskFailReason>,
+        failures_count: u32,
+        rate_limit_failures_count: u32,
     }
 
     /// `DomainEntry` as of 25c336e, which `test_upgrade_from_heap_only_version` upgrades from
@@ -3240,10 +3518,22 @@ mod tests {
         /// `fetch_next_task` as it was before the tasks were indexed (see `TaskIndex`): it scans
         /// the whole registry. The model that `fetch_next_task` must agree with.
         fn fetch_next_task_by_scan(&mut self, now: UtcTimestamp) -> FetchTaskResult {
+            self.fetch_next_task_by_scan_after(now, 0)
+        }
+
+        /// `fetch_next_task_by_scan` after it held `held_back` tasks back
+        fn fetch_next_task_by_scan_after(
+            &mut self,
+            now: UtcTimestamp,
+            held_back: usize,
+        ) -> FetchTaskResult {
+            if held_back >= MAX_HELD_BACK_PER_FETCH {
+                return Ok(None);
+            }
             let mut domains_to_update = Vec::new();
-            // The pending tasks of each class of each group, by whether they are
-            // renewal-critical, and group (see `GroupQueue`)
-            let mut waiting: HashMap<(bool, TaskGroup), WaitingTasks> = HashMap::new();
+            // The pending tasks of each class of each group, by class (see `task_index::class`)
+            // and group (see `GroupQueue`)
+            let mut waiting: HashMap<(usize, TaskGroup), WaitingTasks> = HashMap::new();
 
             // Pass through all domains:
             // - create all needed renewal tasks and track domain entries that need updates
@@ -3259,14 +3549,7 @@ mod tests {
                     // It starts with a fresh retry budget and back-off, so failures of earlier
                     // tasks can't delay it.
                     if task_kind == TaskKind::Renew && domain_entry.task != Some(TaskKind::Renew) {
-                        domain_entry.task = Some(task_kind);
-                        domain_entry.task_created_at = Some(now);
-                        // Not taken until dispatched below (the replaced task's lease may have expired)
-                        domain_entry.taken_at = None;
-                        domain_entry.last_fail_time = None;
-                        domain_entry.failures_count = 0;
-                        domain_entry.last_failure_reason = None;
-                        domain_entry.rate_limit_failures_count = 0;
+                        start_renewal(&mut domain_entry, now);
                         domains_to_update.push((domain.clone(), domain_entry.clone()));
                     }
 
@@ -3274,10 +3557,11 @@ mod tests {
 
                     // Keep track of the oldest task of each class of the group
                     if let Some(task_created_at) = domain_entry.task_created_at {
-                        let key = (
+                        let class = task_index::class(
                             renewal_critical(&domain_entry, now),
-                            task_group(&domain_entry),
+                            order_need(&domain_entry),
                         );
+                        let key = (class, task_group(&domain_entry));
                         let tasks = waiting.entry(key).or_insert_with(|| WaitingTasks {
                             oldest: (task_created_at, domain.clone()),
                             pending: 0,
@@ -3315,19 +3599,27 @@ mod tests {
             // the other (e.g. renewals that their registrant makes fail, or new registrations).
             // Within each, schedule the oldest task of the group first in the class's queue: groups
             // take turns, so however many tasks one group (e.g. a registrant's canister) has
-            // pending, the others' tasks don't wait behind them.
-            let critical_waiting = waiting.keys().any(|(critical, _)| *critical);
-            let others_waiting = waiting.keys().any(|(critical, _)| !*critical);
-            let critical = critical_waiting
-                && (!others_waiting
+            // pending, the others' tasks don't wait behind them. Only tasks whose orders the CA
+            // allows now are dispatched (see `OrderBudget::allowed`), the others keep their places.
+            let allowed = self.order_budget.allowed(now);
+            let of_classes = |critical| classes(critical, &allowed).collect::<Vec<_>>();
+            let waiting_in =
+                |classes: &[usize]| waiting.keys().any(|(class, _)| classes.contains(class));
+            let critical = waiting_in(&of_classes(true))
+                && (!waiting_in(&of_classes(false))
                     || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
+            let dispatched = of_classes(critical);
             let next_task = waiting
-                .into_iter()
-                .filter(|((task_critical, _), _)| *task_critical == critical)
+                .iter()
+                .filter(|((class, _), _)| dispatched.contains(class))
                 .map(|(key, tasks)| {
-                    let (task_created_at, domain) = tasks.oldest;
-                    let place = queue.groups.get(&key).copied().unwrap_or_default();
-                    ((place, task_created_at), domain, (key, tasks.pending))
+                    let (task_created_at, domain) = &tasks.oldest;
+                    let place = queue.groups.get(key).copied().unwrap_or_default();
+                    (
+                        (place, *task_created_at),
+                        domain.clone(),
+                        (key.clone(), tasks.pending),
+                    )
                 })
                 .min_by(|(key_a, domain_a, _), (key_b, domain_b, _)| {
                     (key_a, domain_a).cmp(&(key_b, domain_b))
@@ -3335,12 +3627,31 @@ mod tests {
 
             match next_task {
                 Some((_, domain, (key, pending))) => {
-                    // Load the entry again (with its renewal task, if created above) and requeue
-                    // its expired lease as it was when it was chosen
+                    // Load the entry again (with its renewal task, if created above)
                     let mut domain_entry = self.domains.get(&domain).ok_or_else(|| {
                         FetchTaskError::InternalError(format!("domain {domain} disappeared"))
                     })?;
+
+                    // A new certificate is only ordered within the budget of its registrant:
+                    // otherwise the task waits until the budget allows it, and the next one is
+                    // dispatched
+                    let need = order_need(&domain_entry);
+                    let registrant = (need == OrderNeed::New)
+                        .then(|| Registrant::of_task(&domain, &domain_entry));
+                    if let Some(registrant) = &registrant
+                        && self.order_budget.next_order_at(registrant, now) > now
+                    {
+                        domain_entry.deferred_until =
+                            Some(self.order_budget.hold_back(registrant, now));
+                        self.put_domain(domain, domain_entry);
+                        return self.fetch_next_task_by_scan_after(now, held_back + 1);
+                    }
+                    self.order_budget.take(need, registrant.as_ref(), now);
+                    domain_entry.deferred_until = None;
+
+                    // Requeue its expired lease as it was when it was chosen
                     requeue_expired_lease(&mut domain_entry, now);
+                    let queue = &mut self.group_queue;
 
                     // After its turn, the group goes to the back of the class's queue if it has
                     // other tasks of the class waiting, and leaves it otherwise
@@ -4268,6 +4579,8 @@ mod tests {
                     task_id: task.id,
                     task_kind: task.kind,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 now,
             )
@@ -4319,9 +4632,27 @@ mod tests {
         assert!(state.build_listing_step(u64::MAX, usize::MAX));
     }
 
+    /// An order budget whose limits are never reached, for tests of how tasks are dispatched
+    /// beyond them
+    fn unlimited_order_budget() -> OrderBudget {
+        let unlimited = Rate {
+            burst: u32::MAX,
+            interval: 1,
+        };
+        OrderBudget::new(OrderLimits {
+            account: unlimited,
+            domain: unlimited,
+            canister: unlimited,
+            ..OrderLimits::default()
+        })
+    }
+
     #[test]
     fn test_renewal_scheduled_ahead_of_failing_backlog() {
         let mut state = create_test_empty_state();
+        // The backlog is dispatched at once, beyond the order budget of the account, which this
+        // test is not about
+        state.order_budget = unlimited_order_budget();
         let start = 1000;
         // Within UNREGISTERED_DOMAIN_EXPIRATION_TIME of `start`, so the backlog is still served
         let renewal_at = 50_000;
@@ -4526,6 +4857,8 @@ mod tests {
                         task_id: task.id,
                         task_kind: task.kind,
                         duration_secs: 1,
+                        order_created: None,
+                        rate_limit: None,
                     },
                     now,
                 )
@@ -4695,6 +5028,74 @@ mod tests {
         }
     }
 
+    /// `fetch_next_task`, or the model it must agree with (see `fetch_next_task_by_scan`)
+    fn fetch(state: &mut CanisterState, now: u64, scan: bool) -> Option<ScheduledTask> {
+        match scan {
+            false => state.fetch_next_task(now),
+            true => state.fetch_next_task_with_scan(now),
+        }
+        .unwrap()
+    }
+
+    /// A group's tasks of each order need (see `OrderNeed`) have their own places in the queue:
+    /// a group whose tasks that order nothing are dispatched while the account has no order
+    /// left still gets its turns for the orders of new certificates, rather than being behind
+    /// the others whenever the account has one
+    #[test]
+    fn test_groups_take_turns_in_each_order_class() {
+        let start = 1_000_000;
+        let interval = 100;
+        let (a, b) = ([1], [2]);
+        for scan in [false, true] {
+            let mut state = create_test_empty_state();
+            let unlimited = Rate {
+                burst: u32::MAX,
+                interval: 1,
+            };
+            state.order_budget = OrderBudget::new(OrderLimits {
+                account: Rate { burst: 1, interval },
+                domain: unlimited,
+                canister: unlimited,
+                ..OrderLimits::default()
+            });
+            // The first canister has updates of registered domains and new registrations, the
+            // other only new registrations
+            for i in 0..20 {
+                let name = format!("u{i}.a.com");
+                insert_registered(&mut state, &name, start + 10_000_000);
+                let update = update_to(&name, Principal::from_slice(&a));
+                state.try_add_task(update, start - 100).unwrap();
+            }
+            for i in 0..10 {
+                for (canister, registrant) in [(&a, "a"), (&b, "b")] {
+                    let name = format!("{registrant}{i}.{registrant}.com");
+                    state
+                        .try_add_task(issue_for(&name, canister), start - 50)
+                        .unwrap();
+                }
+            }
+
+            // The account has an order every `interval`, which goes to a new registration, and
+            // a fetch in between finds an update
+            let mut new = Vec::new();
+            for round in 0..10 {
+                let now = start + round * interval;
+                let task = loop {
+                    let task = fetch(&mut state, now, scan).unwrap();
+                    if task.kind == TaskKind::Issue {
+                        break task;
+                    }
+                };
+                new.push(task.domain.chars().next().unwrap());
+                let task = fetch(&mut state, now + interval / 2, scan).unwrap();
+                assert_eq!(task.kind, TaskKind::Update, "{scan} {now}");
+            }
+            // The canisters take turns for them
+            let turns = |registrant| new.iter().filter(|r| **r == registrant).count();
+            assert_eq!((turns('a'), turns('b')), (5, 5), "{scan} {new:?}");
+        }
+    }
+
     /// Simulates `workers` workers that fetch tasks from `start` on, each attempt taking
     /// `attempt` seconds, and that look for a task again a minute later if there's none. At the
     /// end of each attempt, `complete` is called with the time, the task and the number of
@@ -4747,6 +5148,8 @@ mod tests {
                     task_id: task.id,
                     task_kind: task.kind,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 now,
             )
@@ -4986,20 +5389,42 @@ mod tests {
     /// `fetch_next_task`, the other with `fetch_next_task_by_scan`, which reads the whole
     /// registry. Checks that they dispatch the same tasks, and that `has_next_task` tells
     /// whether one is dispatched. The first is upgraded now and then, which indexes the tasks
-    /// anew (and resets the order of the groups, as for the other).
+    /// anew (and resets the order of the groups and the order budget, as for the other). The
+    /// order budget is small, so that it holds tasks back often.
     #[test]
     fn test_indexed_dispatch_agrees_with_a_scan_of_the_registry() {
         let canisters: Vec<_> = (0..3u8).map(|i| Principal::from_slice(&[i])).collect();
         let domains: Vec<_> = (0..12).map(|i| format!("d{i}.r{}.com", i % 4)).collect();
+        let limits = OrderLimits {
+            account: Rate {
+                burst: 2,
+                interval: 1800,
+            },
+            domain: Rate {
+                burst: 1,
+                interval: 4 * 3600,
+            },
+            canister: Rate {
+                burst: 2,
+                interval: 2 * 3600,
+            },
+            max_shrink: 3,
+            failure_decay: 24 * 3600,
+        };
         let mut dispatches = 0;
         let mut renewals = 0;
         let mut upgrades = 0;
+        let mut held_back = 0;
+        let mut gated = 0;
+        let mut account_rate_limits = 0;
 
         for seed in 1..=25u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let memory = DefaultMemoryImpl::default();
             let mut indexed = CanisterState::new(&MemoryManager::init(memory.clone()));
             let mut scanned = create_test_empty_state();
+            indexed.order_budget = OrderBudget::new(limits);
+            scanned.order_budget = OrderBudget::new(limits);
             let mut now = 1_000_000;
             let mut leased: Vec<ScheduledTask> = Vec::new();
             let mut deferred = 0;
@@ -5036,11 +5461,29 @@ mod tests {
                         assert_eq!(format!("{a:?}"), format!("{b:?}"), "{at}");
                     }
                     3..=6 => {
+                        let deferred = |state: &CanisterState| {
+                            state
+                                .domains
+                                .iter()
+                                .filter(|entry| entry.value().deferred_until.is_some())
+                                .count()
+                        };
+                        let deferred_before = deferred(&indexed);
                         let has_next_task = indexed.has_next_task(now).unwrap();
+                        let waiting = indexed.domains.tasks().sizes().1;
                         let a = indexed.fetch_next_task(now).unwrap();
                         let b = scanned.fetch_next_task_with_scan(now).unwrap();
                         assert_eq!(a, b, "{at}");
-                        assert_eq!(has_next_task, a.is_some(), "{at}");
+                        if a.is_some() {
+                            assert!(has_next_task, "{at}");
+                        } else if has_next_task {
+                            // It held tasks back for their registrants' budgets, or created
+                            // renewals that can't be dispatched now: nothing is left to do
+                            assert!(!indexed.has_next_task(now).unwrap(), "{at}");
+                        } else if waiting > 0 {
+                            gated += 1;
+                        }
+                        held_back += usize::from(deferred(&indexed) > deferred_before);
                         if let Some(task) = a {
                             dispatches += 1;
                             renewals += usize::from(task.kind == TaskKind::Renew);
@@ -5050,6 +5493,11 @@ mod tests {
                     // Results, also late ones, and some never come
                     7..=9 if !leased.is_empty() => {
                         let task = leased.swap_remove(rng.below(leased.len() as u64) as usize);
+                        let order_created = rng.pick(&[None, Some(false), Some(true), Some(true)]);
+                        let rate_limit = (rng.below(2) == 0).then(|| RateLimit {
+                            account_wide: rng.below(2) == 0,
+                            retry_at: (rng.below(4) > 0).then(|| now + rng.below(8 * 3600)),
+                        });
                         let outcome = match (rng.below(6), task.kind) {
                             (0, _) => continue,
                             (1 | 2, TaskKind::Issue | TaskKind::Renew) => {
@@ -5073,12 +5521,18 @@ mod tests {
                                 TaskOutcome::Failure(TaskFailReason::ValidationFailed("no".into()))
                             }
                         };
+                        account_rate_limits += usize::from(
+                            matches!(outcome, TaskOutcome::Failure(TaskFailReason::RateLimited))
+                                && rate_limit.as_ref().is_some_and(|limit| limit.account_wide),
+                        );
                         let result = TaskResult {
                             domain: task.domain.clone(),
                             outcome,
                             task_id: task.id,
                             task_kind: task.kind,
                             duration_secs: 1,
+                            order_created,
+                            rate_limit,
                         };
                         let a = indexed.submit_task_result(result.clone(), now);
                         let b = scanned.submit_task_result(result, now);
@@ -5105,9 +5559,11 @@ mod tests {
                         // Rebuilding the index resets its counter: add up its deferrals so far
                         deferred += indexed.domains.tasks().deferred;
                         indexed = CanisterState::new(&MemoryManager::init(memory.clone()));
+                        indexed.order_budget = OrderBudget::new(limits);
                         scanned.group_queue = GroupQueue::default();
                         scanned.consecutive_renewal_dispatches = 0;
                         scanned.dispatching = None;
+                        scanned.order_budget = OrderBudget::new(limits);
                         upgrades += 1;
                     }
                     _ => {}
@@ -5128,10 +5584,519 @@ mod tests {
             assert_eq!(deferred, 0, "seed {seed}");
         }
 
-        // The runs dispatched many tasks, renewals among them
+        // The runs dispatched many tasks, renewals among them, and held many back
         assert!(dispatches > 2_000, "{dispatches} dispatches");
         assert!(renewals > 200, "{renewals} renewals");
         assert!(upgrades > 100, "{upgrades} upgrades");
+        assert!(held_back > 40, "{held_back} fetches held tasks back");
+        assert!(
+            gated > 5,
+            "{gated} fetches found only tasks they can't dispatch"
+        );
+        assert!(
+            account_rate_limits > 100,
+            "{account_rate_limits} rate limits"
+        );
+    }
+
+    /// Submits the result of `task` with `outcome`, as a worker that tells whether the attempt
+    /// created an order and which rate limit the CA answered with
+    fn submit_order_result(
+        state: &mut CanisterState,
+        task: &ScheduledTask,
+        outcome: TaskOutcome,
+        order_created: Option<bool>,
+        rate_limit: Option<RateLimit>,
+        now: u64,
+    ) {
+        state
+            .submit_task_result(
+                TaskResult {
+                    domain: task.domain.clone(),
+                    outcome,
+                    task_id: task.id,
+                    task_kind: task.kind,
+                    duration_secs: 1,
+                    order_created,
+                    rate_limit,
+                },
+                now,
+            )
+            .unwrap();
+    }
+
+    fn issued(now: u64) -> TaskOutcome {
+        TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+            canister_id: Principal::anonymous(),
+            enc_cert: b"cert".to_vec(),
+            enc_priv_key: b"key".to_vec(),
+            not_before: now,
+            not_after: now + 90 * 24 * 3600,
+        }))
+    }
+
+    fn refused_by_the_ca() -> TaskOutcome {
+        TaskOutcome::Failure(TaskFailReason::GenericFailure(
+            "CAA record prevents issuance".into(),
+        ))
+    }
+
+    fn account_rate_limit(retry_at: u64) -> Option<RateLimit> {
+        Some(RateLimit {
+            account_wide: true,
+            retry_at: Some(retry_at),
+        })
+    }
+
+    /// One registrant (one canister, three registrable domains) keeps submitting names that
+    /// the CA always refuses, again as soon as they are given up on. Another tenant's new
+    /// registration and a renewal that becomes due still get their orders right away, and the
+    /// first registrant's orders stay within its budget, which its failures shrink.
+    #[test]
+    fn test_failing_registrant_keeps_within_its_order_budget() {
+        let mut state = create_test_empty_state();
+        let limits = OrderLimits::default();
+        let start = 1_000_000;
+        let day = 24 * 3600;
+        let attacker = [0xa];
+        let names: Vec<_> = (0..3)
+            .flat_map(|d| {
+                (0..MAX_UNISSUED_PER_DOMAIN).map(move |i| format!("x{i}.attacker{d}.com"))
+            })
+            .collect();
+        let honest_at = start + 7 * 3600;
+        let renewal_at = start + 13 * 3600;
+        insert_registered(&mut state, "renewed.com", renewal_at);
+        let (mut attacker_orders, mut honest_dispatched, mut renewal_dispatched) = (0, None, None);
+
+        // Workers fetch a task every 10 seconds, and complete it right away
+        let mut now = start;
+        while now < start + day {
+            if (now - start) % 3600 == 0 {
+                for name in &names {
+                    let _ = state.try_add_task(issue_for(name, &attacker), now);
+                }
+            }
+            if now == honest_at {
+                state
+                    .try_add_task(issue_for("www.honest.com", &[0xb]), now)
+                    .unwrap();
+            }
+
+            while let Some(task) = state.fetch_next_task(now).unwrap() {
+                match task.domain.as_str() {
+                    "www.honest.com" => {
+                        honest_dispatched.get_or_insert(now);
+                        submit_order_result(&mut state, &task, issued(now), Some(true), None, now);
+                    }
+                    "renewed.com" => {
+                        renewal_dispatched.get_or_insert(now);
+                        submit_order_result(&mut state, &task, issued(now), Some(true), None, now);
+                    }
+                    _ => {
+                        attacker_orders += 1;
+                        let outcome = refused_by_the_ca();
+                        submit_order_result(&mut state, &task, outcome, Some(true), None, now);
+                    }
+                }
+            }
+            now += 10;
+        }
+
+        // The other tenants got their orders as soon as they were due
+        assert_eq!(honest_dispatched, Some(honest_at));
+        assert_eq!(renewal_dispatched, Some(renewal_at));
+        // The registrant got fewer orders than its budgets allow without failures (that of its
+        // canister, and those of its registrable domains), and a small share of the account's
+        let allowed = |rate: Rate| u64::from(rate.burst) + day / rate.interval;
+        let bound = allowed(limits.canister).min(3 * allowed(limits.domain));
+        assert!(attacker_orders < bound / 4, "{attacker_orders} of {bound}");
+        assert!(
+            attacker_orders < allowed(limits.account) / 20,
+            "{attacker_orders}"
+        );
+        // The index never disagreed with the registry
+        assert_eq!(state.domains.tasks().deferred, 0);
+    }
+
+    /// Attempts that create no order (e.g. as validation fails before it) don't take from the
+    /// order budget of their registrant
+    #[test]
+    fn test_attempts_without_orders_keep_the_order_budget() {
+        let mut state = create_test_empty_state();
+        let now = 1_000_000;
+        let burst = OrderLimits::default().domain.burst;
+        for i in 0..2 * burst {
+            state
+                .try_add_task(issue_for(&format!("x{i}.example.com"), &[1]), now)
+                .unwrap();
+        }
+
+        // Twice the burst of the registrable domain, with failures before the order
+        for i in 0..2 * burst {
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            let (outcome, order_created) = match i % 2 {
+                0 => (
+                    TaskOutcome::Failure(TaskFailReason::ValidationFailed("no CNAME".into())),
+                    None,
+                ),
+                _ => (refused_by_the_ca(), Some(false)),
+            };
+            submit_order_result(&mut state, &task, outcome, order_created, None, now);
+        }
+        state
+            .try_add_task(issue_for("y.example.com", &[1]), now)
+            .unwrap();
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "y.example.com");
+
+        // Orders, which take from it
+        let mut state = create_test_empty_state();
+        for i in 0..2 * burst {
+            state
+                .try_add_task(issue_for(&format!("x{i}.example.com"), &[1]), now)
+                .unwrap();
+        }
+        for _ in 0..burst {
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            submit_order_result(&mut state, &task, issued(now), Some(true), None, now);
+        }
+        assert_eq!(state.fetch_next_task(now).unwrap(), None);
+        assert!(!state.has_next_task(now).unwrap());
+        // Held back until the budget allows another order, one after the other
+        let interval = OrderLimits::default().domain.interval;
+        let mut held_back: Vec<_> = state
+            .domains
+            .iter()
+            .filter_map(|entry| entry.value().deferred_until)
+            .collect();
+        held_back.sort();
+        let expected: Vec<_> = (1..=u64::from(burst)).map(|i| now + i * interval).collect();
+        assert_eq!(held_back, expected);
+        for at in expected {
+            assert_eq!(state.fetch_next_task(at - 1).unwrap(), None);
+            assert!(!state.has_next_task(at - 1).unwrap());
+            assert!(state.has_next_task(at).unwrap());
+            let task = state.fetch_next_task(at).unwrap().unwrap();
+            submit_order_result(&mut state, &task, issued(at), Some(true), None, at);
+            assert_eq!(state.fetch_next_task(at).unwrap(), None);
+        }
+    }
+
+    /// A call of `fetch_next_task` holds back at most `MAX_HELD_BACK_PER_FETCH` tasks for their
+    /// registrants' budgets, each until a time of its own, so that the next tasks are dispatched
+    /// in the next calls
+    #[test]
+    fn test_held_back_tasks_are_bounded_per_fetch() {
+        let mut state = create_test_empty_state();
+        let interval = 60;
+        let unlimited = Rate {
+            burst: u32::MAX,
+            interval: 1,
+        };
+        state.order_budget = OrderBudget::new(OrderLimits {
+            canister: Rate { burst: 1, interval },
+            domain: unlimited,
+            account: unlimited,
+            ..OrderLimits::default()
+        });
+        let now = 1_000_000;
+        let held = MAX_HELD_BACK_PER_FETCH + 50;
+        for i in 0..=held {
+            let name = format!("x{i:03}.d{}.com", i % 3);
+            state.try_add_task(issue_for(&name, &[1]), now).unwrap();
+        }
+        state
+            .try_add_task(issue_for("www.other.com", &[2]), now + 1)
+            .unwrap();
+
+        // One within the budget of the canister, and the other group's turn
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert!(task.domain.starts_with("x000."));
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "www.other.com");
+        state
+            .try_add_task(issue_for("www.third.com", &[3]), now)
+            .unwrap();
+
+        // Then a call that holds back as many as it may
+        assert_eq!(state.fetch_next_task(now).unwrap(), None);
+        let held_back = |state: &CanisterState| {
+            let mut times: Vec<_> = state
+                .domains
+                .iter()
+                .filter_map(|entry| entry.value().deferred_until)
+                .collect();
+            times.sort();
+            times
+        };
+        let expected: Vec<_> = (1..=MAX_HELD_BACK_PER_FETCH as u64)
+            .map(|i| now + i * interval)
+            .collect();
+        assert_eq!(held_back(&state), expected);
+
+        // The next call holds back the others, then dispatches the next group's task
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "www.third.com");
+        let expected: Vec<_> = (1..=held as u64).map(|i| now + i * interval).collect();
+        assert_eq!(held_back(&state), expected);
+
+        assert!(!state.has_next_task(now).unwrap());
+        assert_eq!(state.fetch_next_task(now + interval - 1).unwrap(), None);
+        let task = state.fetch_next_task(now + interval).unwrap().unwrap();
+        assert_eq!(
+            state.domains.get(&task.domain).unwrap().deferred_until,
+            None
+        );
+        assert_eq!(state.domains.tasks().deferred, 0);
+    }
+
+    /// After the CA rate-limited the whole account, no task that would order a new certificate
+    /// is dispatched until the time it said, while renewals and other tasks are. The task that
+    /// got the answer isn't blamed for it, however often that happens.
+    #[test]
+    fn test_account_rate_limit_pauses_new_orders() {
+        let mut state = create_test_empty_state();
+        let start = 1_000_000;
+        let renewal_at = start + 100;
+        insert_registered(&mut state, "renewed.com", renewal_at);
+        for i in 0..5 {
+            state
+                .try_add_task(issue_for(&format!("x{i}.other.com"), &[1]), start)
+                .unwrap();
+        }
+        state
+            .try_add_task(issue_for("www.honest.com", &[2]), start)
+            .unwrap();
+
+        // Dispatches tasks until that of `domain`, completing the others
+        let dispatch = |state: &mut CanisterState, now: &mut u64, domain: &str| loop {
+            match state.fetch_next_task(*now).unwrap() {
+                Some(task) if task.domain == domain => return task,
+                Some(task) => {
+                    let outcome = match task.kind {
+                        TaskKind::Renew => issued(*now),
+                        _ => refused_by_the_ca(),
+                    };
+                    submit_order_result(state, &task, outcome, Some(true), None, *now);
+                }
+                None => *now += 10,
+            }
+        };
+
+        // The CA rate-limits the honest registration's order, for longer than its retries would
+        // last if they counted
+        let mut now = start;
+        for _ in 0..3 * MAX_TASK_FAILURES {
+            let task = dispatch(&mut state, &mut now, "www.honest.com");
+            let retry_at = now + 600;
+            let rate_limited = TaskOutcome::Failure(TaskFailReason::RateLimited);
+            let limit = account_rate_limit(retry_at);
+            submit_order_result(&mut state, &task, rate_limited, Some(false), limit, now);
+
+            // No new certificate is ordered until then, but the renewal is
+            while now < retry_at {
+                if let Some(task) = state.fetch_next_task(now).unwrap() {
+                    assert_eq!(task.domain, "renewed.com", "{now}");
+                    assert!(now >= renewal_at);
+                    submit_order_result(&mut state, &task, issued(now), Some(true), None, now);
+                }
+                assert!(!state.has_next_task(now).unwrap(), "{now}");
+                now += 10;
+            }
+            now = retry_at;
+        }
+
+        // Still there, without counting the rate limits as failures of the task
+        let entry = state.domains.get(&"www.honest.com".to_string()).unwrap();
+        assert_eq!(entry.task, Some(TaskKind::Issue));
+        assert_eq!(entry.taken_at, None);
+        assert_eq!(
+            (entry.failures_count, entry.rate_limit_failures_count),
+            (0, 0)
+        );
+        assert_eq!(entry.last_failure_reason, Some(TaskFailReason::RateLimited));
+        let task = dispatch(&mut state, &mut now, "www.honest.com");
+        submit_order_result(&mut state, &task, issued(now), Some(true), None, now);
+        let status = state
+            .get_domain_status("www.honest.com".into(), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.status, RegistrationStatus::Registered);
+    }
+
+    /// If the CA rate-limits a renewal for the whole account (i.e. it doesn't exempt
+    /// renewals), no orders at all are dispatched until the time it said, and the queued
+    /// renewals are dispatched first then
+    #[test]
+    fn test_account_rate_limit_of_a_renewal_pauses_all_orders() {
+        let mut state = create_test_empty_state();
+        let now = 1_000_000;
+        insert_registered(&mut state, "a.renewed.com", now);
+        insert_registered(&mut state, "b.renewed.com", now + 10);
+        state
+            .try_add_task(issue_for("www.new.com", &[2]), now)
+            .unwrap();
+        state
+            .order_budget
+            .pause(OrderNeed::New, Some(now + 30), now);
+
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "a.renewed.com");
+        let rate_limited = TaskOutcome::Failure(TaskFailReason::RateLimited);
+        let limit = account_rate_limit(now + 600);
+        submit_order_result(&mut state, &task, rate_limited, Some(false), limit, now);
+
+        // Not even the other renewal, nor an update
+        state.domains.insert("updated.com".into(), {
+            let mut entry = state.domains.get(&"a.renewed.com".to_string()).unwrap();
+            entry.task = Some(TaskKind::Update);
+            entry.task_created_at = Some(now);
+            entry.not_before = Some(now);
+            entry.not_after = Some(now + 100_000);
+            entry
+        });
+        let task = state.fetch_next_task(now + 20).unwrap().unwrap();
+        assert_eq!(task.domain, "updated.com");
+        for at in [now + 20, now + 599] {
+            assert_eq!(state.fetch_next_task(at).unwrap(), None);
+            assert!(!state.has_next_task(at).unwrap());
+        }
+
+        // Then, the renewals first
+        let first = state.fetch_next_task(now + 600).unwrap().unwrap();
+        let second = state.fetch_next_task(now + 600).unwrap().unwrap();
+        let third = state.fetch_next_task(now + 600).unwrap().unwrap();
+        assert_eq!(
+            [first.kind, second.kind, third.kind],
+            [TaskKind::Renew, TaskKind::Renew, TaskKind::Issue]
+        );
+    }
+
+    /// Orders that the CA refused are retried on a longer schedule, and a new registration is
+    /// given up on after `MAX_ORDER_FAILURES` of them. Renewals keep being retried.
+    #[test]
+    fn test_orders_refused_by_the_ca_back_off() {
+        let mut state = create_test_empty_state();
+        // The budget of the registrant would hold it back even longer, see
+        // `test_failing_registrant_keeps_within_its_order_budget`
+        state.order_budget = unlimited_order_budget();
+        let start = 1_000_000;
+        state
+            .try_add_task(issue_for("x.example.com", &[1]), start)
+            .unwrap();
+
+        let mut now = start;
+        let mut retries = Vec::new();
+        loop {
+            let Some(task) = state.fetch_next_task(now).unwrap() else {
+                if !state.has_next_task(now).unwrap()
+                    && state
+                        .domains
+                        .get(&"x.example.com".to_string())
+                        .unwrap()
+                        .task
+                        .is_none()
+                {
+                    break;
+                }
+                now += 10;
+                continue;
+            };
+            retries.push(now);
+            submit_order_result(
+                &mut state,
+                &task,
+                refused_by_the_ca(),
+                Some(true),
+                None,
+                now,
+            );
+        }
+        assert_eq!(retries.len(), MAX_ORDER_FAILURES as usize);
+        let delays: Vec<_> = retries.windows(2).map(|w| w[1] - w[0]).collect();
+        let order_delay = ORDER_RETRY_DELAY.as_secs();
+        assert_eq!(
+            delays,
+            [
+                order_delay,
+                2 * order_delay,
+                4 * order_delay,
+                8 * order_delay
+            ]
+        );
+
+        // A renewal backs off up to `MAX_ORDER_RETRY_DELAY`, and isn't given up on
+        let mut state = create_test_empty_state();
+        insert_registered(&mut state, "renewed.com", start);
+        let mut now = start;
+        for i in 0..30 {
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            assert_eq!(task.kind, TaskKind::Renew);
+            submit_order_result(
+                &mut state,
+                &task,
+                refused_by_the_ca(),
+                Some(true),
+                None,
+                now,
+            );
+            let delay =
+                (ORDER_RETRY_DELAY.as_secs() << i.min(16)).min(MAX_ORDER_RETRY_DELAY.as_secs());
+            assert_eq!(state.fetch_next_task(now + delay - 1).unwrap(), None);
+            now += delay;
+        }
+
+        // Failures from workers that don't tell whether an order was created are retried as
+        // before
+        let mut state = create_test_empty_state();
+        state
+            .try_add_task(issue_for("x.example.com", &[1]), start)
+            .unwrap();
+        let task = state.fetch_next_task(start).unwrap().unwrap();
+        submit_order_result(&mut state, &task, refused_by_the_ca(), None, None, start);
+        let retry_at = start + MIN_TASK_RETRY_DELAY.as_secs();
+        assert_eq!(state.fetch_next_task(retry_at - 1).unwrap(), None);
+        assert!(state.fetch_next_task(retry_at).unwrap().is_some());
+    }
+
+    /// A name that the CA rate-limited isn't ordered again before the time it said (bounded)
+    #[test]
+    fn test_rate_limited_names_wait_for_the_retry_time() {
+        let mut state = create_test_empty_state();
+        let now = 1_000_000;
+        state
+            .try_add_task(issue_for("x.example.com", &[1]), now)
+            .unwrap();
+        let rate_limited = TaskOutcome::Failure(TaskFailReason::RateLimited);
+        for (retry_at, expected) in [
+            (now + 7200, now + 7200),
+            (u64::MAX, now + 7200 + MAX_RATE_LIMIT_DEFERRAL.as_secs()),
+        ] {
+            let at = state.domains.get(&"x.example.com".to_string()).unwrap();
+            let at = at.deferred_until.unwrap_or(now);
+            let task = state.fetch_next_task(at).unwrap().unwrap();
+            let limit = Some(RateLimit {
+                account_wide: false,
+                retry_at: Some(retry_at),
+            });
+            submit_order_result(
+                &mut state,
+                &task,
+                rate_limited.clone(),
+                Some(false),
+                limit,
+                at,
+            );
+            assert_eq!(state.fetch_next_task(expected - 1).unwrap(), None);
+            assert!(!state.has_next_task(expected - 1).unwrap());
+            let entry = state.domains.get(&"x.example.com".to_string()).unwrap();
+            assert_eq!(entry.deferred_until, Some(expected));
+            assert_eq!(
+                entry.rate_limit_failures_count as usize,
+                1 + usize::from(retry_at == u64::MAX)
+            );
+        }
     }
 
     /// `count` pending `Issue` tasks, each of its own canister, the older the higher its number
@@ -5182,12 +6147,13 @@ mod tests {
         let mut places: Vec<_> = state.group_queue.groups.iter().collect();
         places.sort_by_key(|(_, place)| **place);
         let order: Vec<_> = places.into_iter().map(|(key, _)| key.clone()).collect();
+        let class = task_index::class(false, OrderNeed::New);
         let expected: Vec<_> = (1..groups)
             .rev()
-            .map(|i| (false, TaskGroup::Canister(Principal::from_slice(&[i]))))
+            .map(|i| (class, TaskGroup::Canister(Principal::from_slice(&[i]))))
             .collect();
         assert_eq!(order, expected);
-        assert_eq!(state.group_queue.other.len(), expected.len());
+        assert_eq!(state.group_queue.by_class[class].len(), expected.len());
         drop(_counting);
         let task = state.fetch_next_task(now).unwrap().unwrap();
         assert_eq!(task.domain, format!("d{}.com", groups - 1));
@@ -5316,6 +6282,8 @@ mod tests {
                 not_after: now + 90 * 86_400,
             })),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         state.submit_task_result(result, now + 1).unwrap();
 
@@ -5431,7 +6399,7 @@ mod tests {
         let around = |rng: &mut Rng| base + rng.below(400_000);
         let mut states = HashMap::new();
 
-        for _ in 0..200_000 {
+        for _ in 0..250_000 {
             let mut entry = DomainEntry::new(
                 [
                     None,
@@ -5447,6 +6415,8 @@ mod tests {
             entry.last_fail_time = (rng.below(2) == 0).then(|| around(&mut rng));
             entry.failures_count = rng.pick(&[0, 1, 5, 18, 19, 20, 21]);
             entry.rate_limit_failures_count = rng.pick(&[0, 0, 1, 19, 20]);
+            entry.order_failures_count = rng.pick(&[0, 0, 0, 1, 4, 5, 6]);
+            entry.deferred_until = (rng.below(8) == 0).then(|| around(&mut rng));
             if rng.below(2) == 0 {
                 let not_before = around(&mut rng).saturating_sub(200_000);
                 entry.not_before = Some(not_before);
@@ -6917,6 +7887,8 @@ mod tests {
                         not_after,
                     })),
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 now,
             )
@@ -6969,6 +7941,8 @@ mod tests {
             task_kind: TaskKind::Issue,
             outcome: TaskOutcome::Failure(TaskFailReason::GenericFailure("boom".to_string())),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
 
         // Act
@@ -7079,6 +8053,8 @@ mod tests {
             last_failure_reason: legacy,
             failures_count: 0,
             rate_limit_failures_count: 0,
+            order_failures_count: 0,
+            deferred_until: None,
         });
         state.domains.insert("c.com".to_string(), entry.clone());
         state.cleanup_stale_domains(renewal_at, None);
@@ -7225,6 +8201,8 @@ mod tests {
             task_kind: TaskKind::Issue,
             outcome: TaskOutcome::Failure(TaskFailReason::GenericFailure("boom".to_string())),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
 
         // Act: this failure pushes failures_count to MAX_TASK_FAILURES, dropping the task
@@ -7264,6 +8242,8 @@ mod tests {
                 task_kind: TaskKind::Renew,
                 outcome: TaskOutcome::Failure(TaskFailReason::GenericFailure("boom".to_string())),
                 duration_secs: 1,
+                order_created: None,
+                rate_limit: None,
             };
             state.submit_task_result(task_result, fail_time).unwrap();
             state.cleanup_stale_domains(fail_time, None);
@@ -7494,6 +8474,8 @@ mod tests {
             task_id: renewal_at,
             task_kind: TaskKind::Update,
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         state.submit_task_result(stale.clone(), renewal_at).unwrap();
         let renew = state.fetch_next_task(renewal_at).unwrap().unwrap();
@@ -7519,6 +8501,8 @@ mod tests {
             task_id: renew.id,
             task_kind: TaskKind::Renew,
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         state
             .submit_task_result(renew_failure.clone(), renewal_at)
@@ -7554,6 +8538,8 @@ mod tests {
             task_id: delete.id,
             task_kind: TaskKind::Delete,
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         let before = state.domains.get(&"victim.com".to_string()).unwrap();
         assert!(matches!(
@@ -7570,6 +8556,8 @@ mod tests {
             task_id: delete2.id,
             task_kind: TaskKind::Delete,
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         state.submit_task_result(success, renewal_at).unwrap();
         assert!(state.domains.get(&"victim.com".to_string()).is_none());
@@ -7624,6 +8612,8 @@ mod tests {
             task_id,
             task_kind: TaskKind::Update,
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
 
         // A task taken before IDs were tracked has its `taken_at` timestamp as ID
@@ -7881,6 +8871,8 @@ mod tests {
                         not_after: 2000,
                     })),
                     duration_secs: 30,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 now,
             )
@@ -7908,6 +8900,8 @@ mod tests {
                 not_after: 2000,
             })),
             duration_secs: 30,
+            order_created: None,
+            rate_limit: None,
         };
 
         let result = state.submit_task_result(task_result, now);
@@ -7941,6 +8935,8 @@ mod tests {
                 not_after: 2000,
             })),
             duration_secs: 30,
+            order_created: None,
+            rate_limit: None,
         };
 
         let result = state.submit_task_result(task_result, now);
@@ -7984,6 +8980,8 @@ mod tests {
                 not_after,
             })),
             duration_secs: 30,
+            order_created: None,
+            rate_limit: None,
         };
 
         let result = state.submit_task_result(task_result, now);
@@ -8039,6 +9037,8 @@ mod tests {
             task_kind: TaskKind::Update,
             outcome: TaskOutcome::Success(TaskOutput::Update(new_canister_id)),
             duration_secs: 30,
+            order_created: None,
+            rate_limit: None,
         };
 
         let result = state.submit_task_result(task_result, now);
@@ -8090,6 +9090,8 @@ mod tests {
             task_kind: TaskKind::Delete,
             outcome: TaskOutcome::Success(TaskOutput::Delete),
             duration_secs: 30,
+            order_created: None,
+            rate_limit: None,
         };
 
         let result = state.submit_task_result(task_result, now);
@@ -8143,6 +9145,8 @@ mod tests {
                 not_after: new_not_after,
             })),
             duration_secs: 45,
+            order_created: None,
+            rate_limit: None,
         };
 
         let result = state.submit_task_result(task_result, now);
@@ -8184,6 +9188,8 @@ mod tests {
                 task_kind: TaskKind::Update,
                 outcome: TaskOutcome::Success(TaskOutput::Update(canister_id)),
                 duration_secs: 1,
+                order_created: None,
+                rate_limit: None,
             };
             state.submit_task_result(result, now).unwrap();
             Ok::<_, TryAddTaskError>(())
@@ -8218,6 +9224,8 @@ mod tests {
             task_kind: TaskKind::Delete,
             outcome: TaskOutcome::Success(TaskOutput::Delete),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         state.submit_task_result(result, next_allowed + 1).unwrap();
         assert_eq!(*state.last_change.get(), next_allowed);
@@ -8244,6 +9252,8 @@ mod tests {
             task_kind: TaskKind::Update,
             outcome: TaskOutcome::Success(TaskOutput::Update(other)),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         state.submit_task_result(result, now + 1).unwrap();
         assert_eq!(*state.last_change.get(), now + 1);
@@ -8281,6 +9291,8 @@ mod tests {
                 not_after: now + 200_000,
             })),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         state.submit_task_result(result, now).unwrap();
         let entry = state.domains.get(&"d.com".to_string()).unwrap();
@@ -8456,6 +9468,8 @@ mod tests {
                             task_id: update.id,
                             task_kind: TaskKind::Update,
                             duration_secs: 1,
+                            order_created: None,
+                            rate_limit: None,
                         },
                         at,
                     ),
@@ -8472,6 +9486,8 @@ mod tests {
                         task_id: task.id,
                         task_kind: TaskKind::Delete,
                         duration_secs: 1,
+                        order_created: None,
+                        rate_limit: None,
                     },
                     at,
                 )
@@ -8528,6 +9544,8 @@ mod tests {
                     task_id: task.id,
                     task_kind: TaskKind::Update,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 now + 1 + TASK_TIMEOUT.as_secs(),
             ),
@@ -8575,6 +9593,8 @@ mod tests {
                     task_id: task.id,
                     task_kind: TaskKind::Update,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 at,
             ),
@@ -8727,6 +9747,8 @@ mod tests {
                     task_id: task.id,
                     task_kind: TaskKind::Update,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 at,
             ),
@@ -8830,6 +9852,8 @@ mod tests {
                 not_after: 2000,
             })),
             duration_secs: 40,
+            order_created: None,
+            rate_limit: None,
         };
 
         let result = state.submit_task_result(task_result, now);
@@ -9167,6 +10191,8 @@ mod tests {
                     task_id: leased.id,
                     task_kind: leased.kind,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 lease_timeout,
             ),
@@ -9317,6 +10343,8 @@ mod tests {
                         task_kind: task.kind,
                         outcome,
                         duration_secs: 1,
+                        order_created: None,
+                        rate_limit: None,
                     },
                     *now,
                 );
@@ -9523,6 +10551,8 @@ mod tests {
                     task_kind: TaskKind::Delete,
                     outcome: TaskOutcome::Success(TaskOutput::Delete),
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 now + 10,
             )
@@ -10539,6 +11569,8 @@ mod tests {
                     task_id: task.id,
                     task_kind: task.kind,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 later,
             )
@@ -10581,6 +11613,8 @@ mod tests {
                     task_id: task.id,
                     task_kind: task.kind,
                     duration_secs: 1,
+                    order_created: None,
+                    rate_limit: None,
                 },
                 now,
             );

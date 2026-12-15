@@ -97,6 +97,22 @@ type TaskResult = record {
   task_kind: TaskKind;
   // Total task execution time in seconds
   duration_secs: nat64;
+  // For an `Issue`/`Renew` task: whether the attempt created an order at the CA, which spends
+  // from the order limits of the CA (null if unknown, e.g. from older workers)
+  order_created: opt bool;
+  // For a `RateLimited` failure: the rate limit that the CA answered with (null if unknown)
+  rate_limit: opt RateLimit;
+};
+
+// A rate limit that the CA answered an attempt to issue a certificate with
+type RateLimit = record {
+  // Whether it applies to the orders of the whole ACME account, which all tasks share (e.g. the
+  // new orders per account of Let's Encrypt), rather than to the names of the task. The
+  // canister then dispatches no tasks that would order a certificate the same way until
+  // `retry_at` (bounded), and doesn't count it as a failure of the task.
+  account_wide: bool;
+  // When the CA said to retry, if it did
+  retry_at: opt UtcTimestamp;
 };
 
 // A task that has been scheduled by canister and is awaiting processing by worker
@@ -452,6 +468,31 @@ type HttpResponse = record {
 // Initialization arguments for the service
 type InitArg = record {
   authorized_principal: opt principal;
+  // The limits of the orders of certificates that the canister paces the tasks with, kept in
+  // stable memory: a value replaces the stored ones, null keeps them (the defaults, if none are)
+  order_limits: opt OrderLimits;
+};
+
+// The pace of some orders of certificates: at most `burst` at once, and one more every
+// `interval_secs` seconds
+type OrderRate = record {
+  burst: nat32;
+  interval_secs: nat64;
+};
+
+// The limits of the orders of certificates that the canister paces the tasks with. Renewals of
+// certificates (for the same names, which Let's Encrypt exempts from its limit of new orders per
+// account) are not paced by them.
+type OrderLimits = record {
+  // Orders of new certificates of the whole ACME account, which should stay below the CA's limit
+  // (default: 100 at once and one every 48s, as Let's Encrypt allows 300 at once and one every 36s)
+  account: OrderRate;
+  // Orders of new certificates for the names under one registrable domain (default: 10 at once
+  // and one every 20 minutes). Each one that fails at the CA halves it for a while.
+  registrable_domain: OrderRate;
+  // Orders of new certificates for the names of one canister (default: 100 at once and one every
+  // 90s). Each one that fails at the CA halves it for a while.
+  canister: OrderRate;
 };
 
 service: (InitArg) -> {

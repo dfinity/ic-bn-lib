@@ -19,7 +19,7 @@ use super::{
     add_task,
     e2e_test::test_identity,
     fetch_next_task,
-    helpers::{TestEnv, init_logging},
+    helpers::{TestEnv, init_logging, unreached_order_limits},
 };
 use crate::{
     custom_domains::{
@@ -92,6 +92,8 @@ async fn seed_chunk(env: &TestEnv, domains: &[String]) -> anyhow::Result<()> {
                 not_after: now + 20 * 365 * 86_400,
             })),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         };
         env.submit_task_result(result)
             .await?
@@ -155,6 +157,8 @@ async fn register_through_client(client: &CanisterClient, domain: &str) -> anyho
             task_id: task.task_id,
             task_kind: task.kind,
             duration: Duration::from_secs(1),
+            order_created: None,
+            rate_limit: None,
         })
         .await?;
 
@@ -191,7 +195,8 @@ async fn test_certified_reads_on_a_fiduciary_subnet() -> anyhow::Result<()> {
         canister_id,
         wasm.clone(),
         Encode!(&InitArg {
-            authorized_principal: Some(sender)
+            authorized_principal: Some(sender),
+            order_limits: unreached_order_limits(),
         })?,
         Some(controller),
     )
@@ -296,7 +301,8 @@ async fn test_upgrade_from_canister_without_certified_reads() -> anyhow::Result<
             env.canister_id,
             std::fs::read(std::env::var("CANISTER_WASM_PATH")?)?,
             Encode!(&InitArg {
-                authorized_principal: Some(sender)
+                authorized_principal: Some(sender),
+                order_limits: None,
             })?,
             Some(env.controller),
         )
@@ -329,7 +335,8 @@ async fn install_version(
             env.canister_id,
             std::fs::read(std::env::var(wasm_path_env_var)?)?,
             Encode!(&InitArg {
-                authorized_principal: Some(authorized_principal)
+                authorized_principal: Some(authorized_principal),
+                order_limits: None,
             })?,
             Some(env.controller),
         )
@@ -384,6 +391,8 @@ async fn complete_tasks(env: &TestEnv) -> anyhow::Result<()> {
             task_kind: task.kind,
             outcome: TaskOutcomeApi::Success(output),
             duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
         })
         .await?
         .map_err(|e| anyhow!("{e:?}"))?;

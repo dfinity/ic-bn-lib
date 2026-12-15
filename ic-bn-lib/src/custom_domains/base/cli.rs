@@ -88,6 +88,14 @@ pub struct CustomDomainsCli {
     #[clap(env, long, required = false)]
     pub custom_domains_acme_account: PathBuf,
 
+    /// Comma-separated issuer domain names that identify the ACME CA in DNS CAA records (RFC
+    /// 8659). A name whose CAA records allow none of them to issue certificates (e.g. only
+    /// another CA) fails validation before a certificate is ordered, as the CA would refuse it.
+    /// Defaults to "letsencrypt.org" with Let's Encrypt ("le_prod", "le_stag"), and to none,
+    /// which disables the check, with another CA.
+    #[clap(env, long, value_delimiter = ',')]
+    pub custom_domains_acme_caa_issuers: Option<Vec<String>>,
+
     /// How many worker tasks to spawn. Each executes one task at a time, so a few of them keep
     /// tasks moving while others wait on slow ones
     #[clap(env, long, default_value = "4")]
@@ -112,6 +120,21 @@ pub struct CustomDomainsCli {
     /// Per-client-IP rate limit (requests per second, burst is twice that) for `GET /v1/{id}/validate`
     #[clap(env, long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=MAX_RATE_LIMIT))]
     pub custom_domains_rate_limit_validate: u32,
+}
+
+impl CustomDomainsCli {
+    /// The issuer domain names that identify the ACME CA in DNS CAA records, see
+    /// `custom_domains_acme_caa_issuers`
+    pub fn acme_caa_issuers(&self) -> Vec<String> {
+        self.custom_domains_acme_caa_issuers
+            .clone()
+            .unwrap_or_else(|| match self.custom_domains_acme_url {
+                AcmeUrl::LetsEncryptProduction | AcmeUrl::LetsEncryptStaging => {
+                    vec!["letsencrypt.org".into()]
+                }
+                AcmeUrl::Custom(_) => vec![],
+            })
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +224,8 @@ mod test {
         assert_eq!(c.custom_domains_delegation_domain, fqdn("icp2.io"));
         // Doc comment promises the staging ACME endpoint by default
         assert_eq!(c.custom_domains_acme_url, AcmeUrl::LetsEncryptStaging);
+        assert_eq!(c.custom_domains_acme_caa_issuers, None);
+        assert_eq!(c.acme_caa_issuers(), vec!["letsencrypt.org".to_string()]);
         assert_eq!(c.custom_domains_workers_count, 4);
         // Every API route is rate limited by default
         assert_eq!(c.custom_domains_rate_limit_get, 5);
@@ -317,6 +342,26 @@ mod test {
             PathBuf::from("/tmp/acme.json")
         );
         assert_eq!(c.custom_domains_workers_count, 16);
+    }
+
+    #[test]
+    fn caa_issuers_follow_the_acme_url_unless_given() {
+        let c = parse(&["--custom-domains-acme-url=le_prod"]);
+        assert_eq!(c.acme_caa_issuers(), vec!["letsencrypt.org".to_string()]);
+        let c = parse(&["--custom-domains-acme-url=https://ca.example.com/dir"]);
+        assert!(c.acme_caa_issuers().is_empty());
+
+        let c = parse(&[
+            "--custom-domains-acme-url=https://ca.example.com/dir",
+            "--custom-domains-acme-caa-issuers=ca.example.com,example.net",
+        ]);
+        assert_eq!(
+            c.acme_caa_issuers(),
+            vec!["ca.example.com".to_string(), "example.net".to_string()]
+        );
+        // An empty value disables the check
+        let c = parse(&["--custom-domains-acme-caa-issuers="]);
+        assert!(c.acme_caa_issuers().iter().all(String::is_empty));
     }
 
     #[test]

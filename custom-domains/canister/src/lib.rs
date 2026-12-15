@@ -23,12 +23,13 @@ use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 
 use crate::{
     metrics::{METRICS, export_metrics_as_http_response, refresh_domain_stats},
+    order_budget::{OrderBudget, OrderLimits, StoredOrderLimits},
     state::{
         DOMAIN_STATS_REFRESH_INTERVAL, UtcTimestamp, clear_expiring_domains,
         export_expiring_domains_as_http_response, refresh_expiring_domains, with_state,
         with_state_mut,
     },
-    storage::{AUTHORIZED_PRINCIPAL, STATE},
+    storage::{AUTHORIZED_PRINCIPAL, ORDER_LIMITS, STATE},
 };
 
 /// Instructions that loading the state (which indexes the registry) and then building the
@@ -51,6 +52,7 @@ static CERTIFIED_READS_METADATA: [u8; 1] = *b"1";
 #[cfg(feature = "bench")]
 mod bench;
 mod metrics;
+mod order_budget;
 mod registry;
 mod state;
 mod storage;
@@ -116,6 +118,14 @@ fn init(init_arg: InitArg) {
         AUTHORIZED_PRINCIPAL.with(|p| p.borrow_mut().set(Some(principal)));
     }
 
+    // Likewise, absent order limits keep the stored ones (the defaults, if none are stored)
+    if let Some(limits) = init_arg.order_limits {
+        ORDER_LIMITS.with(|l| l.borrow_mut().set(StoredOrderLimits(Some(limits))));
+    }
+    let order_limits = ORDER_LIMITS
+        .with(|l| l.borrow().get().0)
+        .map_or_else(OrderLimits::default, OrderLimits::from);
+
     set_timer_interval(STALE_DOMAINS_CLEANUP_INTERVAL, async move || {
         cleanup_stale_domains(None);
     });
@@ -136,6 +146,7 @@ fn init(init_arg: InitArg) {
     // date, or else from the registry)
     with_state_mut(|state| {
         let now = get_time_secs();
+        state.order_budget = OrderBudget::new(order_limits);
         state.record_timers_ran(now);
         state.init_last_change(now);
         state.start_listing_build(canister_version());

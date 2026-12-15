@@ -2,7 +2,7 @@ use std::{
     mem,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use ahash::AHashMap;
@@ -126,6 +126,13 @@ impl Default for Opts {
         }
     }
 }
+
+/// How long new orders are paused after a rate limit of the whole account without a retry time
+const DEFAULT_ACCOUNT_RATE_LIMIT_PAUSE: Duration = Duration::from_secs(5 * 60);
+
+/// Longest pause of new orders after a rate limit of the whole account: the window of Let's
+/// Encrypt's new orders per account (3 hours). Bounds what a wrong retry time does.
+const MAX_ACCOUNT_RATE_LIMIT_PAUSE: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// Builder for the ACME [`Client`]
 pub struct ClientBuilder {
@@ -285,7 +292,30 @@ impl AcmeCertificateClient for Client {
         names: Vec<String>,
         private_key: Option<Vec<u8>>,
     ) -> Result<AcmeCert, Error> {
-        self.issue_inner(&names, private_key).await
+        let result = self.issue_inner(&names, private_key).await;
+
+        // Keep in mind until when the CA refuses new orders of the account
+        if let Some(limit) = result
+            .as_ref()
+            .err()
+            .and_then(Error::rate_limit)
+            .filter(|limit| limit.account_wide)
+        {
+            let now = SystemTime::now();
+            let until = limit
+                .retry_at
+                .filter(|at| *at > now)
+                .unwrap_or(now + DEFAULT_ACCOUNT_RATE_LIMIT_PAUSE)
+                .min(now + MAX_ACCOUNT_RATE_LIMIT_PAUSE);
+            warn!("The CA rate-limited the orders of the account until {until:?}");
+            let mut paused_until = self
+                .new_orders_paused_until
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *paused_until = paused_until.max(Some(until));
+        }
+
+        result
     }
 
     /// Revokes the certificate according to the provided request
@@ -303,6 +333,16 @@ impl AcmeCertificateClient for Client {
         // so the client stays usable.
         self.cleanups.close();
         self.cleanups.wait().await;
+    }
+
+    /// Until when the CA refuses new orders of the account, as it answered an issuance with a
+    /// rate limit of the whole account
+    fn new_orders_paused_until(&self) -> Option<SystemTime> {
+        let paused_until = *self
+            .new_orders_paused_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        paused_until.filter(|until| *until > SystemTime::now())
     }
 }
 
@@ -562,9 +602,18 @@ pub struct Client {
     /// Lets the cleanups of different issuances unset the tokens of an identifier one by one
     #[new(default)]
     unset_locks: Arc<UnsetLocks>,
+    /// Until when the CA refuses new orders of the account (see `new_orders_paused_until`)
+    #[new(default)]
+    new_orders_paused_until: Mutex<Option<SystemTime>>,
 }
 
 impl Client {
+    /// The URL of the ACME account, which identifies it, e.g. in the `accounturi` parameter of
+    /// CAA records (RFC 8657)
+    pub fn account_id(&self) -> &str {
+        self.account.id()
+    }
+
     /// Creates or retrieves an order for given ids
     async fn prepare_order(&self, ids: Vec<Identifier>) -> Result<Order, Error> {
         let mut order = self
@@ -818,7 +867,7 @@ impl Client {
 }
 
 #[cfg(test)]
-pub(super) mod test {
+pub(crate) mod test {
     use std::{
         sync::{
             Mutex,
@@ -864,8 +913,11 @@ pub(super) mod test {
         stall: Stall,
         stuck: Arc<Notify>,
         names: Vec<String>,
-        orders: AtomicUsize,
+        /// Requests for new orders
+        orders: Arc<AtomicUsize>,
         finalized: AtomicBool,
+        /// The detail of the rate limit to answer requests for new orders with, if any
+        rate_limit: Option<String>,
     }
 
     impl MockCa {
@@ -874,14 +926,25 @@ pub(super) mod test {
                 stall,
                 stuck,
                 names: names(),
-                orders: AtomicUsize::new(0),
+                orders: Arc::new(AtomicUsize::new(0)),
                 finalized: AtomicBool::new(false),
+                rate_limit: None,
             }
         }
 
         pub fn with_names(mut self, names: Vec<String>) -> Self {
             self.names = names;
             self
+        }
+
+        pub fn with_rate_limit(mut self, detail: &str) -> Self {
+            self.rate_limit = Some(detail.into());
+            self
+        }
+
+        /// The number of requests for new orders it got
+        pub fn orders(&self) -> Arc<AtomicUsize> {
+            self.orders.clone()
         }
 
         /// Order `n`, whose authorizations are numbered on from those of the previous ones
@@ -918,6 +981,18 @@ pub(super) mod test {
                 )),
                 "/order" => {
                     let n = self.orders.fetch_add(1, Ordering::SeqCst);
+                    if let Some(detail) = &self.rate_limit {
+                        return Some((
+                            StatusCode::TOO_MANY_REQUESTS,
+                            None,
+                            json!({
+                                "type": "urn:ietf:params:acme:error:rateLimited",
+                                "detail": detail,
+                                "status": 429,
+                            })
+                            .to_string(),
+                        ));
+                    }
                     Some((
                         StatusCode::CREATED,
                         Some(format!("{CA}/order/{n}")),
@@ -1130,6 +1205,61 @@ pub(super) mod test {
             .unwrap();
 
         builder.build().await.unwrap()
+    }
+
+    /// After the CA answered with a rate limit of the account's new orders, the client tells
+    /// until when it refuses them (bounded), unlike after a limit for some names
+    #[tokio::test]
+    async fn test_account_rate_limit_pauses_new_orders() {
+        for (detail, account_wide, pause) in [
+            // Far in the future
+            (
+                "too many new orders (300) from this account in the last 3h0m0s, retry after 2999-01-01 00:00:00 UTC: see https://letsencrypt.org/docs/rate-limits/#new-orders-per-account",
+                true,
+                Some(MAX_ACCOUNT_RATE_LIMIT_PAUSE),
+            ),
+            // Without a retry time
+            (
+                "too many new orders from this account",
+                true,
+                Some(DEFAULT_ACCOUNT_RATE_LIMIT_PAUSE),
+            ),
+            (
+                "too many certificates (50) already issued for \"foo.test\" in the last 168h0m0s, retry after 2999-01-01 00:00:00 UTC",
+                false,
+                None,
+            ),
+        ] {
+            let stuck = Arc::new(Notify::new());
+            let tm = Arc::new(MockTokenManager::new(2, stuck.clone()));
+            let ca = MockCa::new(Stall::Never, stuck).with_rate_limit(detail);
+            let orders = ca.orders();
+            let cli = mock_client(ca, tm.clone(), |b| b).await;
+            assert_eq!(cli.new_orders_paused_until(), None);
+
+            let before = SystemTime::now();
+            let Err(err) = cli.issue(names(), None).await else {
+                panic!("{detail}: issued");
+            };
+            let after = SystemTime::now();
+            assert_eq!(err.rate_limit().unwrap().account_wide, account_wide);
+            assert_eq!(err.order_created(), Some(false));
+            assert_eq!(orders.load(Ordering::SeqCst), 1);
+            // No challenge was set up
+            assert!(tm.set.lock().unwrap().is_empty());
+
+            let until = cli.new_orders_paused_until();
+            match pause {
+                Some(pause) => {
+                    let until = until.unwrap();
+                    assert!(
+                        until >= before + pause && until <= after + pause,
+                        "{detail}"
+                    );
+                }
+                None => assert_eq!(until, None, "{detail}"),
+            }
+        }
     }
 
     #[tokio::test]

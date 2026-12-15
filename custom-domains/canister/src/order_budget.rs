@@ -1,0 +1,922 @@
+//! Pacing of the orders that the dispatched tasks create at the CA (see `OrderBudget`)
+
+use std::{borrow::Cow, collections::HashMap, hash::Hash};
+
+use candid::Principal;
+use ic_custom_domains_canister_api::{OrderLimits as OrderLimitsArg, OrderRate};
+use ic_stable_structures::{Storable, storable::Bound};
+
+use crate::{registry::Registrant, state::UtcTimestamp, task_index::OrderNeed};
+
+/// A token bucket's limits: it holds up to `burst` tokens and gains one every `interval` seconds
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub burst: u32,
+    pub interval: u64,
+}
+
+/// The limits that `OrderBudget` applies
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderLimits {
+    /// Orders of new certificates (see `OrderNeed::New`) of the whole ACME account
+    pub account: Rate,
+    /// Orders of new certificates for the names under one registrable domain
+    pub domain: Rate,
+    /// Orders of new certificates for the names of one canister
+    pub canister: Rate,
+    /// Most times that failed orders of a registrant halve its rate and burst
+    pub max_shrink: u32,
+    /// Time after which a failed order of a registrant no longer shrinks its rate
+    pub failure_decay: u64,
+}
+
+// Let's Encrypt allows an account 300 new orders every 3 hours, refilled at 1 every 36 seconds
+// ("New Orders per Account", https://letsencrypt.org/docs/rate-limits/, as of 2026-08). Renewals,
+// i.e. orders for the exact set of names of an earlier certificate, are exempt from it. It
+// allows 50 new certificates per registered domain every 7 days, refilled at 1 every 202
+// minutes, whichever account orders them ("New Certificates per Registered Domain"), and 5
+// failed authorizations per name and account every hour ("Authorization Failures per Identifier
+// per Account").
+
+/// Orders of new certificates of the account: a third of Let's Encrypt's burst (300) and three
+/// quarters of its rate (1 every 36s), so that the account never runs out, whatever else orders
+/// certificates with it
+const ACCOUNT_RATE: Rate = Rate {
+    burst: 100,
+    interval: 48,
+};
+
+/// Orders of new certificates for one registrable domain: about 10 times the rate at which Let's
+/// Encrypt issues new certificates for one, which leaves room for retries
+const DOMAIN_RATE: Rate = Rate {
+    burst: 10,
+    interval: 20 * 60,
+};
+
+/// Orders of new certificates for one canister: higher, as a canister may serve the domains of
+/// many registrants (e.g. a hosting service). Its burst and rate let it onboard 1000 domains
+/// (`MAX_UNISSUED_PER_CANISTER`) within a day, a bit over half of the account's rate.
+const CANISTER_RATE: Rate = Rate {
+    burst: 100,
+    interval: 90,
+};
+
+/// A registrant whose orders keep failing gets down to 1/64 of its rate (e.g. one order every
+/// 21 hours for a registrable domain), and one at a time
+const MAX_SHRINK: u32 = 6;
+
+/// A failed order of a registrant shrinks its budget for a day (unless a successful one makes
+/// up for it)
+const FAILURE_DECAY: u64 = 24 * 60 * 60;
+
+impl Default for OrderLimits {
+    fn default() -> Self {
+        Self {
+            account: ACCOUNT_RATE,
+            domain: DOMAIN_RATE,
+            canister: CANISTER_RATE,
+            max_shrink: MAX_SHRINK,
+            failure_decay: FAILURE_DECAY,
+        }
+    }
+}
+
+impl From<OrderRate> for Rate {
+    fn from(rate: OrderRate) -> Self {
+        Self {
+            burst: rate.burst.max(1),
+            interval: rate.interval_secs.max(1),
+        }
+    }
+}
+
+impl From<OrderLimitsArg> for OrderLimits {
+    fn from(limits: OrderLimitsArg) -> Self {
+        Self {
+            account: limits.account.into(),
+            domain: limits.registrable_domain.into(),
+            canister: limits.canister.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The order limits set with the init argument (see `InitArg::order_limits`), if any, as kept in
+/// stable memory (see `storage::ORDER_LIMITS`): a version (1, or 0 if none are set), then the
+/// burst (u32) and the interval (u64) of the account's, the registrable domain's and the
+/// canister's rates, little-endian. A version that this one doesn't know of reads as none set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredOrderLimits(pub Option<OrderLimitsArg>);
+
+const STORED_ORDER_LIMITS_SIZE: u32 = 37;
+
+impl Storable for StoredOrderLimits {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: STORED_ORDER_LIMITS_SIZE,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(STORED_ORDER_LIMITS_SIZE as usize);
+        bytes.push(u8::from(self.0.is_some()));
+        let limits = self.0.map_or([(0, 0); 3], |limits| {
+            [limits.account, limits.registrable_domain, limits.canister]
+                .map(|rate| (rate.burst, rate.interval_secs))
+        });
+        for (burst, interval) in limits {
+            bytes.extend_from_slice(&burst.to_le_bytes());
+            bytes.extend_from_slice(&interval.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        if bytes.len() != STORED_ORDER_LIMITS_SIZE as usize || bytes[0] != 1 {
+            return Self(None);
+        }
+        let rate = |i: usize| {
+            let at = 1 + 12 * i;
+            OrderRate {
+                burst: u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()),
+                interval_secs: u64::from_le_bytes(bytes[at + 4..at + 12].try_into().unwrap()),
+            }
+        };
+        Self(Some(OrderLimitsArg {
+            account: rate(0),
+            registrable_domain: rate(1),
+            canister: rate(2),
+        }))
+    }
+}
+
+/// Longest pause of orders after a rate limit of the whole account: the window of Let's
+/// Encrypt's new orders per account (3 hours). Bounds what a wrong retry time does.
+pub const MAX_ACCOUNT_PAUSE: u64 = 3 * 60 * 60;
+
+/// Pause of orders after a rate limit of the whole account, if the CA gave no retry time
+pub const DEFAULT_ACCOUNT_PAUSE: u64 = 5 * 60;
+
+/// A token bucket, refilled as time goes on (see `Rate`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bucket {
+    /// Tokens at `refilled_at`
+    tokens: u32,
+    /// Time up to which tokens were added
+    refilled_at: UtcTimestamp,
+}
+
+impl Bucket {
+    /// A full bucket
+    const fn full(rate: Rate, now: UtcTimestamp) -> Self {
+        Self {
+            tokens: rate.burst,
+            refilled_at: now,
+        }
+    }
+
+    /// Tokens at `now`
+    fn available(&self, rate: Rate, now: UtcTimestamp) -> u32 {
+        let gained = now.saturating_sub(self.refilled_at) / rate.interval.max(1);
+        u32::try_from(gained)
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.tokens)
+            .min(rate.burst)
+    }
+
+    /// When it holds a token, at `now` or later
+    fn next_token_at(&self, rate: Rate, now: UtcTimestamp) -> UtcTimestamp {
+        if self.available(rate, now) > 0 {
+            now
+        } else {
+            self.refilled_at.saturating_add(rate.interval.max(1))
+        }
+    }
+
+    /// Adds the tokens gained by `now`
+    fn refill(&mut self, rate: Rate, now: UtcTimestamp) {
+        let interval = rate.interval.max(1);
+        let gained = now.saturating_sub(self.refilled_at) / interval;
+        self.tokens = self.available(rate, now);
+        self.refilled_at = if self.tokens >= rate.burst {
+            now
+        } else {
+            self.refilled_at
+                .saturating_add(gained.saturating_mul(interval))
+        };
+    }
+
+    /// Takes a token at `now`, if it has one
+    fn take(&mut self, rate: Rate, now: UtcTimestamp) {
+        self.refill(rate, now);
+        self.tokens = self.tokens.saturating_sub(1);
+    }
+
+    /// Gives a token back at `now`
+    fn give_back(&mut self, rate: Rate, now: UtcTimestamp) {
+        self.refill(rate, now);
+        self.tokens = self.tokens.saturating_add(1).min(rate.burst);
+    }
+}
+
+/// The order budget of a registrant (a registrable domain or a canister): a token bucket whose
+/// rate and burst halve with every failed order (up to `OrderLimits::max_shrink` times) until
+/// the failures decay (see `OrderLimits::failure_decay`) or successful orders make up for them
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegistrantBudget {
+    bucket: Bucket,
+    /// Failed orders at `failed_at`
+    failures: u32,
+    /// Time of the last failed order
+    failed_at: UtcTimestamp,
+    /// The latest time that a task held back for this budget may order at (see
+    /// `OrderBudget::hold_back`)
+    held_back_until: UtcTimestamp,
+}
+
+impl RegistrantBudget {
+    const fn new(base: Rate, now: UtcTimestamp) -> Self {
+        Self {
+            bucket: Bucket::full(base, now),
+            failures: 0,
+            failed_at: now,
+            held_back_until: 0,
+        }
+    }
+
+    /// Failed orders that count at `now`
+    fn failures_at(&self, limits: &OrderLimits, now: UtcTimestamp) -> u32 {
+        let decayed = now.saturating_sub(self.failed_at) / limits.failure_decay.max(1);
+        self.failures
+            .saturating_sub(u32::try_from(decayed).unwrap_or(u32::MAX))
+    }
+
+    /// Its rate at `now`
+    fn rate(&self, base: Rate, limits: &OrderLimits, now: UtcTimestamp) -> Rate {
+        let shrink = self.failures_at(limits, now).min(limits.max_shrink).min(16);
+        Rate {
+            burst: (base.burst >> shrink).max(1),
+            interval: base.interval.saturating_mul(1 << shrink),
+        }
+    }
+
+    /// Whether it is as a new one at `now`, so that it needn't be kept
+    fn is_fresh(&self, base: Rate, limits: &OrderLimits, now: UtcTimestamp) -> bool {
+        self.failures_at(limits, now) == 0
+            && self.held_back_until <= now
+            && self.bucket.available(self.rate(base, limits, now), now) >= base.burst
+    }
+}
+
+/// The budgets of the registrants of one kind (registrable domains or canisters)
+#[derive(Debug)]
+struct RegistrantBudgets<K> {
+    base: Rate,
+    budgets: HashMap<K, RegistrantBudget>,
+}
+
+impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
+    fn new(base: Rate) -> Self {
+        Self {
+            base,
+            budgets: HashMap::new(),
+        }
+    }
+
+    /// When `key` may order next, at `now` or later
+    fn next_order_at(&self, key: &K, limits: &OrderLimits, now: UtcTimestamp) -> UtcTimestamp {
+        self.budgets.get(key).map_or(now, |budget| {
+            let rate = budget.rate(self.base, limits, now);
+            budget.bucket.next_token_at(rate, now)
+        })
+    }
+
+    /// The earliest time after the tasks of `key` held back so far that another one may order
+    /// at, if any are held back at `now`: one interval of its rate after the last one
+    fn after_held_back(&self, key: &K, limits: &OrderLimits, now: UtcTimestamp) -> UtcTimestamp {
+        self.budgets
+            .get(key)
+            .filter(|budget| budget.held_back_until > now)
+            .map_or(now, |budget| {
+                let rate = budget.rate(self.base, limits, now);
+                budget.held_back_until.saturating_add(rate.interval)
+            })
+    }
+
+    fn set_held_back_until(
+        &mut self,
+        key: &K,
+        at: UtcTimestamp,
+        limits: &OrderLimits,
+        now: UtcTimestamp,
+    ) {
+        self.update(key, limits, now, |budget, _| {
+            budget.held_back_until = budget.held_back_until.max(at);
+        });
+    }
+
+    /// Changes the budget of `key` with `f`
+    fn update(
+        &mut self,
+        key: &K,
+        limits: &OrderLimits,
+        now: UtcTimestamp,
+        f: impl FnOnce(&mut RegistrantBudget, Rate),
+    ) {
+        let base = self.base;
+        let budget = self
+            .budgets
+            .entry(key.clone())
+            .or_insert_with(|| RegistrantBudget::new(base, now));
+        let rate = budget.rate(base, limits, now);
+        f(budget, rate);
+    }
+
+    fn take(&mut self, key: &K, limits: &OrderLimits, now: UtcTimestamp) {
+        self.update(key, limits, now, |budget, rate| {
+            budget.bucket.take(rate, now)
+        });
+    }
+
+    fn give_back(&mut self, key: &K, limits: &OrderLimits, now: UtcTimestamp) {
+        self.update(key, limits, now, |budget, rate| {
+            budget.bucket.give_back(rate, now)
+        });
+    }
+
+    fn record_failure(&mut self, key: &K, limits: &OrderLimits, now: UtcTimestamp) {
+        let base = self.base;
+        self.update(key, limits, now, |budget, rate| {
+            // Tokens gained before the failure at the rate until then
+            budget.bucket.refill(rate, now);
+            budget.failures = budget
+                .failures_at(limits, now)
+                .saturating_add(1)
+                .min(limits.max_shrink);
+            budget.failed_at = now;
+            // A smaller burst applies from now on
+            let rate = budget.rate(base, limits, now);
+            budget.bucket.tokens = budget.bucket.tokens.min(rate.burst);
+        });
+    }
+
+    fn record_success(&mut self, key: &K, limits: &OrderLimits, now: UtcTimestamp) {
+        if let Some(budget) = self.budgets.get_mut(key) {
+            let rate = budget.rate(self.base, limits, now);
+            budget.bucket.refill(rate, now);
+            budget.failures = budget.failures_at(limits, now).saturating_sub(1);
+            budget.failed_at = now;
+        }
+    }
+
+    /// Forgets the budgets that are as new ones
+    fn prune(&mut self, limits: &OrderLimits, now: UtcTimestamp) {
+        let base = self.base;
+        self.budgets
+            .retain(|_, budget| !budget.is_fresh(base, limits, now));
+    }
+}
+
+/// Paces the orders of certificates that the dispatched tasks create at the CA, which all
+/// tasks share as they use one ACME account. Kept on the heap only, so an upgrade resets it.
+///
+/// - Orders of new certificates (see `OrderNeed::New`) are paced below the CA's limit of new
+///   orders per account (see `ACCOUNT_RATE`). Renewals of certificates are not, as Let's
+///   Encrypt exempts them from it: they keep being dispatched when new orders can't be.
+/// - Orders of new certificates are paced per registrant as well, by registrable domain and by
+///   canister (see `Registrant`), with a rate that shrinks with every failed order of the
+///   registrant (see `RegistrantBudget`): one registrant's names can only use a bounded share of
+///   the account's orders, which shrinks further the more of them fail at the CA.
+/// - After a rate limit of the whole account, no orders of that kind (new certificates, or any
+///   if a renewal got it) are dispatched until the time the CA said, or `DEFAULT_ACCOUNT_PAUSE`
+///   (at most `MAX_ACCOUNT_PAUSE`).
+#[derive(Debug)]
+pub struct OrderBudget {
+    limits: OrderLimits,
+    /// Orders of new certificates of the account
+    account: Bucket,
+    /// No orders of new certificates until then
+    new_orders_paused_until: UtcTimestamp,
+    /// No orders at all until then
+    orders_paused_until: UtcTimestamp,
+    domains: RegistrantBudgets<String>,
+    canisters: RegistrantBudgets<Principal>,
+}
+
+impl Default for OrderBudget {
+    fn default() -> Self {
+        Self::new(OrderLimits::default())
+    }
+}
+
+impl OrderBudget {
+    pub fn new(limits: OrderLimits) -> Self {
+        Self {
+            limits,
+            account: Bucket::full(limits.account, 0),
+            new_orders_paused_until: 0,
+            orders_paused_until: 0,
+            domains: RegistrantBudgets::new(limits.domain),
+            canisters: RegistrantBudgets::new(limits.canister),
+        }
+    }
+
+    /// Whether tasks with each order need (see `OrderNeed`, by index) may be dispatched at `now`
+    pub fn allowed(&self, now: UtcTimestamp) -> [bool; OrderNeed::COUNT] {
+        let orders = now >= self.orders_paused_until;
+        let new_orders = orders
+            && now >= self.new_orders_paused_until
+            && self.account.available(self.limits.account, now) > 0;
+        let mut allowed = [false; OrderNeed::COUNT];
+        allowed[OrderNeed::None as usize] = true;
+        allowed[OrderNeed::Renewal as usize] = orders;
+        allowed[OrderNeed::New as usize] = new_orders;
+        allowed
+    }
+
+    /// When `registrant` may order a new certificate next, at `now` or later
+    pub fn next_order_at(&self, registrant: &Registrant, now: UtcTimestamp) -> UtcTimestamp {
+        let by_domain = self
+            .domains
+            .next_order_at(&registrant.domain, &self.limits, now);
+        let by_canister = registrant.canister.map_or(now, |canister| {
+            self.canisters.next_order_at(&canister, &self.limits, now)
+        });
+        by_domain.max(by_canister)
+    }
+
+    /// Holds back a task of `registrant` that may not order a new certificate at `now` (see
+    /// `next_order_at`), and returns when it may: when the budgets allow it, after the tasks
+    /// held back before it, one interval of their rates after each other. So the tasks held
+    /// back take turns, rather than all trying again whenever the budgets allow one order.
+    pub fn hold_back(&mut self, registrant: &Registrant, now: UtcTimestamp) -> UtcTimestamp {
+        let mut at = self
+            .next_order_at(registrant, now)
+            .max(
+                self.domains
+                    .after_held_back(&registrant.domain, &self.limits, now),
+            );
+        if let Some(canister) = &registrant.canister {
+            at = at.max(self.canisters.after_held_back(canister, &self.limits, now));
+        }
+
+        self.domains
+            .set_held_back_until(&registrant.domain, at, &self.limits, now);
+        if let Some(canister) = &registrant.canister {
+            self.canisters
+                .set_held_back_until(canister, at, &self.limits, now);
+        }
+        at
+    }
+
+    /// Takes what a dispatched task with the order need `need` (of `registrant`, for a new
+    /// certificate) may spend
+    pub fn take(&mut self, need: OrderNeed, registrant: Option<&Registrant>, now: UtcTimestamp) {
+        if need != OrderNeed::New {
+            return;
+        }
+        self.account.take(self.limits.account, now);
+        if let Some(registrant) = registrant {
+            self.domains.take(&registrant.domain, &self.limits, now);
+            if let Some(canister) = &registrant.canister {
+                self.canisters.take(canister, &self.limits, now);
+            }
+        }
+    }
+
+    /// Gives back what `take` took for a task that created no order
+    pub fn give_back(
+        &mut self,
+        need: OrderNeed,
+        registrant: Option<&Registrant>,
+        now: UtcTimestamp,
+    ) {
+        if need != OrderNeed::New {
+            return;
+        }
+        // Not after a rate limit of the account, which emptied it
+        if now >= self.new_orders_paused_until {
+            self.account.give_back(self.limits.account, now);
+        }
+        if let Some(registrant) = registrant {
+            self.domains
+                .give_back(&registrant.domain, &self.limits, now);
+            if let Some(canister) = &registrant.canister {
+                self.canisters.give_back(canister, &self.limits, now);
+            }
+        }
+    }
+
+    /// Records that an order of a new certificate of `registrant` failed at the CA
+    pub fn record_failure(&mut self, registrant: &Registrant, now: UtcTimestamp) {
+        self.domains
+            .record_failure(&registrant.domain, &self.limits, now);
+        if let Some(canister) = &registrant.canister {
+            self.canisters.record_failure(canister, &self.limits, now);
+        }
+    }
+
+    /// Records that an order of a new certificate of `registrant` succeeded, which makes up for
+    /// a failed one
+    pub fn record_success(&mut self, registrant: &Registrant, now: UtcTimestamp) {
+        self.domains
+            .record_success(&registrant.domain, &self.limits, now);
+        if let Some(canister) = &registrant.canister {
+            self.canisters.record_success(canister, &self.limits, now);
+        }
+    }
+
+    /// Pauses the orders with the need `need` after the CA rate-limited the whole account for
+    /// one, until `retry_at` (if the CA said, see `DEFAULT_ACCOUNT_PAUSE` and
+    /// `MAX_ACCOUNT_PAUSE`). Returns the end of the pause.
+    pub fn pause(
+        &mut self,
+        need: OrderNeed,
+        retry_at: Option<UtcTimestamp>,
+        now: UtcTimestamp,
+    ) -> UtcTimestamp {
+        let until = retry_at
+            .filter(|at| *at > now)
+            .unwrap_or(now.saturating_add(DEFAULT_ACCOUNT_PAUSE))
+            .min(now.saturating_add(MAX_ACCOUNT_PAUSE));
+
+        match need {
+            OrderNeed::None => {}
+            // The CA doesn't exempt renewals, so it limits all orders
+            OrderNeed::Renewal => {
+                self.orders_paused_until = self.orders_paused_until.max(until);
+            }
+            OrderNeed::New => {
+                self.new_orders_paused_until = self.new_orders_paused_until.max(until);
+            }
+        }
+        // The account has no orders of new certificates left until the pause ends, when it has
+        // one
+        if need != OrderNeed::None {
+            let end = self.new_orders_paused_until.max(self.orders_paused_until);
+            self.account = Bucket {
+                tokens: 0,
+                refilled_at: end.saturating_sub(self.limits.account.interval),
+            };
+        }
+        until
+    }
+
+    /// When orders of new certificates and when any orders are paused until, if they are at
+    /// `now`
+    pub fn paused_until(&self, now: UtcTimestamp) -> (Option<UtcTimestamp>, Option<UtcTimestamp>) {
+        let until = |at: UtcTimestamp| (at > now).then_some(at);
+        (
+            until(self.new_orders_paused_until.max(self.orders_paused_until)),
+            until(self.orders_paused_until),
+        )
+    }
+
+    /// Forgets the registrants whose budgets are as new ones, so that only those of recent
+    /// registrants are kept
+    pub fn prune(&mut self, now: UtcTimestamp) {
+        self.domains.prune(&self.limits, now);
+        self.canisters.prune(&self.limits, now);
+    }
+
+    /// Number of registrable domains and of canisters whose budgets are kept
+    pub fn registrants(&self) -> (usize, usize) {
+        (self.domains.budgets.len(), self.canisters.budgets.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registrant(domain: &str, canister: Option<u8>) -> Registrant {
+        Registrant::new(domain, canister.map(|c| Principal::from_slice(&[c])))
+    }
+
+    /// Orders that `budget` lets `registrants` place, each one as soon as it may, from `start`
+    /// until `end`, with each one failing if `fail`
+    fn orders_placed(
+        budget: &mut OrderBudget,
+        registrants: &[Registrant],
+        start: UtcTimestamp,
+        end: UtcTimestamp,
+        fail: bool,
+    ) -> u32 {
+        let mut now = start;
+        let mut placed = 0;
+        loop {
+            let (next, registrant) = registrants
+                .iter()
+                .map(|registrant| (budget.next_order_at(registrant, now), registrant))
+                .min_by_key(|(at, _)| *at)
+                .unwrap();
+            now = next;
+            if now >= end {
+                return placed;
+            }
+            budget.take(OrderNeed::New, Some(registrant), now);
+            if fail {
+                budget.record_failure(registrant, now);
+            } else {
+                budget.record_success(registrant, now);
+            }
+            placed += 1;
+        }
+    }
+
+    #[test]
+    fn test_stored_order_limits() {
+        let limits = OrderLimitsArg {
+            account: OrderRate {
+                burst: 1,
+                interval_secs: 2,
+            },
+            registrable_domain: OrderRate {
+                burst: 3,
+                interval_secs: 4,
+            },
+            canister: OrderRate {
+                burst: u32::MAX,
+                interval_secs: u64::MAX,
+            },
+        };
+        let stored = StoredOrderLimits(Some(limits));
+        let bytes = stored.into_bytes();
+        assert_eq!(
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            concat!(
+                "01",
+                "01000000",
+                "0200000000000000",
+                "03000000",
+                "0400000000000000",
+                "ffffffff",
+                "ffffffffffffffff"
+            )
+        );
+        assert_eq!(StoredOrderLimits::from_bytes(Cow::Owned(bytes)), stored);
+        let none = StoredOrderLimits(None).into_bytes();
+        assert_eq!(none, vec![0; STORED_ORDER_LIMITS_SIZE as usize]);
+        assert_eq!(
+            StoredOrderLimits::from_bytes(Cow::Owned(none)),
+            StoredOrderLimits(None)
+        );
+        // A later version
+        let mut later = stored.into_bytes();
+        later[0] = 2;
+        assert_eq!(
+            StoredOrderLimits::from_bytes(Cow::Owned(later)),
+            StoredOrderLimits(None)
+        );
+
+        // Applied with the other limits' defaults, and at least one order per second
+        let applied = OrderLimits::from(limits);
+        assert_eq!(
+            applied.domain,
+            Rate {
+                burst: 3,
+                interval: 4
+            }
+        );
+        assert_eq!(applied.max_shrink, MAX_SHRINK);
+        let zero = OrderRate {
+            burst: 0,
+            interval_secs: 0,
+        };
+        let applied = OrderLimits::from(OrderLimitsArg {
+            account: zero,
+            ..limits
+        });
+        assert_eq!(
+            applied.account,
+            Rate {
+                burst: 1,
+                interval: 1
+            }
+        );
+    }
+
+    #[test]
+    fn test_bucket_refills_at_its_rate() {
+        let rate = Rate {
+            burst: 3,
+            interval: 10,
+        };
+        let mut bucket = Bucket::full(rate, 100);
+        for _ in 0..3 {
+            assert_eq!(bucket.next_token_at(rate, 100), 100);
+            bucket.take(rate, 100);
+        }
+        assert_eq!(bucket.available(rate, 100), 0);
+        assert_eq!(bucket.next_token_at(rate, 105), 110);
+        assert_eq!(bucket.available(rate, 119), 1);
+        assert_eq!(bucket.available(rate, 1000), 3);
+
+        // Partial intervals aren't lost
+        bucket.take(rate, 115);
+        assert_eq!(bucket.available(rate, 115), 0);
+        assert_eq!(bucket.next_token_at(rate, 115), 120);
+
+        bucket.give_back(rate, 116);
+        bucket.give_back(rate, 116);
+        bucket.give_back(rate, 116);
+        bucket.give_back(rate, 116);
+        assert_eq!(bucket.available(rate, 116), 3);
+    }
+
+    #[test]
+    fn test_registrant_budget_bounds_its_orders() {
+        let limits = OrderLimits::default();
+        let mut budget = OrderBudget::new(limits);
+        let day = 24 * 3600;
+
+        // Succeeding orders: the burst and then the rate of the registrable domain
+        let honest = [registrant("a.honest.com", None)];
+        let placed = orders_placed(&mut budget, &honest, 0, day, false);
+        assert_eq!(
+            u64::from(placed),
+            u64::from(limits.domain.burst) + (day - 1) / limits.domain.interval
+        );
+
+        // Failing orders shrink the budget: a few orders a day at most
+        let failing = [registrant("x.failing.com", None)];
+        let placed = orders_placed(&mut budget, &failing, 0, day, true);
+        assert!(placed < 10, "{placed}");
+        // ...and on the next days, as long as they keep failing
+        let placed = orders_placed(&mut budget, &failing, day, 8 * day, true);
+        assert!(placed <= 8, "{placed}");
+        // The other registrable domain isn't affected
+        assert_eq!(budget.next_order_at(&honest[0], 8 * day), 8 * day);
+
+        // The names of other registrable domains share the budget of their canister
+        let mut budget = OrderBudget::new(limits);
+        let failing: Vec<_> = (0..1000)
+            .map(|i| registrant(&format!("x.failing{i}.com"), Some(1)))
+            .collect();
+        let placed = orders_placed(&mut budget, &failing, 0, day, true);
+        assert!(placed < 40, "{placed}");
+        let other = registrant("a.other.com", Some(2));
+        assert_eq!(budget.next_order_at(&other, day), day);
+    }
+
+    #[test]
+    fn test_failures_decay_and_successes_make_up_for_them() {
+        let limits = OrderLimits::default();
+        let mut budget = OrderBudget::new(limits);
+        let registrant = registrant("a.example.com", Some(1));
+
+        for _ in 0..20 {
+            budget.record_failure(&registrant, 0);
+        }
+        let domain = &budget.domains.budgets[&registrant.domain];
+        assert_eq!(domain.failures_at(&limits, 0), limits.max_shrink);
+        assert_eq!(
+            domain.rate(limits.domain, &limits, 0),
+            Rate {
+                burst: 1,
+                interval: limits.domain.interval << limits.max_shrink
+            }
+        );
+
+        // A day later, one failure less counts
+        let at = limits.failure_decay;
+        let domain = &budget.domains.budgets[&registrant.domain];
+        assert_eq!(domain.failures_at(&limits, at), limits.max_shrink - 1);
+
+        // A success makes up for one
+        budget.record_success(&registrant, at);
+        let domain = &budget.domains.budgets[&registrant.domain];
+        assert_eq!(domain.failures_at(&limits, at), limits.max_shrink - 2);
+
+        // Once the failures decayed and the bucket refilled, the budget is forgotten
+        let later = at + u64::from(limits.max_shrink) * limits.failure_decay;
+        budget.prune(at);
+        assert_eq!(budget.registrants(), (1, 1));
+        budget.prune(later);
+        assert_eq!(budget.registrants(), (0, 0));
+    }
+
+    #[test]
+    fn test_held_back_tasks_take_turns() {
+        let limits = OrderLimits::default();
+        let mut budget = OrderBudget::new(limits);
+        let now = 1_000_000;
+        let interval = limits.domain.interval;
+        let held = registrant("a.example.com", Some(1));
+        for _ in 0..limits.domain.burst {
+            budget.take(OrderNeed::New, Some(&held), now);
+        }
+        assert_eq!(budget.next_order_at(&held, now), now + interval);
+
+        // One after the other, at the rate of the budget
+        let times: Vec<_> = (0..3).map(|_| budget.hold_back(&held, now)).collect();
+        assert_eq!(
+            times,
+            [now + interval, now + 2 * interval, now + 3 * interval]
+        );
+        // ...and after those already held back, later on
+        assert_eq!(budget.hold_back(&held, now + 10), now + 4 * interval);
+
+        // Others of the same canister aren't held back
+        let other = registrant("b.other.com", Some(1));
+        assert_eq!(budget.next_order_at(&other, now), now);
+
+        // A budget is kept as long as tasks are held back for it, after it refilled
+        let refilled = now + u64::from(limits.domain.burst) * interval;
+        let mut last = 0;
+        while last <= refilled {
+            last = budget.hold_back(&held, now + 10);
+        }
+        budget.prune(refilled);
+        assert_eq!(budget.registrants(), (1, 1));
+        budget.prune(last);
+        assert_eq!(budget.registrants(), (0, 0));
+    }
+
+    #[test]
+    fn test_account_paces_new_orders_only() {
+        let limits = OrderLimits::default();
+        let mut budget = OrderBudget::new(limits);
+        let now = 1_000_000;
+        let new = OrderNeed::New as usize;
+
+        for _ in 0..limits.account.burst {
+            assert!(budget.allowed(now)[new]);
+            budget.take(OrderNeed::New, None, now);
+        }
+        assert_eq!(budget.allowed(now), [true, true, false]);
+        assert!(!budget.allowed(now + limits.account.interval - 1)[new]);
+        assert!(budget.allowed(now + limits.account.interval)[new]);
+
+        // Renewals take nothing
+        for _ in 0..1000 {
+            budget.take(OrderNeed::Renewal, None, now);
+        }
+        assert!(budget.allowed(now + limits.account.interval)[new]);
+
+        // Never more than Let's Encrypt allows (300 at once, and one more every 36s), even if
+        // it's used as fast as it allows, leaving most of them for other orders
+        let mut budget = OrderBudget::new(limits);
+        let ca = Rate {
+            burst: 300,
+            interval: 36,
+        };
+        let mut left_at_ca = Bucket::full(ca, now);
+        let mut orders = 0;
+        let mut at = now;
+        while orders < 2000 {
+            if budget.allowed(at)[new] {
+                budget.take(OrderNeed::New, None, at);
+                assert!(left_at_ca.available(ca, at) > 0, "{orders} orders at {at}");
+                left_at_ca.take(ca, at);
+                orders += 1;
+            }
+            at += 1;
+        }
+        assert!(left_at_ca.available(ca, at) >= 200);
+    }
+
+    #[test]
+    fn test_account_rate_limit_pauses_orders() {
+        let mut budget = OrderBudget::default();
+        let now = 1_000_000;
+
+        // New orders, until the time the CA said
+        assert_eq!(
+            budget.pause(OrderNeed::New, Some(now + 600), now),
+            now + 600
+        );
+        assert_eq!(budget.allowed(now), [true, true, false]);
+        assert_eq!(budget.allowed(now + 599), [true, true, false]);
+        assert_eq!(budget.allowed(now + 600), [true, true, true]);
+        assert_eq!(budget.paused_until(now), (Some(now + 600), None));
+        // ...with one order available then, and the next ones at the account's rate
+        budget.take(OrderNeed::New, None, now + 600);
+        assert_eq!(budget.allowed(now + 600), [true, true, false]);
+        // A token given back for an order not created stays taken during a pause
+        budget.pause(OrderNeed::New, Some(now + 1200), now + 600);
+        budget.give_back(OrderNeed::New, None, now + 600);
+        assert_eq!(budget.allowed(now + 1199), [true, true, false]);
+
+        // All orders, if a renewal was rate-limited, for at most `MAX_ACCOUNT_PAUSE`
+        let mut budget = OrderBudget::default();
+        let until = budget.pause(OrderNeed::Renewal, Some(u64::MAX), now);
+        assert_eq!(until, now + MAX_ACCOUNT_PAUSE);
+        assert_eq!(budget.allowed(until - 1), [true, false, false]);
+        assert_eq!(budget.allowed(until), [true, true, true]);
+        assert_eq!(budget.paused_until(now), (Some(until), Some(until)));
+
+        // Without a retry time (or one in the past), for `DEFAULT_ACCOUNT_PAUSE`
+        let mut budget = OrderBudget::default();
+        let until = budget.pause(OrderNeed::New, Some(now - 1), now);
+        assert_eq!(until, now + DEFAULT_ACCOUNT_PAUSE);
+        let until = budget.pause(OrderNeed::New, None, now);
+        assert_eq!(until, now + DEFAULT_ACCOUNT_PAUSE);
+        // A shorter one doesn't end a longer one
+        budget.pause(OrderNeed::New, Some(now + 1), now);
+        assert!(!budget.allowed(now + DEFAULT_ACCOUNT_PAUSE - 1)[OrderNeed::New as usize]);
+    }
+}

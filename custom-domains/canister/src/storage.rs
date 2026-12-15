@@ -6,7 +6,7 @@ use ic_stable_structures::{
     memory_manager::{MemoryId, MemoryManager, VirtualMemory},
 };
 
-use crate::state::CanisterState;
+use crate::{order_budget::StoredOrderLimits, state::CanisterState};
 
 /// Maximum number of domains stored in the canister
 pub const MAX_STORED_DOMAINS: u64 = 1_000_000;
@@ -23,6 +23,7 @@ pub const LISTING_MEMORY_ID: MemoryId = MemoryId::new(5);
 pub const LISTING_VERSION_MEMORY_ID: MemoryId = MemoryId::new(6);
 pub const LISTING_WATERMARK_MEMORY_ID: MemoryId = MemoryId::new(7);
 pub const PUBLISHED_LAST_CHANGE_MEMORY_ID: MemoryId = MemoryId::new(8);
+const ORDER_LIMITS_MEMORY_ID: MemoryId = MemoryId::new(9);
 
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
@@ -32,6 +33,12 @@ thread_local! {
     /// survives upgrades. `None` means that no caller is authorized.
     pub static AUTHORIZED_PRINCIPAL: RefCell<StableCell<Option<Principal>, VirtualMemory<DefaultMemoryImpl>>> = RefCell::new(
         StableCell::init(MEMORY_MANAGER.with(|m| m.borrow().get(AUTHORIZED_PRINCIPAL_MEMORY_ID)), None)
+    );
+
+    /// The order limits set with the init argument, if any (see `InitArg::order_limits`). Kept
+    /// in stable memory so that they survive upgrades.
+    pub static ORDER_LIMITS: RefCell<StableCell<StoredOrderLimits, VirtualMemory<DefaultMemoryImpl>>> = RefCell::new(
+        StableCell::init(MEMORY_MANAGER.with(|m| m.borrow().get(ORDER_LIMITS_MEMORY_ID)), StoredOrderLimits::default())
     );
 
     pub static STATE: RefCell<CanisterState> = RefCell::new(
@@ -67,6 +74,7 @@ mod tests {
             LISTING_VERSION_MEMORY_ID,
             LISTING_WATERMARK_MEMORY_ID,
             PUBLISHED_LAST_CHANGE_MEMORY_ID,
+            ORDER_LIMITS_MEMORY_ID,
         ];
         let unique = ids
             .iter()

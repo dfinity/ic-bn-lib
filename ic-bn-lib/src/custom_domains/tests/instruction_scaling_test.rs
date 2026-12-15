@@ -17,7 +17,8 @@ use anyhow::anyhow;
 use candid::{CandidType, Decode, Encode, Principal};
 use ic_custom_domains_canister_api::{
     CertificatesPage, DEFAULT_PAGE_LIMIT, InitArg, ListCertificatesPageError,
-    ListCertificatesPageInput, MAX_PAGE_LIMIT, STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
+    ListCertificatesPageInput, MAX_PAGE_LIMIT, OrderLimits, OrderRate,
+    STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
 };
 use serde::Deserialize;
 use tracing::info;
@@ -473,7 +474,8 @@ async fn test_queries_within_instruction_limit_with_legacy_failure_reasons() -> 
             env.canister_id,
             env.wasm.clone(),
             Encode!(&InitArg {
-                authorized_principal: None
+                authorized_principal: None,
+                order_limits: None,
             })?,
             Some(env.controller),
         )
@@ -746,7 +748,8 @@ async fn test_dispatch_cost_is_independent_of_pending_tasks() -> anyhow::Result<
             env.canister_id,
             env.wasm.clone(),
             Encode!(&InitArg {
-                authorized_principal: None
+                authorized_principal: None,
+                order_limits: None,
             })?,
             Some(env.controller),
         )
@@ -828,7 +831,8 @@ async fn test_dispatch_cost_is_independent_of_pending_tasks() -> anyhow::Result<
             env.canister_id,
             env.wasm.clone(),
             Encode!(&InitArg {
-                authorized_principal: None
+                authorized_principal: None,
+                order_limits: None,
             })?,
             Some(env.controller),
         )
@@ -858,6 +862,84 @@ async fn test_dispatch_cost_is_independent_of_pending_tasks() -> anyhow::Result<
         );
     }
     info!("fetch_next_task after the upgrade: {dispatches:?} instructions");
+
+    Ok(())
+}
+
+/// Mirrors `ic_custom_domains_canister::state::MAX_HELD_BACK_PER_FETCH`
+const MAX_HELD_BACK_PER_FETCH: u64 = 100;
+
+/// Mirrors the canister's default order limits (see `ic_custom_domains_canister::order_budget`)
+const DEFAULT_ORDER_LIMITS: OrderLimits = OrderLimits {
+    account: OrderRate {
+        burst: 100,
+        interval_secs: 48,
+    },
+    registrable_domain: OrderRate {
+        burst: 10,
+        interval_secs: 20 * 60,
+    },
+    canister: OrderRate {
+        burst: 100,
+        interval_secs: 90,
+    },
+};
+
+/// A registrant with many more pending tasks than its order budget allows at once (all of them
+/// under one registrable domain and one canister): once the budget is spent, a call of
+/// `fetch_next_task` holds back at most `MAX_HELD_BACK_PER_FETCH` of them, each until a time of
+/// its own, which costs far less than the instruction limit.
+#[ignore]
+#[tokio::test]
+async fn test_holding_back_tasks_costs_a_bounded_amount() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: None,
+                order_limits: Some(DEFAULT_ORDER_LIMITS),
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
+    let pending = 3 * MAX_HELD_BACK_PER_FETCH;
+    let burst = DEFAULT_ORDER_LIMITS.registrable_domain.burst as usize;
+    env.pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_seed_pending_domains",
+            Encode!(&pending, &0u64, &1u64, &MAX_FAILURE_REASON_LEN)?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_seed_pending_domains failed: {e}"))?;
+
+    let mut dispatches = Vec::new();
+    for _ in 0..burst {
+        dispatches.push(measure(&env, BenchMethod::FetchNextTask).await?);
+    }
+    let mut holding_back = Vec::new();
+    while env.has_next_task().await? == Ok(true) {
+        holding_back.push(measure(&env, BenchMethod::FetchNextTask).await?);
+        assert!(holding_back.len() <= 10, "{holding_back:?}");
+    }
+    info!("fetch_next_task: {dispatches:?} instructions, holding back: {holding_back:?}");
+
+    // All held back, a bounded number per call
+    let calls = (pending - burst as u64).div_ceil(MAX_HELD_BACK_PER_FETCH);
+    assert_eq!(holding_back.len() as u64, calls);
+    for used in dispatches.iter().chain(&holding_back) {
+        assert!(
+            *used < FETCH_BUDGET,
+            "fetch_next_task used {used} instructions"
+        );
+    }
 
     Ok(())
 }

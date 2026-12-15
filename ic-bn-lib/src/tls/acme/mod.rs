@@ -9,13 +9,17 @@ mod private_files;
 #[cfg(feature = "acme")]
 pub use instant_acme;
 
-use std::{fmt::Display, str::FromStr};
+use std::{
+    fmt::Display,
+    str::FromStr,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
 use instant_acme::{
     AuthorizationStatus, ChallengeType, Error as AcmeError, Identifier, LetsEncrypt, OrderStatus,
-    RevocationRequest,
+    Problem, RevocationRequest,
 };
 use strum::{Display, EnumString};
 use url::Url;
@@ -64,6 +68,14 @@ pub trait AcmeCertificateClient: Sync + Send {
     /// the issuance they belong to was cancelled. Call it before shutting down, so that they
     /// aren't abandoned. The client stays usable.
     async fn wait_for_cleanup(&self) {}
+
+    /// The time until which the CA refuses orders of new certificates for the account, as it
+    /// answered an issuance with a rate limit of the whole account (see
+    /// [`Error::rate_limit`]), if that's later than now. Orders of new certificates should
+    /// wait until then. Renewals may not be limited by it (Let's Encrypt exempts them).
+    fn new_orders_paused_until(&self) -> Option<SystemTime> {
+        None
+    }
 }
 
 /// Challenge type
@@ -147,6 +159,96 @@ mod test {
         );
         assert!(AcmeUrl::from_str("123#3##!").is_err());
     }
+
+    /// An error of the ACME library with the problem document that the CA answered with
+    fn problem(status: u16, detail: &str) -> AcmeError {
+        AcmeError::Api(
+            serde_json::from_value(serde_json::json!({
+                "type": "urn:ietf:params:acme:error:rateLimited",
+                "detail": detail,
+                "status": status,
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// As Let's Encrypt words them (see `ratelimits/limiter.go` of Boulder)
+    const NEW_ORDERS_PER_ACCOUNT: &str = "too many new orders (300) from this account in the last 3h0m0s, retry after 2025-01-02 03:04:05 UTC: see https://letsencrypt.org/docs/rate-limits/#new-orders-per-account";
+    const CERTIFICATES_PER_DOMAIN: &str = "too many certificates (50) already issued for \"example.com\" in the last 168h0m0s, retry after 2024-02-29 23:59:59 UTC: see https://letsencrypt.org/docs/rate-limits/#new-certificates-per-registered-domain";
+    const FAILED_AUTHORIZATIONS: &str = "too many failed authorizations (5) for \"www.example.com\" in the last 1h0m0s, retry after 1970-01-01 00:18:15 UTC: see https://letsencrypt.org/docs/rate-limits/#authorization-failures-per-hostname-per-account";
+
+    fn unix(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn test_rate_limits_of_lets_encrypt() {
+        let err = Error::UnableToCreateOrder(problem(429, NEW_ORDERS_PER_ACCOUNT));
+        assert!(err.rate_limited());
+        assert_eq!(
+            err.rate_limit(),
+            Some(RateLimit {
+                account_wide: true,
+                retry_at: Some(unix(1_735_787_045)),
+            })
+        );
+        assert_eq!(err.order_created(), Some(false));
+
+        for (detail, retry_at) in [
+            (CERTIFICATES_PER_DOMAIN, 1_709_251_199),
+            (FAILED_AUTHORIZATIONS, 1095),
+        ] {
+            let err = Error::UnableToCreateOrder(problem(429, detail));
+            assert_eq!(
+                err.rate_limit(),
+                Some(RateLimit {
+                    account_wide: false,
+                    retry_at: Some(unix(retry_at)),
+                }),
+                "{detail}"
+            );
+        }
+
+        // A rate limit in another wording: its retry time is unknown
+        let err = Error::UnableToFinalizeOrder(problem(429, "slow down"));
+        assert_eq!(
+            err.rate_limit(),
+            Some(RateLimit {
+                account_wide: false,
+                retry_at: None,
+            })
+        );
+        assert_eq!(err.order_created(), Some(true));
+
+        // Not rate limits
+        let err = Error::UnableToCreateOrder(problem(400, NEW_ORDERS_PER_ACCOUNT));
+        assert!(!err.rate_limited());
+        assert_eq!(err.rate_limit(), None);
+        let err = Error::Generic(anyhow::anyhow!("{NEW_ORDERS_PER_ACCOUNT}"));
+        assert_eq!(err.rate_limit(), None);
+        assert_eq!(err.order_created(), None);
+    }
+
+    #[test]
+    fn test_retry_after() {
+        for (detail, expected) in [
+            ("retry after 1970-01-01 00:00:00 UTC", Some(0)),
+            (
+                "x, Retry after 2000-03-01 00:00:01 UTC: see",
+                Some(951_868_801),
+            ),
+            ("retry after 2100-12-31 23:59:59 UTC", Some(4_133_980_799)),
+            ("retry after 2024-13-01 00:00:00 UTC", None),
+            ("retry after 2024-01-01 24:00:00 UTC", None),
+            ("retry after 2024-01-01 00:00:00 CET", None),
+            ("retry after 2024-01-01 00:00 UTC", None),
+            ("retry after 99999999999999999-01-01 00:00:00 UTC", None),
+            ("retry after soon", None),
+            ("", None),
+        ] {
+            assert_eq!(retry_after(detail), expected.map(unix), "{detail}");
+        }
+    }
 }
 
 /// Error thet ACME client returns
@@ -190,9 +292,19 @@ pub enum Error {
     Generic(#[from] anyhow::Error),
 }
 
+/// A rate limit that the CA answered with
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimit {
+    /// Whether it limits the orders of the whole account (e.g. Let's Encrypt's new orders per
+    /// account), rather than those for some names (e.g. per registered domain)
+    pub account_wide: bool,
+    /// When the CA said to retry, if it did
+    pub retry_at: Option<SystemTime>,
+}
+
 impl Error {
-    /// Checks if the error is due to Let's Encrypt rate limiting
-    pub fn rate_limited(&self) -> bool {
+    /// The problem that the CA answered with, if any
+    const fn problem(&self) -> Option<&Problem> {
         let acme_error = match self {
             Self::UnableToCreateOrder(v) => v,
             Self::UnableToGetAuthorizations(v) => v,
@@ -200,14 +312,92 @@ impl Error {
             Self::UnableToFinalizeOrder(v) => v,
             Self::UnableToGetCertificate(v) => v,
             Self::OrderUnableToReachReadyStatus(v) => v,
-            _ => return false,
+            _ => return None,
         };
 
-        if let AcmeError::Api(problem) = acme_error {
-            // Check if this is a rate limiting error
-            return problem.status == Some(429);
+        match acme_error {
+            AcmeError::Api(problem) => Some(problem),
+            _ => None,
         }
-
-        false
     }
+
+    /// Checks if the error is due to Let's Encrypt rate limiting
+    pub fn rate_limited(&self) -> bool {
+        // Check if this is a rate limiting error
+        self.problem()
+            .is_some_and(|problem| problem.status == Some(429))
+    }
+
+    /// The rate limit that the CA answered with, if it did (see [`Self::rate_limited`]).
+    /// Let's Encrypt names the limit and the retry time in the detail of the problem, e.g.
+    /// "too many new orders (300) from this account in the last 3h0m0s, retry after
+    /// 2025-01-01 00:36:00 UTC: see https://letsencrypt.org/docs/rate-limits/#new-orders-per-account"
+    /// (it sends the time in a `Retry-After` header as well, which the ACME library doesn't
+    /// pass on). Other limits are taken to apply to the names of the order, and the retry time
+    /// is unknown if the detail doesn't have that form.
+    pub fn rate_limit(&self) -> Option<RateLimit> {
+        let problem = self.problem().filter(|_| self.rate_limited())?;
+        let detail = problem.detail.as_deref().unwrap_or_default();
+
+        Some(RateLimit {
+            account_wide: limits_account(detail),
+            retry_at: retry_after(detail),
+        })
+    }
+
+    /// Whether the issuance that failed with this error created an order at the CA, which
+    /// spends from its limits: not if the CA refused to create it, but if a later step failed.
+    /// `None` if unknown (e.g. after a timeout).
+    pub const fn order_created(&self) -> Option<bool> {
+        match self {
+            Self::UnableToCreateOrder(_) => Some(false),
+            Self::Generic(_) => None,
+            _ => Some(true),
+        }
+    }
+}
+
+/// Whether the detail of a rate limit problem of Let's Encrypt names a limit of the whole
+/// account: that of new orders per account (the others are per name, per registered domain, per
+/// set of names, or for account registrations)
+fn limits_account(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("#new-orders-per-account")
+        || (detail.contains("new orders") && detail.contains("from this account"))
+}
+
+/// The retry time that the detail of a rate limit problem of Let's Encrypt tells: "retry after
+/// YYYY-MM-DD HH:MM:SS UTC"
+fn retry_after(detail: &str) -> Option<SystemTime> {
+    const PREFIX: &str = "retry after ";
+
+    let start = detail.to_ascii_lowercase().find(PREFIX)? + PREFIX.len();
+    let mut fields = detail.get(start..)?.splitn(7, ['-', ' ', ':']);
+    let mut number = || fields.next()?.parse::<u64>().ok();
+    let (year, month, day) = (number()?, number()?, number()?);
+    let (hour, minute, second) = (number()?, number()?, number()?);
+    if !fields.next()?.starts_with("UTC")
+        || !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    // Days since the Unix epoch of the (proleptic Gregorian) date, see
+    // http://howardhinnant.github.io/date_algorithms.html#days_from_civil
+    let year = i64::try_from(year).ok()? - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::try_from(month).ok()?;
+    let day_of_year =
+        (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::try_from(day).ok()? - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+
+    let secs = u64::try_from(days).ok()? * 86_400 + hour * 3600 + minute * 60 + second;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }

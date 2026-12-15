@@ -140,6 +140,13 @@ impl Registrant {
         }
     }
 
+    /// The registrant of the task of `entry` of `name`, for its order budget (see `OrderBudget`):
+    /// the canister it was validated against when it was submitted, or else the one confirmed
+    /// or set with the bypass token
+    pub fn of_task(name: &str, entry: &DomainEntry) -> Self {
+        Self::new(name, entry.validated_canister_id.or(entry.canister_id))
+    }
+
     /// The registrant of the registration `entry` of `name`, if it has no certificate (yet):
     /// the canister it was validated against when it was submitted, or else the one confirmed
     /// or set with the bypass token

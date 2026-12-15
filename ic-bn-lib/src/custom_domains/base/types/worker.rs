@@ -3,7 +3,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, bail};
@@ -32,8 +32,8 @@ use crate::{
         helpers::{format_error_chain, retry_async},
         traits::{repository::Repository, time::UtcTimestamp, validation::ValidatesDomains},
         types::task::{
-            IssueCertificateOutput, ScheduledTask, TaskFailReason, TaskKind, TaskOutcome,
-            TaskOutput, TaskResult,
+            IssueCertificateOutput, RateLimit, ScheduledTask, TaskFailReason, TaskKind,
+            TaskOutcome, TaskOutput, TaskResult,
         },
     },
     tasks::Run,
@@ -232,6 +232,9 @@ impl Worker {
         let certificate = task.cert;
         let wildcard = task.wildcard;
         let canister_id = task.canister_id;
+        // The renewal of a certificate, for the same names, which Let's Encrypt doesn't count
+        // as a new order
+        let renewal = task.kind == TaskKind::Renew && certificate.is_some();
 
         info!("Task execution started");
 
@@ -249,6 +252,7 @@ impl Worker {
                         wildcard,
                         canister_id,
                         self.config.validation_timeout,
+                        renewal,
                     )
                     .await
                 }
@@ -266,6 +270,7 @@ impl Worker {
                         wildcard,
                         canister_id,
                         self.config.validation_timeout,
+                        renewal,
                     )
                     .await;
 
@@ -691,6 +696,36 @@ async fn validate_task_domain(
     }
 }
 
+/// Validates that the CAA records of the domain (and of `*.domain` if `wildcard`) allow the CA
+/// to issue a certificate for it, within `timeout`. A lookup that fails or takes longer doesn't
+/// fail the validation.
+async fn validate_task_caa(
+    domain: &FQDN,
+    validator: &dyn ValidatesDomains,
+    wildcard: bool,
+    timeout: Duration,
+) -> Result<(), TaskFailReason> {
+    match time::timeout(timeout, validator.validate_caa(domain, wildcard)).await {
+        Ok(Err(e)) => Err(TaskFailReason::ValidationFailed(e.to_string())),
+        Ok(Ok(())) => Ok(()),
+        Err(_) => {
+            warn!("CAA validation timed out, not checking it");
+            Ok(())
+        }
+    }
+}
+
+/// Seconds since the Unix epoch of `time`
+fn unix_timestamp(time: SystemTime) -> UtcTimestamp {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Issues a certificate for the domain of a task: of an `Issue`, or of a `Renew` (a `renewal`
+/// if the task holds the certificate to renew). The result tells whether the attempt created
+/// an order at the CA, and which rate limit the CA answered with, if any: the canister paces
+/// the tasks that create orders with them.
 #[allow(clippy::too_many_arguments)]
 async fn issue_task(
     domain: FQDN,
@@ -701,25 +736,61 @@ async fn issue_task(
     wildcard: bool,
     canister_id: Option<Principal>,
     validation_timeout: Duration,
+    renewal: bool,
 ) -> TaskResult {
+    // Fails before an order is created
+    let no_order = |domain, reason| {
+        TaskResult::failure(domain, reason, task_id, task_kind).with_order_created(Some(false))
+    };
+
+    let validation_start = time::Instant::now();
     let canister_id =
         match validate_task_domain(&domain, validator.as_ref(), canister_id, validation_timeout)
             .await
         {
             Ok(v) => v,
-            Err(reason) => return TaskResult::failure(domain, reason, task_id, task_kind),
+            Err(reason) => return no_order(domain, reason),
         };
 
     Span::current().record("canister_id", canister_id.to_string());
 
+    // The CA would refuse names whose CAA records exclude it. Checked within what's left of
+    // the time for validation, so that the issuance still ends before the task's timeout.
+    let caa_timeout = validation_timeout.saturating_sub(validation_start.elapsed());
+    if let Err(reason) = validate_task_caa(&domain, validator.as_ref(), wildcard, caa_timeout).await
+    {
+        return no_order(domain, reason);
+    }
+
+    // No new order until the CA allows the account new ones again (renewals are exempt)
+    if !renewal && let Some(until) = acme_client.new_orders_paused_until() {
+        let rate_limit = RateLimit {
+            account_wide: true,
+            retry_at: Some(unix_timestamp(until)),
+        };
+        return no_order(domain, TaskFailReason::RateLimited).with_rate_limit(Some(rate_limit));
+    }
+
     match issue_certificate(&domain, canister_id, wildcard, acme_client).await {
-        Ok(output) => TaskResult::success(domain.clone(), output, task_id, task_kind),
+        Ok(output) => TaskResult::success(domain.clone(), output, task_id, task_kind)
+            .with_order_created(Some(true)),
         Err(err) => {
-            let failure = match err.downcast_ref::<AcmeError>() {
+            let acme_err = err.downcast_ref::<AcmeError>();
+            let failure = match acme_err {
                 Some(err) if err.rate_limited() => TaskFailReason::RateLimited,
                 _ => TaskFailReason::GenericFailure(format_error_chain(&err)),
             };
+            // Any other error comes after the issuance, which created an order
+            let order_created = acme_err.map_or(Some(true), AcmeError::order_created);
+            let rate_limit = acme_err
+                .and_then(AcmeError::rate_limit)
+                .map(|limit| RateLimit {
+                    account_wide: limit.account_wide,
+                    retry_at: limit.retry_at.map(unix_timestamp),
+                });
             TaskResult::failure(domain, failure, task_id, task_kind)
+                .with_order_created(order_created)
+                .with_rate_limit(rate_limit)
         }
     }
 }
@@ -949,7 +1020,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::principal;
-    use crate::tls::acme::Error as AcmeError;
+    use crate::tls::acme::{
+        Error as AcmeError,
+        client::test::{MockCa, MockTokenManager, Stall, mock_client},
+    };
     use crate::{
         custom_domains::base::{
             traits::{
@@ -958,10 +1032,10 @@ mod tests {
             },
             types::{
                 task::{
-                    IssueCertificateOutput, ScheduledTask, TaskFailReason, TaskKind, TaskOutcome,
-                    TaskOutput, TaskResult,
+                    IssueCertificateOutput, RateLimit, ScheduledTask, TaskFailReason, TaskKind,
+                    TaskOutcome, TaskOutput, TaskResult,
                 },
-                worker::{Worker, WorkerConfig, WorkerMetrics, WorkerStopped},
+                worker::{Worker, WorkerConfig, WorkerMetrics, WorkerStopped, unix_timestamp},
             },
         },
         tls::acme::{AcmeCert, AcmeCertificateClient},
@@ -970,6 +1044,8 @@ mod tests {
         rcgen::{CertificateParams, DnType, KeyPair},
         tls::acme::instant_acme::RevocationRequest,
     };
+    use std::{sync::atomic::Ordering as AtomicOrdering, time::SystemTime};
+    use tokio::sync::Notify;
 
     #[test]
     fn test_format_log_timestamp() {
@@ -1078,6 +1154,9 @@ mod tests {
         validator
             .expect_validate_limited()
             .returning(|_| Box::pin(async { Ok(()) }));
+        validator
+            .expect_validate_caa()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         // Create worker with short polling interval to speed up the test
         let config =
@@ -1165,6 +1244,9 @@ mod tests {
         validator
             .expect_validate_limited()
             .returning(|_| Box::pin(async { Ok(()) }));
+        validator
+            .expect_validate_caa()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let acme_client = Arc::new(MockAcmeClientWithCleanup::default());
         let token = CancellationToken::new();
@@ -1212,6 +1294,9 @@ mod tests {
         validator
             .expect_validate_deletion()
             .returning(|_| Box::pin(async { Ok(()) }));
+        validator
+            .expect_validate_caa()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let metrics = Arc::new(WorkerMetrics::new(&Registry::new()));
 
@@ -1268,6 +1353,143 @@ mod tests {
             assert!(result.duration > Duration::ZERO);
             assert!(matches!(result.outcome, TaskOutcome::Success(_)));
         }
+    }
+
+    fn worker_with(
+        validator: MockValidatesDomains,
+        acme_client: Arc<dyn AcmeCertificateClient>,
+    ) -> Worker {
+        Worker::new(
+            "test_worker".to_string(),
+            Arc::new(MockRepository::new()),
+            Arc::new(validator),
+            acme_client,
+            WorkerConfig::default(),
+            Arc::new(WorkerMetrics::new(&Registry::new())),
+            CancellationToken::new(),
+        )
+    }
+
+    /// A name whose CAA records exclude the CA is not ordered
+    #[tokio::test]
+    async fn test_names_excluded_by_caa_are_not_ordered() {
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_limited()
+            .returning(|_| Box::pin(async { Ok(()) }));
+        validator
+            .expect_validate_caa()
+            .withf(|domain, wildcard| *domain == fqdn!("example.org") && *wildcard)
+            .returning(|_, _| {
+                Box::pin(async {
+                    Err(ValidationError::CaaForbidsIssuance {
+                        name: "*.example.org".into(),
+                    })
+                })
+            });
+
+        // An ACME client whose CA answers every order
+        let stuck = Arc::new(Notify::new());
+        let ca = MockCa::new(Stall::Never, stuck.clone());
+        let orders = ca.orders();
+        let tm = Arc::new(MockTokenManager::new(2, stuck));
+        let worker = worker_with(validator, Arc::new(mock_client(ca, tm, |b| b).await));
+
+        let task = ScheduledTask::new(
+            TaskKind::Issue,
+            fqdn!("example.org"),
+            123,
+            None,
+            true,
+            Some(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")),
+        );
+        let result = worker.execute_task_with_timeout(task).await;
+
+        assert_eq!(
+            result.outcome,
+            TaskOutcome::Failure(TaskFailReason::ValidationFailed(
+                "DNS CAA records of *.example.org don't allow the CA to issue certificates for it"
+                    .into()
+            ))
+        );
+        assert_eq!(result.order_created, Some(false));
+        assert_eq!(orders.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// Once the CA answered with a rate limit of the account's new orders, no new order is
+    /// requested until the time it said (the client bounds it), but renewals are, and the
+    /// results tell the canister
+    #[tokio::test]
+    async fn test_account_rate_limit_stops_new_orders() {
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_limited()
+            .returning(|_| Box::pin(async { Ok(()) }));
+        validator
+            .expect_validate_caa()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+
+        let stuck = Arc::new(Notify::new());
+        let ca = MockCa::new(Stall::Never, stuck.clone()).with_rate_limit(
+            "too many new orders (300) from this account in the last 3h0m0s, retry after 2999-01-01 00:00:00 UTC: see https://letsencrypt.org/docs/rate-limits/#new-orders-per-account",
+        );
+        let orders = ca.orders();
+        let tm = Arc::new(MockTokenManager::new(2, stuck));
+        let worker = worker_with(validator, Arc::new(mock_client(ca, tm, |b| b).await));
+        let task = |kind, cert| {
+            ScheduledTask::new(
+                kind,
+                fqdn!("example.org"),
+                123,
+                cert,
+                false,
+                Some(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")),
+            )
+        };
+
+        // The CA's answer, with the retry time it said
+        let result = worker
+            .execute_task_with_timeout(task(TaskKind::Issue, None))
+            .await;
+        assert_eq!(
+            result.outcome,
+            TaskOutcome::Failure(TaskFailReason::RateLimited)
+        );
+        assert_eq!(result.order_created, Some(false));
+        assert_eq!(
+            result.rate_limit,
+            Some(RateLimit {
+                account_wide: true,
+                retry_at: Some(32_472_144_000),
+            })
+        );
+        assert_eq!(orders.load(AtomicOrdering::SeqCst), 1);
+
+        // No new order goes out until then (at most `MAX_ACCOUNT_RATE_LIMIT_PAUSE`)
+        let now = unix_timestamp(SystemTime::now());
+        for kind in [TaskKind::Issue, TaskKind::Renew] {
+            let result = worker.execute_task_with_timeout(task(kind, None)).await;
+            assert_eq!(
+                result.outcome,
+                TaskOutcome::Failure(TaskFailReason::RateLimited)
+            );
+            assert_eq!(result.order_created, Some(false));
+            let limit = result.rate_limit.unwrap();
+            assert!(limit.account_wide);
+            let retry_at = limit.retry_at.unwrap();
+            assert!(retry_at > now + 3 * 3600 - 60 && retry_at <= now + 3 * 3600 + 60);
+        }
+        assert_eq!(orders.load(AtomicOrdering::SeqCst), 1);
+
+        // But renewals are ordered (Let's Encrypt exempts them)
+        let result = worker
+            .execute_task_with_timeout(task(TaskKind::Renew, Some(b"cert".to_vec())))
+            .await;
+        assert_eq!(
+            result.outcome,
+            TaskOutcome::Failure(TaskFailReason::RateLimited)
+        );
+        assert_eq!(orders.load(AtomicOrdering::SeqCst), 2);
     }
 
     #[tokio::test]

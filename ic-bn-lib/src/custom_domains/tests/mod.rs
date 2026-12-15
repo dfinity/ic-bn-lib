@@ -2,10 +2,10 @@ use anyhow::anyhow;
 use candid::{Decode, Encode, Principal};
 use ic_custom_domains_canister_api::{
     CERTIFICATE_VALIDITY_FRACTION, DomainStatus, HasNextTaskError, HasNextTaskResult, InitArg,
-    IssueCertificateOutput, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, RegistrationStatus,
-    STALE_DOMAINS_CLEANUP_INTERVAL, ScheduledTask as ScheduledTaskApi, ScheduledTask,
-    SubmitTaskError, TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult,
-    UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    IssueCertificateOutput, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, OrderLimits, OrderRate,
+    RegistrationStatus, STALE_DOMAINS_CLEANUP_INTERVAL, ScheduledTask as ScheduledTaskApi,
+    ScheduledTask, SubmitTaskError, TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome,
+    TaskOutput, TaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
 };
 use pocket_ic::nonblocking::PocketIc;
 use std::time::Duration;
@@ -58,7 +58,8 @@ async fn test_canister_authorization() -> anyhow::Result<()> {
             env.canister_id,
             env.wasm.clone(),
             Encode!(&InitArg {
-                authorized_principal: anonymous
+                authorized_principal: anonymous,
+                order_limits: None,
             })?,
             Some(env.controller),
         )
@@ -186,13 +187,77 @@ async fn module_hash(env: &TestEnv) -> anyhow::Result<Vec<u8>> {
 /// A non-anonymous principal that is never authorized
 const OTHER_PRINCIPAL: &str = "rrkah-fqaaa-aaaaa-aaaaq-cai";
 
+/// The order limits set with the init argument apply, and are kept by upgrades that don't set
+/// them
+#[ignore]
+#[tokio::test]
+async fn test_order_limits_are_kept_across_upgrades() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new(Some(sender), sender).await?;
+    let rate = |burst| OrderRate {
+        burst,
+        interval_secs: 24 * 3600,
+    };
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: None,
+                order_limits: Some(OrderLimits {
+                    account: rate(2),
+                    registrable_domain: rate(100),
+                    canister: rate(100),
+                }),
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|err| anyhow!("Upgrade failed: {err:?}"))?;
+    upgrade(&env, None).await?;
+
+    for domain in [
+        "a.example.com",
+        "b.example.net",
+        "c.example.org",
+        "d.example.io",
+        "e.example.dev",
+    ] {
+        assert!(
+            env.try_add_task(domain.into(), TaskKind::Issue)
+                .await?
+                .is_ok()
+        );
+    }
+    for _ in 0..2 {
+        let task = env.fetch_next_task().await?.map_err(|e| anyhow!("{e:?}"))?;
+        assert_eq!(task.map(|task| task.kind), Some(TaskKind::Issue));
+    }
+    // The account's limit is reached
+    assert_eq!(env.has_next_task().await?, Ok(false));
+    assert!(matches!(env.fetch_next_task().await?, Ok(None)));
+
+    // An upgrade resets the budget, not the limits
+    upgrade(&env, None).await?;
+    for _ in 0..2 {
+        let task = env.fetch_next_task().await?.map_err(|e| anyhow!("{e:?}"))?;
+        assert_eq!(task.map(|task| task.kind), Some(TaskKind::Issue));
+    }
+    assert!(matches!(env.fetch_next_task().await?, Ok(None)));
+
+    Ok(())
+}
+
 async fn upgrade(env: &TestEnv, authorized_principal: Option<Principal>) -> anyhow::Result<()> {
     env.pic
         .upgrade_canister(
             env.canister_id,
             env.wasm.clone(),
             Encode!(&InitArg {
-                authorized_principal
+                authorized_principal,
+                order_limits: None,
             })?,
             Some(env.controller),
         )
@@ -609,6 +674,8 @@ fn create_successful_task_result(
         task_id: task.id,
         task_kind: task.kind,
         duration_secs: 60,
+        order_created: None,
+        rate_limit: None,
     }
 }
 
@@ -654,6 +721,8 @@ async fn simulate_task_timeout_and_rescheduling(
         task_id: task.id, // Submitting result for the old (expired) task ID
         task_kind: task.kind,
         duration_secs: 60,
+        order_created: None,
+        rate_limit: None,
     };
 
     let result = env.submit_task_result(expired_task_result).await?;
@@ -733,6 +802,8 @@ fn create_failure_task_result(
         task_id: task.id,
         task_kind: task.kind,
         duration_secs: 45,
+        order_created: None,
+        rate_limit: None,
     }
 }
 
