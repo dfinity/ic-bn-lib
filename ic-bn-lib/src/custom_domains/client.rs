@@ -343,13 +343,17 @@ impl CanisterClient {
         // The metadata is checked again on every full refresh: the canister may have been
         // upgraded to serve certified queries, or downgraded to a version that doesn't, whose
         // certified data (kept across upgrades) still certifies the registrations of before
-        let mode = match self.read_mode() {
-            ReadMode::Certified if !force => ReadMode::Certified,
+        //
+        // `read_mode_changes` is taken with the mode: before it, as `set_read_mode` counts a
+        // change before making it
+        let changes = self.read_mode_changes();
+        let (mode, changes) = match self.read_mode() {
+            ReadMode::Certified if !force => (ReadMode::Certified, changes),
             // Plain queries only while the proof that allowed them is recent
             ReadMode::PlainQueries if !force && !self.plain_queries_expired() => {
-                ReadMode::PlainQueries
+                (ReadMode::PlainQueries, changes)
             }
-            _ => self.check_read_mode().await?,
+            _ => self.check_read_mode_counted().await?,
         };
 
         match mode {
@@ -360,8 +364,13 @@ impl CanisterClient {
                 let result = self.refresh_certified(force).await;
                 if result.is_err() {
                     // E.g. a canister downgraded to a version without certified queries: check
-                    // its metadata again (only its certified absence allows plain queries)
-                    self.set_read_mode(ReadMode::Unknown);
+                    // its metadata again (only its certified absence allows plain queries).
+                    // Unless another caller changed the mode meanwhile, on a newer answer (e.g.
+                    // such an absence), as one transition.
+                    let _transition = self.transition();
+                    if self.read_mode_changes() == changes {
+                        self.set_read_mode(ReadMode::Unknown);
+                    }
                 }
                 result
             }
@@ -456,6 +465,11 @@ impl CanisterClient {
     /// certified queries may have been downgraded since, with certified data that still
     /// certifies its registrations of before. The caches are kept meanwhile.
     async fn check_read_mode(&self) -> Result<ReadMode, anyhow::Error> {
+        Ok(self.check_read_mode_counted().await?.0)
+    }
+
+    /// Like `check_read_mode`, with `read_mode_changes` once it set the mode
+    async fn check_read_mode_counted(&self) -> Result<(ReadMode, u64), anyhow::Error> {
         let certificate = self.read_metadata().await;
 
         // The replay checks, the timestamps they update and the mode they select are one
@@ -498,7 +512,7 @@ impl CanisterClient {
         };
 
         self.set_read_mode(mode);
-        Ok(mode)
+        Ok((mode, self.read_mode_changes()))
     }
 
     fn transition(&self) -> MutexGuard<'_, ()> {
@@ -4469,6 +4483,38 @@ mod test {
         client.refresh(false).await.unwrap();
         assert_eq!(client.read_mode(), ReadMode::Certified);
         assert_eq!(count(&mock, "read_state"), 4);
+    }
+
+    #[tokio::test]
+    async fn a_failed_certified_refresh_keeps_a_newer_mode() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        let client = Arc::new(certified_client(&mock, &canister).await);
+        let queried = count(&mock, "get_certified_listing_state");
+
+        // A poll whose certified state query fails (slowly, and then the other attempts)
+        mock.reply_slow::<CertifiedListingState, _>(
+            "get_certified_listing_state",
+            Err(CertifiedListingError::InternalError("failed".into())),
+            Duration::from_millis(300),
+        );
+        let refresh = tokio::spawn({
+            let client = client.clone();
+            async move { client.refresh(false).await }
+        });
+        for _ in 0..100 {
+            if count(&mock, "get_certified_listing_state") > queried {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(count(&mock, "get_certified_listing_state") > queried);
+
+        // Meanwhile, another caller found a newer answer, e.g. a certified absence of the
+        // metadata: the failed poll doesn't undo it
+        client.set_read_mode(ReadMode::PlainQueries);
+        assert!(refresh.await.unwrap().is_err());
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
     }
 
     #[test]
