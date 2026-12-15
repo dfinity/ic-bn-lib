@@ -7,9 +7,11 @@ use anyhow::anyhow;
 use candid::{Decode, Encode, Principal};
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
-    InitArg, InputTask as InputTaskApi, IssueCertificateOutput, RearmTimersResult,
-    TaskKind as TaskKindApi, TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi,
-    TaskResult as TaskResultApi, TryAddTaskResult, certification::CERTIFIED_READS_METADATA,
+    CertifiedListingError, GetCertifiedListingStateResult, InitArg, InputTask as InputTaskApi,
+    IssueCertificateOutput, RearmTimersResult, TaskKind as TaskKindApi,
+    TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi, TaskResult as TaskResultApi,
+    TryAddTaskResult,
+    certification::{BUILDING_CERTIFIED_DATA, CERTIFIED_READS_METADATA, decode_certificate},
 };
 use pocket_ic::PocketIcBuilder;
 
@@ -649,6 +651,33 @@ async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Resu
 async fn test_rearm_timers_resumes_a_listing_build() -> anyhow::Result<()> {
     init_logging();
     let env = stopped_listing_build().await?;
+
+    // The certified queries answer `NotReady`, with a data certificate that shows the build
+    let reply = env
+        .pic
+        .query_call(
+            env.canister_id,
+            env.sender,
+            "get_certified_listing_state",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("get_certified_listing_state failed: {e}"))?;
+    let Err(CertifiedListingError::NotReady(certificate)) =
+        Decode!(&reply, GetCertifiedListingStateResult)?
+    else {
+        panic!("not `NotReady`");
+    };
+    let certificate = decode_certificate(&certificate)?;
+    let certified_data = crate::ic_agent::lookup_value(
+        &certificate,
+        [
+            b"canister".as_slice(),
+            env.canister_id.as_slice(),
+            b"certified_data".as_slice(),
+        ],
+    )?;
+    assert_eq!(certified_data, BUILDING_CERTIFIED_DATA);
 
     let reply = env
         .pic

@@ -26,7 +26,8 @@ use ic_custom_domains_canister_api::{
     RegisteredDomain as RegisteredDomainApi, ScheduledTask as ScheduledTaskApi, SubmitTaskError,
     TaskResult as TaskResultApi, TryAddTaskError,
     certification::{
-        CERTIFIED_READS_METADATA, decode_certificate, decode_tree, verify_page, verify_state,
+        BUILDING_CERTIFIED_DATA, CERTIFIED_READS_METADATA, decode_certificate, decode_tree,
+        verify_page, verify_state,
     },
 };
 use tokio::{
@@ -150,13 +151,15 @@ fn aad(field: &str, domain: &str) -> Vec<u8> {
 /// ordered keys, as its `list_certificates_page` does: the items are in key order, at or after
 /// `start_key` (inclusive) and before `next_key`, which is after `start_key`. So a forged reply
 /// can't make the listing repeat entries or go back, and it ends after one pass over the keys.
-/// Whether the canister answered that its certified registrations aren't ready yet
-fn is_not_ready(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<RepositoryError>(),
-        Some(RepositoryError::InternalError(err))
-            if matches!(err.downcast_ref::<CertifiedListingError>(), Some(CertifiedListingError::NotReady))
-    )
+/// The data certificate of an answer that the certified registrations aren't ready yet
+fn not_ready_certificate(err: &anyhow::Error) -> Option<&[u8]> {
+    let RepositoryError::InternalError(err) = err.downcast_ref::<RepositoryError>()? else {
+        return None;
+    };
+    match err.downcast_ref::<CertifiedListingError>()? {
+        CertifiedListingError::NotReady(certificate) => Some(certificate),
+        _ => None,
+    }
 }
 
 fn check_page_order(
@@ -784,7 +787,7 @@ impl CanisterClient {
                 }
                 Err(err) => {
                     warn!("{self:?}: no verified certified state: {err:#}");
-                    not_ready |= is_not_ready(&err);
+                    not_ready |= self.verified_not_ready(&err);
                     error = Some(err);
                 }
             }
@@ -799,11 +802,33 @@ impl CanisterClient {
             .context("no verified certified state"))
     }
 
+    /// Whether `err` is an answer that the certified registrations aren't ready yet, with a valid
+    /// and fresh data certificate (see `verify_certificate`) that shows it: the canister's
+    /// certified data is `BUILDING_CERTIFIED_DATA` while it builds them. A replica could forge
+    /// the answer itself.
+    fn verified_not_ready(&self, err: &anyhow::Error) -> bool {
+        let Some(certificate) = not_ready_certificate(err) else {
+            return false;
+        };
+        match self.verify_certificate(certificate) {
+            Ok(certified_data) if certified_data == BUILDING_CERTIFIED_DATA => true,
+            Ok(_) => {
+                warn!("{self:?}: a `NotReady` answer certifies no build of the registrations");
+                false
+            }
+            Err(err) => {
+                warn!("{self:?}: a `NotReady` answer without a valid certificate: {err:#}");
+                false
+            }
+        }
+    }
+
     /// The certified registrations answer `NotReady` until the canister's timers finish building
     /// the listing. If its timers stopped (e.g. a snapshot was loaded into an uninstalled
     /// canister), only an update call sets them again, and none may come if no worker makes
-    /// one. So once they answered it for `not_ready_rearm_after`, the client asks the canister
-    /// to set them again (`rearm_timers`, which does nothing else), at most that often.
+    /// one. So once they answered it for `not_ready_rearm_after`, with certificates that show
+    /// it (see `verified_not_ready`), the client asks the canister to set them again
+    /// (`rearm_timers`, which does nothing else), at most that often.
     async fn certified_not_ready(&self) {
         let now = Instant::now();
         let since = self.certified_not_ready_since.load_full().map_or_else(
@@ -3296,7 +3321,11 @@ mod test {
         }
 
         fn certificate(&self) -> Vec<u8> {
-            let certified_data = self.listing.certified_data(self.last_change);
+            self.certificate_of(self.listing.certified_data(self.last_change))
+        }
+
+        /// A data certificate of `certified_data`, as it serves them
+        fn certificate_of(&self, certified_data: [u8; 32]) -> Vec<u8> {
             let time = self
                 .certificate_time
                 .unwrap_or_else(|| now_ns() - self.certificate_age.as_nanos() as u64);
@@ -3475,11 +3504,12 @@ mod test {
         let mut client = certified_client(&mock, &canister).await;
         client.not_ready_rearm_after = Duration::from_millis(300);
 
-        let not_ready = |mock: &Mock| {
+        // Answers `NotReady` with `certificate` to every attempt of a poll
+        let not_ready = |mock: &Mock, certificate: &[u8]| {
             for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
                 mock.reply::<CertifiedListingState, _>(
                     "get_certified_listing_state",
-                    Err(CertifiedListingError::NotReady),
+                    Err(CertifiedListingError::NotReady(certificate.to_vec())),
                 );
             }
         };
@@ -3490,21 +3520,33 @@ mod test {
                 .filter(|x| x.method == "rearm_timers" && x.update)
                 .count()
         };
+        let building = || canister.certificate_of(BUILDING_CERTIFIED_DATA);
 
-        // Not ready for a while yet: nothing else is called
-        not_ready(&mock);
+        // Answers that a replica could forge don't count, however long they last: without a
+        // valid certificate, or with one that certifies no build
+        for certificate in [b"forged".to_vec(), canister.certificate()] {
+            not_ready(&mock, &certificate);
+            assert!(client.get_certified_state().await.is_err());
+            sleep(Duration::from_millis(350)).await;
+            not_ready(&mock, &certificate);
+            assert!(client.get_certified_state().await.is_err());
+            assert_eq!(rearms(&mock), 0);
+        }
+
+        // Certified as not ready for a while yet: nothing else is called
+        not_ready(&mock, &building());
         assert!(client.get_certified_state().await.is_err());
         assert_eq!(rearms(&mock), 0);
 
         // Not ready for long: the canister is asked to set its timers again
         sleep(Duration::from_millis(350)).await;
-        not_ready(&mock);
+        not_ready(&mock, &building());
         mock.reply::<(), RearmTimersError>("rearm_timers", Ok(()));
         assert!(client.get_certified_state().await.is_err());
         assert_eq!(rearms(&mock), 1);
 
         // At most that often
-        not_ready(&mock);
+        not_ready(&mock, &building());
         assert!(client.get_certified_state().await.is_err());
         assert_eq!(rearms(&mock), 1);
 
@@ -3512,7 +3554,7 @@ mod test {
         mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
         client.get_certified_state().await.unwrap();
         sleep(Duration::from_millis(350)).await;
-        not_ready(&mock);
+        not_ready(&mock, &building());
         assert!(client.get_certified_state().await.is_err());
         assert_eq!(rearms(&mock), 1);
 
@@ -4634,7 +4676,7 @@ mod test {
         mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
         mock.reply::<CertifiedCertificatesPage, _>(
             "list_certificates_page_certified",
-            Err(CertifiedListingError::NotReady),
+            Err(CertifiedListingError::NotReady(vec![])),
         );
         canister.program_pages(&mock);
 

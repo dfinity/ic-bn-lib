@@ -20,7 +20,7 @@ use ic_custom_domains_canister_api::{
     RegisteredDomain, RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult,
     TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
     TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
-    certification::{CertifiedListing, encode_tree, leaf_hash},
+    certification::{BUILDING_CERTIFIED_DATA, CertifiedListing, encode_tree, leaf_hash},
 };
 use ic_http_types::{HttpResponse, HttpResponseBuilder};
 use ic_stable_structures::{
@@ -1832,13 +1832,13 @@ impl CanisterState {
     }
 
     /// The canister's certified data: the root of the certified state once the certified tree
-    /// is built. Until then, a value that no witness can match (a hash tree's digest is a
-    /// SHA-256 hash): certified data outlives upgrades, so that of before (e.g. of the
-    /// version before an upgrade) may certify registrations that changed since.
+    /// is built. Until then, `BUILDING_CERTIFIED_DATA`, which no witness can match: certified
+    /// data outlives upgrades, so that of before (e.g. of the version before an upgrade) may
+    /// certify registrations that changed since.
     #[cfg_attr(not(any(test, target_family = "wasm")), allow(dead_code))]
     pub fn certified_data(&self) -> [u8; 32] {
         if self.listing_build.is_some() {
-            return [0; 32];
+            return BUILDING_CERTIFIED_DATA;
         }
 
         self.certified.certified_data(*self.last_change.get())
@@ -1852,8 +1852,9 @@ impl CanisterState {
     }
 
     pub fn certified_listing_state(&self, certificate: Vec<u8>) -> GetCertifiedListingStateResult {
+        // With the certificate, which shows it (see `certified_data`)
         if self.listing_build.is_some() {
-            return Err(CertifiedListingError::NotReady);
+            return Err(CertifiedListingError::NotReady(certificate));
         }
 
         let last_change = *self.last_change.get();
@@ -1875,7 +1876,7 @@ impl CanisterState {
         certificate: Vec<u8>,
     ) -> ListCertificatesPageCertifiedResult {
         if self.listing_build.is_some() {
-            return Err(CertifiedListingError::NotReady);
+            return Err(CertifiedListingError::NotReady(certificate));
         }
 
         let limit = input
@@ -7317,7 +7318,7 @@ mod tests {
                 while !state.build_listing_step(u64::MAX, 1 + rng.below(3) as usize) {
                     assert_eq!(
                         state.certified_listing_state(vec![]),
-                        Err(CertifiedListingError::NotReady)
+                        Err(CertifiedListingError::NotReady(vec![]))
                     );
                     random_step(&mut state, &mut rng, &mut now);
                 }
@@ -7489,7 +7490,7 @@ mod tests {
         assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
         assert_eq!(
             state.certified_listing_state(vec![]),
-            Err(CertifiedListingError::NotReady)
+            Err(CertifiedListingError::NotReady(vec![]))
         );
         assert!(state.build_listing_step(u64::MAX, usize::MAX));
 

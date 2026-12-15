@@ -428,9 +428,11 @@ pub enum ListCertificatesPageError {
 pub enum CertifiedListingError {
     #[error("Unauthorized")]
     Unauthorized,
-    /// The certified tree is still being built after an upgrade
+    /// The certified tree is still being built after an upgrade: with the data certificate
+    /// (CBOR) of the canister's certified data, `certification::BUILDING_CERTIFIED_DATA`
+    /// meanwhile, which shows it
     #[error("Certified registrations are not ready yet")]
-    NotReady,
+    NotReady(Vec<u8>),
     /// There's a data certificate only in query calls, not in update or inter-canister calls
     #[error("No data certificate: the method must be called as a query")]
     CertificateUnavailable,
@@ -713,8 +715,7 @@ mod test {
              witness : blob; items : vec {} }}",
             candid_ty::<RegisteredDomain>()
         );
-        let error =
-            "variant { NotReady; Unauthorized; CertificateUnavailable; InternalError : text }";
+        let error = "variant { NotReady : blob; Unauthorized; CertificateUnavailable; InternalError : text }";
 
         assert_eq!(candid_ty::<CertifiedListingState>(), state);
         assert_eq!(candid_ty::<CertifiedCertificatesPage>(), page);

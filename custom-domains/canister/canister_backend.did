@@ -360,8 +360,9 @@ type ListCertificatesPageResult = variant {
 type CertifiedListingError = variant {
   // Indicates an unauthorized operation
   Unauthorized;
-  // The certified data is still being built after an upgrade
-  NotReady;
+  // The certified data is still being built after an upgrade, with the data certificate
+  // (CBOR) of the canister's certified data, all zeros meanwhile, which shows it
+  NotReady: blob;
   // No data certificate: the method was not called as a query
   CertificateUnavailable;
   // Internal processing error
@@ -476,7 +477,8 @@ service: (InitArg) -> {
   // Sets the timers again if they seem to have stopped (e.g. after a snapshot was loaded into
   // an uninstalled canister), and does nothing else. The certified methods answer `NotReady`
   // until the timers finish building the listing: a client that only reads them, with no
-  // worker calling the other update methods, calls it when they stay `NotReady`.
+  // worker calling the other update methods, calls it when they stay `NotReady` (with fresh
+  // certificates that show it).
   rearm_timers: () -> (RearmTimersResult);
 
   // Retrieves a paginated list of domains with successfully issued certificates.

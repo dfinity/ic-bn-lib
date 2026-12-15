@@ -38,6 +38,11 @@ pub const LABEL_DOMAINS: &[u8] = b"domains";
 /// Label of the `last_change` timestamp in the certified state
 pub const LABEL_LAST_CHANGE: &[u8] = b"last_change";
 
+/// The canister's certified data while it builds its certified tree (after an install or an
+/// upgrade): a value that no hash tree's digest (a SHA-256 hash) takes. A data certificate of it
+/// shows that the certified queries answer `NotReady`.
+pub const BUILDING_CERTIFIED_DATA: [u8; 32] = [0; 32];
+
 /// Name of the public metadata section (`icp:public <name>`) of canister versions that serve
 /// certified queries. A client reads it with a `read_state` request, which the subnet certifies,
 /// to find out whether it can expect certified replies.
