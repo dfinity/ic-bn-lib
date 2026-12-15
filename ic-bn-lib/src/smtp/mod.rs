@@ -227,6 +227,11 @@ pub struct SessionMeta {
     pub ehlo_hostname: Option<FQDN>,
     pub mail_from: Option<EmailAddress>,
     pub rcpt_to: Vec<EmailAddress>,
+    /// The destination of the recipients of the transaction, if the recipient
+    /// resolver tells them apart (see `ResolvesRecipient::recipient_destination()`):
+    /// a transaction carries the recipients of one destination. The message must
+    /// then be delivered to a single destination, or not at all.
+    pub destination: Option<String>,
 }
 
 #[derive(Clone)]
@@ -965,6 +970,7 @@ mod test {
             ehlo_hostname: None,
             mail_from: None,
             rcpt_to: vec![],
+            destination: None,
         };
 
         assert!(

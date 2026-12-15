@@ -42,7 +42,7 @@ use crate::{
     },
 };
 use dkim::LookupSlots;
-pub(crate) use dkim::network_key;
+pub(crate) use dkim::{network_key, prefix_key};
 
 pub(crate) const MAX_REPLY_LEN: usize = 256;
 
@@ -86,6 +86,13 @@ pub(crate) const fn default_slow_lookups(max: usize) -> usize {
 /// client if that's more
 pub(crate) fn network_share(max: usize, max_per_client: usize) -> usize {
     (max / 8).max(max_per_client)
+}
+
+/// How much of something (sessions, recipient lookups in flight) the clients
+/// of an IPv6 /32 may have by default, out of `max`: a quarter, or as much as a
+/// network if that's more
+pub(crate) fn prefix_share(max: usize, max_per_network: usize) -> usize {
+    (max / 4).max(max_per_network)
 }
 
 /// How many sessions may be open at once by default: by all clients, see
@@ -192,11 +199,13 @@ pub struct SessionConfig {
     pub max_headers: usize,
 
     /// How many sessions may be open at once: by all clients, by those of each
-    /// network (IPv4 /24 or IPv6 /48) and by each client (IPv4 address or IPv6
-    /// /64). The server refuses the connections past that with a `421` reply,
-    /// before setting anything up for them. Each should be lower than the one
-    /// before, so that a client or a network can't take all of them.
+    /// IPv6 /32, by those of each network (IPv4 /24 or IPv6 /48) and by each
+    /// client (IPv4 address or IPv6 /64). The server refuses the connections past
+    /// that with a `421` reply, before setting anything up for them. Each should
+    /// be lower than the one before (the one of a /32 at least that of a network),
+    /// so that a client, a network or the holder of a /32 can't take all of them.
     pub max_sessions: usize,
+    pub max_prefix_sessions: usize,
     pub max_network_sessions: usize,
     pub max_client_sessions: usize,
 
@@ -204,11 +213,13 @@ pub struct SessionConfig {
     /// slot included. It is cut short by the session TTL too.
     pub recipient_lookup_timeout: Duration,
     /// Limits on how many recipient lookups are in flight at once: by all sessions
-    /// sharing this config, by those of each network (IPv4 /24 or IPv6 /48) and by
-    /// those of each client (IPv4 address or IPv6 /64). The sender picks the
-    /// recipients, and so the lookups that resolving them makes (an HTTP request,
-    /// canister queries) and how long they take.
+    /// sharing this config (and how many of those slow ones may hold), by those of
+    /// each IPv6 /32, by those of each network (IPv4 /24 or IPv6 /48) and by those
+    /// of each client (IPv4 address or IPv6 /64). The sender picks the recipients,
+    /// and so the lookups that resolving them makes (an HTTP request, canister
+    /// queries) and how long they take.
     pub(crate) recipient_lookups: Arc<LookupSlots>,
+    pub(crate) recipient_prefix_lookups: Arc<KeyedPermits<IpAddr>>,
     pub(crate) recipient_network_lookups: Arc<KeyedPermits<IpAddr>>,
     pub(crate) recipient_client_lookups: Arc<KeyedPermits<IpAddr>>,
 
@@ -284,6 +295,12 @@ impl SessionConfig {
         let helo = Bytes::from(format!("250 {hostname} you had me at HELO\r\n"));
         let (ehlo, ehlo_tls) = Self::generate_ehlo(hostname, max_message_size);
         let verify_dkim_concurrency = std::thread::available_parallelism().map_or(4, |x| x.get());
+        let default_network_sessions =
+            network_share(DEFAULT_MAX_SESSIONS, DEFAULT_MAX_CLIENT_SESSIONS);
+        let default_network_recipient_lookups = network_share(
+            DEFAULT_MAX_RECIPIENT_LOOKUPS,
+            DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS,
+        );
 
         Self {
             hostname: hostname.into(),
@@ -303,15 +320,19 @@ impl SessionConfig {
             max_headers: 1000,
 
             max_sessions: DEFAULT_MAX_SESSIONS,
-            max_network_sessions: network_share(DEFAULT_MAX_SESSIONS, DEFAULT_MAX_CLIENT_SESSIONS),
+            max_prefix_sessions: prefix_share(DEFAULT_MAX_SESSIONS, default_network_sessions),
+            max_network_sessions: default_network_sessions,
             max_client_sessions: DEFAULT_MAX_CLIENT_SESSIONS,
 
             recipient_lookup_timeout: DEFAULT_RECIPIENT_LOOKUP_TIMEOUT,
             recipient_lookups: Arc::new(LookupSlots::new(DEFAULT_MAX_RECIPIENT_LOOKUPS)),
-            recipient_network_lookups: Arc::new(KeyedPermits::new(network_share(
+            recipient_prefix_lookups: Arc::new(KeyedPermits::new(prefix_share(
                 DEFAULT_MAX_RECIPIENT_LOOKUPS,
-                DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS,
+                default_network_recipient_lookups,
             ))),
+            recipient_network_lookups: Arc::new(KeyedPermits::new(
+                default_network_recipient_lookups,
+            )),
             recipient_client_lookups: Arc::new(KeyedPermits::new(
                 DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS,
             )),
@@ -368,7 +389,14 @@ impl SessionConfig {
     /// the one before, so that a client or a network can't take all of them.
     ///
     /// When all of them are taken, the next free one goes to a lookup of the
-    /// network holding the fewest.
+    /// network holding the fewest, those of networks with slow lookups last. Slow
+    /// lookups (those that take more than a quarter of `recipient_lookup_timeout`,
+    /// and all of those of a network that had one in the last 12 of them) hold at
+    /// most three quarters of them, the others are kept for quick ones. A lookup
+    /// that gets slow when slow ones hold that many is given up.
+    ///
+    /// The limit of each IPv6 /32 is set to its default, see
+    /// [`Self::set_recipient_prefix_lookups`] for changing it afterwards.
     pub fn set_recipient_lookup_limits(
         &mut self,
         max: usize,
@@ -376,8 +404,20 @@ impl SessionConfig {
         max_per_client: usize,
     ) {
         self.recipient_lookups = Arc::new(LookupSlots::new(max));
+        self.recipient_prefix_lookups =
+            Arc::new(KeyedPermits::new(prefix_share(max, max_per_network)));
         self.recipient_network_lookups = Arc::new(KeyedPermits::new(max_per_network));
         self.recipient_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
+    }
+
+    /// Sets how many recipient lookups the clients of an IPv6 /32 may have in flight
+    /// at once, across all of their networks (by default a quarter of all of them,
+    /// or as many as a network if that's more). Its holder has tens of thousands of
+    /// /48s, so this keeps it from taking all of them. IPv4 networks aren't grouped
+    /// further. It should be at least the limit of a network and lower than the
+    /// global one.
+    pub fn set_recipient_prefix_lookups(&mut self, max_per_prefix: usize) {
+        self.recipient_prefix_lookups = Arc::new(KeyedPermits::new(max_per_prefix));
     }
 
     /// Sets how many messages may have their DKIM verification work run at once by
@@ -685,6 +725,7 @@ impl<S: AsyncReadWrite> Session<S> {
             ehlo_hostname: self.data.ehlo_hostname.clone(),
             mail_from: self.data.mail_from.clone(),
             rcpt_to: self.data.rcpt_to.clone(),
+            destination: self.data.destination.clone(),
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fmt::Write as _, str::FromStr};
+use std::{borrow::Cow, fmt::Write as _, pin::pin, str::FromStr};
 
 use smtp_proto::{
     RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE, RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS, RcptTo,
@@ -12,7 +12,7 @@ use crate::{
         ProtocolError, RecipientPolicy, RecipientResolveError,
         address::EmailAddress,
         client_key,
-        inbound::{MAX_REPLY_LEN, Session, SessionResult, network_key},
+        inbound::{MAX_REPLY_LEN, Session, SessionResult, network_key, prefix_key},
     },
     truncate,
 };
@@ -169,12 +169,17 @@ impl<S: AsyncReadWrite> Session<S> {
     }
 
     /// Resolves the recipient with a lookup slot of the client's own (see
-    /// `client_key()`), one of its network's and a global one.
+    /// `client_key()`), one of its network's, one of its IPv6 /32's (see
+    /// `prefix_key()`) and a global one.
     ///
     /// The sender picks the recipients, and so the lookups that resolving them
     /// makes and how long they take. All of it, waiting for the slots included,
     /// has a deadline that respects the session TTL: past it the recipient gets a
     /// temporary error, and no lookup is made for it if it didn't get the slots.
+    ///
+    /// A lookup that holds its global slot for more than a quarter of the lookup
+    /// timeout is a slow one, see `LookupSlots`: it goes on only if slow lookups
+    /// may hold one more slot, so that some are always left for quick ones.
     async fn lookup_recipient(
         &self,
         from: &EmailAddress,
@@ -186,36 +191,49 @@ impl<S: AsyncReadWrite> Session<S> {
             .recipient_client_lookups
             .semaphore(client_key(self.remote_ip));
         let network_slots = self.cfg.recipient_network_lookups.semaphore(network);
+        let prefix_slots = self
+            .cfg
+            .recipient_prefix_lookups
+            .semaphore(prefix_key(self.remote_ip));
+        let lookup_timeout = self.cfg.recipient_lookup_timeout;
+        let temporary = |v: &str| RecipientResolveError::Temporary(v.into());
 
         let mut resolving = false;
-        let res = timeout(
-            self.cfg.recipient_lookup_timeout.min(self.ttl_left()),
-            async {
-                let _client_slot = client_slots.acquire().await;
-                let _network_slot = network_slots.acquire().await;
-                let _slot = self.cfg.recipient_lookups.acquire(network).await;
+        let res = timeout(lookup_timeout.min(self.ttl_left()), async {
+            let _client_slot = client_slots.acquire().await;
+            let _network_slot = network_slots.acquire().await;
+            let _prefix_slot = prefix_slots.acquire().await;
+            let Some(mut slot) = self.cfg.recipient_lookups.acquire(network).await else {
+                return Err(temporary(NO_LOOKUP_SLOT));
+            };
 
-                resolving = true;
-                self.cfg
-                    .recipient_resolver
-                    .resolve_recipient(from, rcpt)
-                    .await
-            },
-        )
+            resolving = true;
+            let mut lookup = pin!(self.cfg.recipient_resolver.resolve_recipient(from, rcpt));
+
+            // A slow one goes on only if slow ones may hold one more slot. Its
+            // network is a slow one for a while: it comes after the others.
+            match timeout(lookup_timeout / 4, &mut lookup).await {
+                Ok(v) => v,
+                Err(_) if slot.stalled(lookup_timeout.saturating_mul(12)) => lookup.await,
+                Err(_) => Err(temporary(
+                    "too many slow recipient lookups in progress, try again later",
+                )),
+            }
+        })
         .await;
 
         res.unwrap_or_else(|_| {
-            Err(RecipientResolveError::Temporary(
-                if resolving {
-                    "recipient lookup timed out, try again later"
-                } else {
-                    "too many recipient lookups in progress, try again later"
-                }
-                .into(),
-            ))
+            Err(temporary(if resolving {
+                "recipient lookup timed out, try again later"
+            } else {
+                NO_LOOKUP_SLOT
+            }))
         })
     }
 }
+
+/// Error of a recipient that got no lookup slot
+const NO_LOOKUP_SLOT: &str = "too many recipient lookups in progress, try again later";
 
 #[cfg(test)]
 mod test {
@@ -236,7 +254,7 @@ mod test {
         smtp::{
             ResolvesRecipient,
             inbound::{
-                SessionConfig,
+                DEFAULT_RECIPIENT_LOOKUP_TIMEOUT, SessionConfig,
                 mail_from::test::{
                     Capture, mail_from, new_session, session_with_ehlo, session_with_ehlo_ip,
                     test_config,
@@ -1281,5 +1299,103 @@ mod test {
         let no_slot = count("451 4.4.3 Temporary error: too many recipient lookups");
         assert_eq!(timed_out + no_slot, 10, "{replies:?}");
         assert_eq!(resolver.calls().len(), 1 + timed_out);
+    }
+
+    /// Spawns a session from `ip` that sends `RCPT TO:<rcpt>`, for the reply
+    fn spawn_rcpt_to(
+        cfg: &SessionConfig,
+        ip: IpAddr,
+        rcpt: String,
+    ) -> tokio::task::JoinHandle<String> {
+        let (mut session, out) = session_with_ehlo_ip(cfg.clone(), ip);
+        tokio::spawn(async move {
+            ready(&mut session, &out).await;
+            session.handle_rcpt_to(rcpt_to(&rcpt)).await.unwrap();
+            out.take()
+        })
+    }
+
+    /// The clients of the /48s of one IPv6 /32 share its lookup slots, so its
+    /// holder can't take all of them: a client of another /32 is still served
+    #[tokio::test(start_paused = true)]
+    async fn test_rcpt_to_lookup_slots_per_ipv6_prefix() {
+        let resolver = Arc::new(DomainResolver::default());
+        let mut cfg = domain_config(&resolver);
+        cfg.set_recipient_lookup_limits(16, 2, 1);
+        assert_eq!(cfg.recipient_prefix_lookups.permits, 4);
+        let settle = || tokio::time::sleep(Duration::from_millis(10));
+
+        let mut stalled = vec![];
+        for i in 1..=8 {
+            let ip = format!("2001:db8:{i}::1").parse().unwrap();
+            stalled.push(spawn_rcpt_to(&cfg, ip, format!("a{i}@stall.example")));
+        }
+        settle().await;
+        assert_eq!(resolver.calls().len(), 4);
+
+        let other = spawn_rcpt_to(&cfg, "2001:db9::1".parse().unwrap(), "b@x.example".into());
+        assert_eq!(other.await.unwrap(), "250 2.1.5 OK\r\n");
+
+        // Configurable on its own
+        let resolver = Arc::new(DomainResolver::default());
+        let mut cfg = domain_config(&resolver);
+        cfg.set_recipient_lookup_limits(16, 2, 1);
+        cfg.set_recipient_prefix_lookups(2);
+        for i in 1..=8 {
+            let ip = format!("2001:db8:{i}::1").parse().unwrap();
+            stalled.push(spawn_rcpt_to(&cfg, ip, format!("a{i}@stall.example")));
+        }
+        settle().await;
+        assert_eq!(resolver.calls().len(), 2);
+
+        for v in stalled {
+            assert!(v.await.unwrap().starts_with("451 4.4.3"));
+        }
+    }
+
+    /// Lookups that hold their slots for long hold at most three quarters of them
+    /// (the default): one that gets slow when as many are held is given up, so a
+    /// quick one gets a slot right away, whatever networks the slow ones come from
+    #[tokio::test(start_paused = true)]
+    async fn test_slow_rcpt_lookups_leave_slots_for_quick_ones() {
+        let resolver = Arc::new(DomainResolver::default());
+        let mut cfg = domain_config(&resolver);
+        cfg.set_recipient_lookup_limits(4, 1, 1);
+        assert_eq!(cfg.recipient_lookups.max_slow(), 3);
+        let start = tokio::time::Instant::now();
+
+        // Each from a network of its own, so that only the global slots are shared
+        let mut stalled = vec![];
+        for i in 0..4 {
+            let ip = IpAddr::from([10, 0, i, 1]);
+            stalled.push(spawn_rcpt_to(&cfg, ip, format!("a{i}@stall.example")));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(resolver.calls().len(), 4);
+        assert_eq!(cfg.recipient_lookups.available_permits(), 0);
+
+        // Past a quarter of the timeout, one of them is given up
+        tokio::time::sleep(DEFAULT_RECIPIENT_LOOKUP_TIMEOUT / 4).await;
+        assert_eq!(cfg.recipient_lookups.slow(), 3);
+
+        let quick = spawn_rcpt_to(&cfg, IpAddr::from([10, 0, 9, 1]), "b@x.example".into());
+        assert_eq!(quick.await.unwrap(), "250 2.1.5 OK\r\n");
+        assert!(start.elapsed() < DEFAULT_RECIPIENT_LOOKUP_TIMEOUT / 2);
+
+        let mut replies = vec![];
+        for v in stalled {
+            replies.push(v.await.unwrap());
+        }
+        let count = |x: &str| replies.iter().filter(|v| v.contains(x)).count();
+        assert_eq!(
+            count("451 4.4.3 Temporary error: too many slow recipient lookups"),
+            1,
+            "{replies:?}"
+        );
+        assert_eq!(
+            count("451 4.4.3 Temporary error: recipient lookup timed out"),
+            3,
+            "{replies:?}"
+        );
     }
 }

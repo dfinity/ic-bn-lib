@@ -90,6 +90,7 @@ fn test_meta() -> SessionMeta {
         last_error: None,
         mail_from: None,
         rcpt_to: vec![],
+        destination: None,
     }
 }
 

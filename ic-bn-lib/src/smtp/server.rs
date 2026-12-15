@@ -21,26 +21,29 @@ use crate::{
     network::{ListenerOpts, listener::listen_tcp},
     smtp::{
         KeyedPermits, Metrics, client_key,
-        inbound::{SessionConfig, manager::SessionManager, network_key},
+        inbound::{SessionConfig, manager::SessionManager, network_key, prefix_key},
     },
     tasks::Run,
 };
 
 /// Limits on the sessions open at once: by all clients, by those of each
-/// network (see `network_key()`) and by each client (see `client_key()`)
+/// IPv6 /32 (see `prefix_key()`), by those of each network (see `network_key()`)
+/// and by each client (see `client_key()`)
 struct SessionLimits {
     total: Arc<Semaphore>,
+    prefix: KeyedPermits<IpAddr>,
     network: KeyedPermits<IpAddr>,
     client: KeyedPermits<IpAddr>,
 }
 
 /// Slots of a session, given back when it's over
-type SessionSlots = [OwnedSemaphorePermit; 3];
+type SessionSlots = [OwnedSemaphorePermit; 4];
 
 impl SessionLimits {
     fn new(cfg: &SessionConfig) -> Self {
         Self {
             total: Arc::new(Semaphore::new(cfg.max_sessions.max(1))),
+            prefix: KeyedPermits::new(cfg.max_prefix_sessions),
             network: KeyedPermits::new(cfg.max_network_sessions),
             client: KeyedPermits::new(cfg.max_client_sessions),
         }
@@ -57,13 +60,17 @@ impl SessionLimits {
             .network
             .try_acquire(network_key(remote_ip))
             .ok_or("network")?;
+        let prefix = self
+            .prefix
+            .try_acquire(prefix_key(remote_ip))
+            .ok_or("prefix")?;
         let total = self
             .total
             .clone()
             .try_acquire_owned()
             .map_err(|_| "total")?;
 
-        Ok([client, network, total])
+        Ok([client, network, prefix, total])
     }
 }
 
@@ -385,6 +392,56 @@ mod test {
         drop(a);
         let _a = limits.try_acquire(ip("10.0.0.1")).unwrap();
         assert_eq!(limits.try_acquire(ip("10.0.1.1")).unwrap_err(), "total");
+    }
+
+    /// The clients of the /48s of one IPv6 /32 share its limit, so its holder
+    /// can't take all of the sessions. IPv4 networks aren't grouped further.
+    #[test]
+    fn test_session_limits_per_ipv6_prefix() {
+        let mut small = cfg();
+        small.max_sessions = 10;
+        small.max_prefix_sessions = 4;
+        small.max_network_sessions = 2;
+        small.max_client_sessions = 1;
+        let limits = SessionLimits::new(&small);
+
+        let mut held = vec![];
+        for i in 1..=4 {
+            held.push(limits.try_acquire(ip(&format!("2001:db8:{i}::1"))).unwrap());
+        }
+        assert_eq!(
+            limits.try_acquire(ip("2001:db8:5::1")).unwrap_err(),
+            "prefix"
+        );
+        held.push(limits.try_acquire(ip("2001:db9::1")).unwrap());
+
+        for i in 0..5 {
+            held.push(limits.try_acquire(ip(&format!("10.0.{i}.1"))).unwrap());
+        }
+        assert_eq!(limits.try_acquire(ip("10.0.9.1")).unwrap_err(), "total");
+        assert_eq!(held.len(), 10);
+        drop(held);
+
+        // With the defaults, the /48s of one /32 get a quarter of the sessions
+        let defaults = cfg();
+        assert_eq!(defaults.max_prefix_sessions, defaults.max_sessions / 4);
+        let limits = SessionLimits::new(&defaults);
+        let mut slots = vec![];
+        let mut refused = None;
+        for i in 0..defaults.max_sessions {
+            let network = i / defaults.max_client_sessions;
+            let client = i % defaults.max_client_sessions;
+            match limits.try_acquire(ip(&format!("2001:db8:{network:x}:{client:x}::1"))) {
+                Ok(v) => slots.push(v),
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(refused, Some("prefix"));
+        assert_eq!(slots.len(), defaults.max_prefix_sessions);
+        assert!(limits.try_acquire(ip("2001:db9::1")).is_ok());
     }
 
     /// Connections past the limits are refused with a 421 reply & closed, while
