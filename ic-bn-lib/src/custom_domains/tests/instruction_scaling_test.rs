@@ -52,6 +52,12 @@ const QUERY_BUDGET: u64 = 3_000_000_000;
 /// may query them, so they don't scan it
 const HTTP_REQUEST_BUDGET: u64 = 20_000_000;
 
+/// Mirrors `ic_custom_domains_canister::state::MAX_EXPIRING_DOMAINS_LISTED`
+const MAX_EXPIRING_DOMAINS_LISTED: usize = 1_000;
+
+/// Mirrors `ic_custom_domains_canister::state::MAX_EXPIRING_DOMAINS_BYTES`
+const MAX_EXPIRING_DOMAINS_BYTES: usize = 256 * 1024;
+
 /// Domain counts to sample. Kept well below `MAX_STORED_DOMAINS` (1_000_000) so the run stays
 /// fast; the linear scaling law measured over these points is then extrapolated further.
 const SAMPLE_POINTS: [u64; 5] = [0, 5_000, 20_000, 50_000, 100_000];
@@ -559,6 +565,54 @@ async fn test_http_request_cost_does_not_grow_with_the_registry() -> anyhow::Res
     let scan = measure(&env, BenchMethod::ComputeStats).await?;
     info!("domains={seeded} full scan instructions={scan}");
     assert!(scan > 100 * HTTP_REQUEST_BUDGET);
+
+    Ok(())
+}
+
+/// `http_request` joins and Candid encodes the stored `/expired_domains` list on every query.
+/// Checks that this stays within `HTTP_REQUEST_BUDGET` for the longest list the timers store:
+/// `MAX_EXPIRING_DOMAINS_LISTED` names, as long as they can be to fit into
+/// `MAX_EXPIRING_DOMAINS_BYTES` together.
+#[ignore]
+#[tokio::test]
+async fn test_expired_domains_cost_at_capacity() -> anyhow::Result<()> {
+    // One per line, `MAX_EXPIRING_DOMAINS_LISTED` names of this length are the longest list
+    const NAME_LEN: usize = (MAX_EXPIRING_DOMAINS_BYTES + 1) / MAX_EXPIRING_DOMAINS_LISTED - 1;
+
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    // More names than are listed
+    let names = (0..MAX_EXPIRING_DOMAINS_LISTED + 10)
+        .map(|i| {
+            let suffix = format!("-{i:04}.expiring.test");
+            format!("{}{suffix}", "a".repeat(NAME_LEN - suffix.len()))
+        })
+        .collect::<Vec<_>>();
+    seed_certified(&env, &names, true).await?;
+
+    env.pic.advance_time(Duration::from_secs(11 * 60)).await;
+    env.ticks(100).await;
+
+    let body = http_get(&env, "/expired_domains").await?;
+    assert_eq!(
+        body.lines().collect::<Vec<_>>(),
+        names[..MAX_EXPIRING_DOMAINS_LISTED]
+    );
+    assert_eq!(body.len(), MAX_EXPIRING_DOMAINS_LISTED * (NAME_LEN + 1) - 1);
+    // Names a byte longer wouldn't fit
+    assert!(body.len() <= MAX_EXPIRING_DOMAINS_BYTES);
+    assert!(body.len() + MAX_EXPIRING_DOMAINS_LISTED > MAX_EXPIRING_DOMAINS_BYTES);
+
+    let used = measure(&env, BenchMethod::ExpiredDomainsHttpRequest).await?;
+    info!(
+        "/expired_domains with {MAX_EXPIRING_DOMAINS_LISTED} names in {} bytes: \
+         instructions={used}",
+        body.len()
+    );
+    assert!(used < HTTP_REQUEST_BUDGET, "{used} instructions");
 
     Ok(())
 }
