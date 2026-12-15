@@ -3212,18 +3212,32 @@ thread_local! {
 /// return. Run in replicated mode, whose instruction limit a full scan fits into, after
 /// `init`/`post_upgrade` and every `DOMAIN_STATS_REFRESH_INTERVAL`.
 pub fn refresh_expiring_domains(now: UtcTimestamp) {
-    EXPIRING_DOMAINS.set(with_state(|state| state.domains_nearing_expiration(now)));
+    set_expiring_domains(
+        with_state(|state| state.domains_nearing_expiration(now)),
+        now,
+    );
 }
 
 /// Stores an empty list for `export_expiring_domains_as_http_response`, when the stats just
 /// computed show that no domain is nearing expiration
-pub fn clear_expiring_domains() {
-    EXPIRING_DOMAINS.set(Vec::new());
+pub fn clear_expiring_domains(now: UtcTimestamp) {
+    set_expiring_domains(Vec::new(), now);
+}
+
+/// Stores the list for `export_expiring_domains_as_http_response`, and exports the time of the
+/// refresh, as the list isn't refreshed anymore if the timers stop (see `rearm_global_timer`)
+fn set_expiring_domains(domains: Vec<String>, now: UtcTimestamp) {
+    EXPIRING_DOMAINS.set(domains);
+    METRICS.with(|cell| {
+        let metrics = cell.borrow();
+        metrics.last_expiring_domains_refresh_time.set(now as i64);
+    });
 }
 
 /// Returns an HTTP response listing the domain names whose certificate is close to expire,
 /// one domain per line (text/plain), as last listed by `refresh_expiring_domains` (at most
-/// `DOMAIN_STATS_REFRESH_INTERVAL` ago). Anyone may query it, so it doesn't scan the registry.
+/// `DOMAIN_STATS_REFRESH_INTERVAL` ago while the timers run; `/metrics` exports when, as
+/// `last_expiring_domains_refresh_time`). Anyone may query it, so it doesn't scan the registry.
 pub fn export_expiring_domains_as_http_response() -> HttpResponse {
     let body = EXPIRING_DOMAINS.with_borrow(|domains| domains.join("\n"));
 
@@ -4499,7 +4513,7 @@ mod tests {
         refresh_expiring_domains(now);
         assert_eq!(body(), "expiring.com\nexpiring.org");
 
-        clear_expiring_domains();
+        clear_expiring_domains(now);
         assert_eq!(body(), "");
     }
 

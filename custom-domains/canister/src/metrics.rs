@@ -30,6 +30,8 @@ pub struct CanisterMetrics {
     pub domains_total: GaugeVec,
     pub last_upgrade_time: IntGauge,
     pub last_stale_domains_cleanup_time: IntGauge,
+    pub last_domain_stats_refresh_time: IntGauge,
+    pub last_expiring_domains_refresh_time: IntGauge,
     pub orders_paused_until: GaugeVec,
     pub order_budget_registrants: GaugeVec,
     pub task_failures: CounterVec,
@@ -111,6 +113,18 @@ impl CanisterMetrics {
             &registry,
         )?;
 
+        let last_domain_stats_refresh_time = register_int_gauge_with_registry!(
+            "last_domain_stats_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the counts of domains and tasks, which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &registry,
+        )?;
+
+        let last_expiring_domains_refresh_time = register_int_gauge_with_registry!(
+            "last_expiring_domains_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the list of domains nearing expiration (/expired_domains), which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &registry,
+        )?;
+
         let orders_paused_until = register_gauge_vec_with_registry!(
             "orders_paused_until",
             "The Unix timestamp (seconds) until which no tasks are dispatched that would order new certificates (orders=\"new\") or any certificates (orders=\"all\") after a rate limit of the whole ACME account, 0 if they aren't paused.",
@@ -135,6 +149,8 @@ impl CanisterMetrics {
             domains_total,
             last_upgrade_time,
             last_stale_domains_cleanup_time,
+            last_domain_stats_refresh_time,
+            last_expiring_domains_refresh_time,
             orders_paused_until,
             order_budget_registrants,
             task_failures,
@@ -146,7 +162,9 @@ impl CanisterMetrics {
 
 /// Exports the metrics. Anyone may query them, so this doesn't scan the registry: the stats of
 /// the registry (`domains_total`, `tasks_total` and `domains_nearing_expiration`) are those
-/// stored by the last `refresh_domain_stats`, at most `DOMAIN_STATS_REFRESH_INTERVAL` old.
+/// stored by the last `refresh_domain_stats`, at most `DOMAIN_STATS_REFRESH_INTERVAL` old
+/// while the timers run. When that refresh last ran is exported too
+/// (`last_domain_stats_refresh_time`), as timers can stop (see `rearm_global_timer`).
 pub fn export_metrics_as_http_response(now: UtcTimestamp) -> HttpResponse {
     // Certain metrics need to be recomputed
     recompute_metrics(now);
@@ -217,9 +235,10 @@ fn memory_and_cycle_balance() -> (f64, f64) {
     (0.0, 0.0)
 }
 
-/// Recomputes and stores the stats of the registry, which `/metrics` exports. Run in replicated
-/// mode, whose instruction limit a full scan fits into, after `init`/`post_upgrade` and every
-/// `DOMAIN_STATS_REFRESH_INTERVAL`. Returns the number of domains nearing expiration.
+/// Recomputes and stores the stats of the registry, which `/metrics` exports along with the
+/// time of this refresh. Run in replicated mode, whose instruction limit a full scan fits into,
+/// after `init`/`post_upgrade` and every `DOMAIN_STATS_REFRESH_INTERVAL`. Returns the number of
+/// domains nearing expiration.
 pub fn refresh_domain_stats(now: UtcTimestamp) -> u32 {
     METRICS.with(|cell| set_domain_stats(&cell.borrow(), now))
 }
@@ -248,6 +267,7 @@ fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp) -> u32 {
             .with_label_values(&[task_kind, status])
             .set(*count as f64);
     }
+    metrics.last_domain_stats_refresh_time.set(now as i64);
 
     stats.domains_nearing_expiration
 }
@@ -300,6 +320,16 @@ mod test {
             &["registration_status"],
         ),
         (
+            "last_domain_stats_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the counts of domains and tasks, which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &[],
+        ),
+        (
+            "last_expiring_domains_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the list of domains nearing expiration (/expired_domains), which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &[],
+        ),
+        (
             "last_stale_domains_cleanup_time",
             "The Unix timestamp (seconds) of the last stale domains cleanup",
             &[],
@@ -333,6 +363,8 @@ mod test {
         "certified_listing_ready",
         "cycle_balance",
         "domains_nearing_expiration",
+        "last_domain_stats_refresh_time",
+        "last_expiring_domains_refresh_time",
         "last_stale_domains_cleanup_time",
         "last_upgrade_time",
         "stable_memory_bytes",
@@ -346,6 +378,8 @@ mod test {
             &m.cycle_balance,
             &m.domains_nearing_expiration,
             &m.domains_total,
+            &m.last_domain_stats_refresh_time,
+            &m.last_expiring_domains_refresh_time,
             &m.last_stale_domains_cleanup_time,
             &m.last_upgrade_time,
             &m.stable_memory_size,
@@ -372,6 +406,8 @@ mod test {
         m.cycle_balance.set(1234.0);
         m.domains_nearing_expiration.set(3);
         m.domains_total.with_label_values(&["registered"]).set(7.0);
+        m.last_domain_stats_refresh_time.set(1_700_000_600);
+        m.last_expiring_domains_refresh_time.set(1_700_000_601);
         m.last_stale_domains_cleanup_time.set(0);
         m.last_upgrade_time.set(1_700_000_000);
         m.stable_memory_size.set(65536.0);
@@ -485,6 +521,12 @@ domains_nearing_expiration 3
 # HELP domains_total Total number of domains by status.
 # TYPE domains_total gauge
 domains_total{registration_status=\"registered\"} 7
+# HELP last_domain_stats_refresh_time The Unix timestamp (seconds) of the last refresh of the counts of domains and tasks, which runs every 10 minutes (0 until the first one after an install or upgrade)
+# TYPE last_domain_stats_refresh_time gauge
+last_domain_stats_refresh_time 1700000600
+# HELP last_expiring_domains_refresh_time The Unix timestamp (seconds) of the last refresh of the list of domains nearing expiration (/expired_domains), which runs every 10 minutes (0 until the first one after an install or upgrade)
+# TYPE last_expiring_domains_refresh_time gauge
+last_expiring_domains_refresh_time 1700000601
 # HELP last_stale_domains_cleanup_time The Unix timestamp (seconds) of the last stale domains cleanup
 # TYPE last_stale_domains_cleanup_time gauge
 last_stale_domains_cleanup_time 0
@@ -833,5 +875,45 @@ tasks_total{status=\"pending\",task_kind=\"issue\"} 2
             text.contains("domains_total{registration_status=\"registered\"} 1\n"),
             "{text}"
         );
+    }
+
+    /// `/metrics` exports when the stats and the list of domains nearing expiration were last
+    /// refreshed: if the timers stop (e.g. once a snapshot is loaded into an uninstalled
+    /// canister), both stay at the time of the last refresh, which monitoring can alert on
+    #[test]
+    fn test_refresh_times_are_exported() {
+        use crate::state::{clear_expiring_domains, refresh_expiring_domains};
+
+        let times = |now| {
+            let response = export_metrics_as_http_response(now);
+            let text = String::from_utf8(response.body.to_vec()).unwrap();
+            let time = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                    .unwrap_or_else(|| panic!("no {name} in {text}"))
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (
+                time("last_domain_stats_refresh_time"),
+                time("last_expiring_domains_refresh_time"),
+            )
+        };
+
+        // None until the first refresh after an install or upgrade
+        assert_eq!(times(2_000), (0, 0));
+
+        refresh_domain_stats(1_000);
+        assert_eq!(times(2_000), (1_000, 0));
+        clear_expiring_domains(1_000);
+        assert_eq!(times(2_000), (1_000, 1_000));
+
+        // Requests don't move them
+        assert_eq!(times(100_000), (1_000, 1_000));
+
+        refresh_domain_stats(1_600);
+        assert_eq!(times(2_000), (1_600, 1_000));
+        refresh_expiring_domains(1_601);
+        assert_eq!(times(2_000), (1_600, 1_601));
     }
 }

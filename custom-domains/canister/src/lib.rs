@@ -190,8 +190,8 @@ fn refresh_domain_snapshots() {
     }
 
     with_state_mut(|state| state.record_timers_ran(now));
-    if refresh_domain_stats(get_time_secs()) == 0 {
-        clear_expiring_domains();
+    if refresh_domain_stats(now) == 0 {
+        clear_expiring_domains(now);
     } else {
         set_timer(Duration::ZERO, async {
             refresh_expiring_domains(get_time_secs())
@@ -344,7 +344,9 @@ async fn list_domains_page(input: ListDomainsPageInput) -> ListDomainsPageResult
 
 /// Serves the metrics and the domains nearing expiration. Anyone may query it, so it doesn't
 /// scan the registry: it serves the stats and the list that the timers last stored (see
-/// `refresh_domain_snapshots`), at most `DOMAIN_STATS_REFRESH_INTERVAL` old.
+/// `refresh_domain_snapshots`), at most `DOMAIN_STATS_REFRESH_INTERVAL` old while the timers
+/// run. The metrics tell when they were stored, as the timers can stop (see
+/// `rearm_global_timer`).
 #[query]
 fn http_request(request: HttpRequest) -> HttpResponse {
     // In replicated mode (inter-canister call or ingress update) this canister pays for the
