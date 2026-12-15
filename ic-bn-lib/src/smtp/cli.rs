@@ -8,7 +8,10 @@ use crate::{
     parse_duration, parse_size,
     smtp::{
         ic::upload::IcSmtpUploadConfig,
-        inbound::{MAX_VERIFIED_DKIM_SIGNATURES, SessionConfig, default_network_lookups},
+        inbound::{
+            MAX_DKIM_SIGNATURE_SIZE, MAX_VERIFIED_DKIM_SIGNATURES, SessionConfig,
+            default_network_lookups, default_prefix_lookups, default_slow_lookups,
+        },
     },
 };
 
@@ -198,6 +201,13 @@ pub struct SmtpServerCli {
     #[clap(env, long, default_value = "16")]
     pub smtp_server_verify_dkim_max_signatures: usize,
 
+    /// Messages with a larger `DKIM-Signature` header (name and line endings
+    /// included) are refused rather than DKIM-verified, since the work for a
+    /// signature grows with its size (the header names it lists) times the
+    /// number of header fields. Real ones are well under 2KB. At most 64KB.
+    #[clap(env, long, default_value = "8KB", value_parser = parse_size)]
+    pub smtp_server_verify_dkim_max_signature_size: u64,
+
     /// How long DKIM verification of a single message may take
     #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
     pub smtp_server_verify_dkim_timeout: Duration,
@@ -208,6 +218,25 @@ pub struct SmtpServerCli {
     /// to a lookup of the network (see below) that has the fewest.
     #[clap(env, long, default_value = "256")]
     pub smtp_server_verify_dkim_max_lookups: usize,
+
+    /// How many of the global DKIM DNS lookups slow ones may have in flight at once:
+    /// those that take more than a quarter of the lookup time limit, and all the
+    /// lookups of a network (see below) that had one in the last 12 lookup time
+    /// limits. The others are kept for quick lookups, however many networks the
+    /// slow ones come from, and a lookup that gets slow when there are that many
+    /// slow ones already is given up. At least 1 and at most the global limit.
+    /// By default three quarters of the global one.
+    #[clap(env, long)]
+    pub smtp_server_verify_dkim_max_slow_lookups: Option<usize>,
+
+    /// How many DKIM DNS lookups the SMTP clients of one IPv6 /32 may have in flight
+    /// at once, across all of their sessions and networks. A sender can have hundreds
+    /// of the /48s of one, this keeps it from taking all of the lookups. IPv4
+    /// networks aren't grouped further. At least the per-network limit and lower
+    /// than the global one. By default a quarter of the global one, or the
+    /// per-network one if that's more.
+    #[clap(env, long)]
+    pub smtp_server_verify_dkim_max_prefix_lookups: Option<usize>,
 
     /// How many DKIM DNS lookups the SMTP clients of one network (an IPv4 /24 or an
     /// IPv6 /48) may have in flight at once, across all of their sessions. A sender
@@ -294,6 +323,28 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
             ));
         }
 
+        let max_prefix_lookups = v
+            .smtp_server_verify_dkim_max_prefix_lookups
+            .unwrap_or_else(|| default_prefix_lookups(max_lookups, max_network_lookups));
+        if max_prefix_lookups < max_network_lookups || max_prefix_lookups >= max_lookups {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_max_prefix_lookups` ({max_prefix_lookups}) must be \
+                 at least `smtp_server_verify_dkim_max_network_lookups` ({max_network_lookups}) \
+                 and lower than `smtp_server_verify_dkim_max_lookups` ({max_lookups}), so that \
+                 an IPv6 /32 can't take all of the lookups"
+            ));
+        }
+
+        let max_slow_lookups = v
+            .smtp_server_verify_dkim_max_slow_lookups
+            .unwrap_or_else(|| default_slow_lookups(max_lookups));
+        if max_slow_lookups == 0 || max_slow_lookups > max_lookups {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_max_slow_lookups` ({max_slow_lookups}) must be at \
+                 least 1 and at most `smtp_server_verify_dkim_max_lookups` ({max_lookups})"
+            ));
+        }
+
         if let Some(lookup_timeout) = v.smtp_server_verify_dkim_lookup_timeout
             && (lookup_timeout.is_zero() || lookup_timeout > v.smtp_server_verify_dkim_timeout / 4)
         {
@@ -311,6 +362,14 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
                  {MAX_VERIFIED_DKIM_SIGNATURES}: `mail-auth` doesn't verify the \
                  signatures past that many",
                 v.smtp_server_verify_dkim_max_signatures
+            ));
+        }
+
+        if v.smtp_server_verify_dkim_max_signature_size > MAX_DKIM_SIGNATURE_SIZE as u64 {
+            return Err(anyhow!(
+                "`smtp_server_verify_dkim_max_signature_size` ({}) must not exceed \
+                 {MAX_DKIM_SIGNATURE_SIZE}: the work of verifying a signature grows with its size",
+                v.smtp_server_verify_dkim_max_signature_size
             ));
         }
 
@@ -335,9 +394,12 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
         cfg.verify_dkim = v.smtp_server_verify_dkim;
         cfg.verify_dkim_strict = v.smtp_server_verify_dkim_strict;
         cfg.verify_dkim_max_signatures = v.smtp_server_verify_dkim_max_signatures;
+        cfg.verify_dkim_max_signature_size = v.smtp_server_verify_dkim_max_signature_size as usize;
         cfg.verify_dkim_timeout = v.smtp_server_verify_dkim_timeout;
         cfg.verify_dkim_lookup_timeout = v.smtp_server_verify_dkim_lookup_timeout;
         cfg.set_verify_dkim_lookup_limits(max_lookups, max_network_lookups, max_client_lookups);
+        cfg.set_verify_dkim_prefix_lookups(max_prefix_lookups);
+        cfg.set_verify_dkim_slow_lookups(max_slow_lookups);
 
         Ok(cfg)
     }
@@ -968,6 +1030,109 @@ mod test {
             };
             assert!(e.to_string().contains("must be lower than"), "{e}");
         }
+    }
+
+    /// The limit of an IPv6 /32 is a quarter of the global one by default, or the
+    /// network one if that's more, and slow lookups may hold three quarters of all
+    /// of them. The /32 one must be between the network one and the global one.
+    #[test]
+    fn test_dkim_prefix_and_slow_lookup_limits() {
+        let base = [
+            "--smtp-server-hostname",
+            "mx",
+            "--smtp-server-listen",
+            "[::1]:25",
+        ];
+        let args = |extra: &[&'static str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+
+        let cli = args(&[]);
+        assert_eq!(cli.smtp_server_verify_dkim_max_prefix_lookups, None);
+        assert_eq!(cli.smtp_server_verify_dkim_max_slow_lookups, None);
+        let cfg = SessionConfig::try_from(&cli).unwrap();
+        assert_eq!(cfg.verify_dkim_prefix_lookups.permits, 64);
+        assert_eq!(cfg.verify_dkim_lookups.slots(), 256);
+        assert_eq!(cfg.verify_dkim_lookups.max_slow(), 192);
+
+        // Never below the network limit
+        let cfg = SessionConfig::try_from(&args(&[
+            "--smtp-server-verify-dkim-max-lookups",
+            "40",
+            "--smtp-server-verify-dkim-max-network-lookups",
+            "20",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.verify_dkim_prefix_lookups.permits, 20);
+        assert_eq!(cfg.verify_dkim_lookups.max_slow(), 30);
+
+        let cfg = SessionConfig::try_from(&args(&[
+            "--smtp-server-verify-dkim-max-prefix-lookups",
+            "100",
+            "--smtp-server-verify-dkim-max-slow-lookups",
+            "256",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.verify_dkim_prefix_lookups.permits, 100);
+        assert_eq!(cfg.verify_dkim_network_lookups.permits, 32);
+        assert_eq!(cfg.verify_dkim_lookups.slots(), 256);
+        assert_eq!(cfg.verify_dkim_lookups.max_slow(), 256);
+
+        for (prefix, slow, ok) in [
+            ("32", "192", true),
+            ("31", "192", false),
+            ("255", "192", true),
+            ("256", "192", false),
+            ("64", "1", true),
+            ("64", "0", false),
+            ("64", "257", false),
+        ] {
+            let cli = args(&[
+                "--smtp-server-verify-dkim-max-prefix-lookups",
+                prefix,
+                "--smtp-server-verify-dkim-max-slow-lookups",
+                slow,
+            ]);
+            let res = SessionConfig::try_from(&cli);
+            assert_eq!(res.is_ok(), ok, "{prefix} {slow}");
+        }
+    }
+
+    /// DKIM signatures up to 8KB are verified by default, at most 64KB
+    #[test]
+    fn test_dkim_max_signature_size() {
+        let base = [
+            "--smtp-server-hostname",
+            "mx",
+            "--smtp-server-listen",
+            "[::1]:25",
+        ];
+        let args = |extra: &[&'static str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+
+        let cli = args(&[]);
+        assert_eq!(cli.smtp_server_verify_dkim_max_signature_size, 8 * 1024);
+        let cfg = SessionConfig::try_from(&cli).unwrap();
+        assert_eq!(cfg.verify_dkim_max_signature_size, 8 * 1024);
+
+        let cli = args(&["--smtp-server-verify-dkim-max-signature-size", "64KB"]);
+        let cfg = SessionConfig::try_from(&cli).unwrap();
+        assert_eq!(cfg.verify_dkim_max_signature_size, MAX_DKIM_SIGNATURE_SIZE);
+
+        let cli = args(&["--smtp-server-verify-dkim-max-signature-size", "65537"]);
+        let Err(e) = SessionConfig::try_from(&cli) else {
+            panic!("expected a signature size validation error");
+        };
+        assert!(
+            e.to_string()
+                .contains("smtp_server_verify_dkim_max_signature_size"),
+            "{e}"
+        );
     }
 
     /// The lookup time limit is at most a quarter of the DKIM timeout

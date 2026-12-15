@@ -6,7 +6,7 @@
 //!
 //! The limits based on these numbers only hold if they match what the DKIM
 //! verifier (`mail-auth`) sees, so the fields are split and their names
-//! classified exactly the way it does (`mail-auth` 0.16 `headers/parse.rs`),
+//! classified exactly the way it does (`mail-auth` 0.17 `headers/parse.rs`),
 //! quirks included: e.g. it skips whitespace in names (`Received :`) and
 //! takes anything starting with `ARC-Seal` as one.
 
@@ -14,9 +14,12 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FieldClass {
     Received,
+    /// A `DKIM-Signature`, the only kind of signature that is verified: a
+    /// `Signature` whose size counts too
+    DkimSignature,
     /// Verifying it costs a DNS lookup and a public-key operation (and maybe a
-    /// pass over the body): `DKIM-Signature`, `DKIM2-Signature`,
-    /// `ARC-Message-Signature` and `ARC-Seal`.
+    /// pass over the body): `DKIM2-Signature`, `ARC-Message-Signature` and
+    /// `ARC-Seal` (and `DKIM-Signature`, see above).
     ///
     /// The ARC ones only when `mail-auth` is built with its `arc` feature,
     /// but they're always counted: any crate in the build can enable it.
@@ -33,6 +36,10 @@ pub struct HeaderStats {
     pub received: usize,
     /// Number of signature fields (`DKIM-Signature`, `ARC-Seal` etc)
     pub signatures: usize,
+    /// Size of the largest `DKIM-Signature` field, from the start of its name
+    /// to the end of its line ending: the work of verifying it grows with its
+    /// size (the names in its `h=` tag) times the number of header fields
+    pub max_dkim_signature: usize,
 }
 
 impl HeaderStats {
@@ -48,6 +55,10 @@ impl HeaderStats {
 
                     match classify_name(&msg[start..colon]) {
                         FieldClass::Received => stats.received += 1,
+                        FieldClass::DkimSignature => {
+                            stats.signatures += 1;
+                            stats.max_dkim_signature = stats.max_dkim_signature.max(end - start);
+                        }
                         FieldClass::Signature => stats.signatures += 1,
                         FieldClass::Other => {}
                     }
@@ -157,8 +168,9 @@ fn classify_name(name: &[u8]) -> FieldClass {
 
     if name.eq_ignore_ascii_case(b"received") {
         FieldClass::Received
-    } else if name.eq_ignore_ascii_case(b"dkim-signature")
-        || name.eq_ignore_ascii_case(b"dkim2-signature")
+    } else if name.eq_ignore_ascii_case(b"dkim-signature") {
+        FieldClass::DkimSignature
+    } else if name.eq_ignore_ascii_case(b"dkim2-signature")
         || name.eq_ignore_ascii_case(b"arc-message-signature")
         || name
             .get(..8)
@@ -215,7 +227,7 @@ fn classify_folded_name(name: &[u8]) -> FieldClass {
         b"received" if last == first + 7 => FieldClass::Received,
         b"arc-seal" => FieldClass::Signature,
         b"arc-mess" if rest.eq_ignore_ascii_case(b"age-signature") => FieldClass::Signature,
-        b"dkim-sig" if rest.eq_ignore_ascii_case(b"nature") => FieldClass::Signature,
+        b"dkim-sig" if rest.eq_ignore_ascii_case(b"nature") => FieldClass::DkimSignature,
         b"dkim2-si" if rest.eq_ignore_ascii_case(b"gnature") => FieldClass::Signature,
         _ => FieldClass::Other,
     }
@@ -232,6 +244,7 @@ mod test {
             fields,
             received,
             signatures,
+            max_dkim_signature: 0,
         }
     }
 
@@ -243,6 +256,14 @@ mod test {
         let ours = HeaderStats::scan(msg);
 
         let theirs = AuthenticatedMessage::parse(msg).map_or_else(HeaderStats::default, |v| {
+            // The `DKIM-Signature` fields, also the ones that failed to parse
+            let dkim_signatures = v.dkim_signatures().iter().map(|x| (x.name, x.value)).chain(
+                v.errors()
+                    .iter()
+                    .filter(|x| !matches!(x.header, mail_auth::Error::Dkim2(_)))
+                    .map(|x| (x.name, x.value)),
+            );
+
             HeaderStats {
                 fields: v.headers().len(),
                 received: v.received_headers_count(),
@@ -250,6 +271,11 @@ mod test {
                 signatures: v.dkim_signatures().len()
                     + v.dkim2_signatures().len()
                     + v.errors().len(),
+                // The name, the colon & the value with its line ending
+                max_dkim_signature: dkim_signatures
+                    .map(|(name, value)| name.len() + 1 + value.len())
+                    .max()
+                    .unwrap_or_default(),
             }
         });
 
@@ -283,7 +309,14 @@ mod test {
             DKIM2-Signature: i=1\r\n\
             X-DKIM-Signature: not one\r\n\
             \r\n";
-        assert_eq!(HeaderStats::scan(msg), stats(7, 0, 5));
+        assert_eq!(
+            HeaderStats::scan(msg),
+            HeaderStats {
+                // The first one, folded
+                max_dkim_signature: 38,
+                ..stats(7, 0, 5)
+            }
+        );
 
         // A colon-less CRLF line ends the block, a bare LF one is a field
         assert_eq!(
@@ -310,6 +343,35 @@ mod test {
         );
     }
 
+    /// The size of the largest `DKIM-Signature` field, whole: name, folded
+    /// lines & line ending. Other signatures and the body don't count.
+    #[test]
+    fn test_max_dkim_signature() {
+        let max = |msg: &[u8]| HeaderStats::scan(msg).max_dkim_signature;
+
+        assert_eq!(max(b"From: a@b.c\r\n\r\nbody"), 0);
+        assert_eq!(max(b"DKIM-Signature: v=1\r\n\r\n"), 21);
+        assert_eq!(
+            max(b"DKIM-Signature: v=1;\r\n\th=from\r\nFrom: a\r\n\r\n"),
+            31
+        );
+        // A name folded over a bare LF
+        assert_eq!(max(b"DKIM-Signature\n : v=1\n\n"), 22);
+        // Not terminated: not a field
+        assert_eq!(max(b"From: a\r\nDKIM-Signature: v=1"), 0);
+
+        let big = format!("DKIM-Signature: h={}from\r\n", "a:".repeat(100));
+        let msg = format!("DKIM-Signature: v=1\r\n{big}dkim-signature: v=1\r\n\r\n");
+        assert_eq!(max(msg.as_bytes()), big.len());
+
+        let other = "a:".repeat(1000);
+        let msg = format!(
+            "ARC-Message-Signature: h={other}\r\nDKIM2-Signature: {other}\r\n\
+             X-DKIM-Signature: {other}\r\n\r\n{big}"
+        );
+        assert_eq!(max(msg.as_bytes()), 0);
+    }
+
     /// Whitespace in a name is skipped the way `mail-auth` does it
     #[test]
     fn test_classify_name() {
@@ -319,7 +381,7 @@ mod test {
             // Plain
             (&b"Received"[..], Received),
             (b"received", Received),
-            (b"DKIM-Signature", Signature),
+            (b"DKIM-Signature", DkimSignature),
             (b"DKIM2-Signature", Signature),
             (b"ARC-Message-Signature", Signature),
             (b"ARC-Seal", Signature),
@@ -332,8 +394,8 @@ mod test {
             (b"Received ", Received),
             (b" Received\t", Received),
             (b"Received\n ", Received),
-            (b"DKIM-Signature ", Signature),
-            (b" DKIM-Signature", Signature),
+            (b"DKIM-Signature ", DkimSignature),
+            (b" DKIM-Signature", DkimSignature),
             (b"DKIM2-Signature\t", Signature),
             (b"ARC-Message-Signature ", Signature),
             (b"ARC-Seal ", Signature),
@@ -380,6 +442,12 @@ mod test {
             // A name folded over a bare LF
             b"Received\n : a\nDKIM-Signature\n\t: v=1\n\n",
             b"Received\r\n : a\r\n\r\n",
+            // Signatures of different sizes, folded, some of them valid
+            b"DKIM-Signature: v=1; a=rsa-sha256; d=b.c; s=s;\r\n\th=from:to; bh=AAAA; b=AAAA\r\n\
+              DKIM-Signature: v=1; a=rsa-sha256; d=b.c; s=s; h=from; bh=AAAA; b=AAAA\r\n\
+              DKIM2-Signature: i=1; this one is longer than both of them, by quite a bit\r\n\
+              From: a@b.c\r\n\r\nDKIM-Signature: in the body, longer than all of them\r\n",
+            b" DKIM-Signature\n : v=1;\n h=from:to:subject\n\n",
         ];
 
         for msg in msgs {
