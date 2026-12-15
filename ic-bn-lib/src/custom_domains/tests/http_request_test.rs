@@ -1,9 +1,9 @@
 //! Checks who may run `http_request` in which execution mode.
 //!
 //! In replicated mode (an inter-canister call, which bypasses `inspect_message`) the canister
-//! pays for the registry-wide scans behind `/metrics` and `/expired_domains`, so only the
-//! authorized principal may call it that way. Non-replicated queries (the HTTP gateway path)
-//! stay open to anyone.
+//! pays for the call, so only the authorized principal may call it that way. Non-replicated
+//! queries (the HTTP gateway path) stay open to anyone, and serve what the timers stored
+//! rather than scanning the registry.
 //!
 //! Requires the canister WASM built with the `bench` feature (`BENCH_CANISTER_WASM_PATH`): a
 //! second instance of it acts as the calling canister via `bench_call_http_request`.

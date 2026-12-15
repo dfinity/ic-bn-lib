@@ -404,10 +404,10 @@ fn bench_measure(method: BenchMethod) -> u64 {
             let _ = with_state_mut(|state| state.fetch_next_task(now));
         }
         BenchMethod::ComputeStats => {
-            let _ = with_state(|state| state.compute_stats(now, false));
+            let _ = with_state(|state| state.compute_stats(now));
         }
         BenchMethod::DomainsNearingExpiration => {
-            let _ = with_state(|state| state.domains_nearing_expiration(now, false));
+            let _ = with_state(|state| state.domains_nearing_expiration(now));
         }
         BenchMethod::ListCertificatesPage(start_key) => {
             let input = ListCertificatesPageInput {
@@ -417,10 +417,10 @@ fn bench_measure(method: BenchMethod) -> u64 {
             let _ = with_state(|state| state.list_certificates_page(input));
         }
         BenchMethod::MetricsHttpRequest => {
-            let _ = export_metrics_as_http_response(now);
+            let _ = export_metrics_as_http_response(crate::get_time_secs());
         }
         BenchMethod::ExpiredDomainsHttpRequest => {
-            let _ = export_expiring_domains_as_http_response(now);
+            let _ = export_expiring_domains_as_http_response();
         }
         BenchMethod::ListCertificatesPageCertified(start_key, limit) => {
             let input = ListCertificatesPageInput { start_key, limit };
