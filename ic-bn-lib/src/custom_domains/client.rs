@@ -341,6 +341,14 @@ pub struct CanisterClient {
     /// `certified_floor`), as replicas may lag behind or replay older states for a while.
     #[new(default)]
     certified_download_held_back: AtomicBool,
+    /// Whether a poll with plain queries found a timestamp of the last change that differs from
+    /// the cached one and held back its download (see `change_download_due`), with no plain
+    /// download since. The first poll that may download then does so, also if it gets the
+    /// cached timestamp again (e.g. from a replica that lags behind). That download is cached
+    /// with the timestamp this poll got: a poll that finds the newer one again downloads once
+    /// more, rather than the change being missed if the pages came from the older state.
+    #[new(default)]
+    plain_download_held_back: AtomicBool,
     /// The current time for `last_download`: `Instant::now`, but for tests
     #[new(value = "Arc::new(Instant::now)")]
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
@@ -431,10 +439,10 @@ impl CanisterClient {
     /// bounds them per domain only), so one is downloaded only once `min_download_interval`
     /// passed since the caches were last filled. A change found sooner isn't lost: the caches
     /// keep the older state, which every poll compares with the canister's again, so the first
-    /// poll after that time downloads it (with certified queries, also if it gets an older
-    /// state, see `certified_download_held_back`). Forced downloads (see `refresh`) aren't held
-    /// back, nor are the first certified ones of plain registrations (see
-    /// `certified_download_due`).
+    /// poll after that time downloads it, also if it gets an older state (see
+    /// `certified_download_held_back`) or the cached timestamp again (see
+    /// `plain_download_held_back`). Forced downloads (see `refresh`) aren't held back, nor are
+    /// the first certified ones of plain registrations (see `certified_download_due`).
     fn change_download_due(&self) -> bool {
         let Some(last) = self.last_download.load_full() else {
             return true;
@@ -1149,13 +1157,17 @@ impl CanisterClient {
         let last_change = self.get_last_change_time().await?;
         let cached_timestamp = self.last_change_time.load(Ordering::SeqCst);
 
-        if last_change == cached_timestamp {
+        // A change that a poll found, but held back the download of, is downloaded once it may
+        // be, as if this poll found it (see `plain_download_held_back`)
+        if last_change == cached_timestamp && !self.plain_download_held_back.load(Ordering::SeqCst)
+        {
             return Ok(());
         }
 
-        // Left for a later poll, which finds the change again (the cached timestamp stays): as
+        // Left for a later poll (the cached timestamp stays, see `plain_download_held_back`): as
         // for an unchanged one, after the same checks
         if !self.change_download_due() {
+            self.plain_download_held_back.store(true, Ordering::SeqCst);
             return Ok(());
         }
 
@@ -1178,6 +1190,10 @@ impl CanisterClient {
         // Plain queries are used only while a recent proof allows them (see `refresh`): from the
         // start of the download to its publication
         self.ensure_plain_queries().await?;
+
+        // Not held back anymore: if this download fails, a later one waits for a poll that
+        // finds a change, as without pacing
+        self.plain_download_held_back.store(false, Ordering::SeqCst);
 
         // TODO update canister to send last change together with domains?
         let last_change = if let Some(v) = last_change {
@@ -5433,6 +5449,50 @@ mod test {
             Some(&new.root())
         );
         assert_eq!(cached_certs(&client), certs_of(&DOMAINS[..2]));
+    }
+
+    /// Same as `held_back_downloads_are_not_left_to_newer_probes`, with plain queries: a change
+    /// that a poll found, but whose download it held back, is downloaded once it may be, though
+    /// the polls then get the cached timestamp again (e.g. from replicas that lag behind). The
+    /// download is cached with the timestamp of the poll that made it, and the polls after it
+    /// download no more until they find another change.
+    #[tokio::test]
+    async fn held_back_plain_downloads_are_not_left_to_newer_probes() {
+        let mock = Mock::start().await;
+        let mut client = mock.client(Arc::new(PrefixCipher));
+        mock.metadata(Some(None));
+        authorize_plain_queries(&client);
+        let clock = virtual_clock(&mut client, PACING);
+
+        serve_plain(&mock, 500);
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 500);
+
+        // The next poll finds a change, whose download it holds back. The page of the change
+        // stays programmed for the download below.
+        advance(&clock, POLL);
+        serve_plain(&mock, 501);
+        let from = calls(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(downloads_since(&mock, "list_certificates_page", from), 0);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 500);
+
+        let mut downloads = vec![];
+        for poll in 2..=14 {
+            advance(&clock, POLL);
+            mock.reply::<u64, GetLastChangeTimeError>("get_last_change_time", Ok(500));
+            let from = calls(&mock);
+            client.refresh(false).await.unwrap();
+            if downloads_since(&mock, "list_certificates_page", from) > 0 {
+                downloads.push(poll);
+            }
+        }
+
+        // At the poll that would have downloaded it, had it found it
+        assert_eq!(downloads, [6]);
+        assert_eq!(count(&mock, "list_certificates_page"), 2);
+        assert_eq!(cached_certs(&client), [Pem(b"CERT-501KEY-501".to_vec())]);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 500);
     }
 
     /// Without pacing, every change is downloaded by the next poll
