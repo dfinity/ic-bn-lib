@@ -116,21 +116,33 @@ enum FailedValidation {
     Failed(&'static str),
 }
 
+/// Error codes of the IC that reject every call to a canister, whatever its
+/// arguments, before any of its code runs, although their reject code is
+/// `CanisterError` (as for the canister's own traps): it's stopped (IC0508) or
+/// stopping (IC0509), doesn't implement the method (IC0536) or has no code (IC0537)
+const CANISTER_WIDE_ERROR_CODES: &[&str] = &["IC0508", "IC0509", "IC0536", "IC0537"];
+
 /// Whether a recipient validation call failed in a way that every call to the
-/// canister would, whatever the recipient: the canister doesn't exist, has no code
-/// or doesn't implement the method, the system or the transport failed. Not if the
-/// canister's code ran and trapped or rejected the call, nor if its reply couldn't
-/// be decoded: the sender picks the envelope, so that can be its doing, and the
-/// canister's other recipients must not get refused for it.
-const fn fails_every_validation(e: &IcSmtpDeliveryAgentError) -> bool {
+/// canister would, whatever the recipient: the canister doesn't exist, has no code,
+/// is stopped or doesn't implement the method, the system or the transport failed.
+/// Not if the canister's code ran and trapped or rejected the call, nor if its
+/// reply couldn't be decoded: the sender picks the envelope, so that can be its
+/// doing, and the canister's other recipients must not get refused for it.
+fn fails_every_validation(e: &IcSmtpDeliveryAgentError) -> bool {
     match e {
         IcSmtpDeliveryAgentError::Agent(
             AgentError::CertifiedReject { reject, .. }
             | AgentError::UncertifiedReject { reject, .. },
-        ) => !matches!(
-            reject.reject_code,
-            RejectCode::CanisterReject | RejectCode::CanisterError
-        ),
+        ) => {
+            reject
+                .error_code
+                .as_deref()
+                .is_some_and(|x| CANISTER_WIDE_ERROR_CODES.contains(&x))
+                || !matches!(
+                    reject.reject_code,
+                    RejectCode::CanisterReject | RejectCode::CanisterError
+                )
+        }
 
         // Encoding or decoding the request or the reply
         IcSmtpDeliveryAgentError::Agent(AgentError::CandidError(_))
@@ -2024,10 +2036,10 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
 
         // The capabilities are looked up meanwhile, ahead of the delivery, if they
         // aren't known. That has a deadline of its own, and is only waited for if
-        // the validation call succeeds.
+        // the canister accepts the recipient: it's given up otherwise.
         let res = match select(pin!(validation), pin!(self.capabilities(dest.smtp))).await {
             Either::Left((res, capabilities)) => {
-                if res.is_ok() {
+                if matches!(res, Ok(SmtpResponse::Ok(_))) {
                     capabilities.await;
                 }
                 res
@@ -5470,6 +5482,10 @@ mod tests {
         FailValidation,
         /// The recipient validation query is rejected with the code
         RejectValidation(RejectCode),
+        /// The same, with the IC error code
+        RejectValidationWith(RejectCode, &'static str),
+        /// The recipient validation query is answered with an SMTP error of the code
+        RefuseValidation(u64),
         /// The reply to the recipient validation query can't be decoded
         UndecodableValidation,
         /// It doesn't implement the SMTP protocol
@@ -5609,13 +5625,25 @@ mod tests {
                             operation: None,
                         }),
                     ),
+                    Behaviour::RejectValidationWith(reject_code, error_code) => Err(
+                        IcSmtpDeliveryAgentError::Agent(AgentError::UncertifiedReject {
+                            reject: RejectResponse {
+                                reject_code,
+                                reject_message: "rejected".into(),
+                                error_code: Some(error_code.into()),
+                            },
+                            operation: None,
+                        }),
+                    ),
+                    Behaviour::RefuseValidation(code) => refuse(code),
                     Behaviour::UndecodableValidation => Err(IcSmtpDeliveryAgentError::Other(
                         anyhow::anyhow!("unable to decode SMTP response"),
                     )),
                     Behaviour::NoSmtp => Err(IcSmtpDeliveryAgentError::Agent(
                         AgentError::UncertifiedReject {
                             reject: RejectResponse {
-                                reject_code: RejectCode::DestinationInvalid,
+                                // As the IC rejects it
+                                reject_code: RejectCode::CanisterError,
                                 reject_message: "method does not exist".into(),
                                 error_code: Some("IC0536".into()),
                             },
@@ -6195,7 +6223,8 @@ mod tests {
     /// A validation call that the canister's own code rejected (a trap, an explicit
     /// reject) or whose reply couldn't be decoded can be the doing of the recipient
     /// that the sender picked: the failure isn't kept, the canister's other
-    /// recipients are still validated. What fails any call to the canister is kept.
+    /// recipients are still validated. What fails any call to the canister is kept,
+    /// also when its reject code is that of the canister's own traps.
     #[tokio::test]
     async fn test_request_dependent_validation_failures_are_not_kept() {
         let canisters = Arc::new(Canisters::default());
@@ -6225,6 +6254,33 @@ mod tests {
                 true,
             ),
             (6, Behaviour::FailValidation, true),
+            // Trapped, rejected explicitly
+            (
+                7,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0503"),
+                false,
+            ),
+            (
+                8,
+                Behaviour::RejectValidationWith(RejectCode::CanisterReject, "IC0406"),
+                false,
+            ),
+            // No Wasm module, stopped, stopping
+            (
+                9,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0537"),
+                true,
+            ),
+            (
+                10,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0508"),
+                true,
+            ),
+            (
+                11,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0509"),
+                true,
+            ),
         ] {
             canisters.set(canister(i), behaviour);
             let before = Canisters::count(&canisters.validations);
@@ -6292,6 +6348,43 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(elapsed, SLOW_VALIDATION);
         assert_eq!(Canisters::count(&canisters.capability_lookups), lookups);
+    }
+
+    /// A recipient that the canister refuses gets its reply right away, without
+    /// waiting for the capability lookup made along with the validation call: it's
+    /// given up, and so isn't kept as a failed one
+    #[tokio::test(start_paused = true)]
+    async fn test_refused_recipient_doesnt_wait_for_capabilities() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let from = email!("jane@doe.com");
+
+        for (i, code) in [(1, 550), (2, 554), (3, 450)] {
+            canisters.set(canister(i), Behaviour::RefuseValidation(code));
+            canisters.hang_capabilities(canister(i));
+            canisters.slow_validations.lock().unwrap().push(canister(i));
+
+            let start = tokio::time::Instant::now();
+            let rcpt = email!(&format!("a@{}.icp0.io", canister(i)));
+            let res = agent.resolve_recipient(&from, &rcpt).await;
+            assert_eq!(start.elapsed(), SLOW_VALIDATION, "{code}");
+            match code {
+                550 => assert!(
+                    matches!(res, Err(RecipientResolveError::UnknownRecipient)),
+                    "{res:?}"
+                ),
+                554 => assert!(
+                    matches!(res, Err(RecipientResolveError::Permanent(_))),
+                    "{res:?}"
+                ),
+                _ => assert!(
+                    matches!(res, Err(RecipientResolveError::Temporary(_))),
+                    "{res:?}"
+                ),
+            }
+            assert!(!agent.failed_capabilities.contains_key(&canister(i)));
+        }
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 3);
     }
 
     /// Capabilities that couldn't be looked up (the lookup failed, or took longer
