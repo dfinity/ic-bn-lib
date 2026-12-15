@@ -4640,6 +4640,27 @@ responses:
                 "{regex} {values:?}"
             );
         }
+
+        // With a cookie that isn't visible ASCII, the joined value counts only for the rules
+        // that block too, in either order
+        let crumbs: [&[&[u8]]; 2] = [&[b"session=abc", b"x=\xff"], &[b"x=\xff", b"session=abc"]];
+        for values in crumbs {
+            let req = request_with_headers(repeated_headers("cookie", values));
+            let decide = |rules: &str| {
+                parse_ruleset(rules.as_bytes())
+                    .unwrap()
+                    .evaluate_request(&req)
+            };
+
+            for regex in [".+", "(^|; )session=abc(;|$)"] {
+                assert_eq!(decide(&exemption(regex)), BLOCKED, "{regex} {values:?}");
+                assert_eq!(decide(&block(regex)), BLOCKED, "{regex} {values:?}");
+            }
+
+            // Matched only by the joined value, decoded lossily
+            let regex = "^(session=abc; x=.|x=.; session=abc)$";
+            assert_eq!(decide(&block(regex)), BLOCKED, "{values:?}");
+        }
     }
 
     #[test]
