@@ -225,7 +225,8 @@ pub struct SmtpServerCli {
     /// limits. The others are kept for quick lookups, however many networks the
     /// slow ones come from, and a lookup that gets slow when there are that many
     /// slow ones already is given up. At least 1 and at most the global limit.
-    /// By default three quarters of the global one.
+    /// By default three quarters of the global one, rounded down (a global limit
+    /// over 1 always keeps at least one for quick lookups).
     #[clap(env, long)]
     pub smtp_server_verify_dkim_max_slow_lookups: Option<usize>,
 
@@ -1053,7 +1054,7 @@ mod test {
         assert_eq!(cli.smtp_server_verify_dkim_max_prefix_lookups, None);
         assert_eq!(cli.smtp_server_verify_dkim_max_slow_lookups, None);
         let cfg = SessionConfig::try_from(&cli).unwrap();
-        assert_eq!(cfg.verify_dkim_prefix_lookups.permits, 64);
+        assert_eq!(cfg.verify_dkim_lookups.max_per_prefix(), 64);
         assert_eq!(cfg.verify_dkim_lookups.slots(), 256);
         assert_eq!(cfg.verify_dkim_lookups.max_slow(), 192);
 
@@ -1065,8 +1066,20 @@ mod test {
             "20",
         ]))
         .unwrap();
-        assert_eq!(cfg.verify_dkim_prefix_lookups.permits, 20);
+        assert_eq!(cfg.verify_dkim_lookups.max_per_prefix(), 20);
         assert_eq!(cfg.verify_dkim_lookups.max_slow(), 30);
+
+        // At least one slot is kept for quick lookups, however few there are
+        for (max, max_slow) in [("2", 1), ("3", 2), ("4", 3), ("5", 3)] {
+            let cfg = SessionConfig::try_from(&args(&[
+                "--smtp-server-verify-dkim-max-lookups",
+                max,
+                "--smtp-server-verify-dkim-max-client-lookups",
+                "1",
+            ]))
+            .unwrap();
+            assert_eq!(cfg.verify_dkim_lookups.max_slow(), max_slow, "{max}");
+        }
 
         let cfg = SessionConfig::try_from(&args(&[
             "--smtp-server-verify-dkim-max-prefix-lookups",
@@ -1075,7 +1088,7 @@ mod test {
             "256",
         ]))
         .unwrap();
-        assert_eq!(cfg.verify_dkim_prefix_lookups.permits, 100);
+        assert_eq!(cfg.verify_dkim_lookups.max_per_prefix(), 100);
         assert_eq!(cfg.verify_dkim_network_lookups.permits, 32);
         assert_eq!(cfg.verify_dkim_lookups.slots(), 256);
         assert_eq!(cfg.verify_dkim_lookups.max_slow(), 256);

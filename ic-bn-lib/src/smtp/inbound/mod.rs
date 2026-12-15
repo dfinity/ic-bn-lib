@@ -74,9 +74,10 @@ pub(crate) fn default_prefix_lookups(max: usize, max_per_network: usize) -> usiz
 }
 
 /// How many of the `max` DKIM lookup slots slow lookups may hold by default:
-/// three quarters, the rest is kept for the quick ones
+/// three quarters, the rest (a quarter, rounded up) is kept for the quick ones.
+/// All of them only if there's just one.
 pub(crate) const fn default_slow_lookups(max: usize) -> usize {
-    max - max / 4
+    if max > 1 { max - max.div_ceil(4) } else { max }
 }
 
 /// Error that leads to session termination.
@@ -200,12 +201,11 @@ pub struct SessionConfig {
     /// config. The DNS lookups are made without a permit.
     verify_dkim_permits: Arc<Semaphore>,
     /// Limits on how many DKIM lookups are in flight at once: by all sessions sharing
-    /// this config (and how many of those slow ones may hold), by those of each
-    /// IPv6 /32, by those of each network (IPv4 /24 or IPv6 /48) and by those of
+    /// this config (and how many of those slow ones and those of each IPv6 /32 may
+    /// hold), by those of each network (IPv4 /24 or IPv6 /48) and by those of
     /// each client (IPv4 address or IPv6 /64).
     /// The sender picks the names, so it decides how long they take.
     pub(crate) verify_dkim_lookups: Arc<LookupSlots>,
-    pub(crate) verify_dkim_prefix_lookups: Arc<KeyedPermits<IpAddr>>,
     pub(crate) verify_dkim_network_lookups: Arc<KeyedPermits<IpAddr>>,
     pub(crate) verify_dkim_client_lookups: Arc<KeyedPermits<IpAddr>>,
     pub greeting_delay: Option<Duration>,
@@ -266,11 +266,12 @@ impl SessionConfig {
             verify_dkim_permits: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |x| x.get()),
             )),
-            verify_dkim_lookups: Arc::new(LookupSlots::new(256)),
-            verify_dkim_prefix_lookups: Arc::new(KeyedPermits::new(default_prefix_lookups(
-                256,
-                default_network_lookups(256, 8),
-            ))),
+            verify_dkim_lookups: Arc::new(
+                LookupSlots::new(256).with_max_per_prefix(default_prefix_lookups(
+                    256,
+                    default_network_lookups(256, 8),
+                )),
+            ),
             verify_dkim_network_lookups: Arc::new(KeyedPermits::new(default_network_lookups(
                 256, 8,
             ))),
@@ -330,11 +331,9 @@ impl SessionConfig {
         max_per_network: usize,
         max_per_client: usize,
     ) {
-        self.verify_dkim_lookups = Arc::new(LookupSlots::new(max));
-        self.verify_dkim_prefix_lookups = Arc::new(KeyedPermits::new(default_prefix_lookups(
-            max,
-            max_per_network,
-        )));
+        self.verify_dkim_lookups = Arc::new(
+            LookupSlots::new(max).with_max_per_prefix(default_prefix_lookups(max, max_per_network)),
+        );
         self.verify_dkim_network_lookups = Arc::new(KeyedPermits::new(max_per_network));
         self.verify_dkim_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
     }
@@ -344,21 +343,32 @@ impl SessionConfig {
     /// as many as a network if that's more). Its holder has tens of thousands of /48s,
     /// so this keeps it from taking all of them. IPv4 networks aren't grouped further.
     /// It should be at least the limit of a network and lower than the global one.
+    ///
+    /// It's a share of the global slots: the lookups that wait for one hold none
+    /// of it, and when one of the /32's frees up, its networks get their turns the
+    /// same way as for the global ones.
     pub fn set_verify_dkim_prefix_lookups(&mut self, max_per_prefix: usize) {
-        self.verify_dkim_prefix_lookups = Arc::new(KeyedPermits::new(max_per_prefix));
+        let slots = &self.verify_dkim_lookups;
+        self.verify_dkim_lookups = Arc::new(
+            LookupSlots::new(slots.slots())
+                .with_max_slow(slots.max_slow())
+                .with_max_per_prefix(max_per_prefix),
+        );
     }
 
     /// Sets how many of the global DKIM lookup slots may be held by slow lookups
-    /// (by default three quarters of them): the ones that take longer than a quarter
-    /// of the lookup time limit, and all of those of a network that had such a
-    /// lookup in the last 12 lookup time limits. The others are kept for quick
-    /// lookups, however many networks the slow ones come from. A lookup that gets
-    /// slow when that many slots are held by slow ones already is given up.
+    /// (by default three quarters of them, rounded down): the ones that take longer
+    /// than a quarter of the lookup time limit, and all of those of a network that
+    /// had such a lookup in the last 12 lookup time limits. The others are kept for
+    /// quick lookups, however many networks the slow ones come from. A lookup that
+    /// gets slow when that many slots are held by slow ones already is given up.
     pub fn set_verify_dkim_slow_lookups(&mut self, max_slow: usize) {
-        self.verify_dkim_lookups = Arc::new(LookupSlots::with_max_slow(
-            self.verify_dkim_lookups.slots(),
-            max_slow,
-        ));
+        let slots = &self.verify_dkim_lookups;
+        self.verify_dkim_lookups = Arc::new(
+            LookupSlots::new(slots.slots())
+                .with_max_slow(max_slow)
+                .with_max_per_prefix(slots.max_per_prefix()),
+        );
     }
 
     /// How long a single DKIM lookup may take, see `verify_dkim_lookup_timeout`

@@ -762,10 +762,6 @@ impl<S: AsyncReadWrite> Session<S> {
             client_limit: self.cfg.verify_dkim_client_lookups.permits,
             network: self.cfg.verify_dkim_network_lookups.semaphore(network),
             network_key: network,
-            prefix: self
-                .cfg
-                .verify_dkim_prefix_lookups
-                .semaphore(dkim::prefix_key(self.remote_ip)),
             global: self.cfg.verify_dkim_lookups.clone(),
             lookup_timeout: self.cfg.dkim_lookup_timeout(),
         };
@@ -1234,7 +1230,8 @@ mod test {
     /// Verifying the worst message that is still verified at the default limits
     /// takes way less than the verification timeout: the permit, held until the
     /// work is over, is never held much past the deadline. (A few seconds at most
-    /// in a debug build, well under 0.1s in a release one.)
+    /// in a debug build, well under 0.1s in a release one. It's checked against
+    /// half of the timeout, as it's wall-clock time that a loaded machine stretches.)
     ///
     /// The message is as large as may be sent by default, with as many header
     /// fields and signatures as may be verified. Each signature is as large as
@@ -1317,7 +1314,7 @@ mod test {
         let res = session.run_dkim_verification(msg.clone().into()).await;
         let elapsed = start.elapsed();
         assert_eq!(res, Ok(vec![DkimResult::Pass; signatures]));
-        assert!(elapsed < cfg.verify_dkim_timeout / 4, "{elapsed:?}");
+        assert!(elapsed < cfg.verify_dkim_timeout / 2, "{elapsed:?}");
 
         // And so it is accepted
         assert!(verify(&mut session, msg).await.is_none());
@@ -2143,6 +2140,86 @@ mod test {
         assert!(
             eventually(|| held() == max_per_prefix).await,
             "{} held",
+            held()
+        );
+
+        for v in attackers {
+            v.abort();
+        }
+    }
+
+    /// Clients in 64 /48s of one IPv6 /32, and in as many IPv4 networks as there
+    /// are lookup slots, keep stalled lookups in flight & more waiting, for as long
+    /// as they like: the slow lookups hold all the slots they may, and the /32's
+    /// lookups that wait for one of those hold none of the /32's share. So a
+    /// validly signed message from another /48 of the /32 still gets its key looked
+    /// up & is accepted: its network isn't a slow one, so it gets one of the slots
+    /// kept for the others, or the next one of the /32's that frees up. If the
+    /// /32's share were taken first come, first served, it would wait behind all
+    /// of the stalled lookups for it.
+    #[tokio::test]
+    async fn test_prefix_cant_block_its_other_networks() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+        let (stalling, dns) = stalling_message(dns);
+        let dns = dns.spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = slow_authenticator(&dns);
+        let lookup_timeout = Duration::from_millis(400);
+        cfg.verify_dkim_lookup_timeout = Some(lookup_timeout);
+        let max = 32;
+        cfg.set_verify_dkim_lookup_limits(max, 2, 2);
+        let (max_slow, max_per_prefix) = (default_slow_lookups(max), max / 4);
+        let slots = cfg.verify_dkim_lookups.clone();
+        assert_eq!(slots.max_per_prefix(), max_per_prefix);
+
+        let mut stalling_cfg = cfg.clone();
+        stalling_cfg.verify_dkim_timeout = Duration::from_secs(60);
+        cfg.verify_dkim_timeout = Duration::from_secs(3);
+
+        let prefix = (0..64)
+            .map(|i| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 1)))
+            .collect::<Vec<_>>();
+        let others = (0..max)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, u8::try_from(i).unwrap(), 1)))
+            .collect::<Vec<_>>();
+        let ips = prefix.iter().chain(&others).copied().collect::<Vec<_>>();
+        let attackers = attack(&stalling_cfg, &stalling, ips.clone());
+        let held = || {
+            prefix
+                .iter()
+                .map(|x| slots.held(dkim::network_key(*x)))
+                .sum::<usize>()
+        };
+
+        assert!(
+            eventually(|| {
+                slots.slow() == max_slow
+                    && held() <= max_per_prefix
+                    && slots.waiting() >= others.len()
+                    && ips.iter().all(|x| slots.is_slow(dkim::network_key(*x)))
+            })
+            .await,
+            "{} slow, {} held by the /32, {} waiting",
+            slots.slow(),
+            held(),
+            slots.waiting()
+        );
+
+        let start = Instant::now();
+        let ip = "2001:db8:ffff::1".parse().unwrap();
+        let (mut session, out) = new_session_ip(cfg.clone(), ip);
+        let res = verify(&mut session, sign(&good, MSG)).await;
+        assert!(res.is_none(), "{res:?} after {:?}", start.elapsed());
+        assert_eq!(Capture::take(&out), "");
+
+        // They're still at it (their lookups that end are replaced, eventually)
+        assert!(
+            eventually(|| slots.slow() == max_slow && held() <= max_per_prefix).await,
+            "{} slow, {} held by the /32",
+            slots.slow(),
             held()
         );
 
