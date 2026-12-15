@@ -47,8 +47,9 @@ const MAX_FAILURE_REASON_LEN: u64 = 512;
 /// runs out and for building the reply.
 const QUERY_BUDGET: u64 = 3_000_000_000;
 
-/// Ceiling on the instructions of what `http_request` runs for `/metrics` or `/expired_domains`,
-/// at any size of the registry: anyone may query them, so they don't scan it
+/// Ceiling on the instructions of `http_request` for `/metrics` or `/expired_domains`, with the
+/// decoding of its argument and the encoding of its reply, at any size of the registry: anyone
+/// may query them, so they don't scan it
 const HTTP_REQUEST_BUDGET: u64 = 20_000_000;
 
 /// Domain counts to sample. Kept well below `MAX_STORED_DOMAINS` (1_000_000) so the run stays
