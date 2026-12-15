@@ -3555,7 +3555,10 @@ mod test {
         let mock = Mock::start().await;
         let canister = FakeCanister::new(DOMAINS, 500);
         let mut client = certified_client(&mock, &canister).await;
-        client.not_ready_rearm_after = Duration::from_millis(300);
+        // Long enough that asking the canister to set its timers and the next poll (with the
+        // verification of its certificates) always fit into it, also on slow CI runners
+        client.not_ready_rearm_after = Duration::from_secs(2);
+        let longer = client.not_ready_rearm_after + Duration::from_millis(100);
 
         // Answers `NotReady` with `certificate` to every attempt of a poll
         let not_ready = |mock: &Mock, certificate: &[u8]| {
@@ -3580,7 +3583,7 @@ mod test {
         for certificate in [b"forged".to_vec(), canister.certificate()] {
             not_ready(&mock, &certificate);
             assert!(client.get_certified_state().await.is_err());
-            sleep(Duration::from_millis(350)).await;
+            sleep(longer).await;
             not_ready(&mock, &certificate);
             assert!(client.get_certified_state().await.is_err());
             assert_eq!(rearms(&mock), 0);
@@ -3592,7 +3595,7 @@ mod test {
         assert_eq!(rearms(&mock), 0);
 
         // Not ready for long: the canister is asked to set its timers again
-        sleep(Duration::from_millis(350)).await;
+        sleep(longer).await;
         not_ready(&mock, &building());
         mock.reply::<(), RearmTimersError>("rearm_timers", Ok(()));
         assert!(client.get_certified_state().await.is_err());
@@ -3606,13 +3609,13 @@ mod test {
         // A verified state ends it: it takes as long again
         mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
         client.get_certified_state().await.unwrap();
-        sleep(Duration::from_millis(350)).await;
+        sleep(longer).await;
         not_ready(&mock, &building());
         assert!(client.get_certified_state().await.is_err());
         assert_eq!(rearms(&mock), 1);
 
         // Other errors don't count
-        sleep(Duration::from_millis(350)).await;
+        sleep(longer).await;
         for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
             mock.reply::<CertifiedListingState, _>(
                 "get_certified_listing_state",
