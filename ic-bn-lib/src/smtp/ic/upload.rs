@@ -51,16 +51,22 @@ pub struct IcSmtpUploadConfig {
     pub canister_concurrency: usize,
     /// Max chunk uploads in flight, or waiting for the canister's and the global
     /// permits, for one SMTP client (an IPv4 address or an IPv6 /64), across all
-    /// of its sessions and destinations. A client can pick as many destinations
-    /// as it likes, so this must be lower than `global_concurrency` for other
-    /// clients to always get their share.
+    /// of its sessions and destinations. It gets as many single-shot requests of
+    /// the largest size, too. A client can pick as many destinations as it likes,
+    /// so this must be lower than `global_concurrency` for other clients to always
+    /// get their share.
     pub client_concurrency: usize,
-    /// For how long a canister that let an upload call (chunk, abort) run into
-    /// `call_timeout` is refused chunked uploads, and sent no aborts. Otherwise
-    /// canisters that stall could keep the upload capacity busy, one full-length
-    /// call after another. Zero disables it.
+    /// For how long a canister is refused deliveries, and sent no aborts, once it
+    /// let a delivery call (single-shot, chunk, abort) run into `call_timeout`, or
+    /// its calls wasted as much time: whatever a single-shot request, a chunk (all
+    /// of its attempts together) or an abort took beyond half of `call_timeout`,
+    /// however it ended. Wasted time drains by `call_timeout` per `stall_penalty`.
+    /// Otherwise canisters that stall could keep the shared capacity busy, one
+    /// (nearly) full-length call after another. Zero disables it.
     pub stall_penalty: Duration,
     /// Retries for one chunk that failed. Chunks are idempotent so retrying is safe.
+    /// The attempts share one `call_timeout`, and a retry is made only while they
+    /// took less than half of it.
     pub chunk_retries: usize,
     /// Timeout for a single upload call (chunk, commit, status, abort).
     /// Should be well below `delivery_timeout` so that a destination that doesn't

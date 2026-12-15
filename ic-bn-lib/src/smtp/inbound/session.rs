@@ -720,20 +720,27 @@ impl<S: AsyncReadWrite> Session<S> {
     ///
     /// The DNS lookups are of names from the message, so the sender decides how
     /// long they take: they are made first, by the session itself, within limits
-    /// of their own (globally & per client). Then the parsing & verifying, which
-    /// hash the message, run on a blocking thread (the async workers may be shared
-    /// with other services, e.g. HTTP) with the lookup results only. The permits
-    /// limit how many of those run at once, they are never held while waiting on
-    /// the network. The whole thing has a deadline that also respects the session
-    /// TTL.
+    /// of their own (globally, per network & per client, and in time). Then the
+    /// parsing & verifying, which hash the message, run on a blocking thread (the
+    /// async workers may be shared with other services, e.g. HTTP) with the lookup
+    /// results only. The permits limit how many of those run at once, they are never
+    /// held while waiting on the network. The whole thing has a deadline that also
+    /// respects the session TTL.
     async fn run_dkim_verification(&self, body: Bytes) -> Result<Vec<DkimResult>, &'static str> {
         let permits = self.cfg.verify_dkim_permits.clone();
         let authenticator = self.cfg.authenticator.clone();
-        let lookup_slots = self.cfg.verify_dkim_lookups.clone();
-        let client_lookup_slots = self
-            .cfg
-            .verify_dkim_client_lookups
-            .semaphore(client_key(self.remote_ip));
+        let network = dkim::network_key(self.remote_ip);
+        let limits = dkim::LookupLimits {
+            client: self
+                .cfg
+                .verify_dkim_client_lookups
+                .semaphore(client_key(self.remote_ip)),
+            client_limit: self.cfg.verify_dkim_client_lookups.permits,
+            network: self.cfg.verify_dkim_network_lookups.semaphore(network),
+            network_key: network,
+            global: self.cfg.verify_dkim_lookups.clone(),
+            lookup_timeout: self.cfg.dkim_lookup_timeout(),
+        };
 
         // One deadline for everything: waiting for the permits, the lookups, parsing & verifying
         let timeout = self.cfg.verify_dkim_timeout.min(self.ttl_left());
@@ -742,7 +749,6 @@ impl<S: AsyncReadWrite> Session<S> {
             .checked_add(timeout)
             // Only an absurd timeout would overflow, a day is as good as forever then
             .unwrap_or_else(|| now + Duration::from_secs(86400));
-        let client_lookups = self.cfg.verify_dkim_client_lookups.permits;
 
         timeout_at(deadline, async move {
             let lookups = run_with_permit(&permits, {
@@ -758,15 +764,7 @@ impl<S: AsyncReadWrite> Session<S> {
             let left = deadline.saturating_duration_since(now);
             let lookups_deadline = now + (left - left / 3);
 
-            let records = dkim::prefetch(
-                &authenticator,
-                lookups,
-                &client_lookup_slots,
-                client_lookups,
-                &lookup_slots,
-                lookups_deadline,
-            )
-            .await;
+            let records = dkim::prefetch(&authenticator, lookups, &limits, lookups_deadline).await;
 
             run_with_permit(&permits, move || {
                 dkim::verify(&authenticator, &body, &records)
@@ -1637,6 +1635,186 @@ mod test {
         }
     }
 
+    /// Waits until `f` is true, for at most 5s
+    async fn eventually(f: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while !f() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// A sender with many /64s of one /48 and several dozen unrelated clients (each
+    /// an IPv4 address of a /24 of its own) keep all the lookup slots taken with
+    /// stalled lookups, with many more of them waiting, for as long as they like.
+    /// The /48 has no more than its network's share of them, and a validly signed
+    /// message from yet another client still gets its key looked up & is accepted
+    /// in time: its network holds no slot, so it gets the next one that frees up,
+    /// and that's soon since none is held for longer than the lookup time limit.
+    #[tokio::test]
+    async fn test_many_clients_cant_starve_others_of_lookup_slots() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let mut dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+
+        // None of these lookups gets an answer
+        let mut stalling = MSG.to_string();
+        for i in 0..8 {
+            let (signer, _) = dkim_key("example.net", &format!("s{i}"));
+            dns = dns.answer(
+                &format!("s{i}._domainkey.example.net"),
+                RecordType::TXT,
+                dns::Answer::Drop,
+            );
+            stalling = sign(&signer, &stalling);
+        }
+        let dns = dns.spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        // Only the lookup time limit ends the stalled lookups
+        cfg.authenticator = slow_authenticator(&dns);
+        let lookup_timeout = Duration::from_millis(400);
+        cfg.verify_dkim_lookup_timeout = Some(lookup_timeout);
+        let (max, max_per_network, max_per_client) = (32, 16, 8);
+        cfg.set_verify_dkim_lookup_limits(max, max_per_network, max_per_client);
+        let slots = cfg.verify_dkim_lookups.clone();
+
+        // The same slots: the stalling messages are still waiting for theirs when
+        // the good one's deadline (2s for the lookups) is long past
+        let mut stalling_cfg = cfg.clone();
+        stalling_cfg.verify_dkim_timeout = Duration::from_secs(60);
+        cfg.verify_dkim_timeout = Duration::from_secs(3);
+
+        // Each session sends the stalling message over & over
+        let attack = |ip: String| {
+            let (mut session, _) = new_session_ip(stalling_cfg.clone(), ip.parse().unwrap());
+            let msg = stalling.clone();
+            tokio::spawn(async move {
+                loop {
+                    verify(&mut session, msg.clone()).await;
+                }
+            })
+        };
+
+        // Many /64s of one /48: it takes no more than its share
+        let mut attackers = (0..64)
+            .map(|i| attack(format!("2001:db8:1:{i:x}::1")))
+            .collect::<Vec<_>>();
+        let network = dkim::network_key("2001:db8:1::1".parse().unwrap());
+        assert!(
+            eventually(|| {
+                let held = slots.held(network);
+                held == max_per_network && slots.available_permits() == max - held
+            })
+            .await
+        );
+
+        // Unrelated clients take all of the others & queue up for more. First come,
+        // first served, a lookup would wait behind them for more than the 2s it has:
+        // each of the stalled ones holds its slot for 400ms.
+        attackers.extend((0..32).map(|i| attack(format!("10.0.{i}.1"))));
+        assert!(
+            eventually(|| {
+                let waiting = u32::try_from(slots.waiting() / max).unwrap();
+                waiting * lookup_timeout > Duration::from_secs(2) && slots.available_permits() == 0
+            })
+            .await
+        );
+        assert!(slots.held(network) <= max_per_network);
+
+        let start = Instant::now();
+        let (mut session, out) = new_session_ip(cfg.clone(), "192.0.2.1".parse().unwrap());
+        let res = verify(&mut session, sign(&good, MSG)).await;
+        assert!(res.is_none(), "{res:?} after {:?}", start.elapsed());
+        assert_eq!(Capture::take(&out), "");
+        assert!(
+            start.elapsed() < lookup_timeout * 3,
+            "{:?}",
+            start.elapsed()
+        );
+
+        // They're still at it
+        assert_eq!(slots.available_permits(), 0);
+        assert!(slots.held(network) <= max_per_network);
+
+        for v in attackers {
+            v.abort();
+        }
+    }
+
+    /// A lookup holds its global slot no longer than the lookup time limit,
+    /// even with plenty of time left until the deadline
+    #[tokio::test]
+    async fn test_lookup_time_limit() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let (slow, _) = dkim_key("example.net", "slow");
+        let dns = dns::FakeDns::new()
+            .txt("good._domainkey.example.com", &good_key)
+            .answer(
+                "slow._domainkey.example.net",
+                RecordType::TXT,
+                dns::Answer::Drop,
+            )
+            .spawn()
+            .await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = slow_authenticator(&dns);
+        // Way more than the lookup time limit
+        cfg.verify_dkim_timeout = Duration::from_secs(30);
+        cfg.verify_dkim_lookup_timeout = Some(Duration::from_millis(200));
+        let slots = cfg.verify_dkim_lookups.clone();
+        let (mut session, out) = new_session(cfg.clone());
+        let msg = sign(&slow, &sign(&good, MSG));
+
+        let start = Instant::now();
+        let verification = tokio::spawn({
+            let msg = msg.clone();
+            async move { (verify(&mut session, msg).await, out) }
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(slots.available_permits(), 255);
+
+        // The good signature passes, the other one is a temporary error
+        let (res, out) = verification.await.unwrap();
+        assert!(res.is_none(), "{res:?}");
+        assert_eq!(Capture::take(&out), "");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(slots.available_permits(), 256);
+
+        cfg.verify_dkim_strict = true;
+        let (mut session, out) = new_session(cfg);
+        let res = verify(&mut session, msg).await;
+        assert!(
+            matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.ends_with("not looked up in time")),
+            "{res:?}"
+        );
+        assert_eq!(
+            Capture::take(&out),
+            "451 4.7.20 DKIM validation temporary failure.\r\n"
+        );
+    }
+
+    /// The lookup time limit is a sixth of the DKIM timeout by default, at most 5s
+    #[test]
+    fn test_lookup_time_limit_default() {
+        let mut cfg = verify_config();
+        assert_eq!(cfg.dkim_lookup_timeout(), Duration::from_secs(5));
+        cfg.verify_dkim_timeout = Duration::from_secs(12);
+        assert_eq!(cfg.dkim_lookup_timeout(), Duration::from_secs(2));
+        cfg.verify_dkim_lookup_timeout = Some(Duration::from_secs(3));
+        assert_eq!(cfg.dkim_lookup_timeout(), Duration::from_secs(3));
+    }
+
     /// Waiting for a lookup slot counts against the verification deadline, and
     /// leaves time for verifying: lookups not made are temporary failures
     #[tokio::test]
@@ -1654,8 +1832,7 @@ mod test {
         cfg.set_verify_dkim_lookups(1, 1);
         let _slot = cfg
             .verify_dkim_lookups
-            .clone()
-            .acquire_owned()
+            .acquire("10.0.0.1".parse().unwrap())
             .await
             .unwrap();
         let (mut session, out) = new_session(cfg);
