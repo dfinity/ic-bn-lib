@@ -122,6 +122,7 @@ async fn live_client(env: &mut TestEnv, identity: impl Identity + 'static) -> Ca
         0,
         None,
     )
+    .with_min_download_interval(Duration::ZERO)
 }
 
 /// Registers a domain with a certificate through the client, as workers do

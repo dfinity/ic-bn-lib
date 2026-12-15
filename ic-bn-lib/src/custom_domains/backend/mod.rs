@@ -95,15 +95,18 @@ pub async fn setup(
         agent
     };
 
-    let repository = Arc::new(CanisterClient::new(
-        agent,
-        cli.custom_domains_canister_id,
-        cipher,
-        cli.custom_domains_canister_poll_interval,
-        cli.custom_domains_canister_refresh_interval,
-        0,
-        None,
-    ));
+    let repository = Arc::new(
+        CanisterClient::new(
+            agent,
+            cli.custom_domains_canister_id,
+            cipher,
+            cli.custom_domains_canister_poll_interval,
+            cli.custom_domains_canister_refresh_interval,
+            0,
+            None,
+        )
+        .with_min_download_interval(cli.custom_domains_canister_min_download_interval),
+    );
 
     let acme_client = {
         let creds = fs::read(&cli.custom_domains_acme_account)
@@ -231,6 +234,7 @@ mod test {
             custom_domains_canister_id: principal!("rrkah-fqaaa-aaaaa-aaaaq-cai"),
             custom_domains_canister_poll_interval: Duration::from_secs(5),
             custom_domains_canister_refresh_interval: Duration::from_secs(300),
+            custom_domains_canister_min_download_interval: Duration::from_secs(30),
             custom_domains_cloudflare_url: Url::parse("http://127.0.0.1:1/").unwrap(),
             custom_domains_cloudflare_token: "token".to_string(),
             custom_domains_encryption_key: encryption_key.to_string(),
