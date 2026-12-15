@@ -261,6 +261,10 @@ pub struct CanisterClient {
     /// existed, though the mode is the same again at the end.
     #[new(default)]
     read_mode_changes: AtomicU64,
+    /// Number of successful checks of the canister's metadata (see `check_read_mode`),
+    /// including those that kept the mode: a check that fails leaves the mode to a newer one
+    #[new(default)]
+    metadata_decisions: AtomicU64,
     /// Serializes the transitions of the read mode, so that concurrent callers apply them in
     /// order: a metadata check's replay checks, the timestamps they update and the mode it
     /// selects; a data certificate's replay check and record; the final check and publication
@@ -343,11 +347,8 @@ impl CanisterClient {
         // The metadata is checked again on every full refresh: the canister may have been
         // upgraded to serve certified queries, or downgraded to a version that doesn't, whose
         // certified data (kept across upgrades) still certifies the registrations of before
-        //
-        // `read_mode_changes` is taken with the mode: before it, as `set_read_mode` counts a
-        // change before making it
-        let changes = self.read_mode_changes();
-        let (mode, changes) = match self.read_mode() {
+        let (mode, changes) = self.read_mode_and_changes();
+        let (mode, changes) = match mode {
             ReadMode::Certified if !force => (ReadMode::Certified, changes),
             // Plain queries only while the proof that allowed them is recent
             ReadMode::PlainQueries if !force && !self.plain_queries_expired() => {
@@ -367,9 +368,9 @@ impl CanisterClient {
                     // its metadata again (only its certified absence allows plain queries).
                     // Unless another caller changed the mode meanwhile, on a newer answer (e.g.
                     // such an absence), as one transition.
-                    let _transition = self.transition();
+                    let transition = self.transition();
                     if self.read_mode_changes() == changes {
-                        self.set_read_mode(ReadMode::Unknown);
+                        self.set_read_mode(&transition, ReadMode::Unknown);
                     }
                 }
                 result
@@ -444,13 +445,24 @@ impl CanisterClient {
         self.read_mode.load(Ordering::SeqCst).into()
     }
 
-    /// See `read_mode_changes`: a plain download takes it before its first query
+    /// See `read_mode_changes`. Read outside of a transition (see `transitions`), it may
+    /// already count a change whose mode isn't set yet: a plain download, which takes it before
+    /// its first query, then only rejects more (any change that didn't end in plain queries
+    /// shows in the mode its checks find). A caller that pairs it with the mode to allow
+    /// something takes both with `read_mode_and_changes`.
     fn read_mode_changes(&self) -> u64 {
         self.read_mode_changes.load(Ordering::SeqCst)
     }
 
-    fn set_read_mode(&self, mode: ReadMode) {
-        // Counted before the mode changes: a check that sees the new mode sees the change too
+    /// The read mode and the `read_mode_changes` that go with it, read as one transition (see
+    /// `transitions`)
+    fn read_mode_and_changes(&self) -> (ReadMode, u64) {
+        let _transition = self.transition();
+        (self.read_mode(), self.read_mode_changes())
+    }
+
+    /// Changes the read mode, only as part of a transition (see `transitions`)
+    fn set_read_mode(&self, _transition: &MutexGuard<'_, ()>, mode: ReadMode) {
         if self.read_mode() != mode {
             self.read_mode_changes.fetch_add(1, Ordering::SeqCst);
         }
@@ -470,11 +482,12 @@ impl CanisterClient {
 
     /// Like `check_read_mode`, with `read_mode_changes` once it set the mode
     async fn check_read_mode_counted(&self) -> Result<(ReadMode, u64), anyhow::Error> {
+        let decisions = self.metadata_decisions.load(Ordering::SeqCst);
         let certificate = self.read_metadata().await;
 
         // The replay checks, the timestamps they update and the mode they select are one
         // transition: concurrent checks can't apply out of order
-        let _transition = self.transition();
+        let transition = self.transition();
         let result = certificate.and_then(|c| self.metadata_serves_certified_queries(&c));
         let current = self.read_mode();
 
@@ -499,10 +512,14 @@ impl CanisterClient {
             // Plain queries are only used while a fresh certified answer allows them: a
             // replica may have replayed an older one, until its certificate expired. So they
             // aren't used without one either, and the caches are kept until there is one.
+            //
+            // Unless a newer check succeeded meanwhile: its answer stands (e.g. this one came
+            // late, as a replay of an answer older than that)
             Err(err) => {
-                if current != ReadMode::Unknown {
+                let newer = self.metadata_decisions.load(Ordering::SeqCst) != decisions;
+                if current != ReadMode::Unknown && !newer {
                     warn!("{self:?}: unable to check the metadata of the canister: {err:#}");
-                    self.set_read_mode(ReadMode::Unknown);
+                    self.set_read_mode(&transition, ReadMode::Unknown);
                 }
 
                 return Err(
@@ -511,7 +528,8 @@ impl CanisterClient {
             }
         };
 
-        self.set_read_mode(mode);
+        self.metadata_decisions.fetch_add(1, Ordering::SeqCst);
+        self.set_read_mode(&transition, mode);
         Ok((mode, self.read_mode_changes()))
     }
 
@@ -1723,6 +1741,8 @@ mod test {
         metadata_time: Option<u64>,
         /// A raw `read_state` certificate (CBOR) to answer with instead of `metadata`
         read_state_certificate: Option<Vec<u8>>,
+        /// Delays of the next `read_state` answers, in order
+        read_state_delays: VecDeque<Duration>,
     }
 
     /// Owned snapshot of the calls the mock recorded. [`Mock::state`] returns one of these
@@ -1843,6 +1863,15 @@ mod test {
         /// Programs a raw `read_state` certificate (CBOR) to answer with
         fn read_state_certificate(&self, certificate: Vec<u8>) {
             self.state.lock().unwrap().read_state_certificate = Some(certificate);
+        }
+
+        /// Delays the next `read_state` answer (as of the request) by `delay`
+        fn read_state_delay(&self, delay: Duration) {
+            self.state
+                .lock()
+                .unwrap()
+                .read_state_delays
+                .push_back(delay);
         }
     }
 
@@ -1997,7 +2026,7 @@ mod test {
                 method_name, arg, ..
             } => (method_name.clone(), arg.clone()),
             EnvelopeContent::ReadState { .. } => {
-                let (metadata, time, certificate) = {
+                let (metadata, time, certificate, delay) = {
                     let mut state = state.lock().unwrap();
                     state.calls.push(RecordedCall {
                         canister: canister.clone(),
@@ -2009,8 +2038,13 @@ mod test {
                         state.metadata.clone(),
                         state.metadata_time,
                         state.read_state_certificate.clone(),
+                        state.read_state_delays.pop_front(),
                     )
                 };
+                // Answers as of the request, later
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
 
                 if let Some(v) = certificate {
                     return read_state_body(v);
@@ -2694,7 +2728,7 @@ mod test {
             );
 
             let client = mock.client(Arc::new(PrefixCipher));
-            client.set_read_mode(mode);
+            set_mode(&client, mode);
             let err = client.all_registrations(false).await.unwrap_err();
             assert!(
                 err.to_string().contains("plain queries aren't allowed"),
@@ -2764,7 +2798,7 @@ mod test {
             !download.is_finished(),
             "the page is taken during the transition"
         );
-        client.set_read_mode(ReadMode::Certified);
+        client.set_read_mode(&transition, ReadMode::Certified);
         drop(transition);
 
         let err = download.await.unwrap().unwrap_err();
@@ -3007,8 +3041,13 @@ mod test {
 
     /// Makes the client use plain queries, as a recent proof that the canister serves no certified
     /// ones does (see `refresh`)
+    /// Changes the read mode as another caller does (see `CanisterClient::set_read_mode`)
+    fn set_mode(client: &CanisterClient, mode: ReadMode) {
+        client.set_read_mode(&client.transition(), mode);
+    }
+
     fn authorize_plain_queries(client: &CanisterClient) {
-        client.set_read_mode(ReadMode::PlainQueries);
+        set_mode(client, ReadMode::PlainQueries);
         client
             .plain_queries_until
             .store(now_ns() + 60_000_000_000, Ordering::SeqCst);
@@ -3691,7 +3730,7 @@ mod test {
             } else {
                 mock.client(Arc::new(PrefixCipher))
             };
-            client.set_read_mode(ReadMode::Certified);
+            set_mode(&client, ReadMode::Certified);
 
             let err = client.refresh(false).await.unwrap_err();
             assert!(
@@ -4095,7 +4134,7 @@ mod test {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(count(&mock, "list_certificates_page") >= 2);
-        client.set_read_mode(ReadMode::Certified);
+        set_mode(&client, ReadMode::Certified);
 
         let err = refresh.await.unwrap().unwrap_err();
         assert!(
@@ -4134,8 +4173,8 @@ mod test {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(count(&mock, "list_certificates_page") >= 2);
-        client.set_read_mode(ReadMode::Certified);
-        client.set_read_mode(ReadMode::PlainQueries);
+        set_mode(&client, ReadMode::Certified);
+        set_mode(&client, ReadMode::PlainQueries);
 
         let err = refresh.await.unwrap().unwrap_err();
         assert!(
@@ -4184,8 +4223,8 @@ mod test {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(count(&mock, "get_last_change_time"), 2);
-        client.set_read_mode(ReadMode::Certified);
-        client.set_read_mode(ReadMode::PlainQueries);
+        set_mode(&client, ReadMode::Certified);
+        set_mode(&client, ReadMode::PlainQueries);
 
         let err = refresh.await.unwrap().unwrap_err();
         assert!(
@@ -4229,7 +4268,7 @@ mod test {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(count(&mock, "get_last_change_time"), 1);
-        client.set_read_mode(ReadMode::Certified);
+        set_mode(&client, ReadMode::Certified);
 
         let err = refresh.await.unwrap().unwrap_err();
         assert!(
@@ -4275,11 +4314,11 @@ mod test {
         }
         assert!(count(&mock, "list_certificates_page_certified") >= 4);
         {
-            let _transition = client.transition();
+            let transition = client.transition();
             client
                 .certified_reads_absent_at
                 .store(certified_at - 1, Ordering::SeqCst);
-            client.set_read_mode(ReadMode::PlainQueries);
+            client.set_read_mode(&transition, ReadMode::PlainQueries);
         }
 
         let err = refresh.await.unwrap().unwrap_err();
@@ -4486,6 +4525,48 @@ mod test {
     }
 
     #[tokio::test]
+    async fn a_late_failed_metadata_check_keeps_a_newer_decision() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+        let client = Arc::new(mock.client(Arc::new(PrefixCipher)));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        let changes = client.read_mode_changes();
+
+        // A check whose answer, a failure, comes late
+        mock.metadata(None);
+        mock.read_state_delay(Duration::from_millis(300));
+        let late = tokio::spawn({
+            let client = client.clone();
+            async move { client.check_read_mode().await }
+        });
+        for _ in 0..100 {
+            if count(&mock, "read_state") >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(&mock, "read_state"), 2);
+
+        // Meanwhile, a newer check succeeds, and keeps plain queries (no change of the mode):
+        // the late failure doesn't undo it
+        mock.metadata(Some(None));
+        assert_eq!(
+            client.check_read_mode().await.unwrap(),
+            ReadMode::PlainQueries
+        );
+        assert!(late.await.unwrap().is_err());
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+        assert_eq!(client.read_mode_changes(), changes);
+
+        // Without a newer one, a failure still makes the mode unknown
+        mock.metadata(None);
+        assert!(client.check_read_mode().await.is_err());
+        assert_eq!(client.read_mode(), ReadMode::Unknown);
+    }
+
+    #[tokio::test]
     async fn a_failed_certified_refresh_keeps_a_newer_mode() {
         let mock = Mock::start().await;
         let canister = FakeCanister::new(DOMAINS, 500);
@@ -4512,7 +4593,7 @@ mod test {
 
         // Meanwhile, another caller found a newer answer, e.g. a certified absence of the
         // metadata: the failed poll doesn't undo it
-        client.set_read_mode(ReadMode::PlainQueries);
+        set_mode(&client, ReadMode::PlainQueries);
         assert!(refresh.await.unwrap().is_err());
         assert_eq!(client.read_mode(), ReadMode::PlainQueries);
     }
