@@ -1328,23 +1328,11 @@ impl CanisterState {
                     return Ok(());
                 }
 
-                // An `Update` the same as the pending one, which is still to be attempted, has
-                // nothing to add. It's accepted without replacing it, which would reset its
-                // place in the queue and its back-off.
-                if task.kind == TaskKind::Update
-                    && entry.task == Some(TaskKind::Update)
-                    && !retries_exhausted(&entry)
-                    && same_update(&entry, task.canister_id, task.validated_canister_id)
-                {
-                    return Ok(());
-                }
-
                 // An `Update` that no worker is executing (queued, or backing off after
                 // failures) may have been submitted by anyone, so it doesn't keep another
-                // `Update` (with another target, see `same_update`) or a `Delete` (whose
-                // validation is the owner's doing) from replacing it. One from a client that
-                // doesn't send the validated canister has no target to tell it apart, so it
-                // doesn't replace it.
+                // `Update` (unless the same, see below) or a `Delete` (whose validation is the
+                // owner's doing) from replacing it. One from a client that doesn't send the
+                // validated canister has no target to tell it apart, so it doesn't replace it.
                 let replaces_update = entry.task == Some(TaskKind::Update)
                     && !task_leased(&entry, now)
                     && match task.kind {
@@ -1376,6 +1364,23 @@ impl CanisterState {
                             == Some(TaskKind::Renew))
                 {
                     return Err(TryAddTaskError::AnotherTaskInProgress(domain));
+                }
+
+                // An `Update` the same as the pending one (see `same_update`), which is still to
+                // be attempted, has nothing to add. It's accepted without replacing it, which
+                // would reset its place in the queue and its back-off. Not while an attempt of
+                // it is outstanding, as its worker may have resolved another canister than the
+                // one this submission was validated against: it's refused while the attempt is
+                // leased, and replaces it once its lease expired, so its late result is
+                // rejected. Nor once a due renewal is to replace it (refused above), as the
+                // `Update` would then be dropped.
+                if task.kind == TaskKind::Update
+                    && entry.task == Some(TaskKind::Update)
+                    && entry.taken_at.is_none()
+                    && !retries_exhausted(&entry)
+                    && same_update(&entry, task.canister_id, task.validated_canister_id)
+                {
+                    return Ok(());
                 }
 
                 // Prevent explicit certificate re-issuance (if the domain is not near expiration)
@@ -7578,6 +7583,115 @@ mod tests {
         );
         state.try_add_task(bypass, now + 8).unwrap();
         assert_eq!(entry_of(&state), entry);
+    }
+
+    #[test]
+    fn test_resubmitted_update_does_not_hide_an_outstanding_attempt() {
+        let mut state = create_test_empty_state();
+        let now = 50_000;
+        let stored = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+        let target = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let third = Principal::from_text("rno2w-sqaaa-aaaaa-aaacq-cai").unwrap();
+        let entry_of = |state: &CanisterState| state.domains.get(&"d.com".to_string()).unwrap();
+        insert_registered(&mut state, "d.com", now + 100_000);
+        state.try_add_task(update_to("d.com", target), now).unwrap();
+
+        // A worker executing the `Update` validates the domain again, and may resolve another
+        // canister than the one it was submitted for (e.g. if its DNS records changed since).
+        // So while the attempt is leased, the same `Update` is refused rather than accepted.
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        let entry = entry_of(&state);
+        assert!(matches!(
+            state.try_add_task(update_to("d.com", target), now + 1),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        assert_eq!(entry_of(&state), entry);
+
+        // Once its lease expired, it replaces the attempt, whose late result is rejected
+        let at = now + TASK_TIMEOUT.as_secs();
+        state.try_add_task(update_to("d.com", target), at).unwrap();
+        let entry = entry_of(&state);
+        assert_eq!(
+            (entry.task, entry.taken_at, entry.task_created_at),
+            (Some(TaskKind::Update), None, Some(at))
+        );
+        assert!(matches!(
+            state.submit_task_result(
+                TaskResult {
+                    domain: "d.com".to_string(),
+                    outcome: TaskOutcome::Success(TaskOutput::Update(third)),
+                    task_id: task.id,
+                    task_kind: TaskKind::Update,
+                    duration_secs: 1,
+                },
+                at,
+            ),
+            Err(SubmitTaskError::NonExistingTaskSubmitted(_))
+        ));
+        assert_eq!(entry_of(&state).canister_id, Some(stored));
+
+        // ... and it's attempted again
+        let task = state.fetch_next_task(at).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("d.com", TaskKind::Update)
+        );
+    }
+
+    #[test]
+    fn test_resubmitted_update_does_not_hide_a_due_renewal() {
+        let mut state = create_test_empty_state();
+        let now = 50_000;
+        let renewal_at = now + 1000;
+        let target = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let entry_of =
+            |state: &CanisterState, domain: &str| state.domains.get(&domain.to_string()).unwrap();
+        insert_registered(&mut state, "d.com", renewal_at);
+        insert_registered(&mut state, "q.com", renewal_at);
+        state.try_add_task(update_to("d.com", target), now).unwrap();
+        state.try_add_task(update_to("q.com", target), now).unwrap();
+
+        // An `Update` that failed, submitted again before a renewal is due, changes nothing
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "d.com");
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::ValidationFailed("no".into()),
+            now + 1,
+        );
+        let entry = entry_of(&state, "d.com");
+        state
+            .try_add_task(update_to("d.com", target), now + 2)
+            .unwrap();
+        assert_eq!(entry_of(&state, "d.com"), entry);
+
+        // Once the renewal is due, it takes the failed `Update`'s place, so the same `Update`
+        // is refused rather than accepted and then dropped
+        assert!(matches!(
+            state.try_add_task(update_to("d.com", target), renewal_at),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        assert_eq!(entry_of(&state, "d.com"), entry);
+
+        // Unlike one that didn't fail yet, which a renewal doesn't replace
+        let entry = entry_of(&state, "q.com");
+        state
+            .try_add_task(update_to("q.com", target), renewal_at)
+            .unwrap();
+        assert_eq!(entry_of(&state, "q.com"), entry);
+        let mut dispatched = Vec::new();
+        while let Some(task) = state.fetch_next_task(renewal_at).unwrap() {
+            dispatched.push((task.domain, task.kind));
+        }
+        dispatched.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            dispatched,
+            [
+                ("d.com".to_string(), TaskKind::Renew),
+                ("q.com".to_string(), TaskKind::Update)
+            ]
+        );
     }
 
     #[test]
