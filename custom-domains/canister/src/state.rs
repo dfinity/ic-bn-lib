@@ -174,20 +174,26 @@ pub struct GroupQueue {
     critical: BTreeSet<(u64, TaskGroup)>,
     /// The groups in the queue of other tasks, by place
     other: BTreeSet<(u64, TaskGroup)>,
+    /// Groups now waiting in a class that `update` didn't place in its queue yet, by their
+    /// oldest task of the class, whether it is that of renewal-critical tasks, and group: they
+    /// join the back of the queue in this order
+    joining: BTreeSet<((UtcTimestamp, Name), bool, TaskGroup)>,
+    /// The oldest task of the class of each group in `joining`, by class and group
+    joining_oldest: HashMap<(bool, TaskGroup), (UtcTimestamp, Name)>,
 }
 
 impl GroupQueue {
     /// Updates the places of the `touched` groups, whose waiting tasks in `index` changed:
     /// groups no longer waiting in a class leave its queue, and groups now waiting in a class
     /// join its back, in the order their oldest tasks of the class were queued. Stops once the
-    /// instruction counter reaches `instruction_limit`, and returns the groups left.
+    /// instruction counter reaches `instruction_limit`, and returns the groups left. Groups
+    /// found joining that it didn't place yet are kept for the next call.
     fn update(
         &mut self,
         touched: HashSet<TaskGroup>,
         index: &TaskIndex,
         instruction_limit: u64,
     ) -> Vec<TaskGroup> {
-        let mut joining = Vec::new();
         let mut left = Vec::new();
         let mut touched = touched.into_iter();
         while let Some(group) = touched.next() {
@@ -197,18 +203,44 @@ impl GroupQueue {
                 break;
             }
             for critical in [true, false] {
-                if let Some(oldest) = self.update_group(critical, group.clone(), index) {
-                    joining.push((oldest, critical, group.clone()));
-                }
+                let oldest = self.update_group(critical, group.clone(), index);
+                self.set_joining(critical, group.clone(), oldest);
             }
         }
 
-        joining.sort();
-        for (_, critical, group) in joining {
-            self.join(critical, group);
+        while instructions_used() < instruction_limit
+            && let Some((_, critical, group)) = self.joining.pop_first()
+        {
+            self.joining_oldest.remove(&(critical, group.clone()));
+            // Its tasks may have changed since it was found joining, if a later call has yet to
+            // update it
+            if index
+                .waiting(&group)
+                .is_some_and(|tasks| !tasks_of_class(tasks, critical).is_empty())
+            {
+                self.join(critical, group);
+            }
         }
 
         left
+    }
+
+    /// Makes `group` join the queue of renewal-critical tasks or of the others (`critical`) in
+    /// the order of its oldest task of the class `oldest`, or not (`None`)
+    fn set_joining(
+        &mut self,
+        critical: bool,
+        group: TaskGroup,
+        oldest: Option<(UtcTimestamp, Name)>,
+    ) {
+        if let Some(previous) = self.joining_oldest.remove(&(critical, group.clone())) {
+            self.joining.remove(&(previous, critical, group.clone()));
+        }
+        if let Some(oldest) = oldest {
+            self.joining_oldest
+                .insert((critical, group.clone()), oldest.clone());
+            self.joining.insert((oldest, critical, group));
+        }
     }
 
     /// Updates the place of `group` in the queue of renewal-critical tasks or of the others
@@ -955,9 +987,15 @@ impl CanisterState {
                     self.domains.tasks_mut().postpone(domain, now);
                 }
             }
-            self.domains
-                .tasks_mut()
-                .refresh(now, self.dispatching.as_ref(), renewals_limit);
+            // Evaluates the renewals created. If the first step ran out of instructions, this
+            // continues it, and may find more renewals due: the next call creates them.
+            let renewals =
+                self.domains
+                    .tasks_mut()
+                    .refresh(now, self.dispatching.as_ref(), renewals_limit);
+            for domain in renewals {
+                self.domains.tasks_mut().postpone(domain, now);
+            }
         }
 
         loop {
@@ -989,9 +1027,9 @@ impl CanisterState {
                 &self.group_queue.other
             };
             let Some((place, group)) = by_place.first().cloned() else {
-                // No task is waiting (unless the index isn't up to date yet), so none can be
-                // starved
-                if self.domains.tasks().is_settled(now) {
+                // No task is waiting (unless the index or the queue isn't up to date yet), so
+                // none can be starved
+                if self.domains.tasks().is_settled(now) && self.group_queue.joining.is_empty() {
                     self.dispatching = None;
                 }
                 return Ok(None);
@@ -2486,9 +2524,15 @@ pub(crate) fn instructions_used() -> u64 {
 }
 
 /// Outside a canister (unit tests), only the number of entries read bounds a query scan
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(test)))]
 pub(crate) fn instructions_used() -> u64 {
     0
+}
+
+/// Like the above, unless a test counts the instructions (see `tests::count_instructions`)
+#[cfg(all(not(target_family = "wasm"), test))]
+pub(crate) fn instructions_used() -> u64 {
+    tests::counted_instructions()
 }
 
 /// Whether the entry never got a certificate and is older than
@@ -3371,6 +3415,38 @@ mod tests {
 
     fn create_test_empty_state() -> CanisterState {
         CanisterState::new(&MemoryManager::init(DefaultMemoryImpl::default()))
+    }
+
+    thread_local! {
+        /// What `instructions_used` returns in this test, and how many instructions each call
+        /// of it adds (none unless the test counts them, see `count_instructions`)
+        static COUNTED_INSTRUCTIONS: std::cell::Cell<(u64, u64)> =
+            const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// See `instructions_used`
+    pub(super) fn counted_instructions() -> u64 {
+        COUNTED_INSTRUCTIONS.with(|counted| {
+            let (used, per_call) = counted.get();
+            counted.set((used.saturating_add(per_call), per_call));
+            used
+        })
+    }
+
+    /// Makes each call of `instructions_used` in this test take `per_call` instructions, so
+    /// that budgets of instructions run out after so many checks, until the returned guard is
+    /// dropped
+    #[must_use]
+    fn count_instructions(per_call: u64) -> impl Drop {
+        struct Counting;
+        impl Drop for Counting {
+            fn drop(&mut self) {
+                COUNTED_INSTRUCTIONS.set((0, 0));
+            }
+        }
+
+        COUNTED_INSTRUCTIONS.set((0, per_call));
+        Counting
     }
 
     /// `super::next_pending_task` outside of any period of dispatches
@@ -5054,6 +5130,142 @@ mod tests {
         assert!(dispatches > 2_000, "{dispatches} dispatches");
         assert!(renewals > 200, "{renewals} renewals");
         assert!(upgrades > 100, "{upgrades} upgrades");
+    }
+
+    /// `count` pending `Issue` tasks, each of its own canister, the older the higher its number
+    fn add_issues_of_own_canisters(state: &mut CanisterState, count: u8, now: UtcTimestamp) {
+        for i in 0..count {
+            state
+                .try_add_task(issue_for(&format!("d{i}.com"), &[i]), now - u64::from(i))
+                .unwrap();
+        }
+    }
+
+    /// Groups that join the queue at once are placed within the instructions given, in the
+    /// order of their oldest tasks, and the next calls place the others without them being
+    /// touched again. One that stops waiting before its turn isn't placed.
+    #[test]
+    fn test_group_queue_places_joining_groups_within_the_budget() {
+        let mut state = create_test_empty_state();
+        let now = 1000;
+        let groups = 20;
+        add_issues_of_own_canisters(&mut state, groups, now);
+        state.domains.tasks_mut().refresh(now, None, u64::MAX);
+        let touched = state.domains.tasks_mut().take_touched_groups();
+        assert_eq!(touched.len(), usize::from(groups));
+
+        // Each check of the instruction counter takes an instruction: enough to find the
+        // groups joining, and to place a few of them
+        let _counting = count_instructions(1);
+        let limit = instructions_used() + u64::from(groups) + 5;
+        let left = state
+            .group_queue
+            .update(touched, state.domains.tasks(), limit);
+        assert!(left.is_empty());
+        let placed = state.group_queue.groups.len();
+        assert!(placed > 0 && placed < 6, "{placed} groups placed");
+
+        // The newest stops waiting
+        state.domains.remove(&"d0.com".to_string());
+        for _ in 0..usize::from(groups) {
+            let touched = state.domains.tasks_mut().take_touched_groups();
+            let limit = instructions_used() + 3;
+            let left = state
+                .group_queue
+                .update(touched, state.domains.tasks(), limit);
+            state.domains.tasks_mut().touch_groups(left);
+        }
+        assert!(state.group_queue.joining.is_empty());
+        assert!(state.group_queue.joining_oldest.is_empty());
+
+        // In the queue of the tasks that aren't renewal-critical
+        let mut places: Vec<_> = state.group_queue.groups.iter().collect();
+        places.sort_by_key(|(_, place)| **place);
+        let order: Vec<_> = places.into_iter().map(|(key, _)| key.clone()).collect();
+        let expected: Vec<_> = (1..groups)
+            .rev()
+            .map(|i| (false, TaskGroup::Canister(Principal::from_slice(&[i]))))
+            .collect();
+        assert_eq!(order, expected);
+        assert_eq!(state.group_queue.other.len(), expected.len());
+        drop(_counting);
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, format!("d{}.com", groups - 1));
+    }
+
+    /// While groups wait to join the queue, as the instructions ran out before they were placed,
+    /// the period of dispatches doesn't end (see `registration_starved`)
+    #[test]
+    fn test_dispatch_period_lasts_while_groups_wait_to_join() {
+        let now = 100_000;
+        for groups in 1..=40 {
+            let mut state = create_test_empty_state();
+            add_issues_of_own_canisters(&mut state, groups, now);
+            state.domains.tasks_mut().refresh(now, None, u64::MAX);
+            state.dispatching = Some(DispatchPeriod {
+                since: now - 100,
+                last: now - 1,
+            });
+
+            // Each check of the instruction counter takes an eighth of a step's budget, so the
+            // groups are placed over several calls (exactly as many as can be found in a step,
+            // for one of them)
+            let _counting = count_instructions(TASK_INDEX_REFRESH_INSTRUCTIONS / 8);
+            let mut dispatched = 0;
+            for i in 0..100 {
+                if state.fetch_next_task(now + i).unwrap().is_some() {
+                    dispatched += 1;
+                }
+                if dispatched == groups {
+                    break;
+                }
+                assert!(state.dispatching.is_some(), "{groups} groups, call {i}");
+            }
+            assert_eq!(dispatched, groups);
+        }
+    }
+
+    /// Renewals due that `fetch_next_task` finds once it ran out of instructions to create them
+    /// (here, as each check of the instruction counter takes a good part of a step's budget, by
+    /// several ratios) are all created by the next calls
+    #[test]
+    fn test_renewals_due_beyond_the_budget_are_created() {
+        let now = 1_000_000;
+        let domains: Vec<_> = (0..30u8).map(|i| format!("d{i}.com")).collect();
+        let renewed = |state: &CanisterState| {
+            domains
+                .iter()
+                .filter(|domain| {
+                    state
+                        .domains
+                        .get(*domain)
+                        .is_some_and(|entry| entry.task == Some(TaskKind::Renew))
+                })
+                .count()
+        };
+
+        // Quarters of the checks that a step's budget takes
+        for quarters in (24..=64).step_by(8) {
+            let mut state = create_test_empty_state();
+            for (i, domain) in (0u8..).zip(&domains) {
+                let mut entry = DomainEntry::new(None, now - 200_000);
+                entry.canister_id = Some(Principal::from_slice(&[i]));
+                entry.not_before = Some(now - 100_000 - u64::from(i));
+                entry.not_after = Some(now + 100);
+                state.domains.insert(domain.clone(), entry);
+            }
+
+            let _counting = count_instructions(4 * TASK_INDEX_REFRESH_INSTRUCTIONS / quarters);
+            state.fetch_next_task(now).unwrap();
+            assert!(renewed(&state) < domains.len(), "{quarters}");
+            for i in 1..100 {
+                if renewed(&state) == domains.len() {
+                    break;
+                }
+                state.fetch_next_task(now + i).unwrap();
+            }
+            assert_eq!(renewed(&state), domains.len(), "{quarters}");
+        }
     }
 
     #[test]

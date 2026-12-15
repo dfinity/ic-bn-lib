@@ -12,8 +12,8 @@ use crate::state::{DispatchPeriod, TaskGroup, UtcTimestamp, instructions_used};
 /// A domain name, shared by the structures of the index
 pub type Name = Rc<str>;
 
-/// Most entries that `TaskIndex::may_have_task` evaluates, so that it stays well within the
-/// instruction limit of a query
+/// Most entries that `TaskIndex::may_have_task` goes through (counting each time it meets one),
+/// so that it stays well within the instruction limit of a query
 const MAX_CHECKED_CHANGES: usize = 10_000;
 
 /// When an entry wakes up (see `TaskIndex::wakeups`): the time, a hash of the name, and the name.
@@ -142,8 +142,10 @@ pub struct TaskIndex {
     /// The schedule of each entry with a task
     tasks: HashMap<Name, TaskSchedule>,
     /// Entries with a task that changed since `refresh` last evaluated them, in the order they
-    /// changed (an entry may appear more than once, or no longer have a task)
+    /// first did, each once however often it changed (an entry may no longer have a task)
     changed: VecDeque<Name>,
+    /// The entries in `changed`
+    changed_names: HashSet<Name>,
     /// When the schedule of an entry changes next, by time: for an entry with a task, after
     /// the time that `refresh` last evaluated it at. For an entry without one, when a renewal is
     /// created for it.
@@ -173,7 +175,11 @@ impl TaskIndex {
             }
             Schedule::Task(task) => {
                 let name: Name = name.into();
-                self.changed.push_back(name.clone());
+                // One that changed again before it was evaluated is evaluated once, as it is
+                // then
+                if self.changed_names.insert(name.clone()) {
+                    self.changed.push_back(name.clone());
+                }
                 self.tasks.insert(name, task);
             }
         }
@@ -197,7 +203,7 @@ impl TaskIndex {
     /// `dispatching`, if any: evaluates the entries that changed, in the order they did, and
     /// then those whose schedule changed by `now`, oldest changes first, until the instruction
     /// counter reaches `instruction_limit` (the next call continues). Returns the entries for
-    /// which a renewal is due, for the caller to create (which changes them).
+    /// which a renewal is due, each once, for the caller to create (which changes them).
     pub fn refresh(
         &mut self,
         now: UtcTimestamp,
@@ -224,6 +230,7 @@ impl TaskIndex {
             let Some(name) = self.changed.pop_front() else {
                 break;
             };
+            self.changed_names.remove(&name);
             self.evaluate(name, now, dispatching, &mut renewals);
         }
 
@@ -243,6 +250,10 @@ impl TaskIndex {
             }
         }
 
+        // An entry may have been evaluated more than once (e.g. one that changed, with a wakeup
+        // that `defer` or `postpone` added)
+        let mut returned = HashSet::new();
+        renewals.retain(|name| returned.insert(name.clone()));
         renewals
     }
 
@@ -360,31 +371,35 @@ impl TaskIndex {
 
     /// Whether a task waits for a dispatch at `now`, during the period of dispatches
     /// `dispatching`, if any: whether `fetch_next_task` would dispatch one, without changing
-    /// the index. It evaluates the entries that `refresh` would, but at most
+    /// the index. It evaluates the entries that `refresh` would, but goes through at most
     /// `MAX_CHECKED_CHANGES` of them: if there are more, it returns true.
     pub fn may_have_task(&self, now: UtcTimestamp, dispatching: Option<&DispatchPeriod>) -> bool {
-        // The entries that may no longer be as `refresh` last evaluated them
+        // The entries that may no longer be as `refresh` last evaluated them. Starved tasks
+        // stay as they are while the period of dispatches lasts, so they're not gone through.
         let due = self
             .wakeups
             .iter()
             .take_while(|(at, _, _)| *at <= now)
             .map(|(_, _, name)| name);
         let ongoing = dispatching.is_some_and(|period| period.ongoing(now));
-        let starved = self.starved.iter().filter(|_| !ongoing);
+        let starved = (!ongoing)
+            .then(|| self.starved.iter())
+            .into_iter()
+            .flatten();
 
         let changed = self.changed.iter().map(|name| (name, false));
         let due = due.map(|name| (name, true));
         let starved = starved.map(|name| (name, false));
 
-        // A name may appear more than once: one that wakes up first, as one without a task is
-        // then due for a renewal
+        // A name may appear more than once (each counts towards the limit): one that wakes up
+        // first, as one without a task is then due for a renewal
         let mut checked = HashSet::new();
-        for (name, wakeup) in due.chain(changed).chain(starved) {
+        for (i, (name, wakeup)) in due.chain(changed).chain(starved).enumerate() {
+            if i >= MAX_CHECKED_CHANGES {
+                return true;
+            }
             if !checked.insert(name) {
                 continue;
-            }
-            if checked.len() > MAX_CHECKED_CHANGES {
-                return true;
             }
 
             match self.tasks.get(name) {
@@ -516,5 +531,76 @@ mod tests {
         assert!(registry.tasks().starved.is_empty());
         assert!(registry.tasks().waiting.is_empty());
         assert!(!registry.tasks().may_have_task(now + 10_000, None));
+    }
+
+    /// An entry that changes again and again before `refresh` evaluates it (e.g. an `Update`
+    /// that anyone may replace while no worker executes it) leaves one change to evaluate
+    #[test]
+    fn test_index_coalesces_repeated_changes() {
+        let memory = MemoryManager::init(DefaultMemoryImpl::default());
+        let mut registry = Registry::init(memory.get(MemoryId::new(0)));
+        let now = 1_000_000;
+
+        // Backing off after a failure, so not waiting: nothing makes a worker fetch a task
+        let mut entry = DomainEntry::new(Some(TaskKind::Update), now);
+        entry.task_created_at = Some(now);
+        entry.last_fail_time = Some(now);
+        entry.failures_count = 1;
+        entry.not_before = Some(now - 100);
+        entry.not_after = Some(now + 1_000_000);
+        for i in 0..1_000u32 {
+            entry.validated_canister_id = Some(Principal::from_slice(&[(i % 3) as u8]));
+            registry.insert("a.com".into(), entry.clone());
+        }
+        registry.insert("b.com".into(), entry.clone());
+        assert_eq!(registry.tasks().sizes().3, 2);
+        assert!(!registry.tasks().may_have_task(now, None));
+
+        assert!(registry.tasks_mut().refresh(now, None, u64::MAX).is_empty());
+        assert_eq!(registry.tasks().sizes().3, 0);
+
+        // Also once removed and stored again
+        registry.remove(&"a.com".to_string());
+        registry.insert("a.com".into(), entry.clone());
+        registry.insert("a.com".into(), entry);
+        assert_eq!(registry.tasks().sizes().3, 1);
+        assert!(registry.tasks_mut().refresh(now, None, u64::MAX).is_empty());
+        assert_eq!(registry.tasks().sizes().3, 0);
+        assert!(!registry.tasks().may_have_task(now, None));
+    }
+
+    /// `may_have_task` goes through at most `MAX_CHECKED_CHANGES` entries, also when they're
+    /// all of the same name, and `refresh` returns a renewal due once, also when the entry
+    /// woke up more than once
+    #[test]
+    fn test_index_counts_every_check_and_returns_renewals_once() {
+        let memory = MemoryManager::init(DefaultMemoryImpl::default());
+        let mut registry = Registry::init(memory.get(MemoryId::new(0)));
+        let now = 1_000_000;
+
+        // A task that doesn't wait, with more due wakeups than a query goes through
+        let mut entry = DomainEntry::new(Some(TaskKind::Issue), now);
+        entry.task_created_at = Some(now);
+        entry.last_fail_time = Some(now);
+        entry.failures_count = 1;
+        registry.insert("a.com".into(), entry);
+        registry.tasks_mut().refresh(now, None, u64::MAX);
+        assert!(!registry.tasks().may_have_task(now, None));
+        for i in 0..=MAX_CHECKED_CHANGES as u64 {
+            registry.tasks_mut().defer("a.com", now - i);
+        }
+        assert!(registry.tasks().may_have_task(now, None));
+        // Until they're evaluated
+        assert!(registry.tasks_mut().refresh(now, None, u64::MAX).is_empty());
+        assert!(!registry.tasks().may_have_task(now, None));
+
+        // A certificate due for renewal, without a task, woken up once more
+        let mut entry = DomainEntry::new(None, now);
+        entry.not_before = Some(now - 100_000);
+        entry.not_after = Some(now + 100);
+        registry.insert("b.com".into(), entry);
+        registry.tasks_mut().postpone("b.com".into(), now);
+        let renewals = registry.tasks_mut().refresh(now, None, u64::MAX);
+        assert_eq!(renewals, vec![Name::from("b.com")]);
     }
 }
