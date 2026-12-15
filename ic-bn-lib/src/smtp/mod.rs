@@ -145,6 +145,20 @@ pub trait ResolvesRecipient: Send + Sync + Debug {
     async fn recipient_max_message_size(&self, _rcpt: &EmailAddress) -> Option<usize> {
         None
     }
+
+    /// The destination that the recipient's mail is delivered to, if the resolver
+    /// tells them apart (`None` otherwise).
+    ///
+    /// A mail transaction carries the recipients of a single destination: those
+    /// of another one are deferred with `452 4.5.3`, and the sending MTA sends
+    /// them in a transaction of their own. So the reply to a message only depends
+    /// on what its own destination did with it.
+    ///
+    /// It's asked before `resolve_recipient()` and must be cheap: no lookups over
+    /// the network, a deferred recipient costs nothing.
+    fn recipient_destination(&self, _rcpt: &EmailAddress) -> Option<String> {
+        None
+    }
 }
 
 /// Gets notifications about events
@@ -225,6 +239,7 @@ pub struct Metrics {
     protocol_errors: IntCounterVec,
     sessions_open: IntGaugeVec,
     sessions_processed: IntCounterVec,
+    sessions_refused: IntCounterVec,
     session_duration: HistogramVec,
     message_size: HistogramVec,
 }
@@ -309,6 +324,14 @@ impl Metrics {
             )
             .unwrap(),
 
+            sessions_refused: register_int_counter_vec_with_registry!(
+                "smtp_sessions_refused",
+                "Number of SMTP connections refused because too many sessions were open",
+                &[LABELS[0], "limit"],
+                registry
+            )
+            .unwrap(),
+
             session_duration: register_histogram_vec_with_registry!(
                 "smtp_session_duration",
                 "Time in seconds that the session was open",
@@ -353,7 +376,7 @@ impl DeliversMail for DummyDeliveryAgent {
 
 /// Limits how much of something shared each key (a destination canister, an
 /// SMTP client) can have in flight: uploads, bytes of single-shot requests,
-/// DKIM lookups.
+/// DKIM & recipient lookups, sessions.
 ///
 /// A semaphore lives as long as somebody holds or waits for one of its permits
 /// (they keep a strong reference), the map only keeps weak ones. So a key
@@ -399,6 +422,11 @@ impl<K: Copy + Eq + Hash> KeyedPermits<K> {
 
     async fn acquire_many(&self, key: K, n: u32) -> Option<OwnedSemaphorePermit> {
         self.semaphore(key).acquire_many_owned(n).await.ok()
+    }
+
+    /// Takes a permit of the key if one is free right away
+    fn try_acquire(&self, key: K) -> Option<OwnedSemaphorePermit> {
+        self.semaphore(key).try_acquire_owned().ok()
     }
 }
 
@@ -766,6 +794,9 @@ mod test {
         m.sessions_processed
             .with_label_values(&["v6", "", "quit"])
             .inc();
+        m.sessions_refused
+            .with_label_values(&["v4", "client"])
+            .inc();
         m.session_duration
             .with_label_values(&["v4", ""])
             .observe(1.0);
@@ -787,6 +818,7 @@ mod test {
                 "smtp_session_duration",
                 "smtp_sessions_open",
                 "smtp_sessions_processed",
+                "smtp_sessions_refused",
             ]
         );
 

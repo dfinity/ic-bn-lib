@@ -1,27 +1,80 @@
-use std::{fmt::Display, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt::Display,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tokio::{
     net::{TcpListener, TcpStream},
     select,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker, time::FutureExt};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
+    IpFamily as _,
     network::{ListenerOpts, listener::listen_tcp},
     smtp::{
-        Metrics,
-        inbound::{SessionConfig, manager::SessionManager},
+        KeyedPermits, Metrics, client_key,
+        inbound::{SessionConfig, manager::SessionManager, network_key},
     },
     tasks::Run,
 };
+
+/// Limits on the sessions open at once: by all clients, by those of each
+/// network (see `network_key()`) and by each client (see `client_key()`)
+struct SessionLimits {
+    total: Arc<Semaphore>,
+    network: KeyedPermits<IpAddr>,
+    client: KeyedPermits<IpAddr>,
+}
+
+/// Slots of a session, given back when it's over
+type SessionSlots = [OwnedSemaphorePermit; 3];
+
+impl SessionLimits {
+    fn new(cfg: &SessionConfig) -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(cfg.max_sessions.max(1))),
+            network: KeyedPermits::new(cfg.max_network_sessions),
+            client: KeyedPermits::new(cfg.max_client_sessions),
+        }
+    }
+
+    /// Takes a slot of each kind for a session of the client, if they're all
+    /// free. Otherwise tells which limit was hit.
+    fn try_acquire(&self, remote_ip: IpAddr) -> Result<SessionSlots, &'static str> {
+        let client = self
+            .client
+            .try_acquire(client_key(remote_ip))
+            .ok_or("client")?;
+        let network = self
+            .network
+            .try_acquire(network_key(remote_ip))
+            .ok_or("network")?;
+        let total = self
+            .total
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "total")?;
+
+        Ok([client, network, total])
+    }
+}
 
 /// Listens for new SMTP connections and creates sessions
 pub struct Server {
     listen_addr: SocketAddr,
     listener: TcpListener,
     params: Arc<SessionConfig>,
+    limits: SessionLimits,
+    /// Reply to the connections refused by the limits
+    busy_reply: Bytes,
     tracker: TaskTracker,
     metrics: Metrics,
 }
@@ -45,9 +98,16 @@ impl Server {
         params: SessionConfig,
         metrics: Metrics,
     ) -> io::Result<Self> {
+        let busy_reply = Bytes::from(format!(
+            "421 4.7.0 {} Too many connections, try again later.\r\n",
+            params.hostname()
+        ));
+
         Ok(Self {
             listen_addr: listener.local_addr()?,
             listener,
+            limits: SessionLimits::new(&params),
+            busy_reply,
             params: Arc::new(params),
             tracker: TaskTracker::new(),
             metrics,
@@ -61,17 +121,39 @@ impl Server {
     ) {
         match res {
             Ok((stream, addr)) => {
-                info!("{self}: New connection from {}", addr.ip().to_canonical());
+                let remote_ip = addr.ip().to_canonical();
+
+                // A connection past the limits is refused right away, before
+                // anything is set up for it: with a `421` reply in place of the
+                // greeting (service not available, closing the channel: RFC 5321
+                // section 4.2.3), as busy MTAs do, so that the sender knows to try
+                // again later. Only if it can be written without waiting.
+                let slots = match self.limits.try_acquire(remote_ip) {
+                    Ok(v) => v,
+                    Err(limit) => {
+                        debug!(
+                            "{self}: Refused connection from {remote_ip}: too many sessions ({limit})"
+                        );
+                        self.metrics
+                            .sessions_refused
+                            .with_label_values(&[remote_ip.family(), limit])
+                            .inc();
+
+                        let _ = stream.try_write(&self.busy_reply);
+                        return;
+                    }
+                };
+
+                info!("{self}: New connection from {remote_ip}");
 
                 let (params, token) = (self.params.clone(), token.child_token());
-                self.tracker.spawn(SessionManager::handle_connection(
-                    stream,
-                    addr,
-                    params,
-                    // Metrics are cheap to clone (Arc inside)
-                    self.metrics.clone(),
-                    token,
-                ));
+                // Metrics are cheap to clone (Arc inside)
+                let metrics = self.metrics.clone();
+                self.tracker.spawn(async move {
+                    // Held for as long as the session is open
+                    let _slots = slots;
+                    SessionManager::handle_connection(stream, addr, params, metrics, token).await;
+                });
             }
 
             Err(e) => {
@@ -265,5 +347,113 @@ mod test {
             .expect("server must shut down")
             .unwrap()
             .unwrap();
+    }
+
+    fn ip(v: &str) -> IpAddr {
+        v.parse().unwrap()
+    }
+
+    /// A session takes a slot of its client, of its network & a global one
+    #[test]
+    fn test_session_limits() {
+        let mut cfg = cfg();
+        cfg.max_sessions = 5;
+        cfg.max_network_sessions = 3;
+        cfg.max_client_sessions = 2;
+        let limits = SessionLimits::new(&cfg);
+
+        let a = limits.try_acquire(ip("10.0.0.1")).unwrap();
+        let _b = limits.try_acquire(ip("10.0.0.1")).unwrap();
+        assert_eq!(limits.try_acquire(ip("10.0.0.1")).unwrap_err(), "client");
+
+        let _c = limits.try_acquire(ip("10.0.0.2")).unwrap();
+        assert_eq!(limits.try_acquire(ip("10.0.0.3")).unwrap_err(), "network");
+
+        // An IPv6 client is its /64, its network the /48
+        let _d = limits.try_acquire(ip("2001:db8:0:1::1")).unwrap();
+        let _e = limits.try_acquire(ip("2001:db8:0:1::2")).unwrap();
+        assert_eq!(
+            limits.try_acquire(ip("2001:db8:0:1::3")).unwrap_err(),
+            "client"
+        );
+        assert_eq!(
+            limits.try_acquire(ip("2001:db8:1::1")).unwrap_err(),
+            "total"
+        );
+
+        // A session that ends gives its slots back
+        drop(a);
+        let _a = limits.try_acquire(ip("10.0.0.1")).unwrap();
+        assert_eq!(limits.try_acquire(ip("10.0.1.1")).unwrap_err(), "total");
+    }
+
+    /// Connections past the limits are refused with a 421 reply & closed, while
+    /// other clients are still served
+    #[tokio::test]
+    async fn test_connections_past_the_limits_are_refused() {
+        let mut cfg = cfg();
+        cfg.max_sessions = 4;
+        cfg.max_network_sessions = 3;
+        cfg.max_client_sessions = 2;
+        let registry = Registry::new();
+        let server = Server::new(loopback(), cfg, Metrics::new(&registry)).unwrap();
+        let token = CancellationToken::new();
+
+        // Connects to the server as if from `remote`
+        let connect = async |remote: &str| {
+            let client = TcpStream::connect(server.listen_addr).await.unwrap();
+            let (stream, _) = server.listener.accept().await.unwrap();
+            server
+                .handle_connection(Ok((stream, remote.parse().unwrap())), &token)
+                .await;
+            client
+        };
+
+        let mut a1 = connect("10.0.0.1:1000").await;
+        let mut a2 = connect("10.0.0.1:1001").await;
+        let mut a3 = connect("10.0.0.1:1002").await;
+        let mut b = connect("192.0.2.1:1000").await;
+
+        assert_eq!(read_reply(&mut a1, GREETING.len()).await, GREETING);
+        assert_eq!(read_reply(&mut a2, GREETING.len()).await, GREETING);
+        // Read to the end: the connection is closed after the reply
+        assert_eq!(
+            read_reply(&mut a3, 4096).await,
+            "421 4.7.0 mx.test.local Too many connections, try again later.\r\n"
+        );
+        assert_eq!(read_reply(&mut b, GREETING.len()).await, GREETING);
+
+        let refused = registry
+            .gather()
+            .into_iter()
+            .find(|x| x.name() == "smtp_sessions_refused")
+            .unwrap();
+        let labels = refused.get_metric()[0]
+            .get_label()
+            .iter()
+            .map(|x| (x.name().to_string(), x.value().to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            vec![
+                ("ip_family".to_string(), "v4".to_string()),
+                ("limit".to_string(), "client".to_string())
+            ]
+        );
+        assert_eq!(refused.get_metric()[0].get_counter().value, Some(1.0));
+
+        // A session that ends makes room for another one of the client
+        a1.write_all(b"QUIT\r\n").await.unwrap();
+        assert!(read_reply(&mut a1, 4096).await.starts_with("221"));
+        for _ in 0..500 {
+            if server.tracker.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.tracker.len(), 2);
+
+        let mut a4 = connect("10.0.0.1:1003").await;
+        assert_eq!(read_reply(&mut a4, GREETING.len()).await, GREETING);
     }
 }

@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     fmt::{self, Write as _},
     io::Write as _,
+    net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -9,6 +10,7 @@ use std::{
 use arrayvec::ArrayString;
 use bytes::Bytes;
 use mail_auth::DkimResult;
+use sha2::{Digest, Sha256};
 use smtp_proto::{
     Error as SmtpError, Request,
     request::receiver::{BdatReceiver, DataReceiver, DummyDataReceiver, DummyLineReceiver},
@@ -26,7 +28,9 @@ use uuid::Uuid;
 use crate::{
     network::AsyncReadWrite,
     smtp::{
-        DeliveryError, EmailMessage, MessageError, ProtocolError, client_key,
+        DeliveryError, EmailMessage, MessageError, ProtocolError,
+        address::EmailAddress,
+        client_key,
         inbound::{
             MAX_DKIM_SIGNATURE_SIZE, MAX_REPLY_LEN, MAX_VERIFIED_DKIM_SIGNATURES, Session,
             SessionError, SessionResult, SessionState, SessionUpgrade, dkim, headers::HeaderStats,
@@ -802,16 +806,25 @@ impl<S: AsyncReadWrite> Session<S> {
 
     async fn queue_message(&mut self) -> SessionResult<()> {
         let message_size = self.data.message.len();
-        let id = self.data.message_id;
         let start = Instant::now();
 
         // SAFETY: Code makes sure these are all Some().
         // It's better to panic in tests if they are not.
+        let mail_from = self.data.mail_from.take().unwrap();
+        let rcpt_to = std::mem::take(&mut self.data.rcpt_to);
+        let body = Bytes::from(std::mem::take(&mut self.data.message));
+
+        // The same message gets the same id when the sender sends it again, e.g.
+        // after a temporary error: the destination can then tell that it got it
+        // already, if it did. The meta of the delivery & the notifications get it too.
+        let id = message_id(self.remote_ip, &mail_from, &rcpt_to, &body);
+        self.data.message_id = id;
+
         let msg = Arc::new(EmailMessage {
             id,
-            mail_from: self.data.mail_from.take().unwrap(),
-            rcpt_to: std::mem::take(&mut self.data.rcpt_to),
-            body: std::mem::take(&mut self.data.message).into(),
+            mail_from,
+            rcpt_to,
+            body,
         });
 
         // Run configured verification steps on the message body
@@ -921,7 +934,52 @@ impl<S: AsyncReadWrite> Session<S> {
         // Release the memory too, it could have been reserved for a large chunk
         self.data.message = Vec::new();
         self.data.declared_size = None;
+        self.data.destination = None;
     }
+}
+
+/// Id of a message: the same for the same message sent by the same client
+/// again, so that it can serve the destination as an idempotency key.
+///
+/// Derived from the message as received (the sender, the recipients in any
+/// order, the body) and the client (see `client_key()`): another client sending
+/// the same message gets another id, so it can't have the destination take its
+/// message for one it already got from someone else. A UUID (version 8), as
+/// the ids used to be.
+pub(crate) fn message_id(
+    remote_ip: IpAddr,
+    mail_from: &EmailAddress,
+    rcpt_to: &[EmailAddress],
+    body: &[u8],
+) -> Uuid {
+    // Every part with its length, so that the parts can't run into each other
+    fn update(hash: &mut Sha256, part: &[u8]) {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+
+    let mut rcpts = rcpt_to.iter().map(ToString::to_string).collect::<Vec<_>>();
+    rcpts.sort_unstable();
+    rcpts.dedup();
+
+    let mut hash = Sha256::new();
+    update(&mut hash, b"ic-bn-lib/smtp/message-id/v1");
+    let client = match client_key(remote_ip) {
+        IpAddr::V4(v) => v.to_ipv6_mapped(),
+        IpAddr::V6(v) => v,
+    };
+    update(&mut hash, &client.octets());
+    update(&mut hash, mail_from.to_string().as_bytes());
+    hash.update((rcpts.len() as u64).to_be_bytes());
+    for rcpt in &rcpts {
+        update(&mut hash, rcpt.as_bytes());
+    }
+    update(&mut hash, body);
+
+    let digest = hash.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
 /// Runs CPU-bound verification work on a blocking thread once a permit is free.

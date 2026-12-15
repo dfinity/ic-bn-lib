@@ -42,6 +42,7 @@ use crate::{
     },
 };
 use dkim::LookupSlots;
+pub(crate) use dkim::network_key;
 
 pub(crate) const MAX_REPLY_LEN: usize = 256;
 
@@ -79,6 +80,28 @@ pub(crate) fn default_prefix_lookups(max: usize, max_per_network: usize) -> usiz
 pub(crate) const fn default_slow_lookups(max: usize) -> usize {
     if max > 1 { max - max.div_ceil(4) } else { max }
 }
+
+/// How much of something (sessions, recipient lookups in flight) the clients
+/// of a network may have by default, out of `max`: an eighth, or as much as a
+/// client if that's more
+pub(crate) fn network_share(max: usize, max_per_client: usize) -> usize {
+    (max / 8).max(max_per_client)
+}
+
+/// How many sessions may be open at once by default: by all clients, see
+/// `SessionConfig::max_sessions`, and by each client
+pub const DEFAULT_MAX_SESSIONS: usize = 500;
+pub const DEFAULT_MAX_CLIENT_SESSIONS: usize = 20;
+
+/// How long resolving a recipient may take by default, see
+/// `SessionConfig::recipient_lookup_timeout`. Leaves room for the lookup of the
+/// destination's SMTP canister (5s at most) and the queries to it.
+pub const DEFAULT_RECIPIENT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many recipient lookups may be in flight at once by default: by all
+/// sessions, see `SessionConfig::set_recipient_lookup_limits()`, and by each client
+pub const DEFAULT_MAX_RECIPIENT_LOOKUPS: usize = 64;
+pub const DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS: usize = 4;
 
 /// Error that leads to session termination.
 /// The only "expected" error is `Quit` that is caused by the client QUIT
@@ -167,6 +190,27 @@ pub struct SessionConfig {
     /// Bounds the work & memory of handling (parsing, delivering) a message
     /// made of very many tiny header fields.
     pub max_headers: usize,
+
+    /// How many sessions may be open at once: by all clients, by those of each
+    /// network (IPv4 /24 or IPv6 /48) and by each client (IPv4 address or IPv6
+    /// /64). The server refuses the connections past that with a `421` reply,
+    /// before setting anything up for them. Each should be lower than the one
+    /// before, so that a client or a network can't take all of them.
+    pub max_sessions: usize,
+    pub max_network_sessions: usize,
+    pub max_client_sessions: usize,
+
+    /// How long resolving a recipient (RCPT TO) may take, waiting for a lookup
+    /// slot included. It is cut short by the session TTL too.
+    pub recipient_lookup_timeout: Duration,
+    /// Limits on how many recipient lookups are in flight at once: by all sessions
+    /// sharing this config, by those of each network (IPv4 /24 or IPv6 /48) and by
+    /// those of each client (IPv4 address or IPv6 /64). The sender picks the
+    /// recipients, and so the lookups that resolving them makes (an HTTP request,
+    /// canister queries) and how long they take.
+    pub(crate) recipient_lookups: Arc<LookupSlots>,
+    pub(crate) recipient_network_lookups: Arc<KeyedPermits<IpAddr>>,
+    pub(crate) recipient_client_lookups: Arc<KeyedPermits<IpAddr>>,
 
     pub verify_ehlo_hostname: bool,
     pub verify_sender_domain: bool,
@@ -258,6 +302,20 @@ impl SessionConfig {
             max_received_headers: 50,
             max_headers: 1000,
 
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            max_network_sessions: network_share(DEFAULT_MAX_SESSIONS, DEFAULT_MAX_CLIENT_SESSIONS),
+            max_client_sessions: DEFAULT_MAX_CLIENT_SESSIONS,
+
+            recipient_lookup_timeout: DEFAULT_RECIPIENT_LOOKUP_TIMEOUT,
+            recipient_lookups: Arc::new(LookupSlots::new(DEFAULT_MAX_RECIPIENT_LOOKUPS)),
+            recipient_network_lookups: Arc::new(KeyedPermits::new(network_share(
+                DEFAULT_MAX_RECIPIENT_LOOKUPS,
+                DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS,
+            ))),
+            recipient_client_lookups: Arc::new(KeyedPermits::new(
+                DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS,
+            )),
+
             verify_ehlo_hostname: false,
             verify_reverse_ip: false,
             verify_reverse_ip_strict: false,
@@ -297,6 +355,29 @@ impl SessionConfig {
             #[cfg(test)]
             skip_verification: true,
         }
+    }
+
+    /// The hostname that the server presents itself with
+    pub(crate) fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Sets how many recipient lookups may be in flight at once: by all sessions
+    /// sharing this config, by those of each network (IPv4 /24 or IPv6 /48) and by
+    /// those of each client (IPv4 address or IPv6 /64). Each should be lower than
+    /// the one before, so that a client or a network can't take all of them.
+    ///
+    /// When all of them are taken, the next free one goes to a lookup of the
+    /// network holding the fewest.
+    pub fn set_recipient_lookup_limits(
+        &mut self,
+        max: usize,
+        max_per_network: usize,
+        max_per_client: usize,
+    ) {
+        self.recipient_lookups = Arc::new(LookupSlots::new(max));
+        self.recipient_network_lookups = Arc::new(KeyedPermits::new(max_per_network));
+        self.recipient_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
     }
 
     /// Sets how many messages may have their DKIM verification work run at once by
@@ -448,6 +529,9 @@ pub struct SessionData {
     /// Needed so that RCPT TO can refuse the transfer for a recipient that cannot
     /// take a message this large, before any of the body is even sent.
     declared_size: Option<usize>,
+    /// Destination of the recipients of the transaction, if the resolver tells
+    /// them apart: see `ResolvesRecipient::recipient_destination()`
+    destination: Option<String>,
 }
 
 impl Default for SessionData {
@@ -464,6 +548,7 @@ impl Default for SessionData {
             rcpt_to: vec![],
             message: vec![],
             declared_size: None,
+            destination: None,
         }
     }
 }
