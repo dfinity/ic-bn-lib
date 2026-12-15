@@ -56,16 +56,18 @@ pub struct IcSmtpUploadConfig {
     /// so it must be lower than `global_concurrency` for other destinations to
     /// always get their share.
     pub canister_concurrency: usize,
-    /// Max chunk uploads in flight, or waiting for the network's, the canister's
-    /// and the global ones, for one SMTP client (an IPv4 address or an IPv6 /64),
-    /// across all of its sessions and destinations, and as many single-shot
-    /// requests besides, whatever their size. A client can pick as many destinations
-    /// as it likes, so this must be lower than `global_concurrency` for other clients
-    /// to always get their share.
+    /// Max chunk uploads in flight, or waiting for one of the global ones, for one
+    /// SMTP client (an IPv4 address or an IPv6 /64), across all of its sessions and
+    /// destinations, and as many single-shot requests besides, whatever their size.
+    /// A client can pick as many destinations as it likes, so this must be lower
+    /// than `global_concurrency` for other clients to always get their share.
     pub client_concurrency: usize,
-    /// The same as `client_concurrency` for all the clients of one network (an IPv4
-    /// /24 or an IPv6 /48) together: a sender with many addresses often has a whole
-    /// one. At least `client_concurrency` and lower than `global_concurrency`.
+    /// Max chunk uploads in flight for all the clients of one network (an IPv4 /24
+    /// or an IPv6 /48) together, and as many single-shot requests besides: a sender
+    /// with many addresses often has a whole one. Unlike `client_concurrency`, only
+    /// the calls in flight count: those waiting for a canister at its limit don't
+    /// hold up the network's others. At least `client_concurrency` and lower than
+    /// `global_concurrency`.
     pub network_concurrency: usize,
     /// For how long deliveries to a canister are refused, and aborts not sent,
     /// once a delivery call to it (single-shot, chunk, abort) ran into
@@ -76,10 +78,11 @@ pub struct IcSmtpUploadConfig {
     /// keep the shared capacity busy, one slow call after another.
     ///
     /// Calls can be slow because of the load that a sender makes: if, when a call
-    /// started or ended, a single network had more than one delivery to the
-    /// canister in progress and more than half of them, only that network's
-    /// deliveries to the canister are refused. Otherwise the canister is slow for
-    /// everyone, and is refused all deliveries. Zero disables it.
+    /// started or ended, a single network had more than one delivery making calls
+    /// to the canister (an abort counts for its delivery) and more than half of
+    /// them, only that network's deliveries to the canister are refused. Otherwise
+    /// the canister is slow for everyone, and is refused all deliveries. Zero
+    /// disables it.
     pub stall_penalty: Duration,
     /// Retries for one chunk that failed. Chunks are idempotent so retrying is safe.
     /// The attempts share one `call_timeout`, and a retry is made only while they

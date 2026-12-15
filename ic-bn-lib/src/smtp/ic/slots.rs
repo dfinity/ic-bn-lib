@@ -11,7 +11,8 @@ use tokio::sync::oneshot;
 
 /// The shared slots that one kind of delivery calls (single-shot requests, or
 /// chunk uploads & aborts) is made with: as many as given across all destination
-/// canisters, and at most `canister_slots` of them for the calls to one canister.
+/// canisters, at most `canister_slots` of them for the calls to one canister, and
+/// at most `network_slots` for the calls of the clients of one network.
 ///
 /// The sender picks the destination canisters, and so how long its calls hold
 /// their slots, up to the call timeout. When they're all taken they are not
@@ -22,7 +23,9 @@ use tokio::sync::oneshot;
 /// longest ago (or came the longest ago, if it did neither yet), and then to its
 /// call that waits the longest. A call to a canister that holds all of its own
 /// slots is passed over, it doesn't hold up the others: it gets a slot in the
-/// same order once one of its canister's frees up.
+/// same order once one of its canister's frees up. So is a call of a network
+/// that holds all of its own: only the slots held count, so its calls waiting
+/// for a canister don't keep its calls to the others waiting.
 ///
 /// So however many calls the others have waiting, whatever their clients and
 /// canisters, a call of a network holding none (to a canister with slots left)
@@ -32,11 +35,12 @@ use tokio::sync::oneshot;
 pub struct CallSlots {
     state: Mutex<SlotsState>,
     canister_slots: usize,
+    network_slots: usize,
 }
 
 struct SlotsState {
     /// Slots nobody holds. There are some while calls wait only when their
-    /// canisters hold all of their own.
+    /// canisters or networks hold all of their own.
     free: usize,
     /// Slots held by the calls to each canister
     canisters: AHashMap<Principal, usize>,
@@ -82,6 +86,10 @@ impl SlotsState {
         self.canisters.get(&canister_id).copied().unwrap_or(0)
     }
 
+    fn held_in(&self, network: IpAddr) -> usize {
+        self.networks.get(&network).map_or(0, |x| x.held)
+    }
+
     /// Changes what a network has, and its place in the queue with it.
     /// It's forgotten once it holds no slot & has no call waiting.
     fn update<T>(&mut self, network: IpAddr, f: impl FnOnce(&mut NetworkSlots) -> T) -> T {
@@ -124,21 +132,26 @@ impl SlotsState {
     }
 
     /// Gives a free slot to the first waiting call, in the queue's order, whose
-    /// canister doesn't hold all of its own
-    fn grant_next(&mut self, canister_slots: usize) -> Option<Grant> {
+    /// network and canister don't hold all of their own
+    fn grant_next(&mut self, canister_slots: usize, network_slots: usize) -> Option<Grant> {
         if self.free == 0 {
             return None;
         }
 
-        let (network, index) = self.queue.iter().find_map(|&(.., network)| {
-            let index = self
-                .networks
-                .get(&network)?
-                .waiting
-                .iter()
-                .position(|x| self.held_by(x.canister_id) < canister_slots)?;
-            Some((network, index))
-        })?;
+        // In the queue's order, the networks that hold all of their own come last
+        let (network, index) = self
+            .queue
+            .iter()
+            .take_while(|&&(held, ..)| held < network_slots)
+            .find_map(|&(.., network)| {
+                let index = self
+                    .networks
+                    .get(&network)?
+                    .waiting
+                    .iter()
+                    .position(|x| self.held_by(x.canister_id) < canister_slots)?;
+                Some((network, index))
+            })?;
 
         let waiter = self.update(network, |x| x.waiting.remove(index))?;
         self.take(network, waiter.canister_id);
@@ -156,6 +169,7 @@ impl SlotsState {
         network: IpAddr,
         canister_id: Principal,
         canister_slots: usize,
+        network_slots: usize,
     ) -> Vec<Grant> {
         let turn = self.tick();
         self.update(network, |x| {
@@ -171,7 +185,7 @@ impl SlotsState {
         self.free += 1;
 
         let mut grants = vec![];
-        while let Some(v) = self.grant_next(canister_slots) {
+        while let Some(v) = self.grant_next(canister_slots, network_slots) {
             grants.push(v);
         }
         grants
@@ -191,7 +205,7 @@ impl SlotsState {
 }
 
 impl CallSlots {
-    pub fn new(slots: usize, canister_slots: usize) -> Self {
+    pub fn new(slots: usize, canister_slots: usize, network_slots: usize) -> Self {
         Self {
             state: Mutex::new(SlotsState {
                 free: slots.max(1),
@@ -201,6 +215,7 @@ impl CallSlots {
                 counter: 0,
             }),
             canister_slots: canister_slots.max(1),
+            network_slots: network_slots.max(1),
         }
     }
 
@@ -230,7 +245,10 @@ impl CallSlots {
             let mut state = self.lock();
 
             // Slots are free while calls wait only if those can't take them
-            if state.free > 0 && state.held_by(canister_id) < self.canister_slots {
+            if state.free > 0
+                && state.held_by(canister_id) < self.canister_slots
+                && state.held_in(network) < self.network_slots
+            {
                 state.take(network, canister_id);
                 drop(state);
 
@@ -278,7 +296,7 @@ impl CallSlots {
     /// Slots held by the network
     #[cfg(test)]
     pub fn held(&self, network: IpAddr) -> usize {
-        self.lock().networks.get(&network).map_or(0, |x| x.held)
+        self.lock().held_in(network)
     }
 
     /// Calls waiting for a slot
@@ -294,6 +312,7 @@ impl Debug for CallSlots {
         f.debug_struct("CallSlots")
             .field("free", &state.free)
             .field("canister_slots", &self.canister_slots)
+            .field("network_slots", &self.network_slots)
             .finish_non_exhaustive()
     }
 }
@@ -316,10 +335,12 @@ impl Debug for CallSlot {
 
 impl Drop for CallSlot {
     fn drop(&mut self) {
-        let grants =
-            self.slots
-                .lock()
-                .release(self.network, self.canister_id, self.slots.canister_slots);
+        let grants = self.slots.lock().release(
+            self.network,
+            self.canister_id,
+            self.slots.canister_slots,
+            self.slots.network_slots,
+        );
         self.slots.send(grants);
     }
 }
@@ -359,7 +380,7 @@ mod test {
     /// doesn't hold up the calls to the others.
     #[test]
     fn test_call_slots_are_bounded() {
-        let slots = Arc::new(CallSlots::new(3, 2));
+        let slots = Arc::new(CallSlots::new(3, 2, 3));
         let net = ip("10.0.0.0");
 
         let a1 = assert_ready!(spawn(slots.acquire(net, canister(1))).poll()).unwrap();
@@ -403,7 +424,7 @@ mod test {
     /// slot the longest ago.
     #[test]
     fn test_call_slots_are_handed_out_fairly() {
-        let slots = Arc::new(CallSlots::new(2, 2));
+        let slots = Arc::new(CallSlots::new(2, 2, 2));
         let (busy, other, third) = (ip("2001:db8::"), ip("10.0.0.0"), ip("10.0.1.0"));
 
         // A network takes all of the slots, and queues up many more calls
@@ -453,11 +474,62 @@ mod test {
         assert!(slots.lock().networks.is_empty());
     }
 
+    /// A network holds at most its own slots, and only the slots held count: its
+    /// calls waiting for a canister that holds all of its own don't keep the
+    /// network's calls to other canisters waiting
+    #[test]
+    fn test_network_holds_at_most_its_own_slots() {
+        let slots = Arc::new(CallSlots::new(4, 1, 2));
+        let (net, other) = (ip("10.0.0.0"), ip("10.0.1.0"));
+
+        // Another network holds the canister's only slot, many calls of the
+        // network wait for it
+        let held = assert_ready!(spawn(slots.acquire(other, canister(1))).poll()).unwrap();
+        let mut waiting = (0..10)
+            .map(|_| spawn(slots.acquire(net, canister(1))))
+            .collect::<Vec<_>>();
+        for v in &mut waiting {
+            assert_pending!(v.poll());
+        }
+
+        // Its calls to other canisters get slots, up to its own
+        let a = assert_ready!(spawn(slots.acquire(net, canister(2))).poll()).unwrap();
+        let b = assert_ready!(spawn(slots.acquire(net, canister(3))).poll()).unwrap();
+        let mut c = spawn(slots.acquire(net, canister(4)));
+        assert_pending!(c.poll());
+        assert_eq!(slots.held(net), 2);
+
+        // The slot left goes to another network
+        assert_eq!(slots.available(), 1);
+        let d = assert_ready!(spawn(slots.acquire(ip("10.0.2.0"), canister(4))).poll()).unwrap();
+
+        // Once one of the network's own is free, it goes to its first call that
+        // can take it
+        drop(d);
+        assert_pending!(c.poll());
+        drop(a);
+        let c = assert_ready!(c.poll()).unwrap();
+        assert!(waiting.iter_mut().all(|v| v.poll().is_pending()));
+
+        // The canister's slot doesn't go to it while it holds all of its own
+        drop(held);
+        assert!(waiting.iter_mut().all(|v| v.poll().is_pending()));
+        drop(b);
+        let w = assert_ready!(waiting[0].poll()).unwrap();
+        assert!(waiting.iter_mut().skip(1).all(|v| v.poll().is_pending()));
+        assert_eq!(slots.held(net), 2);
+
+        drop((c, w, waiting));
+        assert_eq!(slots.available(), 4);
+        assert!(slots.lock().networks.is_empty());
+        assert!(slots.lock().canisters.is_empty());
+    }
+
     /// A call that stops waiting gives up its place, and a slot that it was given
     /// meanwhile comes back
     #[test]
     fn test_cancelled_call_gives_back_its_slot() {
-        let slots = Arc::new(CallSlots::new(1, 1));
+        let slots = Arc::new(CallSlots::new(1, 1, 1));
         let net = ip("10.0.0.0");
 
         let held = assert_ready!(spawn(slots.acquire(net, canister(1))).poll()).unwrap();

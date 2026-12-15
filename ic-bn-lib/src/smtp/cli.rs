@@ -198,25 +198,28 @@ pub struct SmtpServerCli {
 
     /// Ceiling on chunk uploads in flight (or waiting for the other limits) for
     /// a single SMTP client - an IPv4 address or an IPv6 /64 - across all of its
-    /// sessions and destination canisters. Should be lower than the global one,
+    /// sessions and destination canisters. Must be lower than the global one,
     /// so that a client can't take all of the upload capacity with canisters
     /// that stall its uploads. Also how many single-call deliveries a client may
     /// have in flight (or waiting), whatever their size.
     #[clap(env, long, default_value = "4")]
     pub smtp_server_ic_upload_client_concurrency: usize,
 
-    /// The same as the per-client ceiling above, for all the SMTP clients of one
-    /// network (an IPv4 /24 or an IPv6 /48) together. A sender with many addresses
-    /// often has a whole network, this keeps it from taking all of the capacity.
-    /// At least the per-client one and lower than the global one. By default an
-    /// eighth of the global one, or the per-client one if that's more.
+    /// Ceiling on chunk uploads in flight for all the SMTP clients of one network
+    /// (an IPv4 /24 or an IPv6 /48) together. Also how many single-call deliveries
+    /// they may have in flight. A sender with many addresses often has a whole
+    /// network, this keeps it from taking all of the capacity. Unlike the per-client
+    /// one, it counts only the calls in flight: those waiting for a canister at its
+    /// ceiling don't hold up the network's others. At least the per-client one and
+    /// lower than the global one. By default an eighth of the global one, or the
+    /// per-client one if that's more.
     #[clap(env, long)]
     pub smtp_server_ic_upload_network_concurrency: Option<usize>,
 
     /// For how long a canister is refused deliveries (single-call & chunked)
     /// after a delivery call to it ran into the call timeout, or its calls took
     /// as much time beyond a quarter of the call timeout in total. If one network
-    /// (see above) had most of the deliveries to the canister in progress then,
+    /// (see above) had most of the deliveries making calls to the canister then,
     /// and more than one, only that network's deliveries to it are refused: the
     /// canister may have been slow under its load. Zero disables it.
     #[clap(env, long, default_value = "5m", value_parser = parse_duration)]
@@ -626,18 +629,26 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             v.smtp_server_ic_upload_global_concurrency,
             v.smtp_server_ic_upload_client_concurrency,
         );
-        let network_concurrency = match v.smtp_server_ic_upload_network_concurrency {
-            Some(network) if network < client || network >= global => {
-                return Err(anyhow!(
-                    "`smtp_server_ic_upload_network_concurrency` ({network}) must be at least \
-                     `smtp_server_ic_upload_client_concurrency` ({client}) and lower than \
-                     `smtp_server_ic_upload_global_concurrency` ({global}), so that a network \
-                     can't take all of the capacity"
-                ));
-            }
-            Some(network) => network,
-            None => network_share(global, client),
-        };
+        if client >= global {
+            return Err(anyhow!(
+                "`smtp_server_ic_upload_client_concurrency` ({client}) must be lower than \
+                 `smtp_server_ic_upload_global_concurrency` ({global}), so that a client \
+                 can't take all of the capacity"
+            ));
+        }
+
+        // Checked once defaulted, as the default is a share of the others
+        let network_concurrency = v
+            .smtp_server_ic_upload_network_concurrency
+            .unwrap_or_else(|| network_share(global, client));
+        if network_concurrency < client || network_concurrency >= global {
+            return Err(anyhow!(
+                "`smtp_server_ic_upload_network_concurrency` ({network_concurrency}) must be at \
+                 least `smtp_server_ic_upload_client_concurrency` ({client}) and lower than \
+                 `smtp_server_ic_upload_global_concurrency` ({global}), so that a network \
+                 can't take all of the capacity"
+            ));
+        }
 
         if v.smtp_server_ic_upload_call_timeout >= v.smtp_server_ic_delivery_timeout {
             return Err(anyhow!(
@@ -1084,7 +1095,8 @@ mod test {
     }
 
     /// The delivery limit of a network is at least the client's and below the
-    /// global one, by default an eighth of the global one or the client's
+    /// global one, by default an eighth of the global one or the client's, which
+    /// is below the global one as well
     #[test]
     fn test_upload_network_concurrency() {
         let cfg = |args: &[&str]| IcSmtpUploadConfig::try_from(&parse(args));
@@ -1106,6 +1118,28 @@ mod test {
                 .to_string();
             assert!(err.contains("network_concurrency"), "{err}");
         }
+
+        // The client's one must be lower than the global one, or by default the
+        // network's would be all of them
+        for global in ["4", "3"] {
+            let err = cfg(&["--smtp-server-ic-upload-global-concurrency", global])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("`smtp_server_ic_upload_client_concurrency`"),
+                "{err}"
+            );
+        }
+
+        // By default the network's is the client's one then
+        let v = cfg(&[
+            "--smtp-server-ic-upload-global-concurrency",
+            "4",
+            "--smtp-server-ic-upload-client-concurrency",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(v.network_concurrency, 3);
     }
 
     /// The limits on what a single client or session can make the server do
