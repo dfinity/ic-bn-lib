@@ -2438,7 +2438,9 @@ fn task_leased(entry: &DomainEntry, now: UtcTimestamp) -> bool {
 /// Whether the never-issued entry's registration expired (see `registration_expired`) only
 /// because the workers were busy with other tasks: its `Issue` task was never dispatched (since
 /// it was last submitted), while tasks kept being dispatched since before its expiration (see
-/// `DispatchPeriod`). It is dispatched in its turn, which starts a new expiration window.
+/// `DispatchPeriod`), i.e. since a dispatch that it lost while it was still eligible. A period
+/// starting at its expiration doesn't count, as the registration was excluded from its first
+/// dispatch already. It is dispatched in its turn, which starts a new expiration window.
 /// Without dispatches (e.g. no worker runs), it expires as any other.
 fn registration_starved(
     entry: &DomainEntry,
@@ -2452,7 +2454,7 @@ fn registration_starved(
         && dispatching.is_some_and(|period| {
             period.ongoing(now)
                 && period.since
-                    <= entry
+                    < entry
                         .created_at
                         .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs())
         })
@@ -4568,6 +4570,43 @@ mod tests {
         // So it keeps its turn
         let task = state.fetch_next_task(expired).unwrap().unwrap();
         assert_eq!(task.domain, "b1.com");
+    }
+
+    #[test]
+    fn test_registration_expiring_as_dispatches_start_is_not_starved() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let day = UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        // Two registrations whose windows end a second apart, and a renewal due as the first
+        // one ends
+        state.try_add_task(issue_for("a.com", b"a"), start).unwrap();
+        state
+            .try_add_task(issue_for("b.com", b"b"), start + 1)
+            .unwrap();
+        let expired = start + day;
+        insert_registered(&mut state, "r.com", expired);
+
+        // No task was dispatched before. The first dispatch, of the renewal, starts a period of
+        // dispatches, but the first registration was excluded from it as expired already: it
+        // didn't lose a dispatch while it was eligible, so it isn't starved.
+        let task = state.fetch_next_task(expired).unwrap().unwrap();
+        assert_eq!(task.domain, "r.com");
+        let entry = state.domains.get(&"a.com".to_string()).unwrap();
+        assert!(!registration_starved(
+            &entry,
+            expired,
+            state.dispatching.as_ref()
+        ));
+
+        // Unlike the other, whose window ended during the period: it's dispatched in its turn,
+        // while the first one is no longer dispatched, and removed by cleanup
+        let later = expired + 1;
+        let task = state.fetch_next_task(later).unwrap().unwrap();
+        assert_eq!(task.domain, "b.com");
+        assert!(!state.has_next_task(later).unwrap());
+        state.cleanup_stale_domains(later, None);
+        assert!(!state.domains.contains_key(&"a.com".to_string()));
+        assert!(state.domains.contains_key(&"b.com".to_string()));
     }
 
     #[test]
