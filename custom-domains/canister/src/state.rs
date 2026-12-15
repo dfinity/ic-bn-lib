@@ -106,7 +106,10 @@ const MAX_SCANNED_ENTRIES_PER_CLEANUP: usize = 100_000;
 const MAX_UNISSUED_PER_DOMAIN: u32 = 100;
 
 /// Like `MAX_UNISSUED_PER_DOMAIN`, for one canister. Higher, as a canister may serve the domains
-/// of many registrants (e.g. a hosting service), each with their own registrable domain.
+/// of many registrants (e.g. a hosting service), each with their own registrable domain. Only
+/// registrations attributed to a canister count (see `Registrant`): those submitted by clients
+/// that don't send the validated canister (gateways from before it existed) are only bound by
+/// `MAX_UNISSUED_PER_DOMAIN`, so this bound holds once every gateway sends it.
 const MAX_UNISSUED_PER_CANISTER: u32 = 1_000;
 
 /// Minimum time after a change of a domain's canister mapping before another `Update` task is
@@ -1274,8 +1277,11 @@ impl CanisterState {
                 // `next_pending_task`), so unless a worker is executing it, it is dropped
                 // rather than blocking a resubmission until `cleanup_stale_domains` runs
                 // (along with its expired lease, whose late result must not be taken for the
-                // new task's)
-                if registration_expired(&entry, now) && !task_leased(&entry, now) {
+                // new task's). One that was starved (see `registration_starved`) is still
+                // waiting for its turn, and a resubmission must not reset its place.
+                if registration_abandoned(&entry, now, self.dispatching.as_ref())
+                    && !task_leased(&entry, now)
+                {
                     entry.task = None;
                     entry.taken_at = None;
                 }
@@ -1297,8 +1303,9 @@ impl CanisterState {
                     return Err(TryAddTaskError::Unauthorized);
                 }
 
-                // A `Delete` of an expired registration would never be dispatched, so the
-                // entry (which `cleanup_stale_domains` removes anyway) is removed right away
+                // A `Delete` of an expired registration would never be dispatched (nor replace
+                // a starved `Issue` waiting for its turn), so the entry (which
+                // `cleanup_stale_domains` removes anyway once it expired) is removed right away
                 if task.kind == TaskKind::Delete
                     && registration_expired(&entry, now)
                     && !task_leased(&entry, now)
@@ -1308,22 +1315,45 @@ impl CanisterState {
                     return Ok(());
                 }
 
-                // An `Update` that would leave the mapping of a registered domain as it is has
-                // nothing to do. Anyone may submit one for any registered domain, so it's
-                // accepted without taking the domain's task slot or a worker's time.
+                // An `Update` that would leave the mapping of a registered domain without a
+                // pending task as it is has nothing to do. Anyone may submit one for any
+                // registered domain, so it's accepted without taking the domain's task slot or
+                // a worker's time. With a task pending, which may still change the mapping or
+                // remove the domain, it is handled as any other `Update`.
                 if task.kind == TaskKind::Update
+                    && entry.task.is_none()
                     && entry.not_after.is_some()
                     && update_keeps_mapping(&entry, task.canister_id, task.validated_canister_id)
                 {
                     return Ok(());
                 }
 
+                // An `Update` the same as the pending one, which is still to be attempted, has
+                // nothing to add. It's accepted without replacing it, which would reset its
+                // place in the queue and its back-off.
+                if task.kind == TaskKind::Update
+                    && entry.task == Some(TaskKind::Update)
+                    && !retries_exhausted(&entry)
+                    && same_update(&entry, task.canister_id, task.validated_canister_id)
+                {
+                    return Ok(());
+                }
+
                 // An `Update` that no worker is executing (queued, or backing off after
                 // failures) may have been submitted by anyone, so it doesn't keep another
-                // `Update` or a `Delete` (whose validation is the owner's doing) from replacing it
+                // `Update` (with another target, see `same_update`) or a `Delete` (whose
+                // validation is the owner's doing) from replacing it. One from a client that
+                // doesn't send the validated canister has no target to tell it apart, so it
+                // doesn't replace it.
                 let replaces_update = entry.task == Some(TaskKind::Update)
-                    && matches!(task.kind, TaskKind::Update | TaskKind::Delete)
-                    && !task_leased(&entry, now);
+                    && !task_leased(&entry, now)
+                    && match task.kind {
+                        TaskKind::Delete => true,
+                        TaskKind::Update => {
+                            task.canister_id.is_some() || task.validated_canister_id.is_some()
+                        }
+                        _ => false,
+                    };
 
                 // Prevent scheduling concurrent tasks for domain if:
                 // - there is already a task for the domain that is not a renewal task, unless
@@ -2374,6 +2404,23 @@ fn update_keeps_mapping(
                     .is_some_and(|validated| entry.canister_id == Some(validated))
         }
     }
+}
+
+/// Whether an `Update` task (with the given `canister_id` and `validated_canister_id`, see
+/// `InputTask`) is the same as the pending `Update` of `entry`: submitting it would set the
+/// same validated canister, and the same canister if it has the bypass token. One from a client
+/// that doesn't send the validated canister (nor has the token) has no target to compare, and
+/// isn't known to be the same.
+fn same_update(
+    entry: &DomainEntry,
+    canister_id: Option<Principal>,
+    validated_canister_id: Option<Principal>,
+) -> bool {
+    (canister_id.is_some() || validated_canister_id.is_some())
+        && validated_canister_id == entry.validated_canister_id
+        && canister_id.is_none_or(|canister_id| {
+            entry.bypass_validation && entry.canister_id == Some(canister_id)
+        })
 }
 
 /// Whether the entry's task is currently being executed by a worker (its lease hasn't expired)
@@ -4478,6 +4525,44 @@ mod tests {
         assert!(state.fetch_next_task(stopped).unwrap().is_none());
         state.cleanup_stale_domains(stopped, None);
         assert_eq!(state.domains.len(), 0);
+    }
+
+    #[test]
+    fn test_resubmission_keeps_the_place_of_a_starved_registration() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let day = UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        state.try_add_task(issue_for("a.com", b"a"), start).unwrap();
+        // Two registrations of another canister
+        for (i, name) in (1..).zip(["b1.com", "b2.com"]) {
+            state
+                .try_add_task(issue_for(name, b"b"), start + i)
+                .unwrap();
+        }
+
+        // A worker took the task of the oldest one shortly before the windows end
+        let dispatched_at = start + day - 10;
+        let task = state.fetch_next_task(dispatched_at).unwrap().unwrap();
+        assert_eq!(task.domain, "a.com");
+
+        // Once their windows ended, the others are starved. Submitting the older one again is
+        // refused, as within its window, rather than queue it anew behind the other.
+        let expired = start + 2 + day;
+        let entry = state.domains.get(&"b1.com".to_string()).unwrap();
+        assert!(registration_starved(
+            &entry,
+            expired,
+            state.dispatching.as_ref()
+        ));
+        assert!(matches!(
+            state.try_add_task(issue_for("b1.com", b"b"), expired),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        assert_eq!(state.domains.get(&"b1.com".to_string()).unwrap(), entry);
+
+        // So it keeps its turn
+        let task = state.fetch_next_task(expired).unwrap().unwrap();
+        assert_eq!(task.domain, "b1.com");
     }
 
     #[test]
@@ -7353,6 +7438,149 @@ mod tests {
     }
 
     #[test]
+    fn test_update_keeping_the_mapping_does_not_hide_a_pending_task() {
+        let now = 50_000;
+        let stored = Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap();
+        let other = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let refused = |result| matches!(result, Err(TryAddTaskError::AnotherTaskInProgress(_)));
+
+        // An `Update` to another canister that a worker is executing could still change the
+        // mapping, so one keeping it (see `insert_registered`) is refused rather than accepted
+        let mut state = create_test_empty_state();
+        insert_registered(&mut state, "d.com", now + 100_000);
+        state.try_add_task(update_to("d.com", other), now).unwrap();
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert!(refused(
+            state.try_add_task(update_to("d.com", stored), now + 1)
+        ));
+
+        // Once no worker is executing it, it replaces it, so that the other's late result is
+        // rejected and the mapping is kept
+        let at = now + TASK_TIMEOUT.as_secs();
+        state.try_add_task(update_to("d.com", stored), at).unwrap();
+        let entry = state.domains.get(&"d.com".to_string()).unwrap();
+        assert_eq!(
+            (entry.task, entry.validated_canister_id, entry.taken_at),
+            (Some(TaskKind::Update), Some(stored), None)
+        );
+        assert!(matches!(
+            state.submit_task_result(
+                TaskResult {
+                    domain: "d.com".to_string(),
+                    outcome: TaskOutcome::Success(TaskOutput::Update(other)),
+                    task_id: task.id,
+                    task_kind: TaskKind::Update,
+                    duration_secs: 1,
+                },
+                at,
+            ),
+            Err(SubmitTaskError::NonExistingTaskSubmitted(_))
+        ));
+        assert_eq!(
+            state.domains.get(&"d.com".to_string()).unwrap().canister_id,
+            Some(stored)
+        );
+
+        // Neither is a pending `Delete`, which would remove the domain, nor a renewal, which
+        // could change the mapping too, hidden by one
+        let mut state = create_test_empty_state();
+        insert_registered(&mut state, "d.com", now + 100_000);
+        state
+            .try_add_task(input_task("d.com", TaskKind::Delete), now)
+            .unwrap();
+        insert_registered(&mut state, "r.com", now);
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("r.com", TaskKind::Renew)
+        );
+        for domain in ["d.com", "r.com"] {
+            let entry = state.domains.get(&domain.to_string()).unwrap();
+            assert!(refused(
+                state.try_add_task(update_to(domain, stored), now + 1)
+            ));
+            assert_eq!(state.domains.get(&domain.to_string()).unwrap(), entry);
+        }
+    }
+
+    #[test]
+    fn test_resubmitted_update_keeps_its_place_and_back_off() {
+        let mut state = create_test_empty_state();
+        let now = 50_000;
+        let target = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let third = Principal::from_text("rno2w-sqaaa-aaaaa-aaacq-cai").unwrap();
+        let entry_of = |state: &CanisterState| state.domains.get(&"a.com".to_string()).unwrap();
+
+        // Two `Update`s to the same canister, queued one after the other
+        insert_registered(&mut state, "a.com", now + 100_000);
+        insert_registered(&mut state, "b.com", now + 100_000);
+        state.try_add_task(update_to("a.com", target), now).unwrap();
+        state
+            .try_add_task(update_to("b.com", target), now + 1)
+            .unwrap();
+
+        // Submitting the older one again changes nothing, so it keeps its place
+        let entry = entry_of(&state);
+        state
+            .try_add_task(update_to("a.com", target), now + 2)
+            .unwrap();
+        assert_eq!(entry_of(&state), entry);
+        let task = state.fetch_next_task(now + 2).unwrap().unwrap();
+        assert_eq!(task.domain, "a.com");
+
+        // ... and its back-off once it failed: it isn't retried before the other is
+        // dispatched, nor before its back-off ends
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::ValidationFailed("no".into()),
+            now + 3,
+        );
+        let entry = entry_of(&state);
+        state
+            .try_add_task(update_to("a.com", target), now + 4)
+            .unwrap();
+        assert_eq!(entry_of(&state), entry);
+        let task = state.fetch_next_task(now + 4).unwrap().unwrap();
+        assert_eq!(task.domain, "b.com");
+        assert!(state.fetch_next_task(now + 4).unwrap().is_none());
+
+        // One from a client that doesn't send the validated canister can't be told apart from
+        // it, so it's refused rather than replace it
+        assert!(matches!(
+            state.try_add_task(input_task("a.com", TaskKind::Update), now + 5),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        assert_eq!(entry_of(&state), entry);
+
+        // One to another canister replaces it
+        state
+            .try_add_task(update_to("a.com", third), now + 6)
+            .unwrap();
+        let entry = entry_of(&state);
+        assert_eq!(
+            (
+                entry.validated_canister_id,
+                entry.task_created_at,
+                entry.failures_count
+            ),
+            (Some(third), Some(now + 6), 0)
+        );
+
+        // A retarget with the bypass token, submitted again, changes nothing either
+        let mut bypass = update_to("a.com", target);
+        bypass.canister_id = Some(target);
+        state.try_add_task(bypass.clone(), now + 7).unwrap();
+        let entry = entry_of(&state);
+        assert_eq!(
+            (entry.canister_id, entry.task_created_at),
+            (Some(target), Some(now + 7))
+        );
+        state.try_add_task(bypass, now + 8).unwrap();
+        assert_eq!(entry_of(&state), entry);
+    }
+
+    #[test]
     fn test_submit_task_result_clears_previous_failure_state() {
         let mut state = create_test_empty_state();
         let now = 1000;
@@ -7670,6 +7898,17 @@ mod tests {
         state
             .try_add_task(input_task("leased.com", TaskKind::Issue), start)
             .unwrap();
+        // Both had an attempt, so neither is starved once its window ends (see
+        // `registration_starved`)
+        for _ in 0..2 {
+            let task = state.fetch_next_task(start).unwrap().unwrap();
+            fail_task(
+                &mut state,
+                &task,
+                TaskFailReason::Timeout { duration_secs: 1 },
+                start,
+            );
+        }
         let lease_start = expiry - 60;
         let leased = state.fetch_next_task(lease_start).unwrap().unwrap();
         let lease_timeout = lease_start + TASK_TIMEOUT.as_secs();

@@ -468,7 +468,12 @@ pub enum TryAddTaskError {
     Unauthorized,
     #[error("Domain not found: {0}")]
     DomainNotFound(String),
-    #[error("Another task is already in progress for domain: {0}")]
+    /// Another task is in progress for the domain, its canister was changed recently (for an
+    /// `Update`), or its registrant (registrable domain or canister) already has too many
+    /// registrations without a certificate pending (for an `Issue`)
+    #[error(
+        "Another task is already in progress for the domain, its canister was changed recently, or too many registrations of its registrable domain or canister are pending: {0}"
+    )]
     AnotherTaskInProgress(String),
     #[error("Certificate already issued for domain: {0}")]
     CertificateAlreadyIssued(String),
@@ -1418,7 +1423,7 @@ mod test {
             (
                 TryAddTaskError::AnotherTaskInProgress("a.com".into()),
                 "another_task_in_progress",
-                "Another task is already in progress for domain: a.com",
+                "Another task is already in progress for the domain, its canister was changed recently, or too many registrations of its registrable domain or canister are pending: a.com",
             ),
             (
                 TryAddTaskError::CertificateAlreadyIssued("a.com".into()),

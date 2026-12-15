@@ -218,7 +218,9 @@ type TryAddTaskError = variant {
   Unauthorized;
   // The specified domain was not found
   DomainNotFound: text;
-  // Another task is already in progress for this domain
+  // Another task is already in progress for this domain, its canister was changed recently
+  // (Update), or its registrant (registrable domain or canister) already has too many
+  // registrations without a certificate pending (Issue)
   AnotherTaskInProgress: text;
   // Certificate already exists for this domain (relevant only for Issue tasks)
   CertificateAlreadyIssued: text;
