@@ -50,6 +50,7 @@ static CERTIFIED_READS_METADATA: [u8; 1] = *b"1";
 #[cfg(feature = "bench")]
 mod bench;
 mod metrics;
+mod registry;
 mod state;
 mod storage;
 

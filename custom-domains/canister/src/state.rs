@@ -37,6 +37,7 @@ use crate::{
         FAILURE_STATUS, FETCH_NEXT_TASK_FUNC, METRICS, SUBMIT_TASK_RESULT_FUNC, SUCCESS_STATUS,
         TRY_ADD_TASK_FUNC,
     },
+    registry::{Registrant, Registry},
     storage::{
         CERTIFICATES_MEMORY_ID, DOMAINS_MEMORY_ID, LAST_CHANGE_MEMORY_ID, LISTING_MEMORY_ID,
         LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS,
@@ -96,6 +97,17 @@ const MAX_REMOVED_ENTRIES_PER_CLEANUP: usize = 5_000;
 
 /// Maximum number of entries scanned per cleanup run (the next run of the sweep resumes)
 const MAX_SCANNED_ENTRIES_PER_CLEANUP: usize = 100_000;
+
+/// Most registrations without a certificate (see `Registrant::of_unissued`) that may be held
+/// under one registrable domain. `try_add_task` refuses new ones above it, however many names or
+/// client addresses their registrant uses, so that none can hold a large share of the registry
+/// (see `MAX_STORED_DOMAINS`) or of the pending tasks. Well above what the CA issues for one
+/// registrable domain within a week (50).
+const MAX_UNISSUED_PER_DOMAIN: u32 = 100;
+
+/// Like `MAX_UNISSUED_PER_DOMAIN`, for one canister. Higher, as a canister may serve the domains
+/// of many registrants (e.g. a hosting service), each with their own registrable domain.
+const MAX_UNISSUED_PER_CANISTER: u32 = 1_000;
 
 /// Minimum time after a change of a domain's canister mapping before another `Update` task is
 /// accepted for it. Each change advances `last_change`, which makes every consumer re-download
@@ -636,7 +648,7 @@ impl Storable for DomainEntry {
 }
 
 pub struct CanisterState {
-    pub domains: StableBTreeMap<String, DomainEntry, VirtualMemory<DefaultMemoryImpl>>,
+    pub domains: Registry,
     pub last_change: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
     pub certificates: StableBTreeMap<String, CertificateEntry, VirtualMemory<DefaultMemoryImpl>>,
     /// The listed registrations (those that `list_certificates_page` returns) and their leaf
@@ -681,7 +693,7 @@ pub struct CanisterState {
 impl CanisterState {
     pub fn new(memory_manager: &MemoryManager<DefaultMemoryImpl>) -> Self {
         Self {
-            domains: StableBTreeMap::init(memory_manager.get(DOMAINS_MEMORY_ID)),
+            domains: Registry::init(memory_manager.get(DOMAINS_MEMORY_ID)),
             last_change: StableCell::init(memory_manager.get(LAST_CHANGE_MEMORY_ID), 0),
             certificates: StableBTreeMap::init(memory_manager.get(CERTIFICATES_MEMORY_ID)),
             listing: StableBTreeMap::init(memory_manager.get(LISTING_MEMORY_ID)),
@@ -1462,12 +1474,40 @@ impl CanisterState {
             }
         };
 
+        // Bound the registrations without a certificate that a registrant holds. A resubmission
+        // holds the same one again, and a submission with the bypass token isn't bound.
+        if task.kind == TaskKind::Issue
+            && task.canister_id.is_none()
+            && !self.admits_unissued(&domain, &domain_entry)
+        {
+            return Err(TryAddTaskError::AnotherTaskInProgress(domain));
+        }
+
         // Upsert the domain entry
         domain_entry.bound_failure_reasons();
         self.put_domain(domain, domain_entry);
         self.no_task_since = None;
 
         Ok(())
+    }
+
+    /// Whether storing `entry` for `domain` keeps the registrations without a certificate of
+    /// its registrant (see `Registrant::of_unissued`) within `MAX_UNISSUED_PER_DOMAIN` and
+    /// `MAX_UNISSUED_PER_CANISTER`: only those that it adds to count
+    fn admits_unissued(&self, domain: &String, entry: &DomainEntry) -> bool {
+        let Some(registrant) = Registrant::of_unissued(domain, entry) else {
+            return true;
+        };
+        let previous = self
+            .domains
+            .get(domain)
+            .and_then(|previous| Registrant::of_unissued(domain, &previous));
+        let (by_domain, by_canister) = self.domains.unissued_registrations(&registrant);
+
+        (previous.is_some() || by_domain < MAX_UNISSUED_PER_DOMAIN)
+            && (registrant.canister.is_none()
+                || previous.is_some_and(|previous| previous.canister == registrant.canister)
+                || by_canister < MAX_UNISSUED_PER_CANISTER)
     }
 
     pub fn submit_task_result_with_metrics(
@@ -3840,16 +3880,18 @@ mod tests {
         let attempt = 6 * 60;
         let mut now = 1000;
 
-        // Several hundred registrations for one canister, all of them always timing out
+        // Several hundred registrations for one canister (under several registrable domains,
+        // see `MAX_UNISSUED_PER_DOMAIN`), all of them always timing out
         for i in 0..500 {
+            let domain = format!("d{i}.attacker-{}.com", i / 100);
             state
-                .try_add_task(task_for(&format!("d{i}.attacker.com"), attacker), now)
+                .try_add_task(task_for(&domain, attacker), now)
                 .unwrap();
             now += 1;
         }
         for _ in 0..20 {
             let task = state.fetch_next_task(now).unwrap().unwrap();
-            assert!(task.domain.ends_with(".attacker.com"));
+            assert!(task.domain.contains(".attacker-"));
             now += attempt;
             fail_task(
                 &mut state,
@@ -7437,6 +7479,100 @@ mod tests {
         state
             .try_add_task(input_task("new.com", TaskKind::Issue), expiry)
             .unwrap();
+    }
+
+    #[test]
+    fn test_unissued_registrations_are_bounded_per_registrant() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let day = UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        let refused = |result| matches!(result, Err(TryAddTaskError::AnotherTaskInProgress(_)));
+
+        // A registrant fills its share under its registrable domain (whatever client addresses
+        // it submits from, which the canister doesn't see)
+        let names: Vec<_> = (0..MAX_UNISSUED_PER_DOMAIN)
+            .map(|i| format!("n{i}.attacker.com"))
+            .collect();
+        for name in &names {
+            state.try_add_task(issue_for(name, b"a"), start).unwrap();
+        }
+
+        // Further names under it are refused, also with another canister
+        for canister in [b"a", b"b"] {
+            assert!(refused(
+                state.try_add_task(issue_for("more.attacker.com", canister), start)
+            ));
+        }
+        // ... but not names of another registrant
+        state
+            .try_add_task(issue_for("victim.com", b"v"), start)
+            .unwrap();
+
+        // The share of its canister is bounded too, however many registrable domains it uses
+        let others = MAX_UNISSUED_PER_CANISTER - MAX_UNISSUED_PER_DOMAIN;
+        for i in 0..others {
+            state
+                .try_add_task(issue_for(&format!("attacker-{i}.com"), b"a"), start)
+                .unwrap();
+        }
+        assert!(refused(
+            state.try_add_task(issue_for("attacker-more.com", b"a"), start)
+        ));
+        // ... and moving one of its registrations to it counts as well
+        assert!(refused(
+            state.try_add_task(issue_for("victim.com", b"a"), start + day)
+        ));
+        assert_eq!(
+            state
+                .domains
+                .get(&"victim.com".to_string())
+                .unwrap()
+                .validated_canister_id,
+            Some(Principal::from_slice(b"v"))
+        );
+
+        // Resubmitting its registrations once their window ended holds them again, without
+        // making room for more
+        let resubmitted = start + day;
+        for name in &names {
+            state
+                .try_add_task(issue_for(name, b"a"), resubmitted)
+                .unwrap();
+        }
+        assert!(refused(state.try_add_task(
+            issue_for("more.attacker.com", b"c"),
+            resubmitted
+        )));
+        assert!(refused(state.try_add_task(
+            issue_for("attacker-more.com", b"a"),
+            resubmitted
+        )));
+        state
+            .try_add_task(issue_for("victim-2.com", b"v"), resubmitted)
+            .unwrap();
+
+        // Registrations that got their certificate don't count
+        let task = loop {
+            let task = state.fetch_next_task(resubmitted).unwrap().unwrap();
+            if task.domain == names[0] {
+                break task;
+            }
+        };
+        issue_certificate(&mut state, &task, resubmitted);
+        state
+            .try_add_task(issue_for("more.attacker.com", b"c"), resubmitted)
+            .unwrap();
+
+        // Nor those that were removed once they expired
+        state.cleanup_stale_domains(start + 2 * day, None);
+        state
+            .try_add_task(issue_for("attacker-more.com", b"a"), start + 2 * day)
+            .unwrap();
+
+        // A submission with the bypass token isn't bound
+        let mut bypass = input_task("bypass.attacker.com", TaskKind::Issue);
+        bypass.canister_id = Some(Principal::from_slice(b"a"));
+        state.try_add_task(bypass, resubmitted).unwrap();
     }
 
     #[test]

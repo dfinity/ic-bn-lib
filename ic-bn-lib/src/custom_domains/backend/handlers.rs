@@ -54,7 +54,7 @@ fn log_error(err: &ApiError, domain: &str, operation: &str) {
         responses(
             (status = 202, description = "Domain registration request accepted", body = super::models::ApiResponse<CreateOrUpdateResponse>),
             (status = 400, description = "Invalid request data", body = super::models::ApiResponse<ErrorResponse>),
-            (status = 409, description = "Conflict - certificate already exists or task in progress", body = super::models::ApiResponse<ErrorResponse>)
+            (status = 409, description = "Conflict - certificate already exists, task in progress, or too many registrations of the same registrable domain or canister pending", body = super::models::ApiResponse<ErrorResponse>)
         ),
         tag = "domains"
     )
@@ -1192,7 +1192,7 @@ mod test {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
             body["errors"],
-            "conflict: Another task for example.org is already in progress, or its canister was changed recently. Please retry later."
+            "conflict: Another task for example.org is already in progress, its canister was changed recently, or too many registrations of its registrable domain or canister are pending. Please retry later."
         );
         assert_eq!(body["data"]["domain"], "example.org");
         assert_eq!(body["message"], "Delete domain registration request failed");

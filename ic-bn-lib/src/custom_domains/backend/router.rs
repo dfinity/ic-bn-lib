@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(
             response_json["errors"].as_str().unwrap(),
             format!(
-                "conflict: Another task for {domain} is already in progress, or its canister was changed recently. Please retry later."
+                "conflict: Another task for {domain} is already in progress, its canister was changed recently, or too many registrations of its registrable domain or canister are pending. Please retry later."
             )
         );
     }

@@ -103,6 +103,8 @@ pem = "4.0.0"
 # PocketIC server. It also pins thiserror to =2.0.18 for the whole workspace.
 pocket-ic = "=16.1.0"
 prometheus = "0.14.0"
+# The public suffix list compiled in (no_std), for the custom-domains canister
+psl = "2.1.279"
 prost = { version = "0.14.6" }
 prost-types = { version = "0.14.6" }
 rand = "0.10.4"
