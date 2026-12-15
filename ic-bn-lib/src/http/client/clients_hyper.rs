@@ -64,37 +64,10 @@ impl Body for TimeoutBody {
     type Error = Error;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let this = &mut *self;
-
-        // Check the timers before the inner body so that frames buffered past a deadline
-        // aren't handed out. A body that has already ended can't time out anymore.
-        if !this.inner.is_end_stream()
-            && ((this.read_armed && this.read.as_mut().poll(cx).is_ready())
-                || this.deadline.as_mut().poll(cx).is_ready())
-        {
-            return Poll::Ready(Some(Err(Error::BodyTimedOut)));
-        }
-
-        if let Poll::Ready(v) = Pin::new(&mut this.inner).poll_frame(cx) {
-            this.read_armed = false;
-            return Poll::Ready(v.map(|x| x.map_err(Error::HyperError)));
-        }
-
-        // Start the per-read timer when we begin waiting for the next frame
-        if !this.read_armed {
-            this.read_armed = true;
-            this.read.set(sleep(this.timeout_read));
-
-            // Poll it once to register the waker
-            if this.read.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Some(Err(Error::BodyTimedOut)));
-            }
-        }
-
-        Poll::Pending
+        self.get_mut().poll_frame_with(cx, None)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -107,6 +80,49 @@ impl Body for TimeoutBody {
 }
 
 impl TimeoutBody {
+    /// Polls the body like `poll_frame()`, but polls the response body with `body_waker`,
+    /// if given, instead of the waker of `cx`, which the timers are polled with.
+    fn poll_frame_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        body_waker: Option<&Waker>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        // Check the timers before the inner body so that frames buffered past a deadline
+        // aren't handed out. A body that has already ended can't time out anymore.
+        if !self.inner.is_end_stream() && self.timed_out(cx) {
+            return Poll::Ready(Some(Err(Error::BodyTimedOut)));
+        }
+
+        let res = match body_waker {
+            Some(v) => self.poll_inner(&mut Context::from_waker(v)),
+            None => self.poll_inner(cx),
+        };
+        if res.is_ready() {
+            self.read_armed = false;
+            return res;
+        }
+
+        // Start the per-read timer when we begin waiting for the next frame
+        if !self.read_armed {
+            self.read_armed = true;
+            self.read.set(sleep(self.timeout_read));
+
+            // Poll it once to register the waker
+            if self.read.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Some(Err(Error::BodyTimedOut)));
+            }
+        }
+
+        Poll::Pending
+    }
+
+    /// Returns whether the read in progress or the whole request has taken too long.
+    /// Polls the timers with `cx`.
+    fn timed_out(&mut self, cx: &mut Context<'_>) -> bool {
+        (self.read_armed && self.read.as_mut().poll(cx).is_ready())
+            || self.deadline.as_mut().poll(cx).is_ready()
+    }
+
     /// Polls the response body bypassing the timers
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
         Pin::new(&mut self.inner)
@@ -115,10 +131,14 @@ impl TimeoutBody {
     }
 }
 
-/// The waker that the body of an `UnreadGuardBody` is polled with, by the consumer and the
-/// watchdog alike. It forwards the body's wakeups to the consumer and records them, so that
-/// the watchdog can poll the body without taking the consumer's wakeup, and knows when the
+/// The waker that the response body of an `UnreadGuardBody` is polled with, by the consumer
+/// and the watchdog alike. It forwards the body's wakeups to the consumer and records them, so
+/// that the watchdog can poll the body without taking the consumer's wakeup, and knows when the
 /// consumer was last woken even if it no longer polls, e.g. because it cancelled a read.
+///
+/// The body's timers are polled with the consumer's own waker instead: a timer that fires
+/// gives the consumer nothing to read, and a read's timer fires even after the read has got
+/// its data or has been cancelled.
 ///
 /// The body wakes it where its events happen, e.g. under the HTTP/2 connection's lock,
 /// so it only uses atomics.
@@ -129,7 +149,8 @@ struct UnreadGuardWaker {
     waiting: AtomicBool,
     /// When the consumer was last given something, a frame or a wakeup: nanoseconds since `start`
     given_at: AtomicU64,
-    start: Instant,
+    /// On Tokio's clock, like the body's timers
+    start: tokio::time::Instant,
 }
 
 impl UnreadGuardWaker {
@@ -138,7 +159,7 @@ impl UnreadGuardWaker {
             consumer: AtomicWaker::new(),
             waiting: AtomicBool::new(false),
             given_at: AtomicU64::new(0),
-            start: Instant::now(),
+            start: tokio::time::Instant::now(),
         }
     }
 
@@ -173,7 +194,8 @@ impl Wake for UnreadGuardWaker {
 struct UnreadGuardState {
     /// The response body. The watchdog drops it to abort the response.
     body: Option<TimeoutBody>,
-    /// What the watchdog got from the body while checking it, for the consumer
+    /// What the watchdog took from the body while checking it, for the consumer: the end of
+    /// the body, or a frame of data that woke the consumer while the watchdog took it
     checked: Option<Option<Result<Frame<Bytes>, Error>>>,
     /// Keeps the request counted by `HyperClientLeastLoaded` until the response is done
     inflight: Option<InflightGuard>,
@@ -187,15 +209,21 @@ impl UnreadGuardState {
     /// Aborts the response if its consumer has left received data unread for `timeout`.
     /// Returns when to check again, or `None` if there's nothing more to check.
     fn check(&mut self, timeout: Duration) -> Option<Duration> {
-        let body = self.body.as_mut()?;
-        if self.checked.is_some() || body.is_end_stream() {
+        let body = self.body.as_ref()?;
+        let holds_data = match &self.checked {
+            None => false,
+            Some(Some(Ok(v))) if v.is_data() => true,
+            // The end of the body: nothing more can be held up
+            Some(_) => return None,
+        };
+        if body.is_end_stream() {
             return None;
         }
 
         // While the consumer waits for the server it's not the one holding up the data,
         // and the body's read timeout applies. When something comes the body wakes it,
         // which ends the wait whether or not the consumer still polls.
-        if self.wake.waiting.load(Ordering::Acquire) {
+        if !holds_data && self.wake.waiting.load(Ordering::Acquire) {
             return Some(timeout);
         }
 
@@ -205,9 +233,22 @@ impl UnreadGuardState {
             return Some(timeout - idle);
         }
 
-        // The consumer hasn't taken anything for `timeout`: see whether the server has sent data
-        // meanwhile. The body's waker wakes the consumer, so polling it here loses no wakeup.
+        // The data that the watchdog kept for the consumer is still unread
+        if holds_data {
+            self.abort(idle);
+            return None;
+        }
+
+        self.poll_unread(timeout)
+    }
+
+    /// Takes what the server has sent meanwhile from the body of a consumer that hasn't been
+    /// given anything for `timeout`, and aborts the response if it's data. The body's waker
+    /// wakes the consumer, so polling it here loses no wakeup.
+    fn poll_unread(&mut self, timeout: Duration) -> Option<Duration> {
+        let body = self.body.as_mut()?;
         let mut cx = Context::from_waker(&self.waker);
+
         loop {
             match body.poll_inner(&mut cx) {
                 // Nothing is held up
@@ -217,25 +258,41 @@ impl UnreadGuardState {
                 Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
 
                 Poll::Ready(Some(Ok(frame))) if frame.is_data() => {
-                    debug!(
-                        "HTTP client: aborting an HTTP/2 response that wasn't read for {}s while data waited",
-                        idle.as_secs()
-                    );
-                    self.body = None;
-                    break;
+                    // The data can have come, and woken the consumer, since the consumer was
+                    // found idle: then it has the whole timeout from that wakeup to take it.
+                    // The body wakes it under the lock that it hands the data out under, so
+                    // the wakeup has been recorded by now.
+                    let idle = self.wake.idle_for();
+                    if idle < timeout {
+                        self.checked = Some(Some(Ok(frame)));
+                        return Some(timeout - idle);
+                    }
+
+                    self.abort(idle);
+                    return None;
                 }
 
                 // The end of the body: nothing more can be held up
                 Poll::Ready(v) => {
                     self.checked = Some(v);
-                    break;
+                    // The consumer has something new to get
+                    self.wake.consumer.wake();
+                    return None;
                 }
             }
         }
+    }
 
+    /// Aborts the response, whose consumer has left the data it was given unread for `idle`
+    fn abort(&mut self, idle: Duration) {
+        debug!(
+            "HTTP client: aborting an HTTP/2 response that wasn't read for {}s while data waited",
+            idle.as_secs()
+        );
+        self.body = None;
+        self.checked = None;
         // The consumer has something new to get
         self.wake.consumer.wake();
-        None
     }
 }
 
@@ -297,19 +354,28 @@ impl Body for UnreadGuardBody {
         let mut guard = self.lock();
         let st = &mut *guard;
 
-        if let Some(v) = st.checked.take() {
-            return Poll::Ready(v);
-        }
-
         // The watchdog has aborted the response
         let Some(body) = st.body.as_mut() else {
             return Poll::Ready(Some(Err(Error::BodyTimedOut)));
         };
 
-        // The consumer waits until the body gives it something or wakes it
-        st.wake.consumer.register(cx.waker());
-        st.wake.waiting.store(true, Ordering::Release);
-        let res = Pin::new(&mut *body).poll_frame(&mut Context::from_waker(&st.waker));
+        let res = if let Some(v) = st.checked.take() {
+            // What the watchdog took from the body. The timers apply to it as they would have
+            // if the consumer had taken it from the body, where it waited.
+            if body.timed_out(cx) {
+                // It stays timed out
+                st.checked = Some(v);
+                Poll::Ready(Some(Err(Error::BodyTimedOut)))
+            } else {
+                body.read_armed = false;
+                Poll::Ready(v)
+            }
+        } else {
+            // The consumer waits until the body gives it something or wakes it
+            st.wake.consumer.register(cx.waker());
+            st.wake.waiting.store(true, Ordering::Release);
+            body.poll_frame_with(cx, Some(&st.waker))
+        };
 
         if let Poll::Ready(v) = &res {
             st.wake.give();
@@ -331,11 +397,24 @@ impl Body for UnreadGuardBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.lock()
-            .body
-            .as_ref()
-            .map(|x| x.size_hint())
-            .unwrap_or_default()
+        let st = self.lock();
+        let Some(body) = &st.body else {
+            return SizeHint::default();
+        };
+
+        let mut hint = body.size_hint();
+        // Data that the watchdog took from the body
+        let kept = match &st.checked {
+            Some(Some(Ok(v))) => v.data_ref().map_or(0, |x| x.len() as u64),
+            _ => 0,
+        };
+        drop(st);
+
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper.saturating_add(kept));
+        }
+        hint.set_lower(hint.lower().saturating_add(kept));
+        hint
     }
 }
 
@@ -1688,6 +1767,275 @@ mod test {
                 .is_err(),
             "the idle connection should have been kept"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Unread HTTP/2 responses, over an in-memory connection in paused time
+    // ---------------------------------------------------------------------------------------
+
+    mod unread_guard {
+        use std::convert::Infallible;
+
+        use http_body_util::{BodyExt, Empty, StreamBody};
+        use hyper::{client::conn::http2::SendRequest, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use tokio::{
+            sync::mpsc,
+            time::{Instant, sleep_until, timeout},
+        };
+
+        use super::*;
+
+        const UNREAD: Duration = Duration::from_secs(30);
+
+        /// A response being received over an in-memory HTTP/2 connection
+        struct H2Response {
+            /// With the timers of `request_with_timeouts()`
+            body: TimeoutBody,
+            /// Each chunk sent becomes a DATA frame. Dropping it ends the body with an empty
+            /// DATA frame, as a streamed body is ended.
+            chunks: mpsc::UnboundedSender<&'static str>,
+            _conn: SendRequest<Empty<Bytes>>,
+        }
+
+        async fn h2_response(timeout: Duration, timeout_read: Duration) -> H2Response {
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let (chunks, rx) = mpsc::unbounded_channel();
+            let rx = Mutex::new(Some(rx));
+
+            let service = service_fn(move |_| {
+                let rx = rx.lock().unwrap().take().expect("one request only");
+                let stream = futures::stream::unfold(rx, |mut rx| async move {
+                    let chunk = rx.recv().await?;
+                    Some((Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))), rx))
+                });
+                async move { Ok::<_, Infallible>(Response::new(StreamBody::new(stream))) }
+            });
+            let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), service);
+            tokio::spawn(server);
+
+            let (mut conn, client) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            tokio::spawn(client);
+            conn.ready().await.unwrap();
+
+            let deadline = Box::pin(sleep(timeout));
+            let req = Request::get("http://localhost/")
+                .body(Empty::new())
+                .unwrap();
+            let resp = conn.send_request(req).await.unwrap();
+
+            H2Response {
+                body: TimeoutBody {
+                    inner: resp.into_body(),
+                    timeout_read,
+                    read: Box::pin(sleep(timeout_read)),
+                    read_armed: false,
+                    deadline,
+                },
+                chunks,
+                _conn: conn,
+            }
+        }
+
+        fn aborted(body: &UnreadGuardBody) -> bool {
+            body.lock().body.is_none()
+        }
+
+        async fn next_data(body: &mut UnreadGuardBody) -> Bytes {
+            body.frame().await.unwrap().unwrap().into_data().unwrap()
+        }
+
+        /// Reads the empty DATA frame that ends the body, if it's still there, and the end
+        async fn read_end(body: &mut UnreadGuardBody) {
+            while let Some(frame) = body.frame().await {
+                assert!(frame.unwrap().into_data().unwrap().is_empty());
+            }
+            assert!(body.is_end_stream());
+        }
+
+        /// The read timer of a cancelled read gives the consumer nothing: it still has the
+        /// timeout from when the data woke it, not from when the timer fired after that
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_is_not_postponed_by_the_read_timer() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let start = Instant::now();
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+
+            // A read waits for the server and is cancelled. Its timer fires 15s later.
+            assert!(timeout(Duration::from_secs(1), body.frame()).await.is_err());
+
+            // The data comes 5s later and wakes the consumer, which doesn't come to read it
+            let woken = start + Duration::from_secs(5);
+            sleep_until(woken).await;
+            resp.chunks.send("a").unwrap();
+
+            // The read timer fires meanwhile, at 15s
+            sleep_until(woken + UNREAD - Duration::from_millis(100)).await;
+            assert!(!aborted(&body));
+            sleep_until(woken + UNREAD + Duration::from_millis(100)).await;
+            assert!(aborted(&body));
+        }
+
+        /// Nor does the read timer of a read that waited and got its data, which still fires
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_is_not_postponed_by_the_timer_of_a_finished_read() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let start = Instant::now();
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+
+            // The read waits 1s for its data. Its timer fires 15s after it began.
+            let chunks = resp.chunks.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_secs(1)).await;
+                chunks.send("a").unwrap();
+            });
+            assert_eq!(next_data(&mut body).await, "a");
+            let given = start + Duration::from_secs(1);
+            assert_eq!(Instant::now(), given);
+
+            // More data comes, and the consumer doesn't come back
+            resp.chunks.send("b").unwrap();
+
+            sleep_until(given + UNREAD - Duration::from_millis(100)).await;
+            assert!(!aborted(&body));
+            sleep_until(given + UNREAD + Duration::from_millis(100)).await;
+            assert!(aborted(&body));
+        }
+
+        /// Data that wakes the consumer while the watchdog checks the body: the check found the
+        /// consumer idle for longer than the timeout just before the data came, and the
+        /// consumer has the whole timeout from the wakeup to take it
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_spares_data_that_comes_during_a_check() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+            // The test checks the body itself
+            body.watchdog.abort();
+
+            resp.chunks.send("a").unwrap();
+            assert_eq!(next_data(&mut body).await, "a");
+
+            // A check finds the consumer idle, but the server has sent nothing more
+            sleep(UNREAD).await;
+            assert_eq!(body.lock().check(UNREAD), Some(UNREAD));
+
+            // At the next check the consumer is still idle. Then data comes and wakes it,
+            // before the check takes it from the body.
+            sleep(UNREAD).await;
+            assert!(body.lock().wake.idle_for() >= UNREAD);
+            resp.chunks.send("b").unwrap();
+            wait_for(|| body.lock().wake.idle_for() < UNREAD).await;
+            let next = body.lock().poll_unread(UNREAD);
+
+            // The data is kept for the consumer, which has the timeout from the wakeup
+            assert!(next.is_some_and(|x| x > UNREAD - Duration::from_secs(1)));
+            assert!(!aborted(&body));
+            assert_eq!(body.size_hint().lower(), 1);
+            assert!(!body.is_end_stream());
+
+            sleep(UNREAD - Duration::from_secs(1)).await;
+            assert!(body.lock().check(UNREAD).is_some());
+            assert_eq!(next_data(&mut body).await, "b");
+
+            // The response goes on as before
+            resp.chunks.send("c").unwrap();
+            assert_eq!(next_data(&mut body).await, "c");
+            drop(resp.chunks);
+            read_end(&mut body).await;
+        }
+
+        /// Data that the watchdog kept for the consumer still holds the response up when
+        /// the consumer leaves it unread
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_aborts_kept_data_left_unread() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+            body.watchdog.abort();
+
+            resp.chunks.send("a").unwrap();
+            assert_eq!(next_data(&mut body).await, "a");
+            sleep(UNREAD).await;
+            assert_eq!(body.lock().check(UNREAD), Some(UNREAD));
+
+            // Data comes and wakes the consumer during a check, as above
+            sleep(UNREAD).await;
+            resp.chunks.send("b").unwrap();
+            wait_for(|| body.lock().wake.idle_for() < UNREAD).await;
+            assert!(body.lock().poll_unread(UNREAD).is_some());
+
+            sleep(UNREAD).await;
+            assert_eq!(body.lock().check(UNREAD), None);
+            assert!(aborted(&body));
+            let err = body.frame().await.unwrap().unwrap_err();
+            assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+            assert!(!body.is_end_stream());
+        }
+
+        /// A consumer that comes back after the overall deadline doesn't get the end of the
+        /// body that the watchdog took meanwhile, as it wouldn't get it from the body itself
+        #[tokio::test(start_paused = true)]
+        async fn end_taken_by_the_watchdog_is_not_given_after_the_deadline() {
+            let resp = h2_response(Duration::from_secs(60), Duration::from_secs(15)).await;
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+
+            resp.chunks.send("a").unwrap();
+            assert_eq!(next_data(&mut body).await, "a");
+            drop(resp.chunks);
+
+            // The watchdog takes the end of the body after the timeout, before the deadline
+            sleep(UNREAD + Duration::from_secs(1)).await;
+            assert!(matches!(body.lock().checked, Some(None)));
+
+            sleep(Duration::from_secs(30)).await;
+            for _ in 0..2 {
+                let err = body.frame().await.unwrap().unwrap_err();
+                assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+                assert!(!body.is_end_stream());
+            }
+        }
+
+        /// Nor after the read timeout of a read that waited for it and was cancelled
+        #[tokio::test(start_paused = true)]
+        async fn end_taken_by_the_watchdog_is_not_given_after_the_read_timeout() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let start = Instant::now();
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+
+            resp.chunks.send("a").unwrap();
+            assert_eq!(next_data(&mut body).await, "a");
+            assert!(timeout(Duration::from_secs(1), body.frame()).await.is_err());
+
+            // The end comes after the read timeout, and the watchdog takes it
+            sleep_until(start + Duration::from_secs(20)).await;
+            drop(resp.chunks);
+            sleep_until(start + Duration::from_secs(20) + UNREAD + Duration::from_secs(1)).await;
+            assert!(matches!(body.lock().checked, Some(None)));
+
+            let err = body.frame().await.unwrap().unwrap_err();
+            assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+            assert!(!body.is_end_stream());
+        }
+
+        /// The end that the watchdog took is given to a consumer that comes back in time
+        #[tokio::test(start_paused = true)]
+        async fn end_taken_by_the_watchdog_is_given_in_time() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+
+            resp.chunks.send("a").unwrap();
+            assert_eq!(next_data(&mut body).await, "a");
+            drop(resp.chunks);
+
+            sleep(UNREAD + Duration::from_secs(1)).await;
+            assert!(matches!(body.lock().checked, Some(None)));
+            assert!(!body.is_end_stream());
+
+            read_end(&mut body).await;
+        }
     }
 
     // ---------------------------------------------------------------------------------------
