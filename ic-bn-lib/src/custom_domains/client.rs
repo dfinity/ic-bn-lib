@@ -252,6 +252,12 @@ pub struct CanisterClient {
     /// See `ReadMode`
     #[new(default)]
     read_mode: AtomicU8,
+    /// Number of changes of `read_mode`. A plain download is taken only if there was none since
+    /// it started: a mode that changed and then changed back (e.g. to certified queries and back
+    /// to plain ones) may have let a replica forge its pages meanwhile, when a better source
+    /// existed, though the mode is the same again at the end.
+    #[new(default)]
+    read_mode_changes: AtomicU64,
     /// Serializes the transitions of the read mode, so that concurrent callers apply them in
     /// order: a metadata check's replay checks, the timestamps they update and the mode it
     /// selects; a data certificate's replay check and record; the final check and publication
@@ -404,13 +410,19 @@ impl CanisterClient {
             && now_ns() >= self.plain_queries_until.load(Ordering::SeqCst)
     }
 
-    /// Checks that plain queries are still allowed, for their replies to be taken (cached or
-    /// returned). The caller holds `transitions`, so that a concurrent change of the read mode
-    /// comes entirely before the check or after it.
-    fn check_plain_queries_still_allowed(&self) -> Result<(), anyhow::Error> {
+    /// Checks that plain queries are still allowed, for the replies of a download that started
+    /// with `read_mode_changes` at `since` to be taken (cached or returned): they must have been
+    /// allowed all along. The caller holds `transitions`, so that a concurrent change of the read
+    /// mode comes entirely before the check or after it.
+    fn check_plain_queries_still_allowed(&self, since: u64) -> Result<(), anyhow::Error> {
         if self.read_mode() != ReadMode::PlainQueries || self.plain_queries_expired() {
             return Err(anyhow!(
                 "plain queries aren't allowed anymore, discarding the download"
+            ));
+        }
+        if self.read_mode_changes() != since {
+            return Err(anyhow!(
+                "the read mode changed during the download, discarding it"
             ));
         }
         Ok(())
@@ -420,7 +432,16 @@ impl CanisterClient {
         self.read_mode.load(Ordering::SeqCst).into()
     }
 
+    /// See `read_mode_changes`: a plain download takes it before its first query
+    fn read_mode_changes(&self) -> u64 {
+        self.read_mode_changes.load(Ordering::SeqCst)
+    }
+
     fn set_read_mode(&self, mode: ReadMode) {
+        // Counted before the mode changes: a check that sees the new mode sees the change too
+        if self.read_mode() != mode {
+            self.read_mode_changes.fetch_add(1, Ordering::SeqCst);
+        }
         self.read_mode.store(mode as u8, Ordering::SeqCst);
     }
 
@@ -961,7 +982,9 @@ impl CanisterClient {
     /// Fetch and cache registrations with plain queries if changes happened, for a canister
     /// that serves no certified queries (see `refresh`)
     async fn update_cache_conditional(&self) -> Result<(), anyhow::Error> {
-        // Plain queries are used only while a recent proof allows them (see `refresh`)
+        // Plain queries are used only while a recent proof allows them (see `refresh`), from the
+        // time read to its publication
+        let since = self.read_mode_changes();
         self.ensure_plain_queries().await?;
         let last_change = self.get_last_change_time().await?;
         let cached_timestamp = self.last_change_time.load(Ordering::SeqCst);
@@ -970,11 +993,22 @@ impl CanisterClient {
             return Ok(());
         }
 
-        self.update_cache(Some(last_change)).await
+        self.update_cache_since(Some(last_change), since).await
     }
 
     /// Fetch and cache registrations with plain queries, see `update_cache_conditional()`
     async fn update_cache(&self, last_change: Option<u64>) -> Result<(), anyhow::Error> {
+        self.update_cache_since(last_change, self.read_mode_changes())
+            .await
+    }
+
+    /// Like `update_cache`, for a download that started (e.g. read `last_change`) with
+    /// `read_mode_changes` at `since`
+    async fn update_cache_since(
+        &self,
+        last_change: Option<u64>,
+        since: u64,
+    ) -> Result<(), anyhow::Error> {
         // Plain queries are used only while a recent proof allows them (see `refresh`): from the
         // start of the download to its publication
         self.ensure_plain_queries().await?;
@@ -993,11 +1027,11 @@ impl CanisterClient {
 
         self.ensure_plain_queries().await?;
 
-        // Published only while plain queries are still allowed, as one transition (see
-        // `transitions`), so that a concurrent mode change can't slip in between
+        // Published only while plain queries are still allowed, and were all along, as one
+        // transition (see `transitions`), so that a concurrent mode change can't slip in between
         {
             let _transition = self.transition();
-            self.check_plain_queries_still_allowed()?;
+            self.check_plain_queries_still_allowed(since)?;
 
             self.certificates.store(Arc::new(certificates));
             self.custom_domains.store(Arc::new(custom_domains));
@@ -1329,6 +1363,8 @@ impl Repository for CanisterClient {
         let mut start_key = None;
         let mut legacy = 0;
 
+        // Taken before the first query, see `read_mode_changes`
+        let since = self.read_mode_changes();
         if !use_update {
             let mode = self.read_mode();
             if mode != ReadMode::PlainQueries {
@@ -1395,7 +1431,7 @@ impl Repository for CanisterClient {
                     .map_err(RepositoryError::InternalError)?;
 
                 let transition = self.transition();
-                self.check_plain_queries_still_allowed()
+                self.check_plain_queries_still_allowed(since)
                     .map_err(RepositoryError::InternalError)?;
                 Some(transition)
             };
@@ -4010,6 +4046,97 @@ mod test {
             format!("{err:#}").contains("plain queries aren't used anymore"),
             "unexpected error: {err:#}"
         );
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
+    }
+
+    #[tokio::test]
+    async fn a_plain_download_is_discarded_if_the_mode_changed_and_back() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+
+        let client = Arc::new(mock.client(Arc::new(PrefixCipher)));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+
+        // While a plain download is under way, the canister is found to serve certified
+        // queries, then not anymore: plain queries are allowed again by the end, but weren't
+        // all along
+        program_slow_plain_download(&mock, &client, 556);
+        client
+            .plain_queries_until
+            .store(now_ns() + 60_000_000_000, Ordering::SeqCst);
+        let refresh = tokio::spawn({
+            let client = client.clone();
+            async move { client.refresh(false).await }
+        });
+        for _ in 0..100 {
+            if count(&mock, "list_certificates_page") >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(count(&mock, "list_certificates_page") >= 2);
+        client.set_read_mode(ReadMode::Certified);
+        client.set_read_mode(ReadMode::PlainQueries);
+
+        let err = refresh.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the read mode changed during the download"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
+    }
+
+    #[tokio::test]
+    async fn a_plain_poll_is_discarded_if_the_mode_changed_and_back_since_its_probe() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(None));
+        program_refresh(&mock, 555);
+
+        let client = Arc::new(mock.client(Arc::new(PrefixCipher)));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+
+        // The mode changes and back while the poll reads the last change time: the download
+        // that follows is consistent, but the time it publishes isn't
+        mock.reply_slow::<u64, GetLastChangeTimeError>(
+            "get_last_change_time",
+            Ok(556),
+            Duration::from_millis(300),
+        );
+        mock.reply::<_, ListCertificatesPageError>(
+            "list_certificates_page",
+            Ok(CertificatesPage::new(
+                vec![api_domain("b.example.com", "B")],
+                None,
+            )),
+        );
+        client
+            .plain_queries_until
+            .store(now_ns() + 60_000_000_000, Ordering::SeqCst);
+        let refresh = tokio::spawn({
+            let client = client.clone();
+            async move { client.refresh(false).await }
+        });
+        for _ in 0..100 {
+            if count(&mock, "get_last_change_time") >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(&mock, "get_last_change_time"), 2);
+        client.set_read_mode(ReadMode::Certified);
+        client.set_read_mode(ReadMode::PlainQueries);
+
+        let err = refresh.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the read mode changed during the download"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(count(&mock, "list_certificates_page"), 2);
         assert_eq!(cached_certs(&client), vec![Pem(b"CERT-AKEY-A".to_vec())]);
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 555);
     }
