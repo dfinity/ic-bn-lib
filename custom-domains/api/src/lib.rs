@@ -181,7 +181,10 @@ pub struct TaskResult {
     pub task_kind: TaskKind,
     pub duration_secs: u64,
     /// For an `Issue`/`Renew` task: whether the attempt created an order at the CA, which
-    /// spends from the order limits of the CA. `None` if unknown (older workers don't tell).
+    /// spends from the order limits of the CA. `Some(true)` if it did and the CA answered it: a
+    /// failure is then the CA's, which counts against the registrant. `None` if unknown (older
+    /// workers don't tell), or if a step on the worker's side failed after it created one (e.g.
+    /// at the DNS provider): spent, but not counted as failed.
     pub order_created: Option<bool>,
     /// For a `RateLimited` failure: the rate limit that the CA answered with, if known (older
     /// workers don't tell)

@@ -262,6 +262,29 @@ mod test {
         assert_eq!(err.order_created(), Some(true));
     }
 
+    /// Failures of steps on our side, which the CA didn't fail the order with
+    #[test]
+    fn test_failures_on_our_side() {
+        for err in [
+            Error::UnableToSetChallengeToken(anyhow::anyhow!("DNS provider unavailable")),
+            Error::UnableToVerifyChallengeToken(anyhow::anyhow!("record not found")),
+            Error::UnableToUnsetChallengeToken(vec![anyhow::anyhow!("DNS provider unavailable")]),
+            Error::UnableToGeneratePrivateKey(rcgen::Error::KeyGenerationUnavailable),
+        ] {
+            assert!(err.failed_locally(), "{err}");
+            assert_eq!(err.order_created(), Some(true), "{err}");
+        }
+        for err in [
+            Error::OrderUnableToReachReadyStatus(problem(403, "CAA record forbids issuance")),
+            Error::UnableToFinalizeOrder(problem(400, "bad CSR")),
+            Error::UnexpectedAuthorizationStatus(AuthorizationStatus::Invalid),
+            Error::UnableToCreateOrder(problem(400, "rejected identifier")),
+            Error::Generic(anyhow::anyhow!("issuance timed out")),
+        ] {
+            assert!(!err.failed_locally(), "{err}");
+        }
+    }
+
     #[test]
     fn test_retry_after() {
         for (detail, expected) in [
@@ -393,6 +416,24 @@ impl Error {
             Self::UnableToCreateOrder(_) | Self::Generic(_) => None,
             _ => Some(true),
         }
+    }
+
+    /// Whether the issuance failed with this error at a step on our side rather than at the
+    /// CA: setting, verifying or unsetting the challenge tokens (e.g. at the DNS provider,
+    /// which the CA had nothing to do with), or generating the key or the CSR. An order that it
+    /// created (see [`Self::order_created`]) wasn't failed by the CA, even if the CA issued no
+    /// certificate for it.
+    pub const fn failed_locally(&self) -> bool {
+        matches!(
+            self,
+            Self::UnableToSetChallengeToken(_)
+                | Self::UnableToVerifyChallengeToken(_)
+                | Self::UnableToUnsetChallengeToken(_)
+                | Self::UnableToGenerateCertificateParams(_)
+                | Self::UnableToGeneratePrivateKey(_)
+                | Self::UnableToParsePrivateKey(_)
+                | Self::UnableToCreateCSR(_)
+        )
     }
 }
 

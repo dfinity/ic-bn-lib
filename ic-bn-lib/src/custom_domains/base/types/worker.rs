@@ -780,8 +780,14 @@ async fn issue_task(
                 Some(err) if err.rate_limited() => TaskFailReason::RateLimited,
                 _ => TaskFailReason::GenericFailure(format_error_chain(&err)),
             };
-            // Any other error comes after the issuance, which created an order
-            let order_created = acme_err.map_or(Some(true), AcmeError::order_created);
+            // The order that the attempt created counts as failed at the CA (against the
+            // registrant, see `TaskResult::order_created`) only if the CA failed it, not if a
+            // step on our side did (e.g. setting the challenge at the DNS provider, or
+            // processing the certificate that the CA issued, which any other error comes from)
+            let order_created = match acme_err {
+                Some(err) if !err.failed_locally() => err.order_created(),
+                _ => None,
+            };
             let rate_limit = acme_err
                 .and_then(AcmeError::rate_limit)
                 .map(|limit| RateLimit {
@@ -1021,8 +1027,9 @@ mod tests {
 
     use crate::principal;
     use crate::tls::acme::{
-        Error as AcmeError,
+        Error as AcmeError, TokenManager,
         client::test::{MockCa, MockTokenManager, Stall, mock_client},
+        instant_acme,
     };
     use crate::{
         custom_domains::base::{
@@ -1414,6 +1421,123 @@ mod tests {
         );
         assert_eq!(result.order_created, Some(false));
         assert_eq!(orders.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// Token manager of a DNS provider that fails to set the challenge tokens (if `set_fails`),
+    /// or else to unset them
+    struct FailingTokenManager {
+        set_fails: bool,
+    }
+
+    #[async_trait]
+    impl TokenManager for FailingTokenManager {
+        async fn set(&self, _id: &str, _token: &str) -> Result<(), anyhow::Error> {
+            match self.set_fails {
+                true => Err(anyhow::anyhow!("DNS provider unavailable")),
+                false => Ok(()),
+            }
+        }
+
+        async fn unset(&self, _id: &str, _token: &str) -> Result<(), anyhow::Error> {
+            Err(anyhow::anyhow!("DNS provider unavailable"))
+        }
+
+        async fn verify(&self, _id: &str, _token: &str) -> Result<(), anyhow::Error> {
+            Ok(())
+        }
+    }
+
+    /// ACME client whose issuances fail with the error that it makes
+    struct FailingAcmeClient(fn() -> AcmeError);
+
+    #[async_trait]
+    impl AcmeCertificateClient for FailingAcmeClient {
+        async fn issue(
+            &self,
+            _names: Vec<String>,
+            _private_key: Option<Vec<u8>>,
+        ) -> Result<AcmeCert, AcmeError> {
+            Err(self.0())
+        }
+
+        async fn revoke<'a>(&self, _request: &RevocationRequest<'a>) -> Result<(), AcmeError> {
+            Ok(())
+        }
+    }
+
+    /// Attempts that fail at a step on our side after the order was created (at the DNS
+    /// provider, or processing the certificate that the CA issued) report the order as spent
+    /// but not failed, unlike those that fail at the CA: the canister counts only the latter
+    /// against the registrant
+    #[tokio::test]
+    async fn test_failures_on_our_side_are_not_failed_orders() {
+        let validator = || {
+            let mut validator = MockValidatesDomains::new();
+            validator
+                .expect_validate_limited()
+                .returning(|_| Box::pin(async { Ok(()) }));
+            validator
+                .expect_validate_caa()
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+            validator
+        };
+        let task = |domain| {
+            ScheduledTask::new(
+                TaskKind::Issue,
+                domain,
+                123,
+                None,
+                false,
+                Some(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")),
+            )
+        };
+        let failed = |result: &TaskResult| {
+            matches!(
+                result.outcome,
+                TaskOutcome::Failure(TaskFailReason::GenericFailure(_))
+            )
+        };
+
+        // The DNS provider fails to set the challenge, or to unset it after the CA issued
+        for set_fails in [true, false] {
+            let ca = MockCa::new(Stall::Never, Arc::new(Notify::new()));
+            let orders = ca.orders();
+            let tm = Arc::new(FailingTokenManager { set_fails });
+            let worker = worker_with(validator(), Arc::new(mock_client(ca, tm, |b| b).await));
+            let result = worker
+                .execute_task_with_timeout(task(fqdn!("foo.test")))
+                .await;
+            assert!(failed(&result), "{:?}", result.outcome);
+            assert_eq!(result.order_created, None, "{set_fails}");
+            assert_eq!(orders.load(AtomicOrdering::SeqCst), 1);
+        }
+
+        // The certificate that the CA issued isn't for the name
+        let worker = worker_with(validator(), Arc::new(MockAcmeClient));
+        let result = worker
+            .execute_task_with_timeout(task(fqdn!("example.com")))
+            .await;
+        assert!(failed(&result), "{:?}", result.outcome);
+        assert_eq!(result.order_created, None);
+
+        // The CA failed the order
+        let worker = worker_with(
+            validator(),
+            Arc::new(FailingAcmeClient(|| {
+                let problem = serde_json::from_value(serde_json::json!({
+                    "type": "urn:ietf:params:acme:error:caa",
+                    "detail": "CAA record forbids issuance",
+                    "status": 403,
+                }))
+                .unwrap();
+                AcmeError::OrderUnableToReachReadyStatus(instant_acme::Error::Api(problem))
+            })),
+        );
+        let result = worker
+            .execute_task_with_timeout(task(fqdn!("example.org")))
+            .await;
+        assert!(failed(&result), "{:?}", result.outcome);
+        assert_eq!(result.order_created, Some(true));
     }
 
     /// Once the CA answered with a rate limit of the account's new orders, no new order is
