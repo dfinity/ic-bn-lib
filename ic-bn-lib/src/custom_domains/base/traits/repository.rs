@@ -8,7 +8,8 @@ use ic_custom_domains_canister_api::{
     GetDomainStatusError as ApiGetDomainStatusError,
     GetLastChangeTimeError as ApiGetLastChangeTimeError, HasNextTaskError as ApiHasNextTaskError,
     ListCertificatesPageError as ApiListCertificatesPageError,
-    SubmitTaskError as ApiSubmitTaskError, TryAddTaskError as ApiTryAddTaskError,
+    RearmTimersError as ApiRearmTimersError, SubmitTaskError as ApiSubmitTaskError,
+    TryAddTaskError as ApiTryAddTaskError,
 };
 use strum::IntoStaticStr;
 use thiserror::Error;
@@ -125,6 +126,17 @@ impl TryFrom<ApiFetchTaskError> for RepositoryError {
         match err {
             ApiFetchTaskError::Unauthorized => Ok(Self::Unauthorized),
             ApiFetchTaskError::InternalError(err) => Ok(Self::InternalError(anyhow!(err))),
+        }
+    }
+}
+
+impl TryFrom<ApiRearmTimersError> for RepositoryError {
+    type Error = anyhow::Error;
+
+    fn try_from(err: ApiRearmTimersError) -> Result<Self, Self::Error> {
+        match err {
+            ApiRearmTimersError::Unauthorized => Ok(Self::Unauthorized),
+            ApiRearmTimersError::InternalError(err) => Ok(Self::InternalError(anyhow!(err))),
         }
     }
 }

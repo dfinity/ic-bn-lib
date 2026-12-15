@@ -7,9 +7,9 @@ use anyhow::anyhow;
 use candid::{Decode, Encode, Principal};
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
-    InitArg, InputTask as InputTaskApi, IssueCertificateOutput, TaskKind as TaskKindApi,
-    TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi, TaskResult as TaskResultApi,
-    TryAddTaskResult, certification::CERTIFIED_READS_METADATA,
+    InitArg, InputTask as InputTaskApi, IssueCertificateOutput, RearmTimersResult,
+    TaskKind as TaskKindApi, TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi,
+    TaskResult as TaskResultApi, TryAddTaskResult, certification::CERTIFIED_READS_METADATA,
 };
 use pocket_ic::PocketIcBuilder;
 
@@ -543,21 +543,19 @@ async fn build_progress(env: &TestEnv) -> anyhow::Result<(bool, u64)> {
     Ok(Decode!(&reply, bool, u64)?)
 }
 
-/// Loading a snapshot into an uninstalled canister doesn't restore its global timer, and
-/// `ic-cdk-timers` doesn't set it again, so a listing build in progress in the snapshot (as
-/// every other timer) wouldn't go on: certified queries would answer `NotReady` for good. The
-/// next authorized update call sets the global timer again, and an idle canister has
-/// `has_next_task` ask for one (a worker's `fetch_next_task`) once its timers seem stopped.
-#[ignore]
-#[tokio::test]
-async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Result<()> {
-    init_logging();
+/// Registrations listed in `stopped_listing_build`
+const LISTED: u64 = 1_000;
 
+/// A canister with a listing build in progress in a snapshot loaded into it once uninstalled.
+/// Loading a snapshot into an uninstalled canister doesn't restore its global timer, and
+/// `ic-cdk-timers` doesn't set it again, so the build (as every other timer) doesn't go on:
+/// certified queries would answer `NotReady` for good. Only an authorized update call sets the
+/// global timer again.
+async fn stopped_listing_build() -> anyhow::Result<TestEnv> {
     let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
     let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
     let controller = Some(env.controller);
 
-    const LISTED: u64 = 1_000;
     env.pic
         .update_call(
             env.canister_id,
@@ -607,6 +605,29 @@ async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Resu
     env.ticks(100).await;
     assert_eq!(build_progress(&env).await?, (true, built));
 
+    Ok(env)
+}
+
+/// Waits for the listing build to complete
+async fn wait_for_listing_build(env: &TestEnv) -> anyhow::Result<()> {
+    for _ in 0..1_000 {
+        if !build_progress(env).await?.0 {
+            break;
+        }
+        env.ticks(1).await;
+    }
+    assert_eq!(build_progress(env).await?, (false, LISTED));
+    Ok(())
+}
+
+/// An idle canister has `has_next_task` ask for an update call (a worker's `fetch_next_task`)
+/// once its timers seem stopped (see `stopped_listing_build`)
+#[ignore]
+#[tokio::test]
+async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Result<()> {
+    init_logging();
+    let env = stopped_listing_build().await?;
+
     // Until a worker's poll: the canister reports a task once the build made no progress for
     // a minute, and the worker's `fetch_next_task` (an update call) sets the timer again
     env.pic.advance_time(Duration::from_secs(61)).await;
@@ -615,13 +636,28 @@ async fn test_listing_build_resumes_after_a_snapshot_is_loaded() -> anyhow::Resu
     assert_eq!(pending, Ok(true));
     let fetched = env.fetch_next_task().await?;
     assert!(fetched.is_ok(), "{fetched:?}");
-    for _ in 0..1_000 {
-        if !build_progress(&env).await?.0 {
-            break;
-        }
-        env.ticks(1).await;
-    }
-    assert_eq!(build_progress(&env).await?, (false, LISTED));
+    wait_for_listing_build(&env).await?;
+
+    Ok(())
+}
+
+/// Without workers, a client that reads the certified registrations calls `rearm_timers` once
+/// they stay `NotReady` (see `CanisterClient::certified_not_ready`), which sets the timers
+/// again (see `stopped_listing_build`)
+#[ignore]
+#[tokio::test]
+async fn test_rearm_timers_resumes_a_listing_build() -> anyhow::Result<()> {
+    init_logging();
+    let env = stopped_listing_build().await?;
+
+    let reply = env
+        .pic
+        .update_call(env.canister_id, env.sender, "rearm_timers", Encode!()?)
+        .await
+        .map_err(|e| anyhow!("rearm_timers failed: {e}"))?;
+    let rearmed = Decode!(&reply, RearmTimersResult)?;
+    assert!(rearmed.is_ok(), "{rearmed:?}");
+    wait_for_listing_build(&env).await?;
 
     Ok(())
 }

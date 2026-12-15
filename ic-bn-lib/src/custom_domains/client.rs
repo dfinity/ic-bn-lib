@@ -22,9 +22,9 @@ use ic_custom_domains_canister_api::{
     CertificatesPage, CertifiedCertificatesPage, CertifiedListingError, CertifiedListingState,
     DomainStatus as DomainStatusApi, FetchTaskError, GetDomainStatusError, GetLastChangeTimeError,
     HasNextTaskError, InputTask as InputTaskApi, ListCertificatesPageError,
-    ListCertificatesPageInput, MAX_PAGE_LIMIT, RegisteredDomain as RegisteredDomainApi,
-    ScheduledTask as ScheduledTaskApi, SubmitTaskError, TaskResult as TaskResultApi,
-    TryAddTaskError,
+    ListCertificatesPageInput, MAX_PAGE_LIMIT, RearmTimersError,
+    RegisteredDomain as RegisteredDomainApi, ScheduledTask as ScheduledTaskApi, SubmitTaskError,
+    TaskResult as TaskResultApi, TryAddTaskError,
     certification::{
         CERTIFIED_READS_METADATA, decode_certificate, decode_tree, verify_page, verify_state,
     },
@@ -78,6 +78,11 @@ const PLAIN_QUERIES_PROOF_VALIDITY: Duration = Duration::from_secs(60);
 /// certified root hash, which every poll and refresh compares with the cached one, so this is
 /// only a safety net.
 const CERTIFIED_RESYNC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Time for which the certified registrations may answer `NotReady` before the client asks the
+/// canister to set its timers again (see `certified_not_ready`), and at most how often it does:
+/// a build of the listing, which the timers do after an upgrade, ends well before
+const NOT_READY_REARM_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// How the registrations are read from the canister
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +150,15 @@ fn aad(field: &str, domain: &str) -> Vec<u8> {
 /// ordered keys, as its `list_certificates_page` does: the items are in key order, at or after
 /// `start_key` (inclusive) and before `next_key`, which is after `start_key`. So a forged reply
 /// can't make the listing repeat entries or go back, and it ends after one pass over the keys.
+/// Whether the canister answered that its certified registrations aren't ready yet
+fn is_not_ready(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<RepositoryError>(),
+        Some(RepositoryError::InternalError(err))
+            if matches!(err.downcast_ref::<CertifiedListingError>(), Some(CertifiedListingError::NotReady))
+    )
+}
+
 fn check_page_order(
     start_key: Option<&str>,
     items: &[RegisteredDomainApi],
@@ -283,6 +297,14 @@ pub struct CanisterClient {
     /// When the registrations were last downloaded with certified queries
     #[new(default)]
     last_certified_download: ArcSwapOption<Instant>,
+    /// Since when the certified registrations answer `NotReady`, see `certified_not_ready`
+    #[new(default)]
+    certified_not_ready_since: ArcSwapOption<Instant>,
+    /// When the client last asked the canister to set its timers again
+    #[new(default)]
+    timers_rearmed_at: ArcSwapOption<Instant>,
+    #[new(value = "NOT_READY_REARM_AFTER")]
+    not_ready_rearm_after: Duration,
     #[new(default)]
     certificates: ArcSwap<Vec<Pem>>,
     #[new(default)]
@@ -708,6 +730,7 @@ impl CanisterClient {
     /// The certified `last_change` and root hash of the registrations
     async fn get_certified_state(&self) -> Result<(u64, [u8; 32]), anyhow::Error> {
         let mut error = None;
+        let mut not_ready = false;
 
         // A failed query (or an undecodable reply) may come from a single replica too
         for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
@@ -734,17 +757,65 @@ impl CanisterClient {
             .await;
 
             match verified {
-                Ok(v) => return Ok(v),
+                Ok(v) => {
+                    self.certified_not_ready_since.store(None);
+                    return Ok(v);
+                }
                 Err(err) => {
                     warn!("{self:?}: no verified certified state: {err:#}");
+                    not_ready |= is_not_ready(&err);
                     error = Some(err);
                 }
             }
         }
 
+        if not_ready {
+            self.certified_not_ready().await;
+        }
+
         Err(error
             .unwrap_or_else(|| anyhow!("no attempt"))
             .context("no verified certified state"))
+    }
+
+    /// The certified registrations answer `NotReady` until the canister's timers finish building
+    /// the listing. If its timers stopped (e.g. a snapshot was loaded into an uninstalled
+    /// canister), only an update call sets them again, and none may come if no worker makes
+    /// one. So once they answered it for `not_ready_rearm_after`, the client asks the canister
+    /// to set them again (`rearm_timers`, which does nothing else), at most that often.
+    async fn certified_not_ready(&self) {
+        let now = Instant::now();
+        let since = self.certified_not_ready_since.load_full().map_or_else(
+            || {
+                self.certified_not_ready_since.store(Some(Arc::new(now)));
+                now
+            },
+            |since| *since,
+        );
+
+        let due = |t: Instant| now.duration_since(t) >= self.not_ready_rearm_after;
+        if !due(since)
+            || self
+                .timers_rearmed_at
+                .load()
+                .as_deref()
+                .is_some_and(|&t| !due(t))
+        {
+            return;
+        }
+        self.timers_rearmed_at.store(Some(Arc::new(now)));
+
+        warn!(
+            "{self:?}: the certified registrations were not ready for {}, asking the canister to \
+             set its timers again",
+            now.duration_since(since).display()
+        );
+        if let Err(err) = self
+            .update::<(), (), RearmTimersError>("rearm_timers", &())
+            .await
+        {
+            warn!("{self:?}: unable to ask the canister to set its timers again: {err:#}");
+        }
     }
 
     /// A verified page of registrations from `start_key`, of a certified state at or after
@@ -3359,6 +3430,66 @@ mod test {
             (500, canister.root())
         );
         assert_eq!(count(&mock, "get_certified_listing_state"), before + 2);
+    }
+
+    #[tokio::test]
+    async fn certified_registrations_not_ready_for_long_rearm_the_timers() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        let mut client = certified_client(&mock, &canister).await;
+        client.not_ready_rearm_after = Duration::from_millis(300);
+
+        let not_ready = |mock: &Mock| {
+            for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+                mock.reply::<CertifiedListingState, _>(
+                    "get_certified_listing_state",
+                    Err(CertifiedListingError::NotReady),
+                );
+            }
+        };
+        let rearms = |mock: &Mock| {
+            mock.state()
+                .calls
+                .iter()
+                .filter(|x| x.method == "rearm_timers" && x.update)
+                .count()
+        };
+
+        // Not ready for a while yet: nothing else is called
+        not_ready(&mock);
+        assert!(client.get_certified_state().await.is_err());
+        assert_eq!(rearms(&mock), 0);
+
+        // Not ready for long: the canister is asked to set its timers again
+        sleep(Duration::from_millis(350)).await;
+        not_ready(&mock);
+        mock.reply::<(), RearmTimersError>("rearm_timers", Ok(()));
+        assert!(client.get_certified_state().await.is_err());
+        assert_eq!(rearms(&mock), 1);
+
+        // At most that often
+        not_ready(&mock);
+        assert!(client.get_certified_state().await.is_err());
+        assert_eq!(rearms(&mock), 1);
+
+        // A verified state ends it: it takes as long again
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(canister.state()));
+        client.get_certified_state().await.unwrap();
+        sleep(Duration::from_millis(350)).await;
+        not_ready(&mock);
+        assert!(client.get_certified_state().await.is_err());
+        assert_eq!(rearms(&mock), 1);
+
+        // Other errors don't count
+        sleep(Duration::from_millis(350)).await;
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<CertifiedListingState, _>(
+                "get_certified_listing_state",
+                Err(CertifiedListingError::InternalError("forged".into())),
+            );
+        }
+        assert!(client.get_certified_state().await.is_err());
+        assert_eq!(rearms(&mock), 1);
     }
 
     #[tokio::test]

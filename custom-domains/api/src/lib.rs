@@ -76,6 +76,7 @@ pub type TryAddTaskResult = Result<(), TryAddTaskError>;
 pub type GetDomainStatusResult = Result<Option<DomainStatus>, GetDomainStatusError>;
 pub type GetDomainEntryResult = Result<Option<DomainEntry>, GetDomainEntryError>;
 pub type GetLastChangeTimeResult = Result<UtcTimestamp, GetLastChangeTimeError>;
+pub type RearmTimersResult = Result<(), RearmTimersError>;
 pub type ListCertificatesPageResult = Result<CertificatesPage, ListCertificatesPageError>;
 pub type ListDomainsPageResult = Result<DomainsPage, ListDomainsPageError>;
 pub type HasNextTaskResult = Result<bool, HasNextTaskError>;
@@ -375,6 +376,14 @@ pub enum ListDomainsPageError {
 
 #[derive(CandidType, Deserialize, Serialize, Debug, Clone, Error)]
 pub enum GetLastChangeTimeError {
+    #[error("Unauthorized")]
+    Unauthorized,
+    #[error("Internal error: {0}")]
+    InternalError(String),
+}
+
+#[derive(CandidType, Deserialize, Serialize, Debug, Clone, Error)]
+pub enum RearmTimersError {
     #[error("Unauthorized")]
     Unauthorized,
     #[error("Internal error: {0}")]
@@ -726,6 +735,7 @@ mod test {
         // variant, this test is the reminder to bump the interface deliberately.
         assert_eq!(candid_ty::<ListDomainsPageError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetLastChangeTimeError>(), AUTH_ERROR_TY);
+        assert_eq!(candid_ty::<RearmTimersError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<FetchTaskError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetDomainStatusError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetDomainEntryError>(), AUTH_ERROR_TY);
@@ -767,6 +777,10 @@ mod test {
         assert_eq!(
             candid_ty::<GetLastChangeTimeResult>(),
             format!("variant {{ Ok : nat64; Err : {AUTH_ERROR_TY} }}")
+        );
+        assert_eq!(
+            candid_ty::<RearmTimersResult>(),
+            format!("variant {{ Ok; Err : {AUTH_ERROR_TY} }}")
         );
         assert_eq!(
             candid_ty::<GetDomainStatusResult>(),
@@ -1145,6 +1159,8 @@ mod test {
         round_trip(&GetDomainEntryError::InternalError("i".into()));
         round_trip(&GetLastChangeTimeError::Unauthorized);
         round_trip(&GetLastChangeTimeError::InternalError("i".into()));
+        round_trip(&RearmTimersError::Unauthorized);
+        round_trip(&RearmTimersError::InternalError("i".into()));
         round_trip(&ListCertificatesPageError::Unauthorized);
         round_trip(&ListCertificatesPageError::InternalError("i".into()));
         round_trip(&ListDomainsPageError::Unauthorized);

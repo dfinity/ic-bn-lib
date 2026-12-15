@@ -15,8 +15,9 @@ use ic_custom_domains_canister_api::{
     GetLastChangeTimeError, GetLastChangeTimeResult, HasNextTaskError, HasNextTaskResult, InitArg,
     InputTask, ListCertificatesPageCertifiedResult, ListCertificatesPageError,
     ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageError,
-    ListDomainsPageInput, ListDomainsPageResult, STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError,
-    SubmitTaskResult, TaskResult, TryAddTaskError, TryAddTaskResult,
+    ListDomainsPageInput, ListDomainsPageResult, RearmTimersError, RearmTimersResult,
+    STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError, SubmitTaskResult, TaskResult, TryAddTaskError,
+    TryAddTaskResult,
 };
 use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 
@@ -143,7 +144,9 @@ fn init(init_arg: InitArg) {
 /// it's not complete then, in a new message. The certified methods answer `NotReady` until then.
 fn build_listing(max_instructions: u64) {
     if !with_state_mut(|state| {
-        state.record_timers_ran(get_time_secs());
+        let now = get_time_secs();
+        state.record_timers_ran(now);
+        state.record_listing_build_ran(now);
         state.build_listing_step(max_instructions, usize::MAX)
     }) {
         set_timer(Duration::ZERO, async {
@@ -156,7 +159,17 @@ fn build_listing(max_instructions: u64) {
 /// list of those domains. Listing them takes another full scan, which runs in a new message, as
 /// a full scan may take a large part of the instruction limit of one.
 fn refresh_domain_snapshots() {
-    with_state_mut(|state| state.record_timers_ran(get_time_secs()));
+    let now = get_time_secs();
+
+    // A step of the listing build that traps schedules no next one, and the one-shot timer
+    // that ran it is dropped: continue the build in a new message (see `listing_build_stalled`)
+    if with_state(|state| state.listing_build_stalled(now)) {
+        set_timer(Duration::ZERO, async {
+            build_listing(LISTING_BUILD_STEP_INSTRUCTIONS)
+        });
+    }
+
+    with_state_mut(|state| state.record_timers_ran(now));
     if refresh_domain_stats(get_time_secs()) == Some(0) {
         clear_expiring_domains();
     } else {
@@ -251,6 +264,18 @@ async fn try_add_task(task: InputTask) -> TryAddTaskResult {
         state.record_timers_rearmed(now);
         state.try_add_task_with_metrics(task, now)
     })
+}
+
+/// Sets the timers again if they seem to have stopped (see `rearm_global_timer`), and does
+/// nothing else: for a client that reads the certified registrations, which answer `NotReady`
+/// until the timers finish building the listing, when no worker calls the other update methods
+#[update]
+async fn rearm_timers() -> RearmTimersResult {
+    validate_caller(RearmTimersError::Unauthorized)?;
+    rearm_global_timer();
+    let now = get_time_secs();
+    with_state_mut(|state| state.record_timers_rearmed(now));
+    Ok(())
 }
 
 #[query]

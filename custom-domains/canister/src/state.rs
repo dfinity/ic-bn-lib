@@ -615,6 +615,9 @@ pub struct CanisterState {
     /// Time when an update call last set the timers again while they seemed stopped, see
     /// `record_timers_rearmed` (kept on the heap only)
     pub stalled_timers_rearmed_at: Option<UtcTimestamp>,
+    /// Time when a step of `listing_build` last ran, see `listing_build_stalled` (kept on the
+    /// heap only)
+    pub listing_build_ran_at: Option<UtcTimestamp>,
     /// The certified tree of the listing (kept on the heap only)
     pub certified: CertifiedListing,
     /// Progress of building `certified`, `None` once it's complete
@@ -645,6 +648,7 @@ impl CanisterState {
             no_task_since: None,
             timers_ran_at: None,
             stalled_timers_rearmed_at: None,
+            listing_build_ran_at: None,
             certified: CertifiedListing::new(),
             // Computes the listing from the registry, as on a fresh install, unless
             // `start_listing_build` (which `init` and `post_upgrade` call) decides otherwise
@@ -703,6 +707,21 @@ impl CanisterState {
         if self.timers_stalled(now) {
             self.stalled_timers_rearmed_at = Some(now);
         }
+    }
+
+    /// Records that a step of the listing build ran
+    pub fn record_listing_build_ran(&mut self, now: UtcTimestamp) {
+        self.listing_build_ran_at = Some(now);
+    }
+
+    /// Whether the listing build seems to have stopped: no step ran for
+    /// `LISTING_BUILD_STALLED_AFTER`, though its steps run back to back. One that traps
+    /// schedules no next one, and the timer that ran it isn't run again.
+    pub fn listing_build_stalled(&self, now: UtcTimestamp) -> bool {
+        self.listing_build.is_some()
+            && self.listing_build_ran_at.is_none_or(|ran_at| {
+                now >= ran_at.saturating_add(LISTING_BUILD_STALLED_AFTER.as_secs())
+            })
     }
 
     /// Whether an update call set the timers again while they seemed stopped, less than
@@ -3169,6 +3188,30 @@ mod tests {
             state.domains.remove(&key);
         }
         assert_eq!(state.has_next_task(now), Ok(false));
+    }
+
+    #[test]
+    fn test_listing_build_stalled() {
+        let mut state = create_test_empty_state();
+        let now = 1_000_000;
+        assert!(state.listing_build.is_some());
+
+        // No step recorded yet (e.g. a state restored from a snapshot taken before any)
+        assert!(state.listing_build_stalled(now));
+
+        // Its steps run back to back: once one ran, not stalled for a while
+        state.record_listing_build_ran(now);
+        let stalled_at = now + LISTING_BUILD_STALLED_AFTER.as_secs();
+        assert!(!state.listing_build_stalled(stalled_at - 1));
+        assert!(state.listing_build_stalled(stalled_at));
+
+        // The other timers running doesn't count
+        state.record_timers_ran(stalled_at);
+        assert!(state.listing_build_stalled(stalled_at));
+
+        // A complete build never is
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        assert!(!state.listing_build_stalled(u64::MAX));
     }
 
     #[test]
