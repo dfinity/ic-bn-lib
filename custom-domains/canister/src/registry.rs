@@ -1,12 +1,15 @@
 //! The registry of custom domains, along with indexes of it kept on the heap
 
-use std::{collections::HashMap, ops::Deref};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Deref,
+};
 
 use candid::Principal;
 use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, memory_manager::VirtualMemory};
 
 use crate::{
-    state::{DomainEntry, schedule_of},
+    state::{DomainEntry, UtcTimestamp, held_back_by_budget, schedule_of},
     task_index::TaskIndex,
 };
 
@@ -22,6 +25,11 @@ pub struct Registry {
     unissued: UnissuedRegistrations,
     /// The tasks of the entries
     tasks: TaskIndex,
+    /// The tasks that the order budget held back when the entries were indexed (e.g. before an
+    /// upgrade), with the times they were held back until (see `held_back_by_budget`). The
+    /// budget is kept on the heap only, so it starts anew: `fetch_next_task` lets them go (see
+    /// `CanisterState::release_held_back_at_load`).
+    pub held_back_at_load: VecDeque<(String, UtcTimestamp)>,
 }
 
 impl Deref for Registry {
@@ -47,6 +55,7 @@ impl Registry {
             entries: StableBTreeMap::init(memory),
             unissued: UnissuedRegistrations::default(),
             tasks: TaskIndex::default(),
+            held_back_at_load: VecDeque::new(),
         };
         #[cfg(feature = "bench")]
         let start = crate::state::instructions_used();
@@ -60,10 +69,15 @@ impl Registry {
     pub fn index(&mut self) {
         self.unissued = UnissuedRegistrations::default();
         self.tasks = TaskIndex::default();
+        self.held_back_at_load = VecDeque::new();
         for entry in self.entries.iter() {
             let value = entry.value();
             self.unissued.add(entry.key(), &value);
             self.tasks.add(entry.key(), schedule_of(&value));
+            if let Some(until) = held_back_by_budget(&value) {
+                self.held_back_at_load
+                    .push_back((entry.key().clone(), until));
+            }
         }
     }
 
