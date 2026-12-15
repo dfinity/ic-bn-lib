@@ -32,6 +32,14 @@ impl Deref for Registry {
     }
 }
 
+#[cfg(feature = "bench")]
+thread_local! {
+    /// Instructions that indexing the entries took when the registry was last loaded (in `init`
+    /// or `post_upgrade`), for the benchmarks: for a full registry, it takes more instructions
+    /// than an update call may use, so it can only be measured there
+    pub static LAST_INDEX_INSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Registry {
     /// Loads the registry kept in `memory`, and indexes its entries
     pub fn init(memory: VirtualMemory<DefaultMemoryImpl>) -> Self {
@@ -40,7 +48,11 @@ impl Registry {
             unissued: UnissuedRegistrations::default(),
             tasks: TaskIndex::default(),
         };
+        #[cfg(feature = "bench")]
+        let start = crate::state::instructions_used();
         registry.index();
+        #[cfg(feature = "bench")]
+        LAST_INDEX_INSTRUCTIONS.set(crate::state::instructions_used().saturating_sub(start));
         registry
     }
 

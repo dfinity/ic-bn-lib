@@ -738,13 +738,32 @@ async fn test_dispatch_cost_is_independent_of_pending_tasks() -> anyhow::Result<
     assert!(max < &(3 * min), "fetch_next_task: {steady:?} instructions");
 
     // Indexing the registry anew, in `post_upgrade` (along with the first step of the listing
-    // build), and evaluating its tasks, in the first calls of `fetch_next_task` afterwards
+    // build), and evaluating its tasks, in the first calls of `fetch_next_task` afterwards.
+    // Indexing a full registry takes more instructions than an update call may use, so it's
+    // measured in an upgrade.
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: None
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
     let result = env
         .pic
-        .update_call(env.canister_id, env.sender, "bench_index_tasks", Encode!()?)
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_last_index_instructions",
+            Encode!()?,
+        )
         .await
-        .map_err(|e| anyhow!("bench_index_tasks failed: {e}"))?;
+        .map_err(|e| anyhow!("bench_last_index_instructions failed: {e}"))?;
     let indexed = Decode!(&result, u64)?;
+    assert!(indexed > 0, "indexing took {indexed} instructions");
     let mut steps = Vec::new();
     loop {
         let result = env
@@ -794,8 +813,11 @@ async fn test_dispatch_cost_is_independent_of_pending_tasks() -> anyhow::Result<
          instructions; heap: {heap} bytes",
         steps.len()
     );
+    // `post_upgrade` takes that, and the first step of the listing build what's left of its
+    // budget after it (see `init`), so the upgrade stays within that budget (see
+    // `FIRST_BUILD_STEP_BUDGET`); indexing leaves the build a good part of it
     assert!(
-        (indexed as f64) + FIRST_BUILD_STEP_BUDGET < UPGRADE_INSTRUCTION_LIMIT / 2.0,
+        (indexed as f64) < FIRST_BUILD_STEP_BUDGET * 0.75,
         "indexing took {indexed} instructions"
     );
 
@@ -856,6 +878,8 @@ const LISTED_KEY_LEN: u64 = 1_800;
 /// Instructions that building the certified tree may take in `post_upgrade` and in each later
 /// step, in a timer (mirrors the canister's `*_LISTING_BUILD_STEP_INSTRUCTIONS`)
 const FIRST_BUILD_STEP_BUDGET: f64 = 100_000_000_000.0;
+// An upgrade takes at most half of what it may
+const _: () = assert!(FIRST_BUILD_STEP_BUDGET < UPGRADE_INSTRUCTION_LIMIT / 2.0);
 const BUILD_STEP_BUDGET: f64 = 10_000_000_000.0;
 
 async fn seed_listed(env: &TestEnv, mut current: u64, target: u64) -> anyhow::Result<()> {

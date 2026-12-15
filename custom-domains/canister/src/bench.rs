@@ -152,15 +152,11 @@ fn bench_seed_pending_domains(count: u64, start_index: u64, groups: u64, reason_
     });
 }
 
-/// Indexes the registry anew, as loading the state after an upgrade does, and returns the
-/// instructions it took
+/// Returns the instructions that indexing the registry took when the state was last loaded,
+/// in `init` or `post_upgrade` (see `Registry::init`)
 #[update]
-fn bench_index_tasks() -> u64 {
-    with_state_mut(|state| {
-        let start = instruction_counter();
-        state.domains.index();
-        instruction_counter() - start
-    })
+fn bench_last_index_instructions() -> u64 {
+    crate::registry::LAST_INDEX_INSTRUCTIONS.get()
 }
 
 /// Evaluates the tasks of the index as `fetch_next_task` does, within the same budget, and

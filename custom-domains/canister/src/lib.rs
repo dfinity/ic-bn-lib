@@ -31,8 +31,9 @@ use crate::{
     storage::{AUTHORIZED_PRINCIPAL, STATE},
 };
 
-/// Instructions that building the certified tree may take in `init`/`post_upgrade`, which may
-/// take up to 300B (with deterministic time slicing), leaving room for the rest of the upgrade
+/// Instructions that loading the state (which indexes the registry) and then building the
+/// certified tree may take in `init`/`post_upgrade`, which may take up to 300B (with
+/// deterministic time slicing), leaving room for the rest of the upgrade
 const FIRST_LISTING_BUILD_STEP_INSTRUCTIONS: u64 = 100_000_000_000;
 
 /// Instructions that each later step of the build may take, in a timer, which runs as an
@@ -139,7 +140,9 @@ fn init(init_arg: InitArg) {
         state.init_last_change(now);
         state.start_listing_build(canister_version());
     });
-    build_listing(FIRST_LISTING_BUILD_STEP_INSTRUCTIONS);
+    // Within what's left of the first step's budget after loading the state, which indexes the
+    // registry (see `Registry::init`): an upgrade of a full registry takes no more than that
+    build_listing(FIRST_LISTING_BUILD_STEP_INSTRUCTIONS.saturating_sub(state::instructions_used()));
 }
 
 /// Continues building the certified tree with at most `max_instructions` instructions, and if
