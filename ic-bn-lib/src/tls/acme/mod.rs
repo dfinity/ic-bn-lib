@@ -224,9 +224,42 @@ mod test {
         let err = Error::UnableToCreateOrder(problem(400, NEW_ORDERS_PER_ACCOUNT));
         assert!(!err.rate_limited());
         assert_eq!(err.rate_limit(), None);
+        assert_eq!(err.order_created(), Some(false));
         let err = Error::Generic(anyhow::anyhow!("{NEW_ORDERS_PER_ACCOUNT}"));
         assert_eq!(err.rate_limit(), None);
         assert_eq!(err.order_created(), None);
+    }
+
+    /// Only a request for an order that the CA refused created none: one that failed otherwise
+    /// may have been after the CA created it
+    #[test]
+    fn test_orders_created_by_failed_requests() {
+        for (err, created) in [
+            (problem(400, "malformed"), Some(false)),
+            (problem(403, "unauthorized"), Some(false)),
+            (problem(500, "internal error"), None),
+            (problem(503, "service unavailable"), None),
+            // The answer that the CA created it couldn't be read
+            (
+                AcmeError::Json(serde_json::from_str::<u8>("{").unwrap_err()),
+                None,
+            ),
+            (AcmeError::Other("connection reset".into()), None),
+            (AcmeError::Str("location header"), None),
+        ] {
+            let message = err.to_string();
+            let err = Error::UnableToCreateOrder(err);
+            assert_eq!(err.order_created(), created, "{message}");
+        }
+
+        // Without a status
+        let err = Error::UnableToCreateOrder(AcmeError::Api(
+            serde_json::from_value(serde_json::json!({ "detail": "no" })).unwrap(),
+        ));
+        assert_eq!(err.order_created(), None);
+        // After the order was created
+        let err = Error::UnableToFinalizeOrder(AcmeError::Other("connection reset".into()));
+        assert_eq!(err.order_created(), Some(true));
     }
 
     #[test]
@@ -346,12 +379,18 @@ impl Error {
     }
 
     /// Whether the issuance that failed with this error created an order at the CA, which
-    /// spends from its limits: not if the CA refused to create it, but if a later step failed.
-    /// `None` if unknown (e.g. after a timeout).
+    /// spends from its limits: not if the CA refused to create it (answered the request for it
+    /// with a problem of status 4xx, e.g. a rate limit), but if a later step failed. `None` if
+    /// unknown, e.g. after a timeout, or if the request failed otherwise (without an answer,
+    /// with one that can't be read, or with an error of the CA), which may come after the CA
+    /// created it.
     pub const fn order_created(&self) -> Option<bool> {
         match self {
-            Self::UnableToCreateOrder(_) => Some(false),
-            Self::Generic(_) => None,
+            Self::UnableToCreateOrder(AcmeError::Api(Problem {
+                status: Some(400..=499),
+                ..
+            })) => Some(false),
+            Self::UnableToCreateOrder(_) | Self::Generic(_) => None,
             _ => Some(true),
         }
     }

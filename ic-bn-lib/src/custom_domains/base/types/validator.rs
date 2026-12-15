@@ -226,10 +226,12 @@ impl Validator {
     /// Whether the Relevant RRset of CAA `records` allows the CA to issue a certificate for the
     /// name, or for the wildcard name (RFC 8659, section 4)
     fn caa_allows_issuance(&self, records: &[CAA], wildcard: bool) -> bool {
-        // A critical property that the CA may not know forbids issuance
+        // A critical property that the CA may not know forbids issuance. Let's Encrypt knows
+        // those of the issuance of S/MIME (RFC 9495) and of BIMI certificates too, which don't
+        // restrict that of TLS ones.
         if records.iter().any(|caa| {
             caa.issuer_critical
-                && !["issue", "issuewild", "iodef"]
+                && !["issue", "issuewild", "iodef", "issuemail", "issuevmc"]
                     .iter()
                     .any(|tag| caa.tag.eq_ignore_ascii_case(tag))
         }) {
@@ -962,6 +964,24 @@ mod test {
                 &[],
                 false,
                 Some(name),
+            ),
+            (
+                "critical properties of other certificates that the CA knows",
+                vec![
+                    ("example.com.", le()),
+                    ("example.com.", other_caa("issuemail", true)),
+                    ("example.com.", other_caa("IssueVMC", true)),
+                ],
+                &[],
+                true,
+                None,
+            ),
+            (
+                "a critical property of other certificates alone",
+                vec![("example.com.", other_caa("issuevmc", true))],
+                &[],
+                true,
+                None,
             ),
             (
                 "DNS-01 allowed",
