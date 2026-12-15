@@ -2000,7 +2000,14 @@ impl CanisterState {
             // them have no certificate: the page then ends early, with fewer than `limit`
             // (possibly no) items, and the next one resumes from this entry. At least one
             // entry is read, so that listing always progresses.
-            if scanned > 0 && query_scan_exhausted(scanned) {
+            //
+            // The next key is a name of at most `MAX_DOMAIN_LEN` bytes, as the page's reply
+            // must fit (see `PLAIN_PAGE_OVERHEAD`): a longer one, registered before that was
+            // enforced (with an ingress message of up to 2 MiB), is read past rather than
+            // returned, as it's never listed (see `leaf_of`). Only the authorized principal
+            // could have registered it, and as it can't get a certificate, `cleanup_stale_domains`
+            // removes it once `UNREGISTERED_DOMAIN_EXPIRATION_TIME` passed.
+            if scanned > 0 && query_scan_exhausted(scanned) && domain.len() <= MAX_DOMAIN_LEN {
                 next_key = Some(domain.clone());
                 break;
             }
@@ -8131,6 +8138,37 @@ mod tests {
             assert!(*len <= MAX_UPDATE_REPLY_BYTES, "{len}");
         }
         check_listing(&state);
+    }
+
+    #[test]
+    fn test_plain_pages_never_end_at_a_name_over_the_limit() {
+        const MAX_UPDATE_REPLY_BYTES: usize = 2 * 1024 * 1024;
+
+        // The largest registration in the pages of update calls, then enough entries without a
+        // certificate for the page to end at a name over `MAX_DOMAIN_LEN` (registered before
+        // it was enforced), then another registration
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let now = 1_000;
+        insert_sized_certificates(&mut state, &[("a.com", MAX_UPDATE_PAGE_RECORD_BYTES - 5)]);
+        insert_unissued(&mut state, "b", MAX_QUERY_SCANNED_ENTRIES - 1, now);
+        let too_long = format!("c{}.com", "c".repeat(8 * 1024));
+        state
+            .domains
+            .insert(too_long.clone(), DomainEntry::new(None, now));
+        insert_sized_certificates(&mut state, &[("d.com", 1)]);
+
+        // The page reads past it: its next key is the next name, and its reply fits
+        for update in [false, true] {
+            let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, update);
+            assert_eq!(pages.len(), 2);
+            let (page, len) = &pages[0];
+            assert_eq!(domains_of(&pages[..1]), ["a.com"]);
+            assert_eq!(page.next_key.as_deref(), Some("d.com"));
+            assert!(*len <= MAX_UPDATE_REPLY_BYTES, "{len}");
+            assert_eq!(domains_of(&pages[1..]), ["d.com"]);
+        }
+        assert!(state.domains.contains_key(&too_long));
     }
 
     #[test]
