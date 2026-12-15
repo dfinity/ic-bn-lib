@@ -142,38 +142,32 @@ fn task_group(entry: &DomainEntry) -> TaskGroup {
     }
 }
 
-/// Round-robin queue of the task groups waiting for a dispatch. A group joins its back when one
-/// of its tasks is queued, goes to its back again after each turn if it has other tasks waiting,
-/// and leaves it otherwise. Kept apart from the domain entries, so that removing or retargeting
-/// an entry doesn't change its group's place. It is not kept across upgrades, which only resets
-/// the order.
+/// Round-robin queues of the task groups waiting for a dispatch, one for each class of tasks:
+/// renewal-critical ones (see `renewal_critical`) and the others, which take turns (see
+/// `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`). A group joins the back of a class's queue when one of
+/// its tasks of that class is queued, goes to its back again after each turn in that class if
+/// it has other tasks of it waiting, and leaves it otherwise. A group's places in the two
+/// queues are independent: with a single place, a turn in one class would send its tasks of the
+/// other to the back as well, and as the classes alternate, groups with tasks of both could
+/// get turns in only one of them. Kept apart from the domain entries, so that removing or
+/// retargeting an entry doesn't change its group's place. It is not kept across upgrades, which
+/// only resets the order.
 #[derive(Debug, Default)]
 pub struct GroupQueue {
-    /// Sequence number of the last group to join the queue
+    /// Sequence number of the last group to join a queue
     last_seq: u64,
-    /// The sequence number each waiting group last joined the queue with (its place in it)
-    groups: HashMap<TaskGroup, u64>,
+    /// The sequence number each waiting group last joined the queue of a class with (its place
+    /// in it), by whether the class is that of renewal-critical tasks, and group
+    groups: HashMap<(bool, TaskGroup), u64>,
 }
 
-/// The tasks of a group waiting for a dispatch
-#[derive(Debug, Default)]
-struct WaitingGroup {
-    /// The oldest renewal-critical one (see `renewal_critical`), by (`task_created_at`, domain)
-    oldest_critical: Option<(UtcTimestamp, String)>,
-    /// The oldest other one, by (`task_created_at`, domain)
-    oldest_other: Option<(UtcTimestamp, String)>,
-    /// Number of tasks
+/// The tasks of one class (see `GroupQueue`) of a group waiting for a dispatch
+#[derive(Debug)]
+struct WaitingTasks {
+    /// The oldest one, by (`task_created_at`, domain)
+    oldest: (UtcTimestamp, String),
+    /// Number of them
     pending: usize,
-}
-
-impl WaitingGroup {
-    /// The oldest task, renewal-critical ones first
-    fn oldest(&self) -> Option<(UtcTimestamp, &String)> {
-        self.oldest_critical
-            .as_ref()
-            .or(self.oldest_other.as_ref())
-            .map(|(created_at, domain)| (*created_at, domain))
-    }
 }
 
 /// Most renewal-critical tasks (see `renewal_critical`) dispatched in a row while other tasks
@@ -844,8 +838,9 @@ impl CanisterState {
 
     fn fetch_next_task_inner(&mut self, now: UtcTimestamp) -> FetchTaskResult {
         let mut domains_to_update = Vec::new();
-        // The pending tasks of each group
-        let mut waiting_groups: HashMap<TaskGroup, WaitingGroup> = HashMap::new();
+        // The pending tasks of each class of each group, by whether they are renewal-critical,
+        // and group (see `GroupQueue`)
+        let mut waiting: HashMap<(bool, TaskGroup), WaitingTasks> = HashMap::new();
 
         // Pass through all domains:
         // - create all needed renewal tasks and track domain entries that need updates
@@ -876,18 +871,17 @@ impl CanisterState {
 
                 // Keep track of the oldest task of each class of the group
                 if let Some(task_created_at) = domain_entry.task_created_at {
-                    let group = waiting_groups.entry(task_group(&domain_entry)).or_default();
-                    group.pending += 1;
-                    let oldest = if renewal_critical(&domain_entry, now) {
-                        &mut group.oldest_critical
-                    } else {
-                        &mut group.oldest_other
-                    };
-                    if oldest
-                        .as_ref()
-                        .is_none_or(|(created_at, _)| task_created_at < *created_at)
-                    {
-                        *oldest = Some((task_created_at, domain.clone()));
+                    let key = (
+                        renewal_critical(&domain_entry, now),
+                        task_group(&domain_entry),
+                    );
+                    let tasks = waiting.entry(key).or_insert_with(|| WaitingTasks {
+                        oldest: (task_created_at, domain.clone()),
+                        pending: 0,
+                    });
+                    tasks.pending += 1;
+                    if task_created_at < tasks.oldest.0 {
+                        tasks.oldest = (task_created_at, domain.clone());
                     }
                 }
             }
@@ -898,49 +892,39 @@ impl CanisterState {
             self.put_domain(domain, domain_entry);
         }
 
-        // Groups no longer waiting leave the queue, and groups now waiting join its back, in the
-        // order their oldest tasks were queued (renewal-critical ones first)
+        // Groups no longer waiting in a class leave its queue, and groups now waiting join its
+        // back, in the order their oldest tasks were queued
         let queue = &mut self.group_queue;
-        queue
-            .groups
-            .retain(|group, _| waiting_groups.contains_key(group));
-        let mut joining: Vec<_> = waiting_groups
+        queue.groups.retain(|key, _| waiting.contains_key(key));
+        let mut joining: Vec<_> = waiting
             .iter()
-            .filter(|(group, _)| !queue.groups.contains_key(*group))
-            .filter_map(|(group, waiting)| Some((waiting.oldest()?, group)))
+            .filter(|(key, _)| !queue.groups.contains_key(*key))
+            .map(|(key, tasks)| (&tasks.oldest, key))
             .collect();
-        joining.sort_by_key(|(task, _)| *task);
-        for (_, group) in joining {
+        joining.sort_by_key(|(oldest, _)| *oldest);
+        for (_, key) in joining {
             queue.last_seq += 1;
-            queue.groups.insert(group.clone(), queue.last_seq);
+            queue.groups.insert(key.clone(), queue.last_seq);
         }
 
         // Renewal-critical tasks (see `renewal_critical`) and the others take turns (see
         // `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`), so that neither can be starved by any number of
         // the other (e.g. renewals that their registrant makes fail, or new registrations).
-        // Within each, schedule the oldest task of the group first in the queue: groups take
-        // turns, so however many tasks one group (e.g. a registrant's canister) has pending,
-        // the others' tasks don't wait behind them.
-        let critical_waiting = waiting_groups
-            .values()
-            .any(|group| group.oldest_critical.is_some());
-        let others_waiting = waiting_groups
-            .values()
-            .any(|group| group.oldest_other.is_some());
+        // Within each, schedule the oldest task of the group first in the class's queue: groups
+        // take turns, so however many tasks one group (e.g. a registrant's canister) has
+        // pending, the others' tasks don't wait behind them.
+        let critical_waiting = waiting.keys().any(|(critical, _)| *critical);
+        let others_waiting = waiting.keys().any(|(critical, _)| !*critical);
         let critical = critical_waiting
             && (!others_waiting
                 || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
-        let next_task = waiting_groups
+        let next_task = waiting
             .into_iter()
-            .filter_map(|(group, waiting)| {
-                let oldest = if critical {
-                    waiting.oldest_critical
-                } else {
-                    waiting.oldest_other
-                };
-                let (task_created_at, domain) = oldest?;
-                let place = queue.groups.get(&group).copied().unwrap_or_default();
-                Some(((place, task_created_at), domain, (group, waiting.pending)))
+            .filter(|((task_critical, _), _)| *task_critical == critical)
+            .map(|(key, tasks)| {
+                let (task_created_at, domain) = tasks.oldest;
+                let place = queue.groups.get(&key).copied().unwrap_or_default();
+                ((place, task_created_at), domain, (key, tasks.pending))
             })
             .min_by(|(key_a, domain_a, _), (key_b, domain_b, _)| {
                 (key_a, domain_a).cmp(&(key_b, domain_b))
@@ -949,7 +933,7 @@ impl CanisterState {
         self.no_task_since = next_task.is_none().then_some(now);
 
         match next_task {
-            Some((_, domain, (group, pending))) => {
+            Some((_, domain, (key, pending))) => {
                 // Load the entry again (with its renewal task, if created above) and requeue
                 // its expired lease as it was when it was chosen
                 let mut domain_entry = self.domains.get(&domain).ok_or_else(|| {
@@ -957,13 +941,13 @@ impl CanisterState {
                 })?;
                 requeue_expired_lease(&mut domain_entry, now);
 
-                // After its turn, the group goes to the back of the queue if it has other tasks
-                // waiting, and leaves it otherwise
+                // After its turn, the group goes to the back of the class's queue if it has
+                // other tasks of the class waiting, and leaves it otherwise
                 if pending > 1 {
                     queue.last_seq += 1;
-                    queue.groups.insert(group, queue.last_seq);
+                    queue.groups.insert(key, queue.last_seq);
                 } else {
-                    queue.groups.remove(&group);
+                    queue.groups.remove(&key);
                 }
 
                 self.record_dispatch(critical, now);
@@ -4155,6 +4139,58 @@ mod tests {
 
         // The retry waits for the turn of the backlog, which was waiting since its last one
         assert_eq!(dispatched, ["a1.com", "a2.com", "b1.com"]);
+    }
+
+    #[test]
+    fn test_groups_take_turns_in_each_class() {
+        let mut state = create_test_empty_state();
+        let renewal_at = 100_000;
+        let canisters = ["a", "b", "c"];
+
+        // Three canisters, each with a backlog of renewal-critical tasks and of other ones, queued
+        // in the same order in both classes
+        for (i, canister) in (0..).zip(canisters) {
+            for j in 0..10 {
+                let renewed = format!("{canister}-renew-{j}.com");
+                insert_registered(&mut state, &renewed, renewal_at);
+                let mut entry = state.domains.get(&renewed).unwrap();
+                entry.canister_id = Some(Principal::from_slice(canister.as_bytes()));
+                state.domains.insert(renewed, entry);
+                state
+                    .try_add_task(
+                        issue_for(&format!("{canister}-new-{j}.com"), canister.as_bytes()),
+                        renewal_at - 100 + i,
+                    )
+                    .unwrap();
+            }
+        }
+
+        // The classes take turns, and so do the canisters within each: every canister gets its
+        // turns in both, however their places in each class's queue line up with the turns of
+        // the classes
+        let mut turns: HashMap<(String, bool), usize> = HashMap::new();
+        let rounds = 3;
+        let dispatches = (MAX_CONSECUTIVE_RENEWAL_DISPATCHES as usize + 1) * canisters.len();
+        for _ in 0..dispatches * rounds {
+            let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
+            let (canister, _) = task.domain.split_once('-').unwrap();
+            *turns
+                .entry((canister.to_string(), task.kind == TaskKind::Renew))
+                .or_default() += 1;
+        }
+        for canister in canisters {
+            let turns = |renewal| {
+                turns
+                    .get(&(canister.to_string(), renewal))
+                    .copied()
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                (turns(true), turns(false)),
+                (MAX_CONSECUTIVE_RENEWAL_DISPATCHES as usize * rounds, rounds),
+                "{canister}"
+            );
+        }
     }
 
     /// Simulates `workers` workers that fetch tasks from `start` on, each attempt taking
