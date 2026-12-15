@@ -7,7 +7,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -329,6 +329,18 @@ pub struct CanisterClient {
     /// When a full download last filled the caches, see `change_download_due`
     #[new(default)]
     last_download: ArcSwapOption<Instant>,
+    /// Whether the caches hold registrations read with plain queries, which a single replica
+    /// could have forged (unlike those of a certified download, also one of several states, see
+    /// `CertifiedDownload::root`): a download with certified queries replaces them right away
+    /// (see `certified_download_due`)
+    #[new(default)]
+    caches_from_plain_queries: AtomicBool,
+    /// Whether a poll found a certified state that differs from the cached one and held back
+    /// its download (see `change_download_due`), with no download since. The first poll that may
+    /// download then does so, whatever state it finds: from the newest verified one on (see
+    /// `certified_floor`), as replicas may lag behind or replay older states for a while.
+    #[new(default)]
+    certified_download_held_back: AtomicBool,
     /// The current time for `last_download`: `Instant::now`, but for tests
     #[new(value = "Arc::new(Instant::now)")]
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
@@ -419,7 +431,10 @@ impl CanisterClient {
     /// bounds them per domain only), so one is downloaded only once `min_download_interval`
     /// passed since the caches were last filled. A change found sooner isn't lost: the caches
     /// keep the older state, which every poll compares with the canister's again, so the first
-    /// poll after that time downloads it. Forced downloads (see `refresh`) aren't held back.
+    /// poll after that time downloads it (with certified queries, also if it gets an older
+    /// state, see `certified_download_held_back`). Forced downloads (see `refresh`) aren't held
+    /// back, nor are the first certified ones of plain registrations (see
+    /// `certified_download_due`).
     fn change_download_due(&self) -> bool {
         let Some(last) = self.last_download.load_full() else {
             return true;
@@ -442,6 +457,13 @@ impl CanisterClient {
     /// Records that a full download just filled the caches, see `change_download_due`
     fn record_download(&self) {
         self.last_download.store(Some(Arc::new((self.clock)())));
+    }
+
+    /// Whether a download with certified queries may run now, which a change that a poll found
+    /// calls for, or `force`: changes are paced (see `change_download_due`), but registrations
+    /// read with plain queries, which a replica could have forged, are replaced right away
+    fn certified_download_due(&self, force: bool) -> bool {
+        force || self.caches_from_plain_queries.load(Ordering::SeqCst) || self.change_download_due()
     }
 
     /// For a download that started with plain queries: checks that they are still allowed,
@@ -726,36 +748,53 @@ impl CanisterClient {
         // A replica can replay a certified state up to `ingress_expiry` old (see
         // `verify_certificate`), but never one older than the cached
         let floor = self.certified_floor.load(Ordering::SeqCst);
-        if last_change < floor {
+        let min_last_change = if last_change < floor {
             warn!(
                 "{self:?}: ignoring a certified state of {last_change}, \
                  older than one already verified, of {floor}"
             );
-            return Ok(());
-        }
 
-        // Even if the download fails: any later state must be at least as new
-        self.certified_floor
-            .fetch_max(last_change, Ordering::SeqCst);
+            // A newer state that a poll found, but held back the download of, is downloaded
+            // once it may be, as if this poll found it, rather than left to a poll that finds
+            // it again (see `certified_download_held_back`)
+            if !self.certified_download_held_back.load(Ordering::SeqCst)
+                || !self.certified_download_due(force)
+            {
+                return Ok(());
+            }
+            floor
+        } else {
+            // Even if the download fails: any later state must be at least as new
+            self.certified_floor
+                .fetch_max(last_change, Ordering::SeqCst);
 
-        let cached_root = self.certified_root.load_full();
-        if !force
-            && cached_root.as_deref() == Some(&root)
-            && last_change == self.last_change_time.load(Ordering::SeqCst)
-        {
-            return Ok(());
-        }
+            let cached_root = self.certified_root.load_full();
+            if !force
+                && cached_root.as_deref() == Some(&root)
+                && last_change == self.last_change_time.load(Ordering::SeqCst)
+            {
+                return Ok(());
+            }
 
-        // Left for a later poll, which finds the change again (the caches keep the older state):
-        // as for an unchanged state, after the same checks
-        if !force && !self.change_download_due() {
-            return Ok(());
-        }
+            // Left for a later poll (the caches keep the older state, see
+            // `certified_download_held_back`): as for an unchanged state, after the same checks
+            if !self.certified_download_due(force) {
+                self.certified_download_held_back
+                    .store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            last_change
+        };
 
-        // No page may come from a state older than the one just verified, which a replica
-        // could otherwise replay pages of
+        // Not held back anymore: if this download fails, a later one waits for a poll that
+        // finds a change, as without pacing
+        self.certified_download_held_back
+            .store(false, Ordering::SeqCst);
+
+        // No page may come from a state older than the one just verified (or one verified
+        // before), which a replica could otherwise replay pages of
         let download = self
-            .all_registrations_certified(last_change)
+            .all_registrations_certified(min_last_change)
             .await
             .context("unable to fetch certified registrations")?;
         let count = download.registrations.len();
@@ -784,6 +823,8 @@ impl CanisterClient {
             // Registrations of different states aren't those of any: without a root, the first
             // poll that may (see `change_download_due`) downloads them again
             self.certified_root.store(download.root.map(Arc::new));
+            self.caches_from_plain_queries
+                .store(false, Ordering::SeqCst);
             self.last_certified_download
                 .store(Some(Arc::new(Instant::now())));
         }
@@ -1162,6 +1203,7 @@ impl CanisterClient {
             self.custom_domains.store(Arc::new(custom_domains));
             self.last_change_time.store(last_change, Ordering::SeqCst);
             self.certified_root.store(None);
+            self.caches_from_plain_queries.store(true, Ordering::SeqCst);
         }
         self.record_download();
 
@@ -5240,6 +5282,157 @@ mod test {
         // The resync of the periodic refresh isn't held back
         assert!(polls.run(1, 1).await.is_empty());
         polls.force().await;
+    }
+
+    /// Moves the virtual clock of `virtual_clock` by `by`
+    fn advance(clock: &Mutex<Instant>, by: Duration) {
+        *clock.lock().unwrap() += by;
+    }
+
+    /// Registrations read with plain queries, which a replica could have forged, are replaced by
+    /// the first download with certified queries, however recent their own download. Those of a
+    /// certified download aren't, also if they come from several states.
+    #[tokio::test]
+    async fn plain_caches_are_replaced_by_certified_downloads_at_once() {
+        let mock = Mock::start().await;
+        let mut client = mock.client(Arc::new(PrefixCipher));
+        let clock = virtual_clock(&mut client, PACING);
+
+        mock.metadata(Some(None));
+        authorize_plain_queries(&client);
+        serve_plain(&mock, 500);
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::PlainQueries);
+
+        // The canister serves certified queries now, which the next poll finds as the proof
+        // that allowed plain ones isn't recent anymore
+        advance(&clock, POLL);
+        client.plain_queries_until.store(0, Ordering::SeqCst);
+        mock.metadata(Some(Some(b"1")));
+        let canister = certified_at(600);
+        canister.program(&mock);
+        let from = calls(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.read_mode(), ReadMode::Certified);
+        assert_eq!(
+            downloads_since(&mock, "list_certificates_page_certified", from),
+            1
+        );
+        assert_eq!(
+            client.certified_root.load_full().as_deref(),
+            Some(&canister.root())
+        );
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+
+        // Its changes are paced then
+        advance(&clock, POLL);
+        serve_certified(&mock, 601);
+        let from = calls(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(
+            downloads_since(&mock, "list_certificates_page_certified", from),
+            0
+        );
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+    }
+
+    /// Registrations downloaded from several certified states (see `CertifiedDownload::root`)
+    /// are downloaded again once the pacing allows it, as those of one state
+    #[tokio::test]
+    async fn mixed_certified_downloads_are_paced() {
+        let mock = Mock::start().await;
+        mock.metadata(Some(Some(b"1")));
+        let mut client = mock.client(Arc::new(PrefixCipher));
+        let clock = virtual_clock(&mut client, PACING);
+
+        // Every download sees a change between its pages
+        let states = (0..=CERTIFIED_DOWNLOAD_ATTEMPTS)
+            .map(|i| {
+                let last = format!("z{i}.example.com");
+                FakeCanister::new(&[DOMAINS, &[last.as_str()]].concat(), 500 + i as u64)
+            })
+            .collect::<Vec<_>>();
+        mock.reply::<_, CertifiedListingError>(
+            "get_certified_listing_state",
+            Ok(states[0].state()),
+        );
+        for pair in states.windows(2) {
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[0].page(None)),
+            );
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[1].page(Some("c.example.com"))),
+            );
+        }
+        client.refresh(false).await.unwrap();
+        assert!(client.certified_root.load().is_none());
+
+        let last = &states[CERTIFIED_DOWNLOAD_ATTEMPTS];
+        let mut downloads = vec![];
+        for poll in 1..=6 {
+            advance(&clock, POLL);
+            mock.state.lock().unwrap().replies.clear();
+            last.program(&mock);
+            let from = calls(&mock);
+            client.refresh(false).await.unwrap();
+            if downloads_since(&mock, "list_certificates_page_certified", from) > 0 {
+                downloads.push(poll);
+            }
+        }
+        assert_eq!(downloads, [6]);
+        assert_eq!(
+            client.certified_root.load_full().as_deref(),
+            Some(&last.root())
+        );
+    }
+
+    /// A change that a poll found, but whose download it held back (see `change_download_due`),
+    /// is downloaded once it may be, though the polls then only get older certified states (from
+    /// replicas that lag behind or replay them): from the state that the poll found on, never an
+    /// older one
+    #[tokio::test]
+    async fn held_back_downloads_are_not_left_to_newer_probes() {
+        let mock = Mock::start().await;
+        let old = certified_at(500);
+        let mut client = certified_client(&mock, &old).await;
+        let clock = virtual_clock(&mut client, PACING);
+
+        let new = certified_at(501);
+        advance(&clock, POLL);
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(new.state()));
+        client.refresh(false).await.unwrap();
+        assert_eq!(client.certified_floor.load(Ordering::SeqCst), 501);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 500);
+
+        // A page of the older state, which is refused, before one of the newer state
+        mock.reply::<_, CertifiedListingError>(
+            "list_certificates_page_certified",
+            Ok(old.page(None)),
+        );
+        new.program_pages(&mock);
+
+        let mut downloads = vec![];
+        for poll in 2..=7 {
+            advance(&clock, POLL);
+            mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(old.state()));
+            let from = calls(&mock);
+            client.refresh(false).await.unwrap();
+            if downloads_since(&mock, "list_certificates_page_certified", from) > 0 {
+                downloads.push(poll);
+            }
+        }
+
+        // At the poll that would have downloaded it, had it found it
+        assert_eq!(downloads, [6]);
+        assert_eq!(count(&mock, "list_certificates_page_certified"), 3);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 501);
+        assert_eq!(
+            client.certified_root.load_full().as_deref(),
+            Some(&new.root())
+        );
+        assert_eq!(cached_certs(&client), certs_of(&DOMAINS[..2]));
     }
 
     /// Without pacing, every change is downloaded by the next poll
