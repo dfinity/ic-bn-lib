@@ -22,8 +22,11 @@ use crate::http::Error;
 /// Read the given body enforcing a size & time limit.
 ///
 /// The data of each frame is copied into one buffer as it arrives and the frame is dropped
-/// right away, so the memory held stays within `size_limit` however the body is split into
-/// frames. Trailers are dropped.
+/// right away, so the memory held doesn't grow with the number of frames. `size_limit` bounds
+/// the data and the buffer's capacity (which is also at most twice the data), not all of the
+/// memory: the frame being copied keeps alive any larger allocation that it's a slice of
+/// (e.g. the connection read buffer), and growing the buffer briefly needs both the old and
+/// the new allocation. Trailers are dropped.
 pub async fn buffer_body<H: HttpBody + Send>(
     body: H,
     size_limit: usize,
@@ -604,6 +607,7 @@ mod test {
                     buf.push(&vec![0; size][..], || rest(after)).unwrap();
 
                     assert!(buf.data.capacity() <= LIMIT);
+                    assert!(buf.data.capacity() <= 2 * buf.data.len());
                     if buf.data.capacity() != capacity {
                         grown += 1;
                     }
