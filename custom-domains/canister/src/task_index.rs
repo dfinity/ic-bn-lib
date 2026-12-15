@@ -1,0 +1,520 @@
+//! Index of the tasks of the registry, kept on the heap, from which `fetch_next_task` picks the
+//! next task to dispatch without reading the whole registry (see `TaskIndex`)
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
+    rc::Rc,
+};
+
+use crate::state::{DispatchPeriod, TaskGroup, UtcTimestamp, instructions_used};
+
+/// A domain name, shared by the structures of the index
+pub type Name = Rc<str>;
+
+/// Most entries that `TaskIndex::may_have_task` evaluates, so that it stays well within the
+/// instruction limit of a query
+const MAX_CHECKED_CHANGES: usize = 10_000;
+
+/// When an entry wakes up (see `TaskIndex::wakeups`): the time, a hash of the name, and the name.
+/// Entries waking up at the same time are ordered by the hash, which is cheaper to compare than
+/// names (which may be long and share long prefixes).
+type Wakeup = (UtcTimestamp, u64, Name);
+
+fn wakeup(at: UtcTimestamp, name: Name) -> Wakeup {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    (at, hasher.finish(), name)
+}
+
+/// How the dispatcher treats a registry entry over time (see `state::schedule_of`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Schedule {
+    /// It has no task, and gets none by itself
+    Idle,
+    /// It has no task, until a renewal is created for it at the given time
+    Renewal(UtcTimestamp),
+    /// It has a task
+    Task(TaskSchedule),
+}
+
+/// How the dispatcher treats a task over time. Each field (except `group`) changes it at most once,
+/// at the given time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSchedule {
+    /// Its group (see `state::task_group`)
+    pub group: TaskGroup,
+    /// When it was queued, which orders it within its group (see `requeue_expired_lease`). One
+    /// without it is never dispatched.
+    pub queued_at: Option<UtcTimestamp>,
+    /// When it may be dispatched (a lease expires, or a back-off ends), if ever
+    pub ready_at: Option<UtcTimestamp>,
+    /// When it becomes renewal-critical (see `state::renewal_critical`), if ever
+    pub critical_at: Option<UtcTimestamp>,
+    /// When a renewal replaces it, if ever
+    pub renewal_at: Option<UtcTimestamp>,
+    /// When its registration expires (see `state::registration_expired`), if ever. From then on,
+    /// it's no longer dispatched, unless it is `starvable` and was starved.
+    pub expires_at: Option<UtcTimestamp>,
+    /// Whether it may be starved (see `state::registration_starved`)
+    pub starvable: bool,
+}
+
+/// What the dispatcher does with a task at some time
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    /// It's replaced by a renewal, to be created
+    Renewal,
+    /// It waits for a dispatch, renewal-critical or not
+    Waiting { critical: bool },
+    /// It waits for a dispatch as it was starved
+    Starved,
+    /// It isn't dispatched now, but may be later
+    Later,
+    /// It is never dispatched again
+    Abandoned,
+}
+
+impl TaskSchedule {
+    /// What the dispatcher does with the task at `now`, during the period of dispatches
+    /// `dispatching`, if any
+    pub fn state_at(&self, now: UtcTimestamp, dispatching: Option<&DispatchPeriod>) -> TaskState {
+        if self.renewal_at.is_some_and(|at| at <= now) {
+            return TaskState::Renewal;
+        }
+
+        if let Some(expires_at) = self.expires_at
+            && expires_at <= now
+        {
+            return if self.starvable
+                && self.queued_at.is_some()
+                && dispatching.is_some_and(|period| period.starved(expires_at, now))
+            {
+                TaskState::Starved
+            } else {
+                TaskState::Abandoned
+            };
+        }
+
+        if self.queued_at.is_some() && self.ready_at.is_some_and(|at| at <= now) {
+            TaskState::Waiting {
+                critical: self.critical_at.is_some_and(|at| at <= now),
+            }
+        } else {
+            TaskState::Later
+        }
+    }
+
+    /// The times when what the dispatcher does with the task may change
+    pub fn changes(&self) -> impl Iterator<Item = UtcTimestamp> {
+        [
+            self.ready_at,
+            self.critical_at,
+            self.renewal_at,
+            self.expires_at,
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// The waiting tasks of a group, by (`queued_at`, name)
+#[derive(Debug, Default)]
+pub struct GroupTasks {
+    pub critical: BTreeSet<(UtcTimestamp, Name)>,
+    pub other: BTreeSet<(UtcTimestamp, Name)>,
+}
+
+impl GroupTasks {
+    pub fn is_empty(&self) -> bool {
+        self.critical.is_empty() && self.other.is_empty()
+    }
+}
+
+/// The tasks of the registry, and the times when they change, kept on the heap: the registry
+/// (see `Registry`) indexes each entry it stores or removes. Which tasks wait for a dispatch
+/// depends on the time, so `refresh` brings them up to date when a task is dispatched. It
+/// evaluates only the entries changed since, and those whose schedule changed in the meantime,
+/// rather than the whole registry. Names are only compared to order entries that change at the
+/// same time.
+#[derive(Debug, Default)]
+pub struct TaskIndex {
+    /// The schedule of each entry with a task
+    tasks: HashMap<Name, TaskSchedule>,
+    /// Entries with a task that changed since `refresh` last evaluated them, in the order they
+    /// changed (an entry may appear more than once, or no longer have a task)
+    changed: VecDeque<Name>,
+    /// When the schedule of an entry changes next, by time: for an entry with a task, after
+    /// the time that `refresh` last evaluated it at. For an entry without one, when a renewal is
+    /// created for it.
+    wakeups: BTreeSet<Wakeup>,
+    /// The waiting tasks of each group (only of groups with some)
+    waiting: HashMap<TaskGroup, GroupTasks>,
+    /// Number of waiting tasks
+    waiting_count: usize,
+    /// Waiting tasks kept only as they were starved: once the period of dispatches ends, they
+    /// are abandoned
+    starved: HashSet<Name>,
+    /// Groups whose waiting tasks changed since `take_touched_groups` was last called
+    touched: HashSet<TaskGroup>,
+    /// Number of times `defer` was called, which only a discrepancy between the index and the
+    /// registry does
+    #[cfg(test)]
+    pub deferred: usize,
+}
+
+impl TaskIndex {
+    /// Indexes `name`, stored with the given schedule
+    pub fn add(&mut self, name: &str, schedule: Schedule) {
+        match schedule {
+            Schedule::Idle => {}
+            Schedule::Renewal(at) => {
+                self.wakeups.insert(wakeup(at, name.into()));
+            }
+            Schedule::Task(task) => {
+                let name: Name = name.into();
+                self.changed.push_back(name.clone());
+                self.tasks.insert(name, task);
+            }
+        }
+    }
+
+    /// Removes `name`, stored with the given schedule, from the index
+    pub fn remove(&mut self, name: &str, schedule: Schedule) {
+        if let Some((name, task)) = self.tasks.remove_entry(name) {
+            self.starved.remove(&name);
+            self.set_waiting(&name, &task, None);
+            let (_, hash, name) = wakeup(0, name);
+            for at in task.changes() {
+                self.wakeups.remove(&(at, hash, name.clone()));
+            }
+        } else if let Schedule::Renewal(at) = schedule {
+            self.wakeups.remove(&wakeup(at, name.into()));
+        }
+    }
+
+    /// Brings the waiting tasks up to date at `now`, during the period of dispatches
+    /// `dispatching`, if any: evaluates the entries that changed, in the order they did, and
+    /// then those whose schedule changed by `now`, oldest changes first, until the instruction
+    /// counter reaches `instruction_limit` (the next call continues). Returns the entries for
+    /// which a renewal is due, for the caller to create (which changes them).
+    pub fn refresh(
+        &mut self,
+        now: UtcTimestamp,
+        dispatching: Option<&DispatchPeriod>,
+        instruction_limit: u64,
+    ) -> Vec<Name> {
+        let mut renewals = Vec::new();
+
+        // Starved tasks are kept only while the period of dispatches lasts
+        if !dispatching.is_some_and(|period| period.ongoing(now)) && !self.starved.is_empty() {
+            let starved: Vec<Name> = self.starved.iter().cloned().collect();
+            for name in starved {
+                if instructions_used() >= instruction_limit {
+                    break;
+                }
+                self.starved.remove(&name);
+                if let Some(task) = self.tasks.get(&name).cloned() {
+                    self.set_waiting(&name, &task, None);
+                }
+            }
+        }
+
+        while instructions_used() < instruction_limit {
+            let Some(name) = self.changed.pop_front() else {
+                break;
+            };
+            self.evaluate(name, now, dispatching, &mut renewals);
+        }
+
+        while instructions_used() < instruction_limit {
+            let Some((at, _, _)) = self.wakeups.first() else {
+                break;
+            };
+            if *at > now {
+                break;
+            }
+
+            let (_, _, name) = self.wakeups.pop_first().unwrap();
+            if self.tasks.contains_key(&name) {
+                self.evaluate(name, now, dispatching, &mut renewals);
+            } else {
+                renewals.push(name);
+            }
+        }
+
+        renewals
+    }
+
+    /// Updates whether the task of `name` waits at `now`, and when it may change next
+    fn evaluate(
+        &mut self,
+        name: Name,
+        now: UtcTimestamp,
+        dispatching: Option<&DispatchPeriod>,
+        renewals: &mut Vec<Name>,
+    ) {
+        let Some(task) = self.tasks.get(&name).cloned() else {
+            return;
+        };
+
+        let state = task.state_at(now, dispatching);
+        match state {
+            TaskState::Renewal => {
+                // Not waiting until the renewal is created, which changes the entry
+                self.set_waiting(&name, &task, None);
+                renewals.push(name);
+                return;
+            }
+            TaskState::Waiting { critical } => self.set_waiting(&name, &task, Some(critical)),
+            TaskState::Starved => {
+                self.set_waiting(&name, &task, Some(false));
+                self.starved.insert(name);
+                return;
+            }
+            TaskState::Later | TaskState::Abandoned => self.set_waiting(&name, &task, None),
+        }
+
+        if state != TaskState::Abandoned
+            && let Some(next) = task.changes().filter(|at| *at > now).min()
+        {
+            self.wakeups.insert(wakeup(next, name));
+        }
+    }
+
+    /// Makes the task of `name` wait as renewal-critical or not, or not wait (`None`)
+    fn set_waiting(&mut self, name: &Name, task: &TaskSchedule, critical: Option<bool>) {
+        let Some(queued_at) = task.queued_at else {
+            return;
+        };
+        let key = (queued_at, name.clone());
+
+        let tasks = self.waiting.entry(task.group.clone()).or_default();
+        let was_critical = tasks.critical.remove(&key);
+        let was_other = tasks.other.remove(&key);
+        let was_waiting = was_critical || was_other;
+        match critical {
+            Some(true) => tasks.critical.insert(key),
+            Some(false) => tasks.other.insert(key),
+            None => false,
+        };
+        if tasks.is_empty() {
+            self.waiting.remove(&task.group);
+        }
+
+        if was_waiting {
+            self.waiting_count -= 1;
+        }
+        if critical.is_some() {
+            self.waiting_count += 1;
+        }
+        if (was_critical, was_other) != (critical == Some(true), critical == Some(false)) {
+            self.touched.insert(task.group.clone());
+        }
+    }
+
+    /// Takes the task of `name` (if it has one) off the waiting tasks until `at`, when it's
+    /// evaluated again (or a renewal is created for it, if it has none)
+    pub fn defer(&mut self, name: &str, at: UtcTimestamp) {
+        #[cfg(test)]
+        {
+            self.deferred += 1;
+        }
+
+        let name: Name = name.into();
+        if let Some(task) = self.tasks.get(&name).cloned() {
+            self.starved.remove(&name);
+            self.set_waiting(&name, &task, None);
+        }
+        self.wakeups.insert(wakeup(at, name));
+    }
+
+    /// Makes `name` wake up at `at`: the caller didn't get to create the renewal of `name` that
+    /// `refresh` returned
+    pub fn postpone(&mut self, name: Name, at: UtcTimestamp) {
+        self.wakeups.insert(wakeup(at, name));
+    }
+
+    /// Whether `refresh` evaluated every change by `now`, and `take_touched_groups` returned
+    /// every group they touched
+    pub fn is_settled(&self, now: UtcTimestamp) -> bool {
+        self.changed.is_empty()
+            && self.touched.is_empty()
+            && self.wakeups.first().is_none_or(|(at, _, _)| *at > now)
+    }
+
+    /// The waiting tasks of `group`, if any
+    pub fn waiting(&self, group: &TaskGroup) -> Option<&GroupTasks> {
+        self.waiting.get(group)
+    }
+
+    /// The groups whose waiting tasks changed since this was last called
+    pub fn take_touched_groups(&mut self) -> HashSet<TaskGroup> {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// Returns groups taken by `take_touched_groups` that the caller didn't process
+    pub fn touch_groups(&mut self, groups: impl IntoIterator<Item = TaskGroup>) {
+        self.touched.extend(groups);
+    }
+
+    /// Whether a task waits for a dispatch at `now`, during the period of dispatches
+    /// `dispatching`, if any: whether `fetch_next_task` would dispatch one, without changing
+    /// the index. It evaluates the entries that `refresh` would, but at most
+    /// `MAX_CHECKED_CHANGES` of them: if there are more, it returns true.
+    pub fn may_have_task(&self, now: UtcTimestamp, dispatching: Option<&DispatchPeriod>) -> bool {
+        // The entries that may no longer be as `refresh` last evaluated them
+        let due = self
+            .wakeups
+            .iter()
+            .take_while(|(at, _, _)| *at <= now)
+            .map(|(_, _, name)| name);
+        let ongoing = dispatching.is_some_and(|period| period.ongoing(now));
+        let starved = self.starved.iter().filter(|_| !ongoing);
+
+        let changed = self.changed.iter().map(|name| (name, false));
+        let due = due.map(|name| (name, true));
+        let starved = starved.map(|name| (name, false));
+
+        // A name may appear more than once: one that wakes up first, as one without a task is
+        // then due for a renewal
+        let mut checked = HashSet::new();
+        for (name, wakeup) in due.chain(changed).chain(starved) {
+            if !checked.insert(name) {
+                continue;
+            }
+            if checked.len() > MAX_CHECKED_CHANGES {
+                return true;
+            }
+
+            match self.tasks.get(name) {
+                Some(task) => match task.state_at(now, dispatching) {
+                    TaskState::Renewal | TaskState::Waiting { .. } | TaskState::Starved => {
+                        return true;
+                    }
+                    TaskState::Later | TaskState::Abandoned => {}
+                },
+                // Without a task, an entry is due for a renewal when it wakes up (and one that
+                // changed was removed since)
+                None if wakeup => return true,
+                None => {}
+            }
+        }
+
+        // Whether another task waits
+        let checked_waiting = checked
+            .into_iter()
+            .filter(|name| self.is_waiting(name))
+            .count();
+        self.waiting_count > checked_waiting
+    }
+
+    /// Whether the task of `name` waits for a dispatch, as `refresh` last evaluated it
+    fn is_waiting(&self, name: &Name) -> bool {
+        self.tasks.get(name).is_some_and(|task| {
+            let (Some(queued_at), Some(tasks)) = (task.queued_at, self.waiting.get(&task.group))
+            else {
+                return false;
+            };
+            let key = (queued_at, name.clone());
+            tasks.critical.contains(&key) || tasks.other.contains(&key)
+        })
+    }
+
+    /// Number of entries with a task, of waiting tasks, of pending wakeups, and of changes
+    /// still to evaluate
+    #[cfg(any(test, feature = "bench"))]
+    pub fn sizes(&self) -> (usize, usize, usize, usize) {
+        (
+            self.tasks.len(),
+            self.waiting_count,
+            self.wakeups.len(),
+            self.changed.len(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use candid::Principal;
+    use ic_custom_domains_canister_api::{TASK_TIMEOUT, TaskKind};
+    use ic_stable_structures::{
+        DefaultMemoryImpl,
+        memory_manager::{MemoryId, MemoryManager},
+    };
+
+    use super::*;
+    use crate::{registry::Registry, state::DomainEntry};
+
+    /// Entries in all kinds of states, as indexed by the registry, leave nothing behind when
+    /// they're replaced or removed, however far the index evaluated them
+    #[test]
+    fn test_index_forgets_removed_entries() {
+        let memory = MemoryManager::init(DefaultMemoryImpl::default());
+        let mut registry = Registry::init(memory.get(MemoryId::new(0)));
+        let now = 1_000_000;
+        let dispatching = DispatchPeriod {
+            since: now - 10,
+            last: now,
+        };
+
+        let mut entries = Vec::new();
+        for (i, task) in [
+            None,
+            Some(TaskKind::Issue),
+            Some(TaskKind::Renew),
+            Some(TaskKind::Update),
+            Some(TaskKind::Delete),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, created_at) in [now, now - 200_000].into_iter().enumerate() {
+                let mut entry = DomainEntry::new(task, created_at);
+                entry.task_created_at = task.map(|_| created_at);
+                entry.validated_canister_id = Some(Principal::from_slice(&[i as u8]));
+                if j == 0 {
+                    entry.not_before = Some(now - 100_000);
+                    entry.not_after = Some(now + 1_000 * i as u64);
+                }
+                entries.push((format!("{i}-{j}.com"), entry.clone()));
+                let mut failed = entry.clone();
+                failed.last_fail_time = Some(now - 40);
+                failed.failures_count = 1;
+                entries.push((format!("{i}-{j}-failed.com"), failed));
+                let mut taken = entry;
+                taken.taken_at = Some(now - TASK_TIMEOUT.as_secs() + 5);
+                entries.push((format!("{i}-{j}-taken.com"), taken));
+            }
+        }
+
+        for (name, entry) in &entries {
+            registry.insert(name.clone(), entry.clone());
+        }
+        // Evaluated at several times, some changed in between
+        let mut sizes = (0, 0, 0);
+        for at in [now, now + 30, now + 10_000] {
+            registry
+                .tasks_mut()
+                .refresh(at, Some(&dispatching), u64::MAX);
+            let (tasks, waiting, wakeups, _) = registry.tasks().sizes();
+            sizes = (
+                sizes.0.max(tasks),
+                sizes.1.max(waiting),
+                sizes.2.max(wakeups),
+            );
+            registry.insert(entries[3].0.clone(), entries[4].1.clone());
+        }
+        assert!(sizes.0 > 0 && sizes.1 > 0 && sizes.2 > 0, "{sizes:?}");
+
+        for (name, _) in &entries {
+            registry.remove(name);
+        }
+        assert_eq!(registry.tasks().sizes().0, 0);
+        assert_eq!(registry.tasks().sizes().1, 0);
+        assert_eq!(registry.tasks().sizes().2, 0);
+        assert!(registry.tasks().starved.is_empty());
+        assert!(registry.tasks().waiting.is_empty());
+        assert!(!registry.tasks().may_have_task(now + 10_000, None));
+    }
+}

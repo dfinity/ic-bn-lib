@@ -5,7 +5,10 @@ use std::{collections::HashMap, ops::Deref};
 use candid::Principal;
 use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, memory_manager::VirtualMemory};
 
-use crate::state::DomainEntry;
+use crate::{
+    state::{DomainEntry, schedule_of},
+    task_index::TaskIndex,
+};
 
 type Entries = StableBTreeMap<String, DomainEntry, VirtualMemory<DefaultMemoryImpl>>;
 
@@ -17,6 +20,8 @@ pub struct Registry {
     entries: Entries,
     /// The registrations without a certificate, by registrant (see `Registrant`)
     unissued: UnissuedRegistrations,
+    /// The tasks of the entries
+    tasks: TaskIndex,
 }
 
 impl Deref for Registry {
@@ -33,22 +38,33 @@ impl Registry {
         let mut registry = Self {
             entries: StableBTreeMap::init(memory),
             unissued: UnissuedRegistrations::default(),
+            tasks: TaskIndex::default(),
         };
-
-        for entry in registry.entries.iter() {
-            registry.unissued.add(entry.key(), &entry.value());
-        }
-
+        registry.index();
         registry
+    }
+
+    /// Indexes all the entries anew
+    pub fn index(&mut self) {
+        self.unissued = UnissuedRegistrations::default();
+        self.tasks = TaskIndex::default();
+        for entry in self.entries.iter() {
+            let value = entry.value();
+            self.unissued.add(entry.key(), &value);
+            self.tasks.add(entry.key(), schedule_of(&value));
+        }
     }
 
     /// Inserts or replaces the entry of `name`, and returns the previous one
     pub fn insert(&mut self, name: String, entry: DomainEntry) -> Option<DomainEntry> {
+        let schedule = schedule_of(&entry);
         self.unissued.add(&name, &entry);
         let previous = self.entries.insert(name.clone(), entry);
         if let Some(previous) = &previous {
             self.unissued.remove(&name, previous);
+            self.tasks.remove(&name, schedule_of(previous));
         }
+        self.tasks.add(&name, schedule);
         previous
     }
 
@@ -57,8 +73,19 @@ impl Registry {
         let previous = self.entries.remove(name);
         if let Some(previous) = &previous {
             self.unissued.remove(name, previous);
+            self.tasks.remove(name, schedule_of(previous));
         }
         previous
+    }
+
+    /// The index of the tasks of the entries
+    pub fn tasks(&self) -> &TaskIndex {
+        &self.tasks
+    }
+
+    /// Like `tasks`, to bring it up to date (see `TaskIndex::refresh`)
+    pub fn tasks_mut(&mut self) -> &mut TaskIndex {
+        &mut self.tasks
     }
 
     /// Number of registrations without a certificate (see `Registrant::of_unissued`) of names

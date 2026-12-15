@@ -53,6 +53,7 @@ mod metrics;
 mod registry;
 mod state;
 mod storage;
+mod task_index;
 
 /// Inspect ingress messages in the pre-consensus phase and reject early, if the caller is unauthorized
 #[inspect_message]
