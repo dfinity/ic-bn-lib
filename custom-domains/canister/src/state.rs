@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::Hash,
     ops::Bound as RangeBound,
     time::Duration,
@@ -183,25 +183,16 @@ pub struct GroupQueue {
 }
 
 impl GroupQueue {
-    /// Updates the places of the `touched` groups, whose waiting tasks in `index` changed:
-    /// groups no longer waiting in a class leave its queue, and groups now waiting in a class
-    /// join its back, in the order their oldest tasks of the class were queued. Stops once the
-    /// instruction counter reaches `instruction_limit`, and returns the groups left. Groups
-    /// found joining that it didn't place yet are kept for the next call.
-    fn update(
-        &mut self,
-        touched: HashSet<TaskGroup>,
-        index: &TaskIndex,
-        instruction_limit: u64,
-    ) -> Vec<TaskGroup> {
-        let mut left = Vec::new();
-        let mut touched = touched.into_iter();
-        while let Some(group) = touched.next() {
-            if instructions_used() >= instruction_limit {
-                left.push(group);
-                left.extend(touched.by_ref());
-                break;
-            }
+    /// Updates the places of the groups whose waiting tasks in `index` changed (see
+    /// `TaskIndex::pop_touched_group`): groups no longer waiting in a class leave its queue,
+    /// and groups now waiting in a class join its back, in the order their oldest tasks of the
+    /// class were queued. Stops once the instruction counter reaches `instruction_limit`: the
+    /// groups it didn't take from `index`, and those found joining that it didn't place yet,
+    /// are left for the next call.
+    fn update(&mut self, index: &mut TaskIndex, instruction_limit: u64) {
+        while instructions_used() < instruction_limit
+            && let Some(group) = index.pop_touched_group()
+        {
             for critical in [true, false] {
                 let oldest = self.update_group(critical, group.clone(), index);
                 self.set_joining(critical, group.clone(), oldest);
@@ -221,8 +212,6 @@ impl GroupQueue {
                 self.join(critical, group);
             }
         }
-
-        left
     }
 
     /// Makes `group` join the queue of renewal-critical tasks or of the others (`critical`) in
@@ -998,6 +987,17 @@ impl CanisterState {
             }
         }
 
+        // The tasks starved during a period of dispatches that ended are evaluated again before
+        // the next dispatch, which starts a new one (see `TaskIndex::abandons_starved`). The
+        // next call continues if this one ran out of instructions.
+        if self
+            .domains
+            .tasks()
+            .abandons_starved(now, self.dispatching.as_ref())
+        {
+            return Ok(None);
+        }
+
         loop {
             // Every discrepancy that `defer` handles below takes its share of the instructions
             if instructions_used() >= discrepancies_limit {
@@ -1006,11 +1006,8 @@ impl CanisterState {
 
             // Groups no longer waiting in a class leave its queue, and groups now waiting join
             // its back
-            let touched = self.domains.tasks_mut().take_touched_groups();
-            let left = self
-                .group_queue
-                .update(touched, self.domains.tasks(), queue_limit);
-            self.domains.tasks_mut().touch_groups(left);
+            self.group_queue
+                .update(self.domains.tasks_mut(), queue_limit);
 
             // Renewal-critical tasks (see `renewal_critical`) and the others take turns (see
             // `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`), so that neither can be starved by any
@@ -5143,7 +5140,8 @@ mod tests {
 
     /// Groups that join the queue at once are placed within the instructions given, in the
     /// order of their oldest tasks, and the next calls place the others without them being
-    /// touched again. One that stops waiting before its turn isn't placed.
+    /// touched again. One that stops waiting before its turn isn't placed. The groups touched
+    /// that a call doesn't get to are left in the index for the next ones.
     #[test]
     fn test_group_queue_places_joining_groups_within_the_budget() {
         let mut state = create_test_empty_state();
@@ -5151,29 +5149,26 @@ mod tests {
         let groups = 20;
         add_issues_of_own_canisters(&mut state, groups, now);
         state.domains.tasks_mut().refresh(now, None, u64::MAX);
-        let touched = state.domains.tasks_mut().take_touched_groups();
-        assert_eq!(touched.len(), usize::from(groups));
 
-        // Each check of the instruction counter takes an instruction: enough to find the
-        // groups joining, and to place a few of them
+        // Each check of the instruction counter takes an instruction: enough to take half of
+        // the groups touched, then the others and to place a few of them
         let _counting = count_instructions(1);
-        let limit = instructions_used() + u64::from(groups) + 5;
-        let left = state
-            .group_queue
-            .update(touched, state.domains.tasks(), limit);
-        assert!(left.is_empty());
+        let limit = instructions_used() + u64::from(groups) / 2;
+        state.group_queue.update(state.domains.tasks_mut(), limit);
+        assert!(state.group_queue.groups.is_empty());
+        assert_eq!(state.group_queue.joining.len(), usize::from(groups) / 2 - 1);
+        assert!(!state.domains.tasks().is_settled(now));
+        let limit = instructions_used() + u64::from(groups) / 2 + 6;
+        state.group_queue.update(state.domains.tasks_mut(), limit);
+        assert!(state.domains.tasks().is_settled(now));
         let placed = state.group_queue.groups.len();
         assert!(placed > 0 && placed < 6, "{placed} groups placed");
 
         // The newest stops waiting
         state.domains.remove(&"d0.com".to_string());
         for _ in 0..usize::from(groups) {
-            let touched = state.domains.tasks_mut().take_touched_groups();
             let limit = instructions_used() + 3;
-            let left = state
-                .group_queue
-                .update(touched, state.domains.tasks(), limit);
-            state.domains.tasks_mut().touch_groups(left);
+            state.group_queue.update(state.domains.tasks_mut(), limit);
         }
         assert!(state.group_queue.joining.is_empty());
         assert!(state.group_queue.joining_oldest.is_empty());
@@ -5223,6 +5218,107 @@ mod tests {
             }
             assert_eq!(dispatched, groups);
         }
+    }
+
+    /// Tasks starved during a period of dispatches are abandoned once it ends, before any other
+    /// task is dispatched, also when that takes several calls (here, as each check of the
+    /// instruction counter takes an eighth of a step's budget): a dispatch would start a new
+    /// period, during which they would wait though they're abandoned
+    #[test]
+    fn test_starved_registrations_are_abandoned_before_the_next_dispatch() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let day = UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        let timeout = TASK_TIMEOUT.as_secs();
+        let starved = 40;
+        state.try_add_task(issue_for("x.com", b"x"), start).unwrap();
+        for i in 0..starved {
+            state
+                .try_add_task(issue_for(&format!("s{i}.com"), &[i]), start + 1)
+                .unwrap();
+        }
+        insert_registered(&mut state, "r.com", start + 1 + day);
+
+        // Another registration is dispatched shortly before the windows of the others end, and
+        // a renewal afterwards, while they are starved
+        let task = state.fetch_next_task(start + day - 10).unwrap().unwrap();
+        assert_eq!(task.domain, "x.com");
+        let expired = start + 1 + day;
+        let task = state.fetch_next_task(expired).unwrap().unwrap();
+        assert_eq!(task.domain, "r.com");
+        assert_eq!(state.domains.tasks().starved_len(), usize::from(starved));
+
+        // No task is dispatched for a lease's time: the renewal, whose lease expired, waits for
+        // the others to be abandoned, each call taking some of them
+        let stopped = expired + timeout;
+        let _counting = count_instructions(TASK_INDEX_REFRESH_INSTRUCTIONS / 8);
+        let mut calls = 0;
+        let task = loop {
+            let left = state.domains.tasks().starved_len();
+            let task = state.fetch_next_task(stopped + calls).unwrap();
+            assert!(state.domains.tasks().starved_len() < left || left == 0);
+            calls += 1;
+            if let Some(task) = task {
+                assert_eq!(state.domains.tasks().starved_len(), 0);
+                break task;
+            }
+            assert!(calls < 100);
+        };
+        assert!(calls > 5, "{calls} calls");
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("r.com", TaskKind::Renew)
+        );
+        drop(_counting);
+
+        // The index never disagreed with the registry (see `TaskIndex::defer`), and the
+        // abandoned ones are removed
+        let now = stopped + calls;
+        assert_eq!(state.domains.tasks().starved_len(), 0);
+        assert!(!state.has_next_task(now).unwrap());
+        assert!(state.fetch_next_task(now).unwrap().is_none());
+        assert_eq!(state.domains.tasks().deferred, 0);
+        state.cleanup_stale_domains(now, None);
+        assert!(
+            (0..starved).all(|i| !state.domains.contains_key(&format!("s{i}.com"))),
+            "{} entries left",
+            state.domains.len()
+        );
+    }
+
+    /// A wakeup that `defer` added doesn't outlive the task it was added for: once the task
+    /// succeeded, the entry wakes up only when its renewal is due
+    #[test]
+    fn test_wakeups_of_a_deferred_task_end_with_it() {
+        let mut state = create_test_empty_state();
+        let now = 1000;
+        let canister_id = Principal::from_slice(b"a");
+        state.try_add_task(issue_for("a.com", b"a"), now).unwrap();
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+
+        // The index defers it (as on a discrepancy) while a worker executes it
+        let retry_at = now + MIN_TASK_RETRY_DELAY.as_secs();
+        state.domains.tasks_mut().defer("a.com", retry_at);
+        let result = TaskResult {
+            domain: task.domain,
+            task_id: task.id,
+            task_kind: task.kind,
+            outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                canister_id,
+                enc_cert: b"cert".to_vec(),
+                enc_priv_key: b"key".to_vec(),
+                not_before: now,
+                not_after: now + 90 * 86_400,
+            })),
+            duration_secs: 1,
+        };
+        state.submit_task_result(result, now + 1).unwrap();
+
+        for at in [retry_at, retry_at + 10 * MIN_TASK_RETRY_DELAY.as_secs()] {
+            assert!(!state.has_next_task(at).unwrap());
+            assert!(state.fetch_next_task(at).unwrap().is_none());
+        }
+        assert_eq!(state.domains.tasks().deferred, 1);
     }
 
     /// Renewals due that `fetch_next_task` finds once it ran out of instructions to create them
