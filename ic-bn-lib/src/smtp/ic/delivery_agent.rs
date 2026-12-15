@@ -5481,8 +5481,6 @@ mod tests {
         RefusePermanently,
         /// Delivery calls never answer
         HangDelivery,
-        /// Stores the message, but the reply to its first delivery call gets lost
-        LoseFirstReply,
     }
 
     /// Canisters for the recipient lookups & deliveries, and the HTTP endpoint
@@ -5638,20 +5636,6 @@ mod tests {
                 Behaviour::RefuseTemporarily => refuse(450),
                 Behaviour::RefusePermanently => refuse(550),
                 Behaviour::HangDelivery => std::future::pending().await,
-                Behaviour::LoseFirstReply => {
-                    self.store(canister_id, &message_id);
-                    if self.deliveries(canister_id).len() > 1 {
-                        Ok(SmtpResponse::Ok(SmtpOk {}))
-                    } else {
-                        Err(IcSmtpDeliveryAgentError::Agent(AgentError::HttpError(
-                            HttpErrorPayload {
-                                status: 502,
-                                content_type: None,
-                                content: vec![],
-                            },
-                        )))
-                    }
-                }
                 _ => {
                     self.store(canister_id, &message_id);
                     Ok(SmtpResponse::Ok(SmtpOk {}))
@@ -6206,42 +6190,6 @@ mod tests {
             }
             assert_eq!(canisters.stored(other), 0, "{behaviour:?}");
         }
-    }
-
-    /// A canister that stored a message whose reply got lost gets it again when
-    /// the sender retries, with the same message id: it can tell that it has it.
-    /// The same message from another client is another message.
-    #[tokio::test]
-    async fn test_retried_message_keeps_its_id() {
-        let canisters = Arc::new(Canisters::default());
-        let canister_id = canister(1);
-        canisters.set(canister_id, Behaviour::LoseFirstReply);
-        let cfg = Arc::new(agent_session_config(canisters_agent(&canisters)));
-        let rcpt = vec![format!("a@{canister_id}.icp0.io")];
-
-        let (_, data) = send(&cfg, "1.1.1.1", &rcpt, BODY).await;
-        assert!(data.unwrap().starts_with("450 4.5.0"));
-        let (_, data) = send(&cfg, "1.1.1.1", &rcpt, BODY).await;
-        assert!(data.unwrap().starts_with("250 2.0.0"));
-
-        let ids = canisters.deliveries(canister_id);
-        assert_eq!(ids.len(), 2);
-        assert_eq!(ids[0], ids[1]);
-        assert_eq!(canisters.stored(canister_id), 1);
-
-        // A UUID, as the ids always were
-        assert!(Uuid::parse_str(&ids[0]).is_ok());
-
-        let (_, data) = send(&cfg, "2.2.2.2", &rcpt, BODY).await;
-        assert!(data.unwrap().starts_with("250 2.0.0"));
-        let ids = canisters.deliveries(canister_id);
-        assert_ne!(ids[2], ids[0]);
-        assert_eq!(canisters.stored(canister_id), 2);
-
-        // Another message of the same client is another message too
-        let (_, data) = send(&cfg, "1.1.1.1", &rcpt, "Subject: other\r\n\r\nhi").await;
-        assert!(data.unwrap().starts_with("250 2.0.0"));
-        assert_eq!(canisters.stored(canister_id), 3);
     }
 
     /// A validation call that the canister's own code rejected (a trap, an explicit

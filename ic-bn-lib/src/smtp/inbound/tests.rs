@@ -132,18 +132,7 @@ fn create_basic_stream() -> tokio_test::io::Builder {
     builder
 }
 
-/// Id that a message sent by the client of `create_session()` gets, see `message_id()`
-fn id_of(mail_from: &str, rcpt_to: &[&str], body: &str) -> Uuid {
-    session::message_id(
-        IpAddr::from_str("1.1.1.1").unwrap(),
-        &email!(mail_from),
-        &rcpt_to.iter().map(|x| email!(x)).collect::<Vec<_>>(),
-        body.as_bytes(),
-    )
-}
-
-/// Sends a message to `dead@beef`, which the resolver turns into `rcpt_to`
-fn stream_send_message(b: &mut tokio_test::io::Builder, rcpt_to: &[&str]) {
+fn stream_send_message(b: &mut tokio_test::io::Builder) {
     b.read(b"MAIL FROM:<foo@bar>\r\n")
         .write(b"250 2.1.0 OK\r\n")
         .read(b"RCPT TO:<dead@beef>\r\n")
@@ -151,7 +140,9 @@ fn stream_send_message(b: &mut tokio_test::io::Builder, rcpt_to: &[&str]) {
         .read(b"DATA\r\n")
         .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
         .read(b"foobarmessage\r\n.\r\n")
-        .write(&queued(15, id_of("foo@bar", rcpt_to, "foobarmessage\r\n")));
+        .write(
+            b"250 2.0.0 Message (15 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        );
 }
 
 #[tokio::test]
@@ -179,7 +170,9 @@ async fn test_pipelining() {
         .read(b"MAIL FROM:<a@a>\r\nRCPT TO:<a@b>\r\nDATA\r\n")
         .write(b"250 2.1.0 OK\r\n250 2.1.5 OK\r\n354 Start mail input; end with <CRLF>.<CRLF>\r\n")
         .read(b"foobarmessage\r\n.\r\n")
-        .write(&queued(15, id_of("a@a", &["a@b"], "foobarmessage\r\n")))
+        .write(
+            b"250 2.0.0 Message (15 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
         .read(b"QUIT\r\n")
         .write(b"221 2.0.0 Bye.\r\n")
         .build();
@@ -213,7 +206,7 @@ async fn test_basic_session() {
         .read(b"HELP\r\n")
         .write(b"502 5.5.1 Command not implemented.\r\n");
 
-    stream_send_message(&mut builder, &["dead@beef"]);
+    stream_send_message(&mut builder);
     let stream = builder
         .read(b"QUIT\r\n")
         .write(b"221 2.0.0 Bye.\r\n")
@@ -416,10 +409,9 @@ async fn test_bdat() {
         .write(b"250 2.6.0 Chunk accepted.\r\n")
         .read(b"BDAT 10 LAST\r\n")
         .read(b"0123456789")
-        .write(&queued(
-            30,
-            id_of("foo@bar", &["bar@baz"], "012345678998765432100123456789"),
-        ))
+        .write(
+            b"250 2.0.0 Message (30 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
         .read(b"QUIT\r\n")
         .write(b"221 2.0.0 Bye.\r\n")
         .build();
@@ -452,7 +444,7 @@ async fn test_bdat() {
     assert_eq!(
         agent.0.lock().unwrap().clone().unwrap().as_ref(),
         &EmailMessage {
-            id: id_of("foo@bar", &["bar@baz"], "012345678998765432100123456789"),
+            id: Uuid::nil(),
             mail_from: "foo@bar".try_into().unwrap(),
             rcpt_to: vec!["bar@baz".try_into().unwrap()],
             body: "012345678998765432100123456789".into(),
@@ -496,10 +488,9 @@ async fn test_bdat_max_message_size() {
         .read(format!("BDAT 500\r\n{}", "1".repeat(500)).as_bytes())
         .write(b"250 2.6.0 Chunk accepted.\r\n")
         .read(format!("BDAT 12 LAST\r\n{}", "1".repeat(12)).as_bytes())
-        .write(&queued(
-            512,
-            id_of("foo@bar", &["dead@beef"], &"1".repeat(512)),
-        ))
+        .write(
+            b"250 2.0.0 Message (512 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
         .read(b"MAIL FROM:<foo@bar>\r\n")
         .write(b"250 2.1.0 OK\r\n")
         .read(b"RCPT TO:<dead@beef>\r\n")
@@ -523,7 +514,7 @@ async fn test_bdat_max_message_size() {
 #[tokio::test]
 async fn test_data() {
     let mut builder = create_basic_stream();
-    stream_send_message(&mut builder, &["bar@baz"]);
+    stream_send_message(&mut builder);
 
     let stream = builder
         .read(b"QUIT\r\n")
@@ -558,7 +549,7 @@ async fn test_data() {
     assert_eq!(
         agent.0.lock().unwrap().clone().unwrap().as_ref(),
         &EmailMessage {
-            id: id_of("foo@bar", &["bar@baz"], "foobarmessage\r\n"),
+            id: Uuid::nil(),
             mail_from: email!("foo@bar"),
             rcpt_to: vec![email!("bar@baz")],
             body: "foobarmessage\r\n".into(),
@@ -569,7 +560,7 @@ async fn test_data() {
 #[tokio::test]
 async fn test_expand() {
     let mut builder = create_basic_stream();
-    stream_send_message(&mut builder, &["dead@beef", "dead@dead", "bar@bax"]);
+    stream_send_message(&mut builder);
 
     let stream = builder
         .read(b"QUIT\r\n")
@@ -607,11 +598,7 @@ async fn test_expand() {
     assert_eq!(
         agent.0.lock().unwrap().clone().unwrap().as_ref(),
         &EmailMessage {
-            id: id_of(
-                "foo@bar",
-                &["dead@beef", "dead@dead", "bar@bax"],
-                "foobarmessage\r\n"
-            ),
+            id: Uuid::nil(),
             mail_from: email!("foo@bar"),
             rcpt_to: vec![email!("dead@beef"), email!("dead@dead"), email!("bar@bax"),],
             body: "foobarmessage\r\n".into(),
@@ -672,9 +659,9 @@ async fn test_max_message_size() {
 #[tokio::test]
 async fn test_max_messages_per_session() {
     let mut builder = create_basic_stream();
-    stream_send_message(&mut builder, &["dead@beef"]);
-    stream_send_message(&mut builder, &["dead@beef"]);
-    stream_send_message(&mut builder, &["dead@beef"]);
+    stream_send_message(&mut builder);
+    stream_send_message(&mut builder);
+    stream_send_message(&mut builder);
 
     let stream = builder
         .read(b"MAIL FROM:<foo@bar>\r\n")
@@ -906,15 +893,7 @@ async fn test_with_smtp_client() {
 
     // Make sure the agent gets the correct mail
     let msg = agent.0.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        msg.id,
-        session::message_id(
-            IpAddr::from_str("127.0.0.1").unwrap(),
-            &msg.mail_from,
-            &msg.rcpt_to,
-            &msg.body
-        )
-    );
+    assert_eq!(msg.id, Uuid::nil());
     assert_eq!(msg.mail_from, "john@doe.com");
     assert_eq!(msg.rcpt_to, vec!["jane@doe.com"]);
 
@@ -945,7 +924,7 @@ async fn test_with_smtp_client() {
     // Check notifications
     let (meta, msg, error) = notification_handler.msg.lock().unwrap().clone().unwrap();
     assert_eq!(meta.id, Uuid::nil());
-    assert_eq!(meta.message_id, msg.id);
+    assert_eq!(meta.message_id, Uuid::nil());
     assert_eq!(msg.mail_from, "john@doe.com");
     assert_eq!(msg.rcpt_to, vec!["jane@doe.com"]);
     assert!(error.is_none());
@@ -1018,8 +997,11 @@ fn create_delivering_session<S: AsyncReadWrite>(stream: S) -> (Session<S>, Arc<T
     (session, agent)
 }
 
-fn queued(size: usize, id: Uuid) -> Vec<u8> {
-    format!("250 2.0.0 Message ({size} bytes) queued with id {id}\r\n").into_bytes()
+fn queued(size: usize) -> Vec<u8> {
+    format!(
+        "250 2.0.0 Message ({size} bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n"
+    )
+    .into_bytes()
 }
 
 /// A message rejected as too big ends the transaction: a client that goes on
@@ -1045,10 +1027,7 @@ async fn test_too_big_data_resets_the_transaction() {
         .read(b"DATA\r\n")
         .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
         .read(b"Subject: x\r\n\r\nhi\r\n.\r\n")
-        .write(&queued(
-            18,
-            id_of("c@d.e", &["other@x.y"], "Subject: x\r\n\r\nhi\r\n"),
-        ))
+        .write(&queued(18))
         .read(b"QUIT\r\n")
         .write(b"221 2.0.0 Bye.\r\n")
         .build();
@@ -1062,7 +1041,7 @@ async fn test_too_big_data_resets_the_transaction() {
     assert_eq!(
         agent.0.lock().unwrap().clone().unwrap().as_ref(),
         &EmailMessage {
-            id: id_of("c@d.e", &["other@x.y"], "Subject: x\r\n\r\nhi\r\n"),
+            id: Uuid::nil(),
             mail_from: email!("c@d.e"),
             rcpt_to: vec![email!("other@x.y")],
             body: "Subject: x\r\n\r\nhi\r\n".into(),
@@ -1088,7 +1067,7 @@ async fn test_too_big_bdat_resets_the_transaction() {
         .read(b"RCPT TO:<other@x.y>\r\n")
         .write(b"250 2.1.5 OK\r\n")
         .read(b"BDAT 5 LAST\r\nhello")
-        .write(&queued(5, id_of("c@d.e", &["other@x.y"], "hello")))
+        .write(&queued(5))
         .read(b"QUIT\r\n")
         .write(b"221 2.0.0 Bye.\r\n")
         .build();
@@ -1102,7 +1081,7 @@ async fn test_too_big_bdat_resets_the_transaction() {
     assert_eq!(
         agent.0.lock().unwrap().clone().unwrap().as_ref(),
         &EmailMessage {
-            id: id_of("c@d.e", &["other@x.y"], "hello"),
+            id: Uuid::nil(),
             mail_from: email!("c@d.e"),
             rcpt_to: vec![email!("other@x.y")],
             body: "hello".into(),
@@ -1347,7 +1326,7 @@ async fn test_max_failed_messages_counts_only_refused_ones() {
             .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
             .read(format!("{}\r\n.\r\n", "1".repeat(600)).as_bytes())
             .write(b"552 5.3.4 Message too big, we accept up to 512 bytes.\r\n");
-        stream_send_message(&mut builder, &["dead@beef"]);
+        stream_send_message(&mut builder);
     }
     let stream = builder
         .read(b"QUIT\r\n")

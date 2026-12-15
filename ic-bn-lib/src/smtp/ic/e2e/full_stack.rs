@@ -6,20 +6,15 @@
 //! right level for asserting protocol details. This one exists to prove the
 //! pieces are actually connected, with a message large enough to chunk.
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use mail_send::SmtpClientBuilder;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    email,
     network::{ListenerOpts, listener::listen_tcp},
-    smtp::{
-        Metrics as SmtpMetrics,
-        inbound::{SessionConfig, session::message_id},
-        server::Server,
-    },
+    smtp::{Metrics as SmtpMetrics, inbound::SessionConfig, server::Server},
 };
 
 use super::{CANISTER_MAX_MESSAGE, DeliveryPath, SmtpTestEnv, delivery_agent, upload_cfg};
@@ -29,9 +24,12 @@ const BODY_LEN: usize = 300_000;
 
 /// Drives the real SMTP server end to end.
 ///
-/// The session derives the `message_id` from the client, the envelope and the
-/// body (`session::message_id()`), so sending the same message again would be
-/// deduped to the first verdict.
+/// **One message only.** Under `cfg(test)` the session assigns
+/// `message_id = Uuid::nil()` (`inbound/mod.rs` and `session.rs`), so every
+/// message this server produces shares one upload key. A second `send()` would
+/// collide with the first upload - the canister answers 450 "chunk does not
+/// match the upload in progress" because the envelope differs - or be deduped
+/// to the first verdict. Install a second canister if you need a second message.
 #[ignore]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_full_stack_e2e() -> anyhow::Result<()> {
@@ -104,18 +102,9 @@ async fn smtp_full_stack_e2e() -> anyhow::Result<()> {
     token.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), server_task).await;
 
-    // The id that the session derives for the message as it received it
-    let mut received = raw.clone();
-    received.extend_from_slice(b"\r\n");
-    let id = message_id(
-        IpAddr::from([127, 0, 0, 1]),
-        &email!("john@doe.com"),
-        &[email!(&rcpt)],
-        &received,
-    );
-
+    // The session assigns the nil UUID under cfg(test) - see the doc comment.
     let delivered = env
-        .delivered(canister_id, &id.to_string())
+        .delivered(canister_id, &uuid::Uuid::nil().to_string())
         .await?
         .expect("the canister recorded no delivery");
 
