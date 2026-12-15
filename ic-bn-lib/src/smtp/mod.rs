@@ -414,9 +414,8 @@ impl DeliversMail for DummyDeliveryAgent {
     }
 }
 
-/// Limits how much of something shared each key (a destination canister, an
-/// SMTP client) can have in flight: uploads, bytes of single-shot requests,
-/// DKIM & recipient lookups, sessions.
+/// Limits how much of something shared each key (an SMTP client, its network)
+/// can have in flight: delivery calls, DKIM & recipient lookups, sessions.
 ///
 /// A semaphore lives as long as somebody holds or waits for one of its permits
 /// (they keep a strong reference), the map only keeps weak ones. So a key
@@ -456,12 +455,9 @@ impl<K: Copy + Eq + Hash> KeyedPermits<K> {
         semaphore
     }
 
+    #[cfg(test)]
     async fn acquire(&self, key: K) -> Option<OwnedSemaphorePermit> {
-        self.acquire_many(key, 1).await
-    }
-
-    async fn acquire_many(&self, key: K, n: u32) -> Option<OwnedSemaphorePermit> {
-        self.semaphore(key).acquire_many_owned(n).await.ok()
+        self.semaphore(key).acquire_owned().await.ok()
     }
 
     /// Takes a permit of the key if one is free right away

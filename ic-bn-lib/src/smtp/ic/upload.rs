@@ -3,9 +3,12 @@ use candid::Encode;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-use crate::smtp::ic::candid::{
-    Envelope, Header, Message, SHA256_LEN, SMTP_UPLOAD_PROTOCOL_VERSION, SmtpRequest,
-    SmtpUploadChunk, SmtpUploadCommit, body_sha256,
+use crate::smtp::{
+    ic::candid::{
+        Envelope, Header, Message, SHA256_LEN, SMTP_UPLOAD_PROTOCOL_VERSION, SmtpRequest,
+        SmtpUploadChunk, SmtpUploadCommit, body_sha256,
+    },
+    inbound::network_share,
 };
 
 /// Errors from planning an upload
@@ -39,30 +42,44 @@ pub struct IcSmtpUploadConfig {
     /// How many payload bytes may be in flight to one destination at once.
     /// Concurrency is derived from this.
     pub max_inflight_bytes: usize,
-    /// Max concurrencty across every session and destination.
+    /// Max chunk uploads (and aborts) in flight across every session and
+    /// destination, and as many single-shot requests besides. When they're all
+    /// taken, the next one that frees up goes to a call of the network (see
+    /// `network_concurrency`) holding the fewest, not to the one waiting the longest.
     /// Should be lower than the Agent's `max_concurrent_requests` (50 by
     /// default) so that the capability and validate queries
     /// aren't queued due to chunk uploads.
     pub global_concurrency: usize,
-    /// Max chunk uploads in flight to one destination canister, across every session.
+    /// Max chunk uploads in flight to one destination canister, across every
+    /// session, and as many single-shot requests besides, whatever their size.
     /// The destination is picked by the SMTP client and can be made to stall,
     /// so it must be lower than `global_concurrency` for other destinations to
     /// always get their share.
     pub canister_concurrency: usize,
-    /// Max chunk uploads in flight, or waiting for the canister's and the global
-    /// permits, for one SMTP client (an IPv4 address or an IPv6 /64), across all
-    /// of its sessions and destinations. It gets as many single-shot requests of
-    /// the largest size, too. A client can pick as many destinations as it likes,
-    /// so this must be lower than `global_concurrency` for other clients to always
-    /// get their share.
+    /// Max chunk uploads in flight, or waiting for the network's, the canister's
+    /// and the global ones, for one SMTP client (an IPv4 address or an IPv6 /64),
+    /// across all of its sessions and destinations, and as many single-shot
+    /// requests besides, whatever their size. A client can pick as many destinations
+    /// as it likes, so this must be lower than `global_concurrency` for other clients
+    /// to always get their share.
     pub client_concurrency: usize,
-    /// For how long a canister is refused deliveries, and sent no aborts, once it
-    /// let a delivery call (single-shot, chunk, abort) run into `call_timeout`, or
-    /// its calls wasted as much time: whatever a single-shot request, a chunk (all
-    /// of its attempts together) or an abort took beyond half of `call_timeout`,
-    /// however it ended. Wasted time drains by `call_timeout` per `stall_penalty`.
-    /// Otherwise canisters that stall could keep the shared capacity busy, one
-    /// (nearly) full-length call after another. Zero disables it.
+    /// The same as `client_concurrency` for all the clients of one network (an IPv4
+    /// /24 or an IPv6 /48) together: a sender with many addresses often has a whole
+    /// one. At least `client_concurrency` and lower than `global_concurrency`.
+    pub network_concurrency: usize,
+    /// For how long deliveries to a canister are refused, and aborts not sent,
+    /// once a delivery call to it (single-shot, chunk, abort) ran into
+    /// `call_timeout`, or its calls wasted as much time: whatever a single-shot
+    /// request, a chunk (all of its attempts together) or an abort took beyond a
+    /// quarter of `call_timeout`, however it ended. Wasted time drains by
+    /// `call_timeout` per `stall_penalty`. Otherwise canisters that stall could
+    /// keep the shared capacity busy, one slow call after another.
+    ///
+    /// Calls can be slow because of the load that a sender makes: if, when a call
+    /// started or ended, a single network had more than one delivery to the
+    /// canister in progress and more than half of them, only that network's
+    /// deliveries to the canister are refused. Otherwise the canister is slow for
+    /// everyone, and is refused all deliveries. Zero disables it.
     pub stall_penalty: Duration,
     /// Retries for one chunk that failed. Chunks are idempotent so retrying is safe.
     /// The attempts share one `call_timeout`, and a retry is made only while they
@@ -83,13 +100,16 @@ pub struct IcSmtpUploadConfig {
 
 impl Default for IcSmtpUploadConfig {
     fn default() -> Self {
+        let (global_concurrency, client_concurrency) = (16, 4);
+
         Self {
             max_ingress_size: crate::ic::DEFAULT_MAX_INGRESS_MESSAGE_SIZE,
             chunk_size: 1024 * 1024,
             max_inflight_bytes: 2 * 1024 * 1024,
-            global_concurrency: 16,
+            global_concurrency,
             canister_concurrency: 4,
-            client_concurrency: 4,
+            client_concurrency,
+            network_concurrency: network_share(global_concurrency, client_concurrency),
             stall_penalty: Duration::from_secs(300),
             chunk_retries: 2,
             call_timeout: Duration::from_secs(20),
