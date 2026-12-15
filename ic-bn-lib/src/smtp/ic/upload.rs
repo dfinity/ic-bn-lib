@@ -8,7 +8,7 @@ use crate::smtp::{
         Envelope, Header, Message, SHA256_LEN, SMTP_UPLOAD_PROTOCOL_VERSION, SmtpRequest,
         SmtpUploadChunk, SmtpUploadCommit, body_sha256,
     },
-    inbound::network_share,
+    inbound::{network_share, prefix_share},
 };
 
 /// Errors from planning an upload
@@ -69,6 +69,13 @@ pub struct IcSmtpUploadConfig {
     /// hold up the network's others. At least `client_concurrency` and lower than
     /// `global_concurrency`.
     pub network_concurrency: usize,
+    /// Max chunk uploads in flight for all the clients of the networks of one IPv6
+    /// /32 together, and as many single-shot requests besides: a sender can have
+    /// hundreds of the /48s of one, and so count as that many networks. IPv4
+    /// networks aren't grouped further. Only the calls in flight count, as for
+    /// `network_concurrency`. At least `network_concurrency` and lower than
+    /// `global_concurrency`.
+    pub prefix_concurrency: usize,
     /// For how long deliveries to a canister are refused, and aborts not sent,
     /// once a delivery call to it (single-shot, chunk, abort) ran into
     /// `call_timeout`, or its calls wasted as much time: whatever a single-shot
@@ -77,12 +84,12 @@ pub struct IcSmtpUploadConfig {
     /// `call_timeout` per `stall_penalty`. Otherwise canisters that stall could
     /// keep the shared capacity busy, one slow call after another.
     ///
-    /// Calls can be slow because of the load that a sender makes: if, when a call
-    /// started or ended, a single network had more than one delivery making calls
-    /// to the canister (an abort counts for its delivery) and more than half of
-    /// them, only that network's deliveries to the canister are refused. Otherwise
-    /// the canister is slow for everyone, and is refused all deliveries. Zero
-    /// disables it.
+    /// Calls can be slow because of the load that a sender makes: if, at any time
+    /// while a call was in flight, a single network had more than one delivery
+    /// making calls to the canister (an abort counts for its delivery) and more
+    /// than half of them, only that network's deliveries to the canister are
+    /// refused (the one that had the most, if several did). Otherwise the canister
+    /// is slow for everyone, and is refused all deliveries. Zero disables it.
     pub stall_penalty: Duration,
     /// Retries for one chunk that failed. Chunks are idempotent so retrying is safe.
     /// The attempts share one `call_timeout`, and a retry is made only while they
@@ -104,6 +111,7 @@ pub struct IcSmtpUploadConfig {
 impl Default for IcSmtpUploadConfig {
     fn default() -> Self {
         let (global_concurrency, client_concurrency) = (16, 4);
+        let network_concurrency = network_share(global_concurrency, client_concurrency);
 
         Self {
             max_ingress_size: crate::ic::DEFAULT_MAX_INGRESS_MESSAGE_SIZE,
@@ -112,7 +120,8 @@ impl Default for IcSmtpUploadConfig {
             global_concurrency,
             canister_concurrency: 4,
             client_concurrency,
-            network_concurrency: network_share(global_concurrency, client_concurrency),
+            network_concurrency,
+            prefix_concurrency: prefix_share(global_concurrency, network_concurrency),
             stall_penalty: Duration::from_secs(300),
             chunk_retries: 2,
             call_timeout: Duration::from_secs(20),

@@ -216,12 +216,23 @@ pub struct SmtpServerCli {
     #[clap(env, long)]
     pub smtp_server_ic_upload_network_concurrency: Option<usize>,
 
+    /// Ceiling on chunk uploads in flight for all the SMTP clients of one IPv6 /32
+    /// together, across all of their networks. Also how many single-call deliveries
+    /// they may have in flight. A sender can have hundreds of the /48s of one, this
+    /// keeps it from taking all of the capacity. IPv4 networks aren't grouped
+    /// further. Like the per-network one, it counts only the calls in flight. At
+    /// least the per-network one and lower than the global one. By default a
+    /// quarter of the global one, or the per-network one if that's more.
+    #[clap(env, long)]
+    pub smtp_server_ic_upload_prefix_concurrency: Option<usize>,
+
     /// For how long a canister is refused deliveries (single-call & chunked)
     /// after a delivery call to it ran into the call timeout, or its calls took
-    /// as much time beyond a quarter of the call timeout in total. If one network
-    /// (see above) had most of the deliveries making calls to the canister then,
-    /// and more than one, only that network's deliveries to it are refused: the
-    /// canister may have been slow under its load. Zero disables it.
+    /// as much time beyond a quarter of the call timeout in total. If, at any time
+    /// while such a call was made, one network (an IPv4 /24 or an IPv6 /48) had
+    /// most of the deliveries making calls to the canister, and more than one,
+    /// only that network's deliveries to it are refused: the canister may have
+    /// been slow under its load. Zero disables it.
     #[clap(env, long, default_value = "5m", value_parser = parse_duration)]
     pub smtp_server_ic_upload_stall_penalty: Duration,
 
@@ -650,6 +661,18 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             ));
         }
 
+        let prefix_concurrency = v
+            .smtp_server_ic_upload_prefix_concurrency
+            .unwrap_or_else(|| prefix_share(global, network_concurrency));
+        if prefix_concurrency < network_concurrency || prefix_concurrency >= global {
+            return Err(anyhow!(
+                "`smtp_server_ic_upload_prefix_concurrency` ({prefix_concurrency}) must be at \
+                 least `smtp_server_ic_upload_network_concurrency` ({network_concurrency}) and \
+                 lower than `smtp_server_ic_upload_global_concurrency` ({global}), so that an \
+                 IPv6 /32 can't take all of the capacity"
+            ));
+        }
+
         if v.smtp_server_ic_upload_call_timeout >= v.smtp_server_ic_delivery_timeout {
             return Err(anyhow!(
                 "`smtp_server_ic_upload_call_timeout` ({:?}) must be lower than \
@@ -675,6 +698,7 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
             canister_concurrency: v.smtp_server_ic_upload_canister_concurrency,
             client_concurrency: v.smtp_server_ic_upload_client_concurrency,
             network_concurrency,
+            prefix_concurrency,
             stall_penalty: v.smtp_server_ic_upload_stall_penalty,
             chunk_retries: v.smtp_server_ic_upload_chunk_retries,
             call_timeout: v.smtp_server_ic_upload_call_timeout,
@@ -979,6 +1003,8 @@ mod test {
         assert_eq!(cfg, IcSmtpUploadConfig::default());
         assert_eq!(c.smtp_server_ic_upload_network_concurrency, None);
         assert_eq!(cfg.network_concurrency, 4);
+        assert_eq!(c.smtp_server_ic_upload_prefix_concurrency, None);
+        assert_eq!(cfg.prefix_concurrency, 4);
     }
 
     #[test]
@@ -1140,6 +1166,38 @@ mod test {
         ])
         .unwrap();
         assert_eq!(v.network_concurrency, 3);
+    }
+
+    /// The upload limit of an IPv6 /32 must be at least the network's and lower
+    /// than the global one, by default a quarter of the global one or the
+    /// network's, which is below the global one as well
+    #[test]
+    fn test_upload_prefix_concurrency() {
+        let cfg = |args: &[&str]| IcSmtpUploadConfig::try_from(&parse(args));
+
+        let v = cfg(&["--smtp-server-ic-upload-prefix-concurrency", "8"]).unwrap();
+        assert_eq!(v.prefix_concurrency, 8);
+        let v = cfg(&["--smtp-server-ic-upload-global-concurrency", "64"]).unwrap();
+        assert_eq!((v.network_concurrency, v.prefix_concurrency), (8, 16));
+
+        // By default the network's, if that's more than a quarter
+        let v = cfg(&["--smtp-server-ic-upload-network-concurrency", "6"]).unwrap();
+        assert_eq!(v.prefix_concurrency, 6);
+
+        for (network, prefix) in [("4", "3"), ("4", "16"), ("6", "5")] {
+            let err = cfg(&[
+                "--smtp-server-ic-upload-network-concurrency",
+                network,
+                "--smtp-server-ic-upload-prefix-concurrency",
+                prefix,
+            ])
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.starts_with("`smtp_server_ic_upload_prefix_concurrency`"),
+                "{network} {prefix}: {err}"
+            );
+        }
     }
 
     /// The limits on what a single client or session can make the server do

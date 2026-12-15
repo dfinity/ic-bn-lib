@@ -261,15 +261,17 @@ type ClientPermits = KeyedPermits<IpAddr>;
 /// The limits that one kind of delivery calls (single-shot requests, or chunk
 /// uploads & aborts) is made with, whatever the size of the message. A call
 /// takes a permit of the client's own (see `client_key()`), then a shared slot,
-/// at most `canister_concurrency` of which are held by the calls to one canister
-/// and `network_concurrency` by the calls of the clients of one network (see
-/// `network_key()` & `CallSlots`). Waiting for the slot, a call holds only the
-/// client's permit.
+/// at most `canister_concurrency` of which are held by the calls to one canister,
+/// `network_concurrency` by the calls of the clients of one network (see
+/// `network_key()`) and `prefix_concurrency` by those of the networks of one
+/// IPv6 /32 (see `prefix_key()` & `CallSlots`). Waiting for the slot, a call
+/// holds only the client's permit.
 ///
 /// The client picks the canisters, so its own permits bound how many of the
-/// others it can hold or wait for, and its network's share how many all of the
-/// network's clients can hold. A canister or a network at its limit doesn't
-/// sit on the shared slots, and these are handed out fairly between networks.
+/// others it can hold or wait for, and its network's & its prefix's shares how
+/// many all of their clients can hold. A canister, a network or a prefix at its
+/// limit doesn't sit on the shared slots, and these are handed out fairly
+/// between networks.
 #[derive(Debug)]
 struct CallLimits {
     client: ClientPermits,
@@ -280,11 +282,14 @@ impl CallLimits {
     fn new(cfg: &IcSmtpUploadConfig) -> Self {
         Self {
             client: ClientPermits::new(cfg.client_concurrency),
-            slots: Arc::new(CallSlots::new(
-                cfg.global_concurrency,
-                cfg.canister_concurrency,
-                cfg.network_concurrency,
-            )),
+            slots: Arc::new(
+                CallSlots::new(
+                    cfg.global_concurrency,
+                    cfg.canister_concurrency,
+                    cfg.network_concurrency,
+                )
+                .with_prefix_slots(cfg.prefix_concurrency),
+            ),
         }
     }
 
@@ -339,13 +344,55 @@ struct Wasted {
     at: Instant,
 }
 
-/// Delivery calls in flight to each canister, by the network of their client
-/// (see `network_key()`) & the delivery they're made for (see `Delivery`)
-type DeliveryLoad = Mutex<AHashMap<Principal, AHashMap<IpAddr, AHashMap<u64, usize>>>>;
+/// Delivery calls in flight to each canister
+type DeliveryLoad = Mutex<AHashMap<Principal, CanisterLoad>>;
+
+/// The delivery calls in flight to a canister, see `InFlight::blame()`
+#[derive(Debug, Default)]
+struct CanisterLoad {
+    /// How many each delivery (see `Delivery`) has, by the network of its client
+    /// (see `network_key()`)
+    networks: AHashMap<IpAddr, AHashMap<u64, usize>>,
+    /// The network that made the most load while each call has been in flight,
+    /// if one did, and how many deliveries it had then
+    calls: AHashMap<u64, Option<(IpAddr, usize)>>,
+}
+
+impl CanisterLoad {
+    /// The network whose clients make the load now, if one does: of the
+    /// deliveries with calls in flight (however many each has), it has more
+    /// than one, and more than half of them. With how many it has.
+    fn blame(&self) -> Option<(IpAddr, usize)> {
+        let (&network, n) = self
+            .networks
+            .iter()
+            .map(|(network, deliveries)| (network, deliveries.len()))
+            .max_by_key(|(_, n)| *n)?;
+        let total = self.networks.values().map(|x| x.len()).sum::<usize>();
+
+        (n > 1 && n * 2 > total).then_some((network, n))
+    }
+
+    /// Remembers for each call in flight the network that makes the load now,
+    /// if it has more deliveries than any that made it before while the call
+    /// has been in flight. Whenever the load changes: so whatever order the
+    /// calls end in, each one sees all of the load made while it's in flight.
+    fn observe(&mut self) {
+        let Some((network, n)) = self.blame() else {
+            return;
+        };
+
+        for v in self.calls.values_mut() {
+            if v.is_none_or(|(_, most)| n > most) {
+                *v = Some((network, n));
+            }
+        }
+    }
+}
 
 /// A delivery to a canister, for an SMTP client (see `client_key()`). The calls
 /// made for it, the abort of its upload included, are its network's load on the
-/// canister while they're made, see `StalledCanisters::blame()`.
+/// canister while they're made, see `InFlight::blame()`.
 #[derive(Clone, Copy, Debug)]
 struct Delivery {
     canister_id: Principal,
@@ -381,15 +428,16 @@ where
 ///
 /// But a canister can also be slow because of the load that the gateway forwards
 /// to it, and the senders pick the canisters. So the waste is charged to whoever
-/// made the load, see `blame()`: a single network (see `network_key()`) that had
-/// most of the deliveries making calls to the canister, and more than one, when
-/// the call started or ended. Only the calls in flight are the load: deliveries
-/// waiting for the capacity send the canister nothing. Then only that network's
-/// deliveries to the canister are refused once its charges add up: other senders
-/// are not held back by it, and its own deliveries wait for no one but its own
-/// share. Otherwise, with the load of several senders or of a single delivery,
-/// the canister is slow for everyone: it's charged, and refused deliveries from
-/// everyone once its charges add up.
+/// made the load, see `InFlight::blame()`: a single network (see `network_key()`)
+/// that had most of the deliveries making calls to the canister, and more than
+/// one, at any time while the call was in flight (if several did, the one that
+/// had the most), whatever order the calls end in. Only the calls in flight are
+/// the load: deliveries waiting for the capacity send the canister nothing. Then
+/// only that network's deliveries to the canister are refused once its charges
+/// add up: other senders are not held back by it, and its own deliveries wait
+/// for no one but its own share. Otherwise, with the load of several senders or
+/// of a single delivery, the canister is slow for everyone: it's charged, and
+/// refused deliveries from everyone once its charges add up.
 ///
 /// Bounded in size like the other caches.
 #[derive(Clone, Debug)]
@@ -401,8 +449,8 @@ struct StalledCanisters {
     wasted: Cache<Principal, Wasted, RandomState>,
     networks_wasted: Cache<(Principal, IpAddr), Wasted, RandomState>,
     load: Arc<DeliveryLoad>,
-    /// The id of the next `Delivery`
-    deliveries: Arc<AtomicU64>,
+    /// The id of the next `Delivery` or call in flight
+    ids: Arc<AtomicU64>,
     /// Wasted time that gets a canister refused: as much as a call that runs
     /// into the timeout takes
     budget: Duration,
@@ -429,7 +477,7 @@ impl StalledCanisters {
             wasted: stalled_cache(capacity, penalty, true),
             networks_wasted: stalled_cache(capacity, penalty, true),
             load: Arc::default(),
-            deliveries: Arc::default(),
+            ids: Arc::default(),
             budget: cfg.call_timeout,
             drain: cfg.call_timeout.as_secs_f64() / penalty.as_secs_f64(),
             enabled: !cfg.stall_penalty.is_zero(),
@@ -533,51 +581,35 @@ impl StalledCanisters {
         Delivery {
             canister_id,
             client,
-            id: self.deliveries.fetch_add(1, Ordering::Relaxed),
+            id: self.ids.fetch_add(1, Ordering::Relaxed),
         }
     }
 
     /// Counts a call of the delivery as in flight until the guard is dropped,
-    /// see `blame()`
+    /// see `InFlight::blame()`
     fn in_flight(&self, delivery: Delivery) -> InFlight {
         let network = network_key(delivery.client);
-        *self
-            .load
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(delivery.canister_id)
-            .or_default()
+        let call = self.ids.fetch_add(1, Ordering::Relaxed);
+
+        let mut load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
+        let canister = load.entry(delivery.canister_id).or_default();
+        *canister
+            .networks
             .entry(network)
             .or_default()
             .entry(delivery.id)
             .or_default() += 1;
+        canister.calls.insert(call, None);
+        canister.observe();
+        drop(load);
 
         InFlight {
             load: self.load.clone(),
             canister_id: delivery.canister_id,
             network,
-            id: delivery.id,
+            delivery: delivery.id,
+            call,
         }
-    }
-
-    /// The network whose clients make the load of the canister, if one does: of
-    /// the deliveries with calls to it in flight (however many each has), it has
-    /// more than one, and more than half of them
-    fn blame(&self, canister_id: Principal) -> Option<IpAddr> {
-        let most = {
-            let load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
-            load.get(&canister_id).and_then(|networks| {
-                let (&network, n) = networks
-                    .iter()
-                    .map(|(network, deliveries)| (network, deliveries.len()))
-                    .max_by_key(|(_, n)| *n)?;
-                let total = networks.values().map(|x| x.len()).sum::<usize>();
-                Some((network, n, total))
-            })
-        };
-
-        let (network, n, total) = most?;
-        (n > 1 && n * 2 > total).then_some(network)
     }
 }
 
@@ -586,32 +618,56 @@ struct InFlight {
     load: Arc<DeliveryLoad>,
     canister_id: Principal,
     network: IpAddr,
-    id: u64,
+    /// The id of its `Delivery`
+    delivery: u64,
+    /// Its own id
+    call: u64,
+}
+
+impl InFlight {
+    /// The network whose clients made the load of the canister while the call
+    /// has been in flight, if one did at any time (when it started, ended or in
+    /// between): of the deliveries with calls to the canister in flight (however
+    /// many each had), it had more than one, and more than half of them. If
+    /// several did, the one that had the most deliveries (the first of those).
+    fn blame(&self) -> Option<IpAddr> {
+        self.load
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.canister_id)
+            .and_then(|x| x.calls.get(&self.call).copied().flatten())
+            .map(|(network, _)| network)
+    }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         let mut load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(networks) = load.get_mut(&self.canister_id) else {
+        let Some(canister) = load.get_mut(&self.canister_id) else {
             return;
         };
 
-        if let Some(deliveries) = networks.get_mut(&self.network) {
-            match deliveries.get_mut(&self.id) {
+        canister.calls.remove(&self.call);
+        if let Some(deliveries) = canister.networks.get_mut(&self.network) {
+            match deliveries.get_mut(&self.delivery) {
                 Some(n) if *n > 1 => *n -= 1,
                 _ => {
-                    deliveries.remove(&self.id);
+                    deliveries.remove(&self.delivery);
                 }
             }
 
             if deliveries.is_empty() {
-                networks.remove(&self.network);
+                canister.networks.remove(&self.network);
             }
         }
 
-        if networks.is_empty() {
+        if canister.calls.is_empty() {
             load.remove(&self.canister_id);
+        } else {
+            // A network can have more than half of the load that's left
+            canister.observe();
         }
+        drop(load);
     }
 }
 
@@ -619,18 +675,17 @@ impl Drop for InFlight {
 /// `StalledCanisters`: with what it takes beyond `free`, also when it's
 /// dropped unfinished (the delivery was cancelled). One that runs into
 /// the timeout gets the canister penalized right away. For everyone, or
-/// for the clients of the network that made the load when the call started
-/// or ends. Until then the call is its delivery's load.
+/// for the clients of the network that made the load while the call was
+/// in flight, see `InFlight::blame()`. Until then the call is its
+/// delivery's load.
 struct ChargedCall<'a> {
     stalled: &'a StalledCanisters,
     canister_id: Principal,
-    /// Who made the load when the call started
-    blame: Option<IpAddr>,
     start: Instant,
     free: Duration,
     finished: bool,
     /// Dropped after the call is charged
-    _in_flight: InFlight,
+    in_flight: InFlight,
 }
 
 impl<'a> ChargedCall<'a> {
@@ -640,22 +695,19 @@ impl<'a> ChargedCall<'a> {
         start: Instant,
         free: Duration,
     ) -> Self {
-        let in_flight = stalled.in_flight(delivery);
-
         Self {
             stalled,
             canister_id: delivery.canister_id,
-            blame: stalled.blame(delivery.canister_id),
             start,
             free,
             finished: false,
-            _in_flight: in_flight,
+            in_flight: stalled.in_flight(delivery),
         }
     }
 
-    /// Who made the load when the call ends, or else when it started
+    /// Who made the load while the call has been in flight
     fn blame(&self) -> Option<IpAddr> {
-        self.stalled.blame(self.canister_id).or(self.blame)
+        self.in_flight.blame()
     }
 
     /// Charges the finished call, returns how long it took
@@ -1301,7 +1353,8 @@ impl IcSmtpDeliveryAgent {
             .min(self.upload_cfg.global_concurrency.max(1))
             .min(self.upload_cfg.canister_concurrency.max(1))
             .min(self.upload_cfg.client_concurrency.max(1))
-            .min(self.upload_cfg.network_concurrency.max(1));
+            .min(self.upload_cfg.network_concurrency.max(1))
+            .min(self.upload_cfg.prefix_concurrency.max(1));
 
         debug!(
             "{self}: {canister_id}: uploading {} bytes in {} chunks of {} ({concurrency} in flight)",
@@ -3498,9 +3551,10 @@ mod tests {
             global_concurrency: 4,
             canister_concurrency: 4,
             client_concurrency: 4,
-            // Doesn't limit the clients of a network more than the others: its
-            // own tests set it
+            // Don't limit the clients of a network or a prefix more than the
+            // others: their own tests set them
             network_concurrency: 16,
+            prefix_concurrency: 16,
             stall_penalty: Duration::from_secs(600),
             chunk_retries: 2,
             call_timeout: Duration::from_secs(10),
@@ -7557,11 +7611,12 @@ mod tests {
     }
 
     /// A call that wastes time is charged to the network that made the canister's
-    /// load when it started or ended: more than one delivery making calls to it,
-    /// and more than half of them. Then only that network is refused, also for
-    /// the slow calls of the others. Otherwise, with the load of a single delivery,
-    /// however many calls it makes, or of several networks, the canister is
-    /// refused for everyone.
+    /// load at any time while it was in flight: more than one delivery making
+    /// calls to it, and more than half of them (if several networks did, the one
+    /// that had the most). Then only that network is refused, also for the slow
+    /// calls of the others. Otherwise, with the load of a single delivery, however
+    /// many calls it makes, or of several networks, the canister is refused for
+    /// everyone.
     #[test]
     fn test_wasted_call_time_is_charged_to_who_made_the_load() {
         let cfg = IcSmtpUploadConfig {
@@ -7648,6 +7703,26 @@ mod tests {
         assert_eq!(refused(canister(7)), [false, true, false]);
         drop(l);
 
+        // The load made while it was in flight, whatever order the calls end in:
+        // the first of two calls of one network ends last
+        let c1 = call(canister(8), a);
+        let c2 = call(canister(8), a);
+        c2.finish(&Ok(()));
+        c1.finish(&timeout());
+        assert_eq!(refused(canister(8)), [false, true, false]);
+
+        // Also the load made only between its start and its end. If several
+        // networks had more than half of the deliveries meanwhile, the one that
+        // had the most: `a` with all three, before `b` with two of three
+        let c = call(canister(9), a);
+        drop([load(canister(9), a), load(canister(9), a)]);
+        let l = [load(canister(9), b), load(canister(9), b)];
+        drop(l);
+        let l = load(canister(9), b);
+        c.finish(&timeout());
+        assert_eq!(refused(canister(9)), [false, true, false]);
+        drop(l);
+
         // Nothing is left of the load once the calls are over
         assert!(stalled.load.lock().unwrap().is_empty());
     }
@@ -7664,7 +7739,7 @@ mod tests {
         let cfg = small_ingress(IcSmtpUploadConfig {
             global_concurrency: 8,
             // A single delivery making calls to a canister at a time: it's slow
-            // for everyone, whoever delivers to it, see the tests of `blame()`
+            // for everyone, whoever delivers to it, see the tests of `InFlight::blame()`
             canister_concurrency: 1,
             client_concurrency: 2,
             network_concurrency: 4,
@@ -7749,12 +7824,14 @@ mod tests {
     }
 
     /// The clients of a network, however many, only get the network's share of the
-    /// slots. Many IPv6 /64s of one /48 (and the addresses of an IPv4 /24 besides)
-    /// deliver to many canisters that answer slowly, but not so slowly as to be
-    /// refused, and have many more deliveries waiting: another client's delivery
-    /// gets one of the next slots that free up and is done well inside the delivery
-    /// timeout, on both paths. Without the network's share, with the slots handed out
-    /// first come, first served, it would wait for most of the others' calls.
+    /// slots, and the networks of an IPv6 /32 the /32's. Many IPv6 /64s of one /48
+    /// (and the addresses of an IPv4 /24, and many /48s of one /32 besides) deliver
+    /// to many canisters that answer slowly, but not so slowly as to be refused, and
+    /// have many more deliveries waiting: another client's delivery gets one of the
+    /// next slots that free up and is done well inside the delivery timeout, on both
+    /// paths. Without the network's share, with the slots handed out first come,
+    /// first served, it would wait for most of the others' calls. Without the
+    /// /32's, for a call of each of its /48s.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_networks_with_many_clients_dont_hold_up_other_deliveries() {
         let cfg = small_ingress(IcSmtpUploadConfig {
@@ -7762,6 +7839,7 @@ mod tests {
             canister_concurrency: 2,
             client_concurrency: 2,
             network_concurrency: 2,
+            prefix_concurrency: 2,
             call_timeout: Duration::from_secs(2),
             delivery_timeout: Duration::from_secs(10),
             ..test_upload_cfg()
@@ -7791,8 +7869,12 @@ mod tests {
                     .iter()
                     .enumerate()
                     .flat_map(|(i, &canister_id)| {
-                        [format!("2001:db8:1:{i}::1"), format!("10.1.1.{i}")]
-                            .map(|ip| (ip, canister_id))
+                        [
+                            format!("2001:db8:1:{i}::1"),
+                            format!("10.1.1.{i}"),
+                            format!("3fff:0:{i}::1"),
+                        ]
+                        .map(|ip| (ip, canister_id))
                     })
                     .enumerate()
                     .map(|(n, (ip, canister_id))| {
@@ -7825,9 +7907,10 @@ mod tests {
                     .unwrap();
                 let elapsed = start.elapsed();
 
-                // The networks never hold more than their share
+                // The networks never hold more than their share, nor the /32
                 assert!(slots.held(net("2001:db8:1::1")) <= cfg.network_concurrency);
                 assert!(slots.held(net("10.1.1.1")) <= cfg.network_concurrency);
+                assert!(slots.held_in_prefix(net("3fff::1")) <= cfg.prefix_concurrency);
                 assert!(busy.iter().any(|v| !v.is_finished()));
                 for v in busy {
                     v.abort();
