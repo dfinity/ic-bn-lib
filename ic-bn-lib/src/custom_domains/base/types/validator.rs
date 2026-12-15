@@ -145,9 +145,8 @@ impl Validator {
         dns_opts.opts.preserve_intermediates = true;
         let resolver = Resolver::new(dns_opts).context("unable to create Resolver")?;
 
-        let http_opts = ClientOptions::default();
         let http_resolver = SingleResolver::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
-        let client = ReqwestClient::new(http_opts, Some(http_resolver))
+        let client = ReqwestClient::new(Self::http_client_options(), Some(http_resolver))
             .context("unable to create HTTP client")?;
 
         Ok(Self {
@@ -278,6 +277,18 @@ impl Validator {
                     _ => true,
                 })
         })
+    }
+
+    /// Options of the HTTP client that fetches the canisters' known domains.
+    ///
+    /// Every canister is a host of its own, which is rarely fetched again soon, and the canister
+    /// IDs come from the registrants' DNS records. So connections aren't pooled: that would keep
+    /// state for every canister checked.
+    fn http_client_options() -> ClientOptions {
+        ClientOptions {
+            pool_idle_max: Some(0),
+            ..Default::default()
+        }
     }
 
     /// Validates that the canister declares ownership of the domain.
@@ -2012,6 +2023,13 @@ mod test {
 
     fn real_client() -> Arc<dyn Client> {
         Arc::new(ReqwestClient::new(ClientOptions::default(), None::<SingleResolver>).unwrap())
+    }
+
+    /// Every canister checked is a host of its own, so the client must keep no connection
+    /// state per canister
+    #[test]
+    fn http_client_does_not_pool_connections() {
+        assert_eq!(Validator::http_client_options().pool_idle_max, Some(0));
     }
 
     #[tokio::test]

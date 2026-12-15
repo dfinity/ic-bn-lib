@@ -2,10 +2,10 @@ use std::{
     fmt::Debug,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -13,7 +13,7 @@ use ahash::RandomState;
 use async_trait::async_trait;
 use axum::body::Body as AxumBody;
 use bytes::Bytes;
-use http::{Request, Response, uri::Scheme};
+use http::{Request, Response, Version, uri::Scheme};
 use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper_rustls::{FixedServerNameResolver, HttpsConnector};
@@ -22,10 +22,13 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use moka::sync::{Cache, CacheBuilder};
-use prometheus::Registry;
+use prometheus::{IntGauge, Registry};
 use rustls::pki_types::DnsName;
-use scopeguard::defer;
-use tokio::time::{Sleep, sleep, timeout_at};
+use tokio::{
+    task::AbortHandle,
+    time::{Sleep, sleep, timeout_at},
+};
+use tracing::debug;
 
 use super::Metrics;
 use crate::{
@@ -42,6 +45,7 @@ pub struct HyperClient<B, R = Resolver> {
     cli: ClientHyper<HttpsConnector<HttpConnector<R>>, B>,
     timeout: Duration,
     timeout_read: Duration,
+    http2_unread_body_timeout: Option<Duration>,
 }
 
 /// Response body that fails with `Error::BodyTimedOut` if a single read takes longer
@@ -90,6 +94,251 @@ impl Body for TimeoutBody {
         }
 
         Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl TimeoutBody {
+    /// Polls the response body bypassing the timers
+    fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        Pin::new(&mut self.inner)
+            .poll_frame(cx)
+            .map(|v| v.map(|x| x.map_err(Error::HyperError)))
+    }
+}
+
+/// State shared by an `UnreadGuardBody` and its watchdog
+struct UnreadGuardState {
+    /// The response body. The watchdog drops it to abort the response.
+    body: Option<TimeoutBody>,
+    /// What the watchdog got from the body while checking it, for the consumer
+    checked: Option<Option<Result<Frame<Bytes>, Error>>>,
+    /// When the consumer last got something from the body
+    last_read: Instant,
+    /// Whether the consumer waits for the body to wake it, i.e. its last poll was `Pending`
+    waiting: bool,
+}
+
+impl UnreadGuardState {
+    /// Aborts the response if its consumer has left received data unread for `timeout`.
+    /// Returns when to check again, or `None` if there's nothing more to check.
+    fn check(&mut self, timeout: Duration) -> Option<Duration> {
+        let body = self.body.as_mut()?;
+        if self.checked.is_some() || body.is_end_stream() {
+            return None;
+        }
+
+        // While the consumer waits for the server it's not the one holding up the data,
+        // and the body's read timeout applies. Its waker mustn't be replaced either.
+        if self.waiting {
+            return Some(timeout);
+        }
+
+        // The consumer has read recently
+        let unread_for = self.last_read.elapsed();
+        if unread_for < timeout {
+            return Some(timeout - unread_for);
+        }
+
+        // The consumer hasn't read for `timeout`: see whether the server has sent data meanwhile.
+        // Its last poll returned something, so no waker of its is lost by polling with a no-op one.
+        match body.poll_inner(&mut Context::from_waker(Waker::noop())) {
+            // Nothing is held up
+            Poll::Pending => Some(timeout),
+
+            Poll::Ready(Some(Ok(frame))) if frame.is_data() => {
+                debug!(
+                    "HTTP client: aborting an HTTP/2 response that wasn't read for {}s while data waited",
+                    unread_for.as_secs()
+                );
+                self.body = None;
+                None
+            }
+
+            // The end of the body: nothing more can be held up
+            Poll::Ready(v) => {
+                self.checked = Some(v);
+                None
+            }
+        }
+    }
+}
+
+/// HTTP/2 response body that is aborted when its consumer leaves the data that the server
+/// has sent unread for `timeout`.
+///
+/// Received data holds a part of the connection's flow-control window, which all the streams
+/// on the connection share, until it's read. So a response that isn't read must not hold it
+/// forever. A watchdog task checks the body whether or not the consumer polls it, and drops it
+/// to abort the response: that resets only its stream, and returns the window of its unread data
+/// to the connection.
+struct UnreadGuardBody {
+    state: Arc<Mutex<UnreadGuardState>>,
+    watchdog: AbortHandle,
+}
+
+impl UnreadGuardBody {
+    /// Wraps the body and spawns its watchdog. Has to be called within a Tokio runtime.
+    fn new(body: TimeoutBody, timeout: Duration) -> Self {
+        let state = Arc::new(Mutex::new(UnreadGuardState {
+            body: Some(body),
+            checked: None,
+            last_read: Instant::now(),
+            waiting: false,
+        }));
+
+        let watchdog = tokio::spawn(unread_watchdog(Arc::downgrade(&state), timeout));
+
+        Self {
+            state,
+            watchdog: watchdog.abort_handle(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, UnreadGuardState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for UnreadGuardBody {
+    fn drop(&mut self) {
+        self.watchdog.abort();
+    }
+}
+
+impl Body for UnreadGuardBody {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let mut st = self.lock();
+
+        if let Some(v) = st.checked.take() {
+            return Poll::Ready(v);
+        }
+
+        // The watchdog has aborted the response
+        let Some(body) = st.body.as_mut() else {
+            return Poll::Ready(Some(Err(Error::BodyTimedOut)));
+        };
+
+        let res = Pin::new(body).poll_frame(cx);
+        st.waiting = res.is_pending();
+        if res.is_ready() {
+            st.last_read = Instant::now();
+        }
+        drop(st);
+
+        res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let st = self.lock();
+        // An aborted response must not look complete
+        st.checked.is_none() && st.body.as_ref().is_some_and(|x| x.is_end_stream())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.lock()
+            .body
+            .as_ref()
+            .map(|x| x.size_hint())
+            .unwrap_or_default()
+    }
+}
+
+/// Checks the response every so often until it ends or is aborted
+async fn unread_watchdog(state: Weak<Mutex<UnreadGuardState>>, timeout: Duration) {
+    let mut wait = timeout;
+
+    loop {
+        sleep(wait).await;
+
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let Some(next) = state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check(timeout)
+        else {
+            return;
+        };
+        wait = next;
+    }
+}
+
+/// Holds a request's place in the count of `HyperClientLeastLoaded` until it's dropped
+struct InflightGuard {
+    counter: Arc<AtomicUsize>,
+    gauge: Option<IntGauge>,
+}
+
+impl InflightGuard {
+    fn new(counter: Arc<AtomicUsize>, gauge: Option<IntGauge>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        if let Some(v) = &gauge {
+            v.inc();
+        }
+
+        Self { counter, gauge }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        if let Some(v) = &self.gauge {
+            v.dec();
+        }
+    }
+}
+
+/// Response body that keeps its request counted as in-flight until it ends or is dropped:
+/// an HTTP/2 response that is still being received holds a part of its connection's window.
+struct InflightBody<B> {
+    inner: B,
+    guard: Option<InflightGuard>,
+}
+
+impl<B: Body> InflightBody<B> {
+    fn new(inner: B, guard: InflightGuard) -> Self {
+        let guard = (!inner.is_end_stream()).then_some(guard);
+        Self { inner, guard }
+    }
+}
+
+impl<B: Body + Unpin> Body for InflightBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_frame(cx);
+
+        let done = match &res {
+            Poll::Ready(Some(Ok(_))) => this.inner.is_end_stream(),
+            Poll::Ready(_) => true,
+            Poll::Pending => false,
+        };
+        if done {
+            this.guard = None;
+        }
+
+        res
     }
 
     fn is_end_stream(&self) -> bool {
@@ -151,6 +400,8 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     R: CloneableHyperDnsResolver,
 {
+    let (stream_window, connection_window) = opts.http2_windows();
+
     let mut http_conn = HttpConnector::new_with_resolver(resolver);
     http_conn.set_connect_timeout(Some(opts.timeout_connect));
     http_conn.set_keepalive(opts.tcp_keepalive_delay);
@@ -186,7 +437,8 @@ where
 
     let mut builder = ClientHyper::builder(TokioExecutor::new());
     builder
-        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(stream_window)
+        .http2_initial_connection_window_size(connection_window)
         .http2_keep_alive_interval(opts.http2_keepalive)
         .http2_keep_alive_while_idle(opts.http2_keepalive_idle)
         .pool_idle_timeout(opts.pool_idle_timeout)
@@ -216,6 +468,7 @@ where
         Self {
             timeout: opts.timeout,
             timeout_read: opts.timeout_read,
+            http2_unread_body_timeout: opts.http2_unread_body_timeout,
             cli: new(opts, resolver),
         }
     }
@@ -233,13 +486,22 @@ where
         let resp =
             request_with_timeouts(self.cli.request(req), self.timeout, self.timeout_read).await?;
 
+        // Only HTTP/2 responses share a connection's window with others
+        let unread_body_timeout = self
+            .http2_unread_body_timeout
+            .filter(|_| resp.version() == Version::HTTP_2 && !resp.body().is_end_stream());
+
         let (parts, body) = resp.into_parts();
-        let body = AxumBody::new(body);
+        let body = match unread_body_timeout {
+            Some(v) => AxumBody::new(UnreadGuardBody::new(body, v)),
+            None => AxumBody::new(body),
+        };
         Ok(Response::from_parts(parts, body))
     }
 }
 
 /// Client that pools a defined number of `HyperClient`s and picks the least loaded one for the next request.
+/// A request counts as load until its response body has ended or is dropped.
 #[derive(Debug, Clone)]
 pub struct HyperClientLeastLoaded<B, R = Resolver> {
     inner: Arc<Vec<HyperClientLeastLoadedInner<B, R>>>,
@@ -327,18 +589,14 @@ where
             .min_by_key(|x| x.1.load(Ordering::SeqCst))
             .unwrap();
 
-        // The future can be cancelled so we have to use defer to make sure the counter is decreased
-        defer! {
-            counter.fetch_sub(1, Ordering::SeqCst);
+        // The request counts until its response body is done. The future can be cancelled,
+        // so it's released on drop.
+        let guard = InflightGuard::new(
+            counter,
             self.metrics
                 .as_ref()
-                .inspect(|x| x.requests_inflight.with_label_values(labels).dec());
-        }
-
-        counter.fetch_add(1, Ordering::SeqCst);
-        self.metrics
-            .as_ref()
-            .inspect(|x| x.requests_inflight.with_label_values(labels).inc());
+                .map(|x| x.requests_inflight.with_label_values(labels)),
+        );
 
         // Execute the request & observe duration
         let start = Instant::now();
@@ -349,7 +607,7 @@ where
                 .observe(start.elapsed().as_secs_f64())
         });
 
-        result
+        result.map(|resp| resp.map(|body| AxumBody::new(InflightBody::new(body, guard))))
     }
 }
 
@@ -1209,6 +1467,132 @@ mod test {
         panic!("condition was not met in time");
     }
 
+    /// A response still counts while its body is being received, so that new requests go
+    /// to the other clients rather than to a connection that a slow body may be holding up.
+    #[tokio::test]
+    async fn least_loaded_counts_requests_until_their_body_is_done() {
+        use http_body_util::BodyExt;
+
+        let addr = spawn_http_mock_server(MockState::new()).await;
+        let registry = Registry::new();
+        let cli: TestClientLL =
+            HyperClientLeastLoaded::new(opts(), empty_resolver(), 2, Some(&registry));
+        let uri = format!("http://{addr}/hello");
+        let host = addr.to_string();
+
+        let counters = || {
+            cli.inner
+                .iter()
+                .map(|x| {
+                    x.outstanding
+                        .get(host.as_str())
+                        .unwrap()
+                        .load(Ordering::SeqCst)
+                })
+                .collect::<Vec<_>>()
+        };
+        let inflight = || {
+            find_family(&registry.gather(), "http_client_requests_inflight").get_metric()[0]
+                .get_gauge()
+                .value()
+        };
+
+        // The body hasn't been read, so the request still counts...
+        let first = cli.execute(get_req(&uri)).await.unwrap();
+        assert_eq!(counters(), [1, 0]);
+        // ...and the next one goes to the other client
+        let second = cli.execute(get_req(&uri)).await.unwrap();
+        assert_eq!(counters(), [1, 1]);
+        assert_eq!(inflight(), 2.0);
+
+        // Reading a body to its end releases the request, even before the body is dropped
+        let mut body = first.into_body();
+        while let Some(frame) = body.frame().await {
+            frame.unwrap();
+        }
+        assert_eq!(counters(), [0, 1]);
+        assert_eq!(inflight(), 1.0);
+
+        // And so does dropping a body unread
+        drop(second);
+        assert_eq!(counters(), [0, 0]);
+        assert_eq!(inflight(), 0.0);
+    }
+
+    /// An HTTP/1.1 response has its connection to itself, so leaving it unread holds up nobody.
+    #[tokio::test]
+    async fn unread_body_timeout_does_not_apply_to_http1() {
+        let addr = spawn_http_mock_server(MockState::new()).await;
+        let cli: TestClient = HyperClient::new(
+            ClientOptions {
+                http2_unread_body_timeout: Some(Duration::from_millis(50)),
+                ..opts()
+            },
+            empty_resolver(),
+        );
+
+        let resp = cli
+            .execute(get_req(format!("http://{addr}/hello")))
+            .await
+            .unwrap();
+        assert_eq!(resp.version(), Version::HTTP_11);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(read_body(resp.into_body()).await, "hello-body");
+    }
+
+    /// The pool closes idle connections on its own, so it holds nothing for the hosts
+    /// that aren't contacted again.
+    #[tokio::test]
+    async fn idle_connections_are_closed_without_further_requests() {
+        let (addr, mut closed) = super::super::test::spawn_close_tracking_server().await;
+        let cli: TestClient = HyperClient::new(
+            ClientOptions {
+                pool_idle_timeout: Some(Duration::from_millis(200)),
+                ..opts()
+            },
+            empty_resolver(),
+        );
+
+        let resp = cli
+            .execute(get_req(format!("http://{addr}/")))
+            .await
+            .unwrap();
+        assert_eq!(read_body(resp.into_body()).await, "ok");
+
+        tokio::time::timeout(Duration::from_secs(5), closed.recv())
+            .await
+            .expect("the idle connection should have been closed")
+            .unwrap();
+    }
+
+    /// Without an idle timeout the pool keeps idle connections until a request to the same
+    /// host comes, which is why the default options set one.
+    #[tokio::test]
+    async fn idle_connections_are_kept_without_an_idle_timeout() {
+        let (addr, mut closed) = super::super::test::spawn_close_tracking_server().await;
+        let cli: TestClient = HyperClient::new(
+            ClientOptions {
+                pool_idle_timeout: None,
+                ..opts()
+            },
+            empty_resolver(),
+        );
+
+        let resp = cli
+            .execute(get_req(format!("http://{addr}/")))
+            .await
+            .unwrap();
+        assert_eq!(read_body(resp.into_body()).await, "ok");
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), closed.recv())
+                .await
+                .is_err(),
+            "the idle connection should have been kept"
+        );
+    }
+
     // ---------------------------------------------------------------------------------------
     // TLS
     // ---------------------------------------------------------------------------------------
@@ -1439,6 +1823,282 @@ mod test {
                 matches!(err, Error::HyperClientError(_)),
                 "unexpected error variant: {err:?}"
             );
+        }
+
+        // -----------------------------------------------------------------------------------
+        // HTTP/2 flow control
+        // -----------------------------------------------------------------------------------
+
+        /// Size of the chunks that the streamed test bodies are sent in
+        const CHUNK: usize = 16 * 1024;
+
+        /// Server state for the flow-control tests
+        #[derive(Default)]
+        struct FlowState {
+            /// Bytes of `/big` bodies taken by the server's HTTP stack. It only takes more
+            /// while the client's receive windows have room.
+            pulled: AtomicUsize,
+        }
+
+        /// Body that sends each chunk after its delay
+        fn chunk_stream(chunks: Vec<(Duration, &'static str)>) -> AxumBody {
+            let stream = futures::stream::unfold(chunks.into_iter(), |mut it| async move {
+                let (delay, data) = it.next()?;
+                tokio::time::sleep(delay).await;
+                Some((
+                    Ok::<_, std::io::Error>(Bytes::from_static(data.as_bytes())),
+                    it,
+                ))
+            });
+            AxumBody::from_stream(stream)
+        }
+
+        /// Every response tells which connection it came over in `x-peer`.
+        /// `/big` is 2MiB, `/drip` sends a chunk every 250ms and `/pause` sends two chunks
+        /// a second apart.
+        fn flow_router(state: Arc<FlowState>) -> Router {
+            async fn big(
+                State(st): State<Arc<FlowState>>,
+                ConnectInfo(peer): ConnectInfo<SocketAddr>,
+            ) -> AxumResponse {
+                use futures::StreamExt;
+
+                let stream = futures::stream::iter(0..(2 * 1024 * 1024 / CHUNK)).map(move |_| {
+                    st.pulled.fetch_add(CHUNK, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; CHUNK]))
+                });
+                (
+                    [("x-peer", peer.to_string())],
+                    AxumBody::from_stream(stream),
+                )
+                    .into_response()
+            }
+
+            async fn small(ConnectInfo(peer): ConnectInfo<SocketAddr>) -> AxumResponse {
+                ([("x-peer", peer.to_string())], "small-body").into_response()
+            }
+
+            async fn drip() -> AxumResponse {
+                let gap = Duration::from_millis(250);
+                chunk_stream(vec![
+                    (Duration::ZERO, "d"),
+                    (gap, "d"),
+                    (gap, "d"),
+                    (gap, "d"),
+                ])
+                .into_response()
+            }
+
+            async fn pause() -> AxumResponse {
+                chunk_stream(vec![(Duration::ZERO, "a"), (Duration::from_secs(1), "b")])
+                    .into_response()
+            }
+
+            Router::new()
+                .route("/big", get(big))
+                .route("/small", get(small))
+                .route("/drip", get(drip))
+                .route("/pause", get(pause))
+                .with_state(state)
+        }
+
+        /// Serves the router over HTTPS (HTTP/2 preferred) on a random loopback port
+        async fn spawn_tls_server(router: Router) -> SocketAddr {
+            install_crypto_provider();
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let config = RustlsConfig::from_pem(
+                TEST_CERT_1.as_bytes().to_vec(),
+                TEST_KEY_1.as_bytes().to_vec(),
+            )
+            .await
+            .unwrap();
+
+            tokio::spawn(async move {
+                axum_server::from_tcp_rustls(listener, config)
+                    .unwrap()
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+                    .unwrap();
+            });
+
+            addr
+        }
+
+        async fn spawn_flow_server() -> (SocketAddr, Arc<FlowState>) {
+            let state = Arc::new(FlowState::default());
+            (spawn_tls_server(flow_router(state.clone())).await, state)
+        }
+
+        fn h2_opts(unread_body_timeout: Option<Duration>) -> ClientOptions {
+            ClientOptions {
+                http_version: HttpVersion::Http2,
+                http2_unread_body_timeout: unread_body_timeout,
+                ..opts()
+            }
+        }
+
+        /// Options where a single unread response takes the whole connection window,
+        /// as with the adaptive flow control that was used before
+        fn single_window_opts(unread_body_timeout: Option<Duration>) -> ClientOptions {
+            ClientOptions {
+                http2_stream_window: 65_535,
+                http2_connection_window: 65_535,
+                ..h2_opts(unread_body_timeout)
+            }
+        }
+
+        async fn get_h2(cli: &TestClient, addr: SocketAddr, path: &str) -> Response<AxumBody> {
+            let resp = cli
+                .execute(get_req(format!("https://{addr}{path}")))
+                .await
+                .unwrap();
+            assert_eq!(resp.version(), Version::HTTP_2);
+            resp
+        }
+
+        /// Waits until the server has sent some data and stopped: the client's windows are full
+        async fn wait_for_full_windows(st: &FlowState) {
+            let mut last = 0;
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let pulled = st.pulled.load(Ordering::SeqCst);
+                if pulled >= CHUNK && pulled == last {
+                    return;
+                }
+                last = pulled;
+            }
+            panic!("the server never stopped sending");
+        }
+
+        /// Leaves a `/big` response unread until the server has filled its window
+        async fn leave_big_unread(
+            cli: &TestClient,
+            addr: SocketAddr,
+            st: &FlowState,
+        ) -> Response<AxumBody> {
+            let resp = get_h2(cli, addr, "/big").await;
+            wait_for_full_windows(st).await;
+            resp
+        }
+
+        #[tokio::test]
+        async fn unread_responses_do_not_stall_others_on_the_connection() {
+            let (addr, st) = spawn_flow_server().await;
+            // Without aborting unread responses, to check the windows alone
+            let opts = h2_opts(None);
+            let stream_window = opts.http2_stream_window as usize;
+            let cli: TestClient = HyperClient::new(opts, empty_resolver());
+
+            // A few responses bigger than a stream window are left unread...
+            let mut unread = vec![];
+            for _ in 0..4 {
+                unread.push(get_h2(&cli, addr, "/big").await);
+            }
+            // ...until the server has filled their windows
+            wait_for_full_windows(&st).await;
+
+            // Another response on the same connection still gets through
+            let resp = get_h2(&cli, addr, "/small").await;
+            for x in &unread {
+                assert_eq!(header(x, "x-peer"), header(&resp, "x-peer"));
+            }
+            let body = tokio::time::timeout(Duration::from_secs(2), read_body(resp.into_body()))
+                .await
+                .expect("the response must not stall");
+            assert_eq!(body, "small-body");
+
+            // Although each unread response holds a full stream window
+            assert!(st.pulled.load(Ordering::SeqCst) >= 4 * (stream_window - CHUNK));
+        }
+
+        /// The scenario of the other tests does stall a connection whose window fits only
+        /// one stream's
+        #[tokio::test]
+        async fn unread_response_stalls_others_when_the_connection_window_fits_one_stream() {
+            let (addr, st) = spawn_flow_server().await;
+            let cli: TestClient = HyperClient::new(single_window_opts(None), empty_resolver());
+
+            let unread = leave_big_unread(&cli, addr, &st).await;
+
+            // The headers aren't flow-controlled, the body is
+            let resp = get_h2(&cli, addr, "/small").await;
+            assert_eq!(header(&unread, "x-peer"), header(&resp, "x-peer"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), read_body(resp.into_body()))
+                    .await
+                    .is_err(),
+                "the response should have stalled"
+            );
+        }
+
+        #[tokio::test]
+        async fn unread_body_timeout_aborts_only_the_unread_response() {
+            let (addr, st) = spawn_flow_server().await;
+            let cli: TestClient = HyperClient::new(
+                single_window_opts(Some(Duration::from_millis(300))),
+                empty_resolver(),
+            );
+
+            // Its body is never polled
+            let unread = leave_big_unread(&cli, addr, &st).await;
+
+            // Stalls until the unread response is aborted
+            let resp = get_h2(&cli, addr, "/small").await;
+            let peer = header(&resp, "x-peer");
+            assert_eq!(header(&unread, "x-peer"), peer);
+            let body = tokio::time::timeout(Duration::from_secs(5), read_body(resp.into_body()))
+                .await
+                .expect("the unread response should have been aborted");
+            assert_eq!(body, "small-body");
+
+            // The unread response fails rather than looking complete
+            let (err, _) = read_body_err(unread.into_body()).await;
+            assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+
+            // Only its stream was reset: the connection still serves requests
+            let resp = get_h2(&cli, addr, "/small").await;
+            assert_eq!(header(&resp, "x-peer"), peer);
+            assert_eq!(read_body(resp.into_body()).await, "small-body");
+        }
+
+        /// While the consumer waits for the server, the read timeout applies instead
+        #[tokio::test]
+        async fn unread_body_timeout_spares_a_consumer_waiting_for_the_server() {
+            let (addr, _) = spawn_flow_server().await;
+            let cli: TestClient =
+                HyperClient::new(h2_opts(Some(Duration::from_millis(100))), empty_resolver());
+
+            let resp = get_h2(&cli, addr, "/drip").await;
+            let body = tokio::time::timeout(Duration::from_secs(5), read_body(resp.into_body()))
+                .await
+                .unwrap();
+            assert_eq!(body, "dddd");
+        }
+
+        /// A consumer that pauses holds nothing up while the server hasn't sent anything
+        #[tokio::test]
+        async fn unread_body_timeout_spares_a_paused_consumer_with_nothing_unread() {
+            use http_body_util::BodyExt;
+
+            let (addr, _) = spawn_flow_server().await;
+            let cli: TestClient =
+                HyperClient::new(h2_opts(Some(Duration::from_millis(200))), empty_resolver());
+
+            let mut body = get_h2(&cli, addr, "/pause").await.into_body();
+            let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(&first[..], b"a");
+
+            // Several checks happen meanwhile, all while the server sends nothing
+            tokio::time::sleep(Duration::from_millis(700)).await;
+
+            let rest = tokio::time::timeout(Duration::from_secs(5), read_body(body))
+                .await
+                .unwrap();
+            assert_eq!(rest, "b");
         }
 
         #[test]

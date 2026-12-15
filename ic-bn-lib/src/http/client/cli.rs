@@ -3,9 +3,19 @@ use std::time::Duration;
 use clap::Args;
 
 use crate::{
-    http::client::{ClientOptions, HttpVersion},
-    parse_duration,
+    http::client::{ClientOptions, HTTP2_WINDOW_MAX, HTTP2_WINDOW_MIN, HttpVersion},
+    parse_duration, parse_size,
 };
+
+/// Parses an HTTP/2 window size, which has to be within the protocol's limits
+fn parse_http2_window(s: &str) -> Result<u32, String> {
+    let v = parse_size(s).map_err(|e| e.to_string())?;
+
+    u32::try_from(v)
+        .ok()
+        .filter(|v| (HTTP2_WINDOW_MIN..=HTTP2_WINDOW_MAX).contains(v))
+        .ok_or_else(|| format!("must be between {HTTP2_WINDOW_MIN} and {HTTP2_WINDOW_MAX} bytes"))
+}
 
 /// HTTP Client CLI
 #[derive(Args, Clone, Debug, Eq, PartialEq)]
@@ -24,8 +34,9 @@ pub struct HttpClientCli {
     pub http_client_timeout: Duration,
 
     /// How long to keep idle HTTP connections open.
-    /// Default is 90s.
-    #[clap(env, long, value_parser = parse_duration)]
+    /// The pool is also cleaned of idle and closed connections this often,
+    /// so that it only holds connections to the hosts contacted recently.
+    #[clap(env, long, default_value = "90s", value_parser = parse_duration)]
     pub http_client_pool_idle_timeout: Option<Duration>,
 
     /// How many idle connections maximum to keep per-host.
@@ -64,6 +75,31 @@ pub struct HttpClientCli {
     #[clap(env, long)]
     pub http_client_http2_keepalive_idle: bool,
 
+    /// HTTP2 receive window of each response: how much of it the server can send before it's read.
+    /// Also limits a single response to about this much per network round trip,
+    /// so it may need raising for links that are both fast and long.
+    /// The windows are fixed: HTTP2 adaptive flow control isn't used, even though it tunes
+    /// the windows to the link, because it keeps the connection's window as small as one response's,
+    /// so that a single response that isn't read stalls all the others on the same connection.
+    #[clap(env, long, default_value = "1MiB", value_parser = parse_http2_window)]
+    pub http_client_http2_stream_window: u32,
+
+    /// HTTP2 receive window of each connection: how much received but unread data
+    /// all the responses on a connection can hold together, so up to this much memory per connection.
+    /// Should be several times the stream window: then a few responses that are read slowly
+    /// or not at all can't stall the other responses on the same connection.
+    /// Raised to the stream window if lower.
+    #[clap(env, long, default_value = "16MiB", value_parser = parse_http2_window)]
+    pub http_client_http2_connection_window: u32,
+
+    /// How long the received data of an HTTP2 response can stay unread before the response is aborted.
+    /// This resets only that stream, which returns its share of the connection's window,
+    /// so that a response that isn't read can't hold it for longer.
+    /// Doesn't apply while the response waits for data from the server (see the read timeout).
+    /// Applies to the Hyper-based clients only. Zero disables it.
+    #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
+    pub http_client_http2_unread_body_timeout: Duration,
+
     /// Which HTTP versions to use.
     /// Can be "http1", "http2" or "all". Defaults to "all".
     #[clap(env, long, default_value = "all")]
@@ -95,6 +131,10 @@ impl From<&HttpClientCli> for ClientOptions {
             http2_keepalive: c.http_client_http2_keepalive,
             http2_keepalive_timeout: c.http_client_http2_keepalive_timeout,
             http2_keepalive_idle: c.http_client_http2_keepalive_idle,
+            http2_stream_window: c.http_client_http2_stream_window,
+            http2_connection_window: c.http_client_http2_connection_window,
+            http2_unread_body_timeout: Some(c.http_client_http2_unread_body_timeout)
+                .filter(|x| !x.is_zero()),
             happy_eyeballs_timeout: c.http_client_happy_eyeballs_timeout,
             http_version: c.http_client_http_version,
             user_agent: "ic-bn-lib".into(),
@@ -137,8 +177,19 @@ mod test {
         );
         assert_eq!(c.http_client_http_version, HttpVersion::All);
 
+        // Idle connections expire unless told otherwise
+        assert_eq!(
+            c.http_client_pool_idle_timeout,
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(c.http_client_http2_stream_window, 1024 * 1024);
+        assert_eq!(c.http_client_http2_connection_window, 16 * 1024 * 1024);
+        assert_eq!(
+            c.http_client_http2_unread_body_timeout,
+            Duration::from_secs(30)
+        );
+
         // Everything optional stays unset and the bool flag stays off
-        assert_eq!(c.http_client_pool_idle_timeout, None);
         assert_eq!(c.http_client_pool_idle_max, None);
         assert_eq!(c.http_client_tcp_keepalive_delay, None);
         assert_eq!(c.http_client_tcp_keepalive_interval, None);
@@ -164,6 +215,9 @@ mod test {
             "--http-client-http2-keepalive=7s",
             "--http-client-http2-keepalive-timeout=8s",
             "--http-client-http2-keepalive-idle",
+            "--http-client-http2-stream-window=128KiB",
+            "--http-client-http2-connection-window=1MiB",
+            "--http-client-http2-unread-body-timeout=10s",
             "--http-client-http-version=http2",
             "--http-client-happy-eyeballs-timeout=9s",
             "--http-client-tls-fixed-name=foo.bar",
@@ -197,6 +251,12 @@ mod test {
             Some(Duration::from_secs(8))
         );
         assert!(c.http_client_http2_keepalive_idle);
+        assert_eq!(c.http_client_http2_stream_window, 128 * 1024);
+        assert_eq!(c.http_client_http2_connection_window, 1024 * 1024);
+        assert_eq!(
+            c.http_client_http2_unread_body_timeout,
+            Duration::from_secs(10)
+        );
         assert_eq!(c.http_client_http_version, HttpVersion::Http2);
         assert_eq!(c.http_client_happy_eyeballs_timeout, Duration::from_secs(9));
         assert_eq!(c.http_client_tls_fixed_name.as_deref(), Some("foo.bar"));
@@ -240,6 +300,19 @@ mod test {
         assert!(parse(&["--http-client-pool-idle-max=lots"]).is_err());
         assert!(parse(&["--http-client-tcp-keepalive-retries=1.5"]).is_err());
 
+        // HTTP2 windows have to be within the protocol's limits
+        assert!(parse(&["--http-client-http2-stream-window=65534"]).is_err());
+        assert!(parse(&["--http-client-http2-stream-window=2GiB"]).is_err());
+        assert!(parse(&["--http-client-http2-connection-window=5TiB"]).is_err());
+        assert!(parse(&["--http-client-http2-connection-window=lots"]).is_err());
+        let c = parse(&[
+            "--http-client-http2-stream-window=65535",
+            "--http-client-http2-connection-window=2147483647",
+        ])
+        .unwrap();
+        assert_eq!(c.http_client_http2_stream_window, 65_535);
+        assert_eq!(c.http_client_http2_connection_window, 2_147_483_647);
+
         // Unknown flags
         assert!(parse(&["--http-client-nope=1"]).is_err());
         // The bool flag takes no value
@@ -262,6 +335,9 @@ mod test {
         assert_eq!(o.http2_keepalive, Some(Duration::from_secs(7)));
         assert_eq!(o.http2_keepalive_timeout, Some(Duration::from_secs(8)));
         assert!(o.http2_keepalive_idle);
+        assert_eq!(o.http2_stream_window, 128 * 1024);
+        assert_eq!(o.http2_connection_window, 1024 * 1024);
+        assert_eq!(o.http2_unread_body_timeout, Some(Duration::from_secs(10)));
         assert_eq!(o.happy_eyeballs_timeout, Duration::from_secs(9));
         assert_eq!(o.http_version, HttpVersion::Http2);
         assert_eq!(o.tls_fixed_name.as_deref(), Some("foo.bar"));
@@ -270,6 +346,12 @@ mod test {
         assert_eq!(o.user_agent, "ic-bn-lib");
         assert!(o.tls_config.is_none());
         assert!(o.dns_overrides.is_empty());
+    }
+
+    #[test]
+    fn test_zero_unread_body_timeout_disables_it() {
+        let c = parse(&["--http-client-http2-unread-body-timeout=0s"]).unwrap();
+        assert_eq!(ClientOptions::from(&c).http2_unread_body_timeout, None);
     }
 
     /// The conversion must not silently fall back to `ClientOptions::default()`
@@ -288,8 +370,11 @@ mod test {
         assert_ne!(o.timeout, d.timeout);
         assert_ne!(o.user_agent, d.user_agent);
 
-        assert_eq!(o.pool_idle_timeout, None);
+        assert_eq!(o.pool_idle_timeout, Some(Duration::from_secs(90)));
         assert_eq!(o.pool_idle_max, None);
+        assert_eq!(o.http2_stream_window, d.http2_stream_window);
+        assert_eq!(o.http2_connection_window, d.http2_connection_window);
+        assert_eq!(o.http2_unread_body_timeout, d.http2_unread_body_timeout);
         assert!(!o.http2_keepalive_idle);
         assert_eq!(o.http_version, HttpVersion::All);
         assert_eq!(o.tls_fixed_name, None);

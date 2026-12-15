@@ -37,13 +37,22 @@ pub enum HttpVersion {
     All,
 }
 
+/// Smallest HTTP/2 receive window that can be configured: the protocol's initial window
+pub(crate) const HTTP2_WINDOW_MIN: u32 = 65_535;
+/// Largest HTTP/2 receive window that the protocol allows
+pub(crate) const HTTP2_WINDOW_MAX: u32 = (1 << 31) - 1;
+
 /// HTTP client options
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
     pub timeout_connect: Duration,
     pub timeout_read: Duration,
     pub timeout: Duration,
+    /// How long to keep idle connections in the pool. Also how often the pool is cleaned of idle
+    /// and closed connections. `None` keeps them forever: then an idle connection is only removed
+    /// when a request to the same host comes, so the pool grows with every host ever contacted.
     pub pool_idle_timeout: Option<Duration>,
+    /// How many idle connections to keep per host. `None` is unlimited, `Some(0)` disables pooling.
     pub pool_idle_max: Option<usize>,
     pub tcp_keepalive_delay: Option<Duration>,
     pub tcp_keepalive_interval: Option<Duration>,
@@ -51,6 +60,17 @@ pub struct ClientOptions {
     pub http2_keepalive: Option<Duration>,
     pub http2_keepalive_timeout: Option<Duration>,
     pub http2_keepalive_idle: bool,
+    /// HTTP/2 receive window of each response stream, in bytes: how much of a response the server
+    /// can send before it is read. Also limits one response to about this much per round trip.
+    pub http2_stream_window: u32,
+    /// HTTP/2 receive window of each connection, in bytes: how much received but unread data all the
+    /// responses on a connection can hold together. Should be several times `http2_stream_window`,
+    /// so that a few responses that aren't read can't stall the others on the same connection.
+    /// Raised to `http2_stream_window` if lower.
+    pub http2_connection_window: u32,
+    /// How long the consumer of an HTTP/2 response can leave its received data unread before the
+    /// response is aborted, which resets only its stream. `None` disables it. Hyper-based clients only.
+    pub http2_unread_body_timeout: Option<Duration>,
     pub happy_eyeballs_timeout: Duration,
     pub http_version: HttpVersion,
     pub user_agent: String,
@@ -65,14 +85,17 @@ impl Default for ClientOptions {
             timeout_connect: Duration::from_secs(10),
             timeout_read: Duration::from_secs(60),
             timeout: Duration::from_secs(120),
-            pool_idle_timeout: None,
-            pool_idle_max: None,
+            pool_idle_timeout: Some(Duration::from_secs(90)),
+            pool_idle_max: Some(32),
             tcp_keepalive_delay: None,
             tcp_keepalive_interval: None,
             tcp_keepalive_retries: None,
             http2_keepalive: None,
             http2_keepalive_timeout: None,
             http2_keepalive_idle: false,
+            http2_stream_window: 1024 * 1024,
+            http2_connection_window: 16 * 1024 * 1024,
+            http2_unread_body_timeout: Some(Duration::from_secs(30)),
             happy_eyeballs_timeout: Duration::from_millis(500),
             http_version: HttpVersion::All,
             user_agent: "Crab".into(),
@@ -80,6 +103,22 @@ impl Default for ClientOptions {
             tls_fixed_name: None,
             dns_overrides: vec![],
         }
+    }
+}
+
+impl ClientOptions {
+    /// Returns the HTTP/2 receive windows to use, as (stream, connection): within the protocol's
+    /// limits, and the connection's no smaller than a stream's.
+    ///
+    /// The windows are fixed rather than adaptive: adaptive flow control keeps the connection's
+    /// window as small as a single stream's, so that one response that isn't read takes the whole
+    /// window and stalls all the other responses on the connection.
+    pub(crate) fn http2_windows(&self) -> (u32, u32) {
+        let stream = self
+            .http2_stream_window
+            .clamp(HTTP2_WINDOW_MIN, HTTP2_WINDOW_MAX);
+        let connection = self.http2_connection_window.clamp(stream, HTTP2_WINDOW_MAX);
+        (stream, connection)
     }
 }
 
@@ -236,8 +275,15 @@ mod test {
         assert_eq!(o.http_version, HttpVersion::All);
         assert_eq!(o.user_agent, "Crab");
 
-        assert_eq!(o.pool_idle_timeout, None);
-        assert_eq!(o.pool_idle_max, None);
+        // The pool is cleaned up and capped unless the caller opts out
+        assert_eq!(o.pool_idle_timeout, Some(Duration::from_secs(90)));
+        assert_eq!(o.pool_idle_max, Some(32));
+        // Room for 16 streams' worth of unread data on a connection
+        assert_eq!(o.http2_stream_window, 1024 * 1024);
+        assert_eq!(o.http2_connection_window, 16 * 1024 * 1024);
+        assert_eq!(o.http2_windows(), (1024 * 1024, 16 * 1024 * 1024));
+        assert_eq!(o.http2_unread_body_timeout, Some(Duration::from_secs(30)));
+
         assert_eq!(o.tcp_keepalive_delay, None);
         assert_eq!(o.tcp_keepalive_interval, None);
         assert_eq!(o.tcp_keepalive_retries, None);
@@ -247,6 +293,67 @@ mod test {
         assert!(o.tls_config.is_none());
         assert_eq!(o.tls_fixed_name, None);
         assert!(o.dns_overrides.is_empty());
+    }
+
+    #[test]
+    fn test_http2_windows() {
+        let windows = |stream, connection| {
+            ClientOptions {
+                http2_stream_window: stream,
+                http2_connection_window: connection,
+                ..Default::default()
+            }
+            .http2_windows()
+        };
+
+        assert_eq!(windows(100_000, 400_000), (100_000, 400_000));
+        // The connection's window can't be smaller than a stream's
+        assert_eq!(windows(400_000, 100_000), (400_000, 400_000));
+        // Both are kept within the protocol's limits, which `h2` would otherwise panic on
+        assert_eq!(windows(0, 0), (HTTP2_WINDOW_MIN, HTTP2_WINDOW_MIN));
+        assert_eq!(
+            windows(u32::MAX, u32::MAX),
+            (HTTP2_WINDOW_MAX, HTTP2_WINDOW_MAX)
+        );
+        assert_eq!(
+            windows(1024, u32::MAX),
+            (HTTP2_WINDOW_MIN, HTTP2_WINDOW_MAX)
+        );
+    }
+
+    /// Spawns an HTTP/1.1 server that answers every request with a keep-alive `200 ok`.
+    /// Sends a message on the returned channel whenever a client closes a connection.
+    pub(super) async fn spawn_close_tracking_server()
+    -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    let mut req = vec![];
+                    // Requests have no body, so each ends with an empty line
+                    while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                        req.extend_from_slice(&buf[..n]);
+                        while let Some(pos) = req.windows(4).position(|x| x == b"\r\n\r\n") {
+                            req.drain(..pos + 4);
+                            let resp = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                            if stream.write_all(resp).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    let _ = tx.send(());
+                });
+            }
+        });
+
+        (addr, rx)
     }
 
     #[test]
