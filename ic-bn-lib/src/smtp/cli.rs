@@ -1561,10 +1561,10 @@ mod test {
         );
         assert_eq!(cfg.recipient_lookups.available_permits(), 64);
         assert_eq!(cfg.recipient_lookups.max_slow(), 48);
-        assert_eq!(cfg.recipient_prefix_lookups.permits, 16);
+        assert_eq!(cfg.recipient_lookups.max_per_prefix(), 16);
         assert_eq!(
-            default.recipient_prefix_lookups.permits,
-            cfg.recipient_prefix_lookups.permits
+            default.recipient_lookups.max_per_prefix(),
+            cfg.recipient_lookups.max_per_prefix()
         );
         assert_eq!(cfg.recipient_network_lookups.permits, 8);
         assert_eq!(
@@ -1604,7 +1604,8 @@ mod test {
         assert_eq!(cfg.max_client_sessions, 5);
         assert_eq!(cfg.recipient_lookup_timeout, Duration::from_secs(3));
         assert_eq!(cfg.recipient_lookups.available_permits(), 16);
-        assert_eq!(cfg.recipient_prefix_lookups.permits, 10);
+        assert_eq!(cfg.recipient_lookups.max_slow(), 12);
+        assert_eq!(cfg.recipient_lookups.max_per_prefix(), 10);
         assert_eq!(cfg.recipient_network_lookups.permits, 6);
         assert_eq!(cfg.recipient_client_lookups.permits, 2);
 

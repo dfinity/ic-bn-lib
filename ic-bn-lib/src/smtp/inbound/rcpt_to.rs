@@ -12,7 +12,7 @@ use crate::{
         ProtocolError, RecipientPolicy, RecipientResolveError,
         address::EmailAddress,
         client_key,
-        inbound::{MAX_REPLY_LEN, Session, SessionResult, network_key, prefix_key},
+        inbound::{MAX_REPLY_LEN, Session, SessionResult, network_key},
     },
     truncate,
 };
@@ -57,20 +57,8 @@ impl<S: AsyncReadWrite> Session<S> {
         // sends them in a transaction of their own (RFC 5321 section 4.5.3.1.10).
         // Not an error of the client, and decided without any lookup.
         let destination = self.cfg.recipient_resolver.recipient_destination(&address);
-        if let (Some(current), Some(new)) = (&self.data.destination, &destination)
-            && current != new
-        {
-            debug!(
-                "{self}: {}: deferred, destination {new} is not the transaction's ({current})",
-                to.address
-            );
-            return self
-                .reply(
-                    "452",
-                    "4.5.3",
-                    "Too many destinations, send to this recipient in another transaction.",
-                )
-                .await;
+        if let Some(new) = self.other_destination(destination.as_deref()) {
+            return self.defer_recipient(&to.address, &new).await;
         }
 
         if self.data.rcpt_to.len() >= self.cfg.max_recipients {
@@ -86,6 +74,17 @@ impl<S: AsyncReadWrite> Session<S> {
         match self.lookup_recipient(mail_from, &address).await {
             Ok(v) => {
                 debug!("{self}: {}: recipient resolved: {v}", to.address);
+
+                // Its destination may have become known (a new custom domain) or
+                // changed while it was resolved: it's the one it was accepted for
+                let destination = self
+                    .cfg
+                    .recipient_resolver
+                    .recipient_destination(&address)
+                    .or(destination);
+                if let Some(new) = self.other_destination(destination.as_deref()) {
+                    return self.defer_recipient(&to.address, &new).await;
+                }
 
                 // If the sender told us how big the message is, and this
                 // recipient's backend cannot take it, fail here rather
@@ -168,9 +167,36 @@ impl<S: AsyncReadWrite> Session<S> {
         self.reply("250", "2.1.5", "OK").await
     }
 
+    /// The recipient's destination, if it's known and another than the
+    /// transaction's
+    fn other_destination(&self, destination: Option<&str>) -> Option<String> {
+        match (self.data.destination.as_deref(), destination) {
+            (Some(current), Some(new)) if current != new => Some(new.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Defers a recipient of another destination than the transaction's: the
+    /// sending MTA sends it in a transaction of its own (RFC 5321 section
+    /// 4.5.3.1.10). Not an error of the client.
+    async fn defer_recipient(&mut self, rcpt: &str, destination: &str) -> SessionResult<()> {
+        debug!(
+            "{self}: {rcpt}: deferred, destination {destination} is not the transaction's ({})",
+            self.data.destination.as_deref().unwrap_or_default()
+        );
+
+        self.reply(
+            "452",
+            "4.5.3",
+            "Too many destinations, send to this recipient in another transaction.",
+        )
+        .await
+    }
+
     /// Resolves the recipient with a lookup slot of the client's own (see
-    /// `client_key()`), one of its network's, one of its IPv6 /32's (see
-    /// `prefix_key()`) and a global one.
+    /// `client_key()`), one of its network's and a global one, of which the
+    /// networks of its IPv6 /32 (see `prefix_key()`) hold their share at most.
+    /// A lookup that waits for a global slot holds none of that share.
     ///
     /// The sender picks the recipients, and so the lookups that resolving them
     /// makes and how long they take. All of it, waiting for the slots included,
@@ -191,10 +217,6 @@ impl<S: AsyncReadWrite> Session<S> {
             .recipient_client_lookups
             .semaphore(client_key(self.remote_ip));
         let network_slots = self.cfg.recipient_network_lookups.semaphore(network);
-        let prefix_slots = self
-            .cfg
-            .recipient_prefix_lookups
-            .semaphore(prefix_key(self.remote_ip));
         let lookup_timeout = self.cfg.recipient_lookup_timeout;
         let temporary = |v: &str| RecipientResolveError::Temporary(v.into());
 
@@ -202,7 +224,6 @@ impl<S: AsyncReadWrite> Session<S> {
         let res = timeout(lookup_timeout.min(self.ttl_left()), async {
             let _client_slot = client_slots.acquire().await;
             let _network_slot = network_slots.acquire().await;
-            let _prefix_slot = prefix_slots.acquire().await;
             let Some(mut slot) = self.cfg.recipient_lookups.acquire(network).await else {
                 return Err(temporary(NO_LOOKUP_SLOT));
             };
@@ -1208,6 +1229,58 @@ mod test {
         assert_eq!(session.data.rcpt_to, vec![email!("b@two.example")]);
     }
 
+    /// Accepts every recipient. Its destination (its domain) is known only once
+    /// it's resolved: like a custom domain that became known meanwhile.
+    #[derive(Debug, Default)]
+    struct LateDomainResolver(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl ResolvesRecipient for LateDomainResolver {
+        async fn resolve_recipient(
+            &self,
+            _from: &EmailAddress,
+            rcpt: &EmailAddress,
+        ) -> Result<RecipientPolicy, RecipientResolveError> {
+            self.0.lock().unwrap().push(rcpt.domain().to_string());
+            Ok(RecipientPolicy::Accept)
+        }
+
+        fn recipient_destination(&self, rcpt: &EmailAddress) -> Option<String> {
+            let domain = rcpt.domain().to_string();
+            self.0.lock().unwrap().contains(&domain).then_some(domain)
+        }
+    }
+
+    /// A recipient whose destination became known while it was resolved goes
+    /// to that destination: it's the transaction's if it's the first, else the
+    /// recipient is deferred, after the lookup
+    #[tokio::test]
+    async fn test_rcpt_to_destination_known_after_the_lookup() {
+        let resolver = Arc::new(LateDomainResolver::default());
+        let mut cfg = test_config();
+        cfg.max_recipients = 10;
+        cfg.recipient_resolver = resolver.clone();
+        let (mut session, out) = session_with_ehlo(cfg);
+        ready(&mut session, &out).await;
+
+        for (rcpt, reply) in [
+            ("a@one.example", "250 2.1.5 OK\r\n"),
+            ("b@two.example", DEFERRED),
+            ("c@one.example", "250 2.1.5 OK\r\n"),
+            ("d@three.example", DEFERRED),
+        ] {
+            session.handle_rcpt_to(rcpt_to(rcpt)).await.unwrap();
+            assert_eq!(out.take(), reply, "{rcpt}");
+        }
+
+        assert_eq!(session.data.destination.as_deref(), Some("one.example"));
+        assert_eq!(
+            session.data.rcpt_to,
+            vec![email!("a@one.example"), email!("c@one.example")]
+        );
+        assert_eq!(session.counters.errors, 0);
+    }
+
     /// Resolving a recipient has a deadline, which the session TTL cuts short
     #[tokio::test(start_paused = true)]
     async fn test_rcpt_to_lookup_deadline() {
@@ -1322,7 +1395,7 @@ mod test {
         let resolver = Arc::new(DomainResolver::default());
         let mut cfg = domain_config(&resolver);
         cfg.set_recipient_lookup_limits(16, 2, 1);
-        assert_eq!(cfg.recipient_prefix_lookups.permits, 4);
+        assert_eq!(cfg.recipient_lookups.max_per_prefix(), 4);
         let settle = || tokio::time::sleep(Duration::from_millis(10));
 
         let mut stalled = vec![];
@@ -1341,6 +1414,8 @@ mod test {
         let mut cfg = domain_config(&resolver);
         cfg.set_recipient_lookup_limits(16, 2, 1);
         cfg.set_recipient_prefix_lookups(2);
+        assert_eq!(cfg.recipient_lookups.max_per_prefix(), 2);
+        assert_eq!(cfg.recipient_lookups.max_slow(), 12);
         for i in 1..=8 {
             let ip = format!("2001:db8:{i}::1").parse().unwrap();
             stalled.push(spawn_rcpt_to(&cfg, ip, format!("a{i}@stall.example")));
@@ -1350,6 +1425,61 @@ mod test {
 
         for v in stalled {
             assert!(v.await.unwrap().starts_with("451 4.4.3"));
+        }
+    }
+
+    /// The lookups that wait for a global slot hold none of their /32's share:
+    /// those of its slow networks, waiting while slow lookups hold all the slots
+    /// they may, don't keep a quick lookup of another of its networks from one of
+    /// the slots that are free
+    #[tokio::test(start_paused = true)]
+    async fn test_waiting_rcpt_lookups_hold_no_prefix_share() {
+        let resolver = Arc::new(DomainResolver::default());
+        let mut cfg = domain_config(&resolver);
+        cfg.set_recipient_lookup_limits(8, 1, 1);
+        assert_eq!(cfg.recipient_lookups.max_per_prefix(), 2);
+        assert_eq!(cfg.recipient_lookups.max_slow(), 6);
+        let ip = |v: &str| v.parse::<IpAddr>().unwrap();
+
+        // Two /48s of a /32 are slow ones: their lookups ran into the deadline
+        let slow = [ip("2001:db8:1::1"), ip("2001:db8:2::1")];
+        for v in slow.map(|x| spawn_rcpt_to(&cfg, x, "a@stall.example".into())) {
+            assert!(v.await.unwrap().contains("recipient lookup timed out"));
+        }
+        for v in slow {
+            assert!(cfg.recipient_lookups.is_slow(network_key(v)));
+        }
+
+        // Slow lookups of other networks hold all the slots they may
+        let mut stalled = vec![];
+        for i in 0..6 {
+            let ip = IpAddr::from([10, 0, i, 1]);
+            stalled.push(spawn_rcpt_to(&cfg, ip, format!("b{i}@stall.example")));
+        }
+        tokio::time::sleep(DEFAULT_RECIPIENT_LOOKUP_TIMEOUT / 4 + Duration::from_millis(10)).await;
+        assert_eq!(cfg.recipient_lookups.slow(), 6);
+
+        // The slow /48s' lookups wait for one of those to free up
+        let waiting = slow.map(|x| spawn_rcpt_to(&cfg, x, "c@x.example".into()));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(cfg.recipient_lookups.waiting(), 2);
+        assert_eq!(cfg.recipient_lookups.available_permits(), 2);
+
+        // Another /48 of the /32 gets a free one right away
+        let start = tokio::time::Instant::now();
+        let quick = spawn_rcpt_to(&cfg, ip("2001:db8:3::1"), "d@x.example".into());
+        assert_eq!(quick.await.unwrap(), "250 2.1.5 OK\r\n");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+
+        for v in stalled {
+            assert!(v.await.unwrap().starts_with("451 4.4.3"));
+        }
+        for v in waiting {
+            assert_eq!(v.await.unwrap(), "250 2.1.5 OK\r\n");
         }
     }
 
