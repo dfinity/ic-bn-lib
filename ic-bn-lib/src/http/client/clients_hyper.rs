@@ -3,9 +3,9 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
@@ -13,6 +13,7 @@ use ahash::RandomState;
 use async_trait::async_trait;
 use axum::body::Body as AxumBody;
 use bytes::Bytes;
+use futures::task::AtomicWaker;
 use http::{Request, Response, Version, uri::Scheme};
 use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
@@ -114,16 +115,72 @@ impl TimeoutBody {
     }
 }
 
+/// The waker that the body of an `UnreadGuardBody` is polled with, by the consumer and the
+/// watchdog alike. It forwards the body's wakeups to the consumer and records them, so that
+/// the watchdog can poll the body without taking the consumer's wakeup, and knows when the
+/// consumer was last woken even if it no longer polls, e.g. because it cancelled a read.
+///
+/// The body wakes it where its events happen, e.g. under the HTTP/2 connection's lock,
+/// so it only uses atomics.
+struct UnreadGuardWaker {
+    /// The waker of the consumer's last poll
+    consumer: AtomicWaker,
+    /// Whether the consumer's last poll was `Pending` and the body hasn't woken it since
+    waiting: AtomicBool,
+    /// When the consumer was last given something, a frame or a wakeup: nanoseconds since `start`
+    given_at: AtomicU64,
+    start: Instant,
+}
+
+impl UnreadGuardWaker {
+    fn new() -> Self {
+        Self {
+            consumer: AtomicWaker::new(),
+            waiting: AtomicBool::new(false),
+            given_at: AtomicU64::new(0),
+            start: Instant::now(),
+        }
+    }
+
+    /// Records that the consumer has been given something now
+    fn give(&self) {
+        let now = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.given_at.store(now, Ordering::Relaxed);
+        // Publishes `given_at` to the watchdog
+        self.waiting.store(false, Ordering::Release);
+    }
+
+    /// Returns how long ago the consumer was last given something
+    fn idle_for(&self) -> Duration {
+        self.start
+            .elapsed()
+            .saturating_sub(Duration::from_nanos(self.given_at.load(Ordering::Relaxed)))
+    }
+}
+
+impl Wake for UnreadGuardWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.give();
+        self.consumer.wake();
+    }
+}
+
 /// State shared by an `UnreadGuardBody` and its watchdog
 struct UnreadGuardState {
     /// The response body. The watchdog drops it to abort the response.
     body: Option<TimeoutBody>,
     /// What the watchdog got from the body while checking it, for the consumer
     checked: Option<Option<Result<Frame<Bytes>, Error>>>,
-    /// When the consumer last got something from the body
-    last_read: Instant,
-    /// Whether the consumer waits for the body to wake it, i.e. its last poll was `Pending`
-    waiting: bool,
+    /// Keeps the request counted by `HyperClientLeastLoaded` until the response is done
+    inflight: Option<InflightGuard>,
+    /// Shared with the body through `waker`
+    wake: Arc<UnreadGuardWaker>,
+    /// `wake` as the waker that the body is polled with
+    waker: Waker,
 }
 
 impl UnreadGuardState {
@@ -136,38 +193,49 @@ impl UnreadGuardState {
         }
 
         // While the consumer waits for the server it's not the one holding up the data,
-        // and the body's read timeout applies. Its waker mustn't be replaced either.
-        if self.waiting {
+        // and the body's read timeout applies. When something comes the body wakes it,
+        // which ends the wait whether or not the consumer still polls.
+        if self.wake.waiting.load(Ordering::Acquire) {
             return Some(timeout);
         }
 
-        // The consumer has read recently
-        let unread_for = self.last_read.elapsed();
-        if unread_for < timeout {
-            return Some(timeout - unread_for);
+        // The consumer has been given something recently: a frame or a wakeup
+        let idle = self.wake.idle_for();
+        if idle < timeout {
+            return Some(timeout - idle);
         }
 
-        // The consumer hasn't read for `timeout`: see whether the server has sent data meanwhile.
-        // Its last poll returned something, so no waker of its is lost by polling with a no-op one.
-        match body.poll_inner(&mut Context::from_waker(Waker::noop())) {
-            // Nothing is held up
-            Poll::Pending => Some(timeout),
+        // The consumer hasn't taken anything for `timeout`: see whether the server has sent data
+        // meanwhile. The body's waker wakes the consumer, so polling it here loses no wakeup.
+        let mut cx = Context::from_waker(&self.waker);
+        loop {
+            match body.poll_inner(&mut cx) {
+                // Nothing is held up
+                Poll::Pending => return Some(timeout),
 
-            Poll::Ready(Some(Ok(frame))) if frame.is_data() => {
-                debug!(
-                    "HTTP client: aborting an HTTP/2 response that wasn't read for {}s while data waited",
-                    unread_for.as_secs()
-                );
-                self.body = None;
-                None
-            }
+                // An empty DATA frame, like the one that ends a streamed body, holds no window
+                Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
 
-            // The end of the body: nothing more can be held up
-            Poll::Ready(v) => {
-                self.checked = Some(v);
-                None
+                Poll::Ready(Some(Ok(frame))) if frame.is_data() => {
+                    debug!(
+                        "HTTP client: aborting an HTTP/2 response that wasn't read for {}s while data waited",
+                        idle.as_secs()
+                    );
+                    self.body = None;
+                    break;
+                }
+
+                // The end of the body: nothing more can be held up
+                Poll::Ready(v) => {
+                    self.checked = Some(v);
+                    break;
+                }
             }
         }
+
+        // The consumer has something new to get
+        self.wake.consumer.wake();
+        None
     }
 }
 
@@ -179,6 +247,9 @@ impl UnreadGuardState {
 /// forever. A watchdog task checks the body whether or not the consumer polls it, and drops it
 /// to abort the response: that resets only its stream, and returns the window of its unread data
 /// to the connection.
+///
+/// It keeps the request counted by `HyperClientLeastLoaded`, if any, until the response has
+/// ended or has been aborted, even if the consumer keeps the body without polling it.
 struct UnreadGuardBody {
     state: Arc<Mutex<UnreadGuardState>>,
     watchdog: AbortHandle,
@@ -186,12 +257,14 @@ struct UnreadGuardBody {
 
 impl UnreadGuardBody {
     /// Wraps the body and spawns its watchdog. Has to be called within a Tokio runtime.
-    fn new(body: TimeoutBody, timeout: Duration) -> Self {
+    fn new(body: TimeoutBody, timeout: Duration, inflight: Option<InflightGuard>) -> Self {
+        let wake = Arc::new(UnreadGuardWaker::new());
         let state = Arc::new(Mutex::new(UnreadGuardState {
             body: Some(body),
             checked: None,
-            last_read: Instant::now(),
-            waiting: false,
+            inflight,
+            waker: Waker::from(wake.clone()),
+            wake,
         }));
 
         let watchdog = tokio::spawn(unread_watchdog(Arc::downgrade(&state), timeout));
@@ -221,7 +294,8 @@ impl Body for UnreadGuardBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let mut st = self.lock();
+        let mut guard = self.lock();
+        let st = &mut *guard;
 
         if let Some(v) = st.checked.take() {
             return Poll::Ready(v);
@@ -232,12 +306,20 @@ impl Body for UnreadGuardBody {
             return Poll::Ready(Some(Err(Error::BodyTimedOut)));
         };
 
-        let res = Pin::new(body).poll_frame(cx);
-        st.waiting = res.is_pending();
-        if res.is_ready() {
-            st.last_read = Instant::now();
+        // The consumer waits until the body gives it something or wakes it
+        st.wake.consumer.register(cx.waker());
+        st.wake.waiting.store(true, Ordering::Release);
+        let res = Pin::new(&mut *body).poll_frame(&mut Context::from_waker(&st.waker));
+
+        if let Poll::Ready(v) = &res {
+            st.wake.give();
+
+            // The request stops counting once its body is done
+            if !matches!(v, Some(Ok(_))) || body.is_end_stream() {
+                st.inflight = None;
+            }
         }
-        drop(st);
+        drop(guard);
 
         res
     }
@@ -267,11 +349,15 @@ async fn unread_watchdog(state: Weak<Mutex<UnreadGuardState>>, timeout: Duration
         let Some(state) = state.upgrade() else {
             return;
         };
-        let Some(next) = state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .check(timeout)
-        else {
+        let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = st.check(timeout);
+        if next.is_none() {
+            // The response has ended or has been aborted: it holds nothing on the connection
+            st.inflight = None;
+        }
+        drop(st);
+
+        let Some(next) = next else {
             return;
         };
         wait = next;
@@ -472,6 +558,30 @@ where
             cli: new(opts, resolver),
         }
     }
+
+    /// Executes the request. The response body keeps `inflight` until it has ended,
+    /// or has been aborted or dropped.
+    async fn execute_counted(
+        &self,
+        req: Request<B>,
+        inflight: Option<InflightGuard>,
+    ) -> Result<Response<AxumBody>, Error> {
+        let resp =
+            request_with_timeouts(self.cli.request(req), self.timeout, self.timeout_read).await?;
+
+        // Only HTTP/2 responses share a connection's window with others
+        let unread_body_timeout = self
+            .http2_unread_body_timeout
+            .filter(|_| resp.version() == Version::HTTP_2 && !resp.body().is_end_stream());
+
+        let (parts, body) = resp.into_parts();
+        let body = match (unread_body_timeout, inflight) {
+            (Some(v), inflight) => AxumBody::new(UnreadGuardBody::new(body, v, inflight)),
+            (None, Some(inflight)) => AxumBody::new(InflightBody::new(body, inflight)),
+            (None, None) => AxumBody::new(body),
+        };
+        Ok(Response::from_parts(parts, body))
+    }
 }
 
 #[async_trait]
@@ -483,25 +593,12 @@ where
     R: CloneableHyperDnsResolver,
 {
     async fn execute(&self, req: Request<B>) -> Result<Response<AxumBody>, Error> {
-        let resp =
-            request_with_timeouts(self.cli.request(req), self.timeout, self.timeout_read).await?;
-
-        // Only HTTP/2 responses share a connection's window with others
-        let unread_body_timeout = self
-            .http2_unread_body_timeout
-            .filter(|_| resp.version() == Version::HTTP_2 && !resp.body().is_end_stream());
-
-        let (parts, body) = resp.into_parts();
-        let body = match unread_body_timeout {
-            Some(v) => AxumBody::new(UnreadGuardBody::new(body, v)),
-            None => AxumBody::new(body),
-        };
-        Ok(Response::from_parts(parts, body))
+        self.execute_counted(req, None).await
     }
 }
 
 /// Client that pools a defined number of `HyperClient`s and picks the least loaded one for the next request.
-/// A request counts as load until its response body has ended or is dropped.
+/// A request counts as load until its response body has ended, or has been aborted or dropped.
 #[derive(Debug, Clone)]
 pub struct HyperClientLeastLoaded<B, R = Resolver> {
     inner: Arc<Vec<HyperClientLeastLoadedInner<B, R>>>,
@@ -600,14 +697,14 @@ where
 
         // Execute the request & observe duration
         let start = Instant::now();
-        let result = cli.execute(req).await;
+        let result = cli.execute_counted(req, Some(guard)).await;
         self.metrics.as_ref().inspect(|x| {
             x.request_duration
                 .with_label_values(labels)
                 .observe(start.elapsed().as_secs_f64())
         });
 
-        result.map(|resp| resp.map(|body| AxumBody::new(InflightBody::new(body, guard))))
+        result
     }
 }
 
@@ -1853,20 +1950,41 @@ mod test {
             AxumBody::from_stream(stream)
         }
 
+        /// 2MiB of data, counted in `pulled` as the server's HTTP stack takes it
+        fn big_stream(
+            st: Arc<FlowState>,
+        ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> {
+            use futures::StreamExt;
+
+            futures::stream::iter(0..(2 * 1024 * 1024 / CHUNK)).map(move |_| {
+                st.pulled.fetch_add(CHUNK, Ordering::SeqCst);
+                Ok(Bytes::from(vec![b'x'; CHUNK]))
+            })
+        }
+
         /// Every response tells which connection it came over in `x-peer`.
-        /// `/big` is 2MiB, `/drip` sends a chunk every 250ms and `/pause` sends two chunks
-        /// a second apart.
+        /// `/big` is 2MiB, `/late` is 2MiB sent after 300ms, `/drip` sends a chunk
+        /// every 250ms, `/pause` sends two chunks a second apart and `/once` sends one chunk.
         fn flow_router(state: Arc<FlowState>) -> Router {
             async fn big(
                 State(st): State<Arc<FlowState>>,
                 ConnectInfo(peer): ConnectInfo<SocketAddr>,
             ) -> AxumResponse {
+                (
+                    [("x-peer", peer.to_string())],
+                    AxumBody::from_stream(big_stream(st)),
+                )
+                    .into_response()
+            }
+
+            async fn late(
+                State(st): State<Arc<FlowState>>,
+                ConnectInfo(peer): ConnectInfo<SocketAddr>,
+            ) -> AxumResponse {
                 use futures::StreamExt;
 
-                let stream = futures::stream::iter(0..(2 * 1024 * 1024 / CHUNK)).map(move |_| {
-                    st.pulled.fetch_add(CHUNK, Ordering::SeqCst);
-                    Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; CHUNK]))
-                });
+                let stream = futures::stream::once(tokio::time::sleep(Duration::from_millis(300)))
+                    .flat_map(move |()| big_stream(st.clone()));
                 (
                     [("x-peer", peer.to_string())],
                     AxumBody::from_stream(stream),
@@ -1894,11 +2012,18 @@ mod test {
                     .into_response()
             }
 
+            /// Like any streamed body, it's ended by an empty DATA frame after the chunk
+            async fn once() -> AxumResponse {
+                chunk_stream(vec![(Duration::ZERO, "a")]).into_response()
+            }
+
             Router::new()
                 .route("/big", get(big))
+                .route("/late", get(late))
                 .route("/small", get(small))
                 .route("/drip", get(drip))
                 .route("/pause", get(pause))
+                .route("/once", get(once))
                 .with_state(state)
         }
 
@@ -2099,6 +2224,154 @@ mod test {
                 .await
                 .unwrap();
             assert_eq!(rest, "b");
+        }
+
+        /// A consumer that gives up on a read and keeps the body is still watched when the
+        /// data it waited for comes
+        #[tokio::test]
+        async fn unread_body_timeout_aborts_a_response_whose_read_was_cancelled() {
+            use http_body_util::BodyExt;
+
+            let (addr, st) = spawn_flow_server().await;
+            let cli: TestClient = HyperClient::new(
+                single_window_opts(Some(Duration::from_millis(300))),
+                empty_resolver(),
+            );
+
+            let resp = get_h2(&cli, addr, "/late").await;
+            let peer = header(&resp, "x-peer");
+            let mut late = resp.into_body();
+
+            // A read waits for the server and is cancelled while it waits
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), late.frame())
+                    .await
+                    .is_err()
+            );
+
+            // Then the server fills the connection's window, and nobody reads it
+            wait_for_full_windows(&st).await;
+
+            // Stalls until the unread response is aborted
+            let resp = get_h2(&cli, addr, "/small").await;
+            assert_eq!(header(&resp, "x-peer"), peer);
+            let body = tokio::time::timeout(Duration::from_secs(5), read_body(resp.into_body()))
+                .await
+                .expect("the unread response should have been aborted");
+            assert_eq!(body, "small-body");
+
+            let (err, _) = read_body_err(late).await;
+            assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+        }
+
+        /// When the body wakes a consumer, the consumer has the whole timeout to come and read,
+        /// however long it waited for the server before
+        #[tokio::test]
+        async fn unread_body_timeout_counts_from_when_the_consumer_was_woken() {
+            use http_body_util::BodyExt;
+
+            let (addr, _) = spawn_flow_server().await;
+            let cli: TestClient =
+                HyperClient::new(h2_opts(Some(Duration::from_millis(500))), empty_resolver());
+
+            let start = Instant::now();
+            let mut late = get_h2(&cli, addr, "/late").await.into_body();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), late.frame())
+                    .await
+                    .is_err()
+            );
+
+            // The data came 300ms after the request: more than the timeout ago is when the
+            // consumer last got something, less is when it was woken
+            tokio::time::sleep_until((start + Duration::from_millis(600)).into()).await;
+            let frame = late
+                .frame()
+                .await
+                .unwrap()
+                .expect("the response should not have been aborted");
+            assert!(frame.is_data());
+        }
+
+        /// The empty DATA frame that ends a streamed body holds no window, so a consumer that
+        /// pauses before taking it holds nothing up
+        #[tokio::test]
+        async fn unread_body_timeout_spares_a_paused_consumer_with_only_the_end_unread() {
+            use http_body_util::BodyExt;
+
+            let (addr, _) = spawn_flow_server().await;
+            let cli: TestClient =
+                HyperClient::new(h2_opts(Some(Duration::from_millis(200))), empty_resolver());
+
+            let mut body = get_h2(&cli, addr, "/once").await.into_body();
+            let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(&first[..], b"a");
+            // The chunk didn't end the body: the frame after it does
+            assert!(!body.is_end_stream());
+
+            // Several checks happen meanwhile, with only the end of the body received
+            tokio::time::sleep(Duration::from_millis(700)).await;
+
+            let rest = tokio::time::timeout(Duration::from_secs(5), to_bytes(body, usize::MAX))
+                .await
+                .unwrap()
+                .expect("the body should end normally");
+            assert!(rest.is_empty());
+        }
+
+        /// Once the watchdog is done with a response, aborted or ended, it no longer counts,
+        /// although its consumer keeps it without reading
+        #[tokio::test]
+        async fn least_loaded_releases_responses_that_the_watchdog_is_done_with() {
+            use http_body_util::BodyExt;
+
+            let (addr, _) = spawn_flow_server().await;
+            let registry = Registry::new();
+            let cli: TestClientLL = HyperClientLeastLoaded::new(
+                h2_opts(Some(Duration::from_millis(300))),
+                empty_resolver(),
+                1,
+                Some(&registry),
+            );
+            let host = addr.to_string();
+            let outstanding = || {
+                cli.inner[0]
+                    .outstanding
+                    .get(host.as_str())
+                    .unwrap()
+                    .load(Ordering::SeqCst)
+            };
+            let inflight = || {
+                find_family(&registry.gather(), "http_client_requests_inflight").get_metric()[0]
+                    .get_gauge()
+                    .value()
+            };
+
+            // More than a stream window, left unread: it gets aborted
+            let big = cli
+                .execute(get_req(format!("https://{addr}/big")))
+                .await
+                .unwrap();
+            assert_eq!(big.version(), Version::HTTP_2);
+
+            // Read up to its end, which is left unread: it ends
+            let mut once = cli
+                .execute(get_req(format!("https://{addr}/once")))
+                .await
+                .unwrap()
+                .into_body();
+            let first = once.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(&first[..], b"a");
+
+            assert_eq!(outstanding(), 2);
+            assert_eq!(inflight(), 2.0);
+
+            wait_for(|| outstanding() == 0).await;
+            assert_eq!(inflight(), 0.0);
+
+            let (err, _) = read_body_err(big.into_body()).await;
+            assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+            assert!(to_bytes(once, usize::MAX).await.unwrap().is_empty());
         }
 
         #[test]
