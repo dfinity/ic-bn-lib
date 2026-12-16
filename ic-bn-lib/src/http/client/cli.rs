@@ -3,18 +3,29 @@ use std::time::Duration;
 use clap::Args;
 
 use crate::{
-    http::client::{ClientOptions, HTTP2_WINDOW_MAX, HTTP2_WINDOW_MIN, HttpVersion},
+    http::client::{
+        ClientOptions, HTTP2_CONNECTION_WINDOW_MIN, HTTP2_STREAM_WINDOW_MIN, HTTP2_WINDOW_MAX,
+        HttpVersion,
+    },
     parse_duration, parse_size,
 };
 
-/// Parses an HTTP/2 window size, which has to be within the protocol's limits
-fn parse_http2_window(s: &str) -> Result<u32, String> {
+/// Parses an HTTP/2 window size, which has to be between `min` and the protocol's maximum
+fn parse_http2_window(s: &str, min: u32) -> Result<u32, String> {
     let v = parse_size(s).map_err(|e| e.to_string())?;
 
     u32::try_from(v)
         .ok()
-        .filter(|v| (HTTP2_WINDOW_MIN..=HTTP2_WINDOW_MAX).contains(v))
-        .ok_or_else(|| format!("must be between {HTTP2_WINDOW_MIN} and {HTTP2_WINDOW_MAX} bytes"))
+        .filter(|v| (min..=HTTP2_WINDOW_MAX).contains(v))
+        .ok_or_else(|| format!("must be between {min} and {HTTP2_WINDOW_MAX} bytes"))
+}
+
+fn parse_http2_stream_window(s: &str) -> Result<u32, String> {
+    parse_http2_window(s, HTTP2_STREAM_WINDOW_MIN)
+}
+
+fn parse_http2_connection_window(s: &str) -> Result<u32, String> {
+    parse_http2_window(s, HTTP2_CONNECTION_WINDOW_MIN)
 }
 
 /// HTTP Client CLI
@@ -81,15 +92,16 @@ pub struct HttpClientCli {
     /// The windows are fixed: HTTP2 adaptive flow control isn't used, even though it tunes
     /// the windows to the link, because it keeps the connection's window as small as one response's,
     /// so that a single response that isn't read stalls all the others on the same connection.
-    #[clap(env, long, default_value = "1MiB", value_parser = parse_http2_window)]
+    /// At least 16KiB.
+    #[clap(env, long, default_value = "1MiB", value_parser = parse_http2_stream_window)]
     pub http_client_http2_stream_window: u32,
 
     /// HTTP2 receive window of each connection: how much received but unread data
     /// all the responses on a connection can hold together, so up to this much memory per connection.
     /// Should be several times the stream window: then a few responses that are read slowly
     /// or not at all can't stall the other responses on the same connection.
-    /// Raised to the stream window if lower.
-    #[clap(env, long, default_value = "16MiB", value_parser = parse_http2_window)]
+    /// At least 65535 bytes, HTTP2's initial connection window. Raised to the stream window if lower.
+    #[clap(env, long, default_value = "16MiB", value_parser = parse_http2_connection_window)]
     pub http_client_http2_connection_window: u32,
 
     /// How long the received data of an HTTP2 response can stay unread before the response is aborted.
@@ -300,9 +312,10 @@ mod test {
         assert!(parse(&["--http-client-pool-idle-max=lots"]).is_err());
         assert!(parse(&["--http-client-tcp-keepalive-retries=1.5"]).is_err());
 
-        // HTTP2 windows have to be within the protocol's limits
-        assert!(parse(&["--http-client-http2-stream-window=65534"]).is_err());
+        // HTTP2 windows have to be within their limits
+        assert!(parse(&["--http-client-http2-stream-window=16383"]).is_err());
         assert!(parse(&["--http-client-http2-stream-window=2GiB"]).is_err());
+        assert!(parse(&["--http-client-http2-connection-window=65534"]).is_err());
         assert!(parse(&["--http-client-http2-connection-window=5TiB"]).is_err());
         assert!(parse(&["--http-client-http2-connection-window=lots"]).is_err());
         let c = parse(&[
@@ -312,6 +325,16 @@ mod test {
         .unwrap();
         assert_eq!(c.http_client_http2_stream_window, 65_535);
         assert_eq!(c.http_client_http2_connection_window, 2_147_483_647);
+        // A stream's window can be smaller than the connection's initial window
+        let c = parse(&[
+            "--http-client-http2-stream-window=16384",
+            "--http-client-http2-connection-window=65535",
+        ])
+        .unwrap();
+        assert_eq!(c.http_client_http2_stream_window, 16_384);
+        assert_eq!(c.http_client_http2_connection_window, 65_535);
+        let c = parse(&["--http-client-http2-stream-window=32KiB"]).unwrap();
+        assert_eq!(c.http_client_http2_stream_window, 32 * 1024);
 
         // Unknown flags
         assert!(parse(&["--http-client-nope=1"]).is_err());

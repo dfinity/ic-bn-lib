@@ -37,8 +37,13 @@ pub enum HttpVersion {
     All,
 }
 
-/// Smallest HTTP/2 receive window that can be configured: the protocol's initial window
-pub(crate) const HTTP2_WINDOW_MIN: u32 = 65_535;
+/// Smallest HTTP/2 stream receive window that can be configured: one DATA frame of the
+/// protocol's default maximum size. The protocol allows smaller ones, down to zero, but they only
+/// split the server's DATA frames and need more window updates, and zero would stall every response.
+pub(crate) const HTTP2_STREAM_WINDOW_MIN: u32 = 16_384;
+/// Smallest HTTP/2 connection receive window: the protocol's initial connection window, which can
+/// only be raised
+pub(crate) const HTTP2_CONNECTION_WINDOW_MIN: u32 = 65_535;
 /// Largest HTTP/2 receive window that the protocol allows
 pub(crate) const HTTP2_WINDOW_MAX: u32 = (1 << 31) - 1;
 
@@ -62,11 +67,13 @@ pub struct ClientOptions {
     pub http2_keepalive_idle: bool,
     /// HTTP/2 receive window of each response stream, in bytes: how much of a response the server
     /// can send before it is read. Also limits one response to about this much per round trip.
+    /// At least 16 KiB.
     pub http2_stream_window: u32,
     /// HTTP/2 receive window of each connection, in bytes: how much received but unread data all the
     /// responses on a connection can hold together. Should be several times `http2_stream_window`,
     /// so that a few responses that aren't read can't stall the others on the same connection.
-    /// Raised to `http2_stream_window` if lower.
+    /// At least 65,535 bytes, the protocol's initial connection window, and raised to
+    /// `http2_stream_window` if lower.
     pub http2_connection_window: u32,
     /// How long the consumer of an HTTP/2 response can leave its received data unread before the
     /// response is aborted, which resets only its stream. `None` or zero disables it.
@@ -108,8 +115,8 @@ impl Default for ClientOptions {
 }
 
 impl ClientOptions {
-    /// Returns the HTTP/2 receive windows to use, as (stream, connection): within the protocol's
-    /// limits, and the connection's no smaller than a stream's.
+    /// Returns the HTTP/2 receive windows to use, as (stream, connection): within their limits,
+    /// and the connection's no smaller than a stream's.
     ///
     /// The windows are fixed rather than adaptive: adaptive flow control keeps the connection's
     /// window as small as a single stream's, so that one response that isn't read takes the whole
@@ -117,8 +124,10 @@ impl ClientOptions {
     pub(crate) fn http2_windows(&self) -> (u32, u32) {
         let stream = self
             .http2_stream_window
-            .clamp(HTTP2_WINDOW_MIN, HTTP2_WINDOW_MAX);
-        let connection = self.http2_connection_window.clamp(stream, HTTP2_WINDOW_MAX);
+            .clamp(HTTP2_STREAM_WINDOW_MIN, HTTP2_WINDOW_MAX);
+        let connection = self
+            .http2_connection_window
+            .clamp(stream.max(HTTP2_CONNECTION_WINDOW_MIN), HTTP2_WINDOW_MAX);
         (stream, connection)
     }
 }
@@ -310,15 +319,22 @@ mod test {
         assert_eq!(windows(100_000, 400_000), (100_000, 400_000));
         // The connection's window can't be smaller than a stream's
         assert_eq!(windows(400_000, 100_000), (400_000, 400_000));
-        // Both are kept within the protocol's limits, which `h2` would otherwise panic on
-        assert_eq!(windows(0, 0), (HTTP2_WINDOW_MIN, HTTP2_WINDOW_MIN));
+        // A stream's window can be smaller than the connection's initial window
+        assert_eq!(windows(32 * 1024, 256 * 1024), (32 * 1024, 256 * 1024));
+        assert_eq!(windows(32 * 1024, 32 * 1024), (32 * 1024, 65_535));
+        assert_eq!(windows(16 * 1024, 0), (16 * 1024, 65_535));
+        // Both are kept within their limits: `h2` would panic above the protocol's maximum
+        assert_eq!(
+            windows(0, 0),
+            (HTTP2_STREAM_WINDOW_MIN, HTTP2_CONNECTION_WINDOW_MIN)
+        );
         assert_eq!(
             windows(u32::MAX, u32::MAX),
             (HTTP2_WINDOW_MAX, HTTP2_WINDOW_MAX)
         );
         assert_eq!(
             windows(1024, u32::MAX),
-            (HTTP2_WINDOW_MIN, HTTP2_WINDOW_MAX)
+            (HTTP2_STREAM_WINDOW_MIN, HTTP2_WINDOW_MAX)
         );
     }
 

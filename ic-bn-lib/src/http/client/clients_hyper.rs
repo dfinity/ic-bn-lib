@@ -2684,6 +2684,26 @@ mod test {
             );
         }
 
+        /// A stream window smaller than the connection's initial window is used as configured
+        #[tokio::test]
+        async fn stream_window_can_be_smaller_than_the_initial_connection_window() {
+            let (addr, st) = spawn_flow_server().await;
+            let opts = ClientOptions {
+                http2_stream_window: 2 * CHUNK as u32,
+                ..h2_opts(None)
+            };
+            let cli: TestClient = HyperClient::new(opts, empty_resolver());
+
+            // The server sends no more of an unread response than the stream window
+            let unread = leave_big_unread(&cli, addr, &st).await;
+            let pulled = st.pulled.load(Ordering::SeqCst);
+            assert!(pulled < 65_535, "the server sent {pulled} bytes");
+
+            // And the whole body comes when it's read
+            let body = to_bytes(unread.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(body.len(), 2 * 1024 * 1024);
+        }
+
         #[tokio::test]
         async fn unread_body_timeout_aborts_only_the_unread_response() {
             let (addr, st) = spawn_flow_server().await;
