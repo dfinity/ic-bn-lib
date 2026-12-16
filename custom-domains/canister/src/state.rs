@@ -1655,16 +1655,16 @@ impl CanisterState {
                 //   it is an `Update` that the task replaces (see above)
                 // - there is a renewal task for the domain, unless it is a `Delete` (which only
                 //   the owner can be authorized for) of a renewal not yet taken that is near
-                //   expiry or backing off after a failure (if the `Delete` fails, the renewal is
-                //   restored with its retry state, see `replaced_renewal`)
+                //   expiry or backing off after a failure (see `renewal_backing_off`; if the
+                //   `Delete` fails, the renewal is restored with its retry state, see
+                //   `replaced_renewal`)
                 // - a renewal is due but not yet created, and the task is an `Issue`/`Update`
                 // Submissions must never replace or defer a renewal.
                 if (entry.task.is_some() && entry.task != Some(TaskKind::Renew) && !replaces_update)
                     || (entry.task == Some(TaskKind::Renew)
                         && (task.kind != TaskKind::Delete
                             || !(entry.is_nearing_expiration(now)
-                                || (entry.last_fail_time.is_some()
-                                    && !retry_allowed(&entry, now)))
+                                || renewal_backing_off(&entry, now))
                             || entry.taken_at.is_some()))
                     || (matches!(task.kind, TaskKind::Issue | TaskKind::Update)
                         && next_pending_task(&entry, now, self.dispatching.as_ref())
@@ -3044,6 +3044,18 @@ fn retries_exhausted(entry: &DomainEntry) -> bool {
             || (entry.not_after.is_none()
                 && (entry.rate_limit_failures_count >= MAX_TASK_FAILURES
                     || entry.order_failures_count >= MAX_ORDER_FAILURES)))
+}
+
+/// Whether the renewal task of `entry` failed and can't be attempted again yet: its back-off
+/// lasts, or, for the renewal of an issued certificate, it waits for the retry time that the CA
+/// rate-limited its names until (see `deferred_until`). The order budget never holds such a
+/// renewal back (see `order_need`). A task that it holds back doesn't count, as the budget keeps
+/// a time for it (see `OrderBudget::hold_back`).
+fn renewal_backing_off(entry: &DomainEntry, now: UtcTimestamp) -> bool {
+    entry.last_fail_time.is_some()
+        && (!retry_allowed(entry, now)
+            || (order_need(entry) == OrderNeed::Renewal
+                && entry.deferred_until.is_some_and(|at| now < at)))
 }
 
 /// Whether a domain entry's failure history currently permits starting/retrying a task.
@@ -9259,6 +9271,79 @@ mod tests {
         state
             .try_add_task(input_task("victim.com", TaskKind::Delete), retry_at + 1)
             .unwrap();
+    }
+
+    /// A renewal whose names the CA rate-limited can't be attempted before the retry time it
+    /// said, so its owner's `Delete` may replace it until then, as during its back-off
+    #[test]
+    fn test_delete_replaces_renewal_waiting_for_rate_limit() {
+        let mut state = create_test_empty_state();
+        let day = 24 * 3600;
+        let not_before = 10 * day;
+        let not_after = not_before + 90 * day;
+        let renewal_at = renewal_needed_from(not_before, not_after);
+        let mut entry = DomainEntry::new(None, 0);
+        entry.not_before = Some(not_before);
+        entry.not_after = Some(not_after);
+        entry.canister_id = Some(Principal::from_slice(&[1]));
+        state.domains.insert("owner.com".to_string(), entry);
+        state
+            .certificates
+            .insert("owner.com".to_string(), CertificateEntry::default());
+
+        // The CA rate-limits the renewal's names for 34 hours, long before its certificate is
+        // near expiry
+        let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
+        assert_eq!(task.kind, TaskKind::Renew);
+        let retry_at = renewal_at + 34 * 3600;
+        let rate_limit = Some(RateLimit {
+            account_wide: false,
+            retry_at: Some(retry_at),
+        });
+        let rate_limited = TaskOutcome::Failure(TaskFailReason::RateLimited);
+        submit_order_result(
+            &mut state,
+            &task,
+            rate_limited,
+            Some(false),
+            rate_limit,
+            renewal_at,
+        );
+        let failed = state.domains.get(&"owner.com".to_string()).unwrap();
+        assert_eq!(failed.deferred_until, Some(retry_at));
+        assert!(!failed.is_nearing_expiration(retry_at));
+
+        // Its back-off is over, but it isn't attempted before the retry time: a `Delete`
+        // replaces it
+        let now = renewal_at + MAX_TASK_RETRY_DELAY.as_secs();
+        assert!(retry_allowed(&failed, now));
+        assert_eq!(state.fetch_next_task(now).unwrap(), None);
+        state
+            .try_add_task(input_task("owner.com", TaskKind::Delete), now)
+            .unwrap();
+
+        // If it fails, the renewal is restored, still waiting for the retry time
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.kind, TaskKind::Delete);
+        fail_task(
+            &mut state,
+            &task,
+            TaskFailReason::ValidationFailed("x".into()),
+            now,
+        );
+        let entry = state.domains.get(&"owner.com".to_string()).unwrap();
+        assert_eq!(entry.task, Some(TaskKind::Renew));
+        assert_eq!(entry.deferred_until, Some(retry_at));
+        assert_eq!(state.fetch_next_task(retry_at - 1).unwrap(), None);
+
+        // Once it may be attempted, a `Delete` can't take its turn
+        assert!(matches!(
+            state.try_add_task(input_task("owner.com", TaskKind::Delete), retry_at),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+        let task = state.fetch_next_task(retry_at).unwrap().unwrap();
+        assert_eq!(task.kind, TaskKind::Renew);
+        assert_eq!(state.domains.tasks().deferred, 0);
     }
 
     #[test]
