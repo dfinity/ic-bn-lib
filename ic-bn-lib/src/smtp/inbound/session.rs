@@ -752,6 +752,7 @@ impl<S: AsyncReadWrite> Session<S> {
     /// respects the session TTL.
     async fn run_dkim_verification(&self, body: Bytes) -> Result<Vec<DkimResult>, &'static str> {
         let permits = self.cfg.verify_dkim_permits.clone();
+        let queue = self.cfg.verify_dkim_queue.clone();
         let authenticator = self.cfg.authenticator.clone();
         let network = dkim::network_key(self.remote_ip);
         let limits = dkim::LookupLimits {
@@ -775,7 +776,7 @@ impl<S: AsyncReadWrite> Session<S> {
             .unwrap_or_else(|| now + Duration::from_secs(86400));
 
         timeout_at(deadline, async move {
-            let lookups = run_with_permit(&permits, {
+            let lookups = run_with_permit(&permits, &queue, {
                 let body = body.clone();
                 move || dkim::lookups(&body)
             })
@@ -790,7 +791,7 @@ impl<S: AsyncReadWrite> Session<S> {
 
             let records = dkim::prefetch(&authenticator, lookups, &limits, lookups_deadline).await;
 
-            run_with_permit(&permits, move || {
+            run_with_permit(&permits, &queue, move || {
                 dkim::verify(&authenticator, &body, &records)
             })
             .await?
@@ -934,8 +935,15 @@ impl<S: AsyncReadWrite> Session<S> {
 /// its permit is released right away, and so is `f` with what it holds (e.g.
 /// the message), and the work is skipped. So the permits also bound the
 /// messages that wait for a blocking thread.
+///
+/// What's left of such work, an empty task, stays queued until a blocking thread
+/// takes it. Each piece of work handed to the blocking threads holds a slot of
+/// `queue` until a thread takes it, so that those slots bound the tasks queued
+/// while the threads are all busy: without one, work waits for it (within the
+/// caller's deadline) instead of being queued.
 async fn run_with_permit<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
     permits: &Arc<Semaphore>,
+    queue: &Arc<Semaphore>,
     f: F,
 ) -> Result<T, &'static str> {
     // The work takes the permit & itself when it starts, the guard when nobody waits anymore
@@ -948,7 +956,14 @@ async fn run_with_permit<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
         f,
     )))));
     let slot = unstarted.0.clone();
+    let queued = queue
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "verifier is shut down")?;
     let res = tokio::task::spawn_blocking(move || {
+        // Taken by a thread: released whether the work runs or not
+        drop(queued);
         let (_permit, f) = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         Some(f())
     })
@@ -2439,7 +2454,8 @@ mod test {
 
     /// Work that waits for a blocking thread, which other work holds, gives its
     /// permit back, and drops what it holds, as soon as nobody waits for it
-    /// anymore, and doesn't run then
+    /// anymore, and doesn't run then. What's left of it keeps its queue slot until
+    /// a thread takes it, so the slots bound the tasks queued meanwhile.
     #[test]
     fn run_with_permit_releases_the_permit_of_work_not_started() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2453,36 +2469,45 @@ mod test {
             let (release, held) = std::sync::mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || held.recv());
 
-            let permits = Arc::new(Semaphore::new(1));
+            let (permits, queue) = (Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(2)));
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let message = Arc::new(Bytes::from_static(b"message"));
-            let res = run_with_permit(&permits, {
+            let work = || {
                 let (ran, message) = (ran.clone(), message.clone());
                 move || {
                     ran.store(true, std::sync::atomic::Ordering::SeqCst);
                     drop(message);
                 }
-            })
-            .timeout(Duration::from_millis(50))
-            .await;
-            assert!(res.is_err(), "{res:?}");
+            };
 
-            // The permit is free while the blocking thread is still held, and so
-            // is what the work held
-            assert_eq!(permits.available_permits(), 1);
-            assert_eq!(Arc::strong_count(&message), 1);
+            for queued in 1..=3 {
+                let res = run_with_permit(&permits, &queue, work())
+                    .timeout(Duration::from_millis(50))
+                    .await;
+                assert!(res.is_err(), "{res:?}");
 
-            // And the work doesn't run once the thread is free
+                // The permit is free while the blocking thread is still held, and
+                // so is what the work held
+                assert_eq!(permits.available_permits(), 1);
+                assert_eq!(Arc::strong_count(&message), 1);
+
+                // The task left keeps its queue slot: the third one isn't queued
+                assert_eq!(queue.available_permits(), 2 - queued.min(2));
+            }
+
+            // And the work doesn't run once the thread is free, which frees the slots
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
             tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
             assert_eq!(permits.available_permits(), 1);
+            assert_eq!(queue.available_permits(), 2);
 
-            // Work that runs gives its result, and its permit back after it
-            let res = run_with_permit(&permits, || 42).await;
+            // Work that runs gives its result, and its permit and slot back
+            let res = run_with_permit(&permits, &queue, || 42).await;
             assert_eq!(res, Ok(42));
             assert_eq!(permits.available_permits(), 1);
+            assert_eq!(queue.available_permits(), 2);
         });
     }
 }

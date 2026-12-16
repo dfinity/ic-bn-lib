@@ -200,6 +200,12 @@ pub struct SessionConfig {
     /// hashing, public-key operations) run at once by all sessions sharing this
     /// config. The DNS lookups are made without a permit.
     verify_dkim_permits: Arc<Semaphore>,
+    /// Limits how many of the steps of that work are handed to blocking threads
+    /// and not yet taken by one: twice as many as `verify_dkim_permits`. A step
+    /// that nobody waits for anymore gives its permit back right away, but stays
+    /// queued until a thread takes it (and skips it), so these bound the queue
+    /// while the blocking threads are all busy.
+    verify_dkim_queue: Arc<Semaphore>,
     /// Limits on how many DKIM lookups are in flight at once: by all sessions sharing
     /// this config (and how many of those slow ones and those of each IPv6 /32 may
     /// hold), by those of each network (IPv4 /24 or IPv6 /48) and by those of
@@ -233,6 +239,7 @@ impl SessionConfig {
         let greeting = Bytes::from(format!("220 {hostname} ESMTP IC SMTP Gateway\r\n"));
         let helo = Bytes::from(format!("250 {hostname} you had me at HELO\r\n"));
         let (ehlo, ehlo_tls) = Self::generate_ehlo(hostname, max_message_size);
+        let verify_dkim_concurrency = std::thread::available_parallelism().map_or(4, |x| x.get());
 
         Self {
             hostname: hostname.into(),
@@ -263,9 +270,8 @@ impl SessionConfig {
             verify_dkim_max_signature_size: 8 * 1024,
             verify_dkim_timeout: Duration::from_secs(30),
             verify_dkim_lookup_timeout: None,
-            verify_dkim_permits: Arc::new(Semaphore::new(
-                std::thread::available_parallelism().map_or(4, |x| x.get()),
-            )),
+            verify_dkim_permits: Arc::new(Semaphore::new(verify_dkim_concurrency)),
+            verify_dkim_queue: Arc::new(Semaphore::new(2 * verify_dkim_concurrency)),
             verify_dkim_lookups: Arc::new(
                 LookupSlots::new(256).with_max_per_prefix(default_prefix_lookups(
                     256,
@@ -297,7 +303,9 @@ impl SessionConfig {
     /// all sessions sharing this config. It runs on blocking threads, by default as
     /// many as there are CPUs.
     pub fn set_verify_dkim_concurrency(&mut self, n: usize) {
-        self.verify_dkim_permits = Arc::new(Semaphore::new(n.max(1)));
+        let n = n.max(1);
+        self.verify_dkim_permits = Arc::new(Semaphore::new(n));
+        self.verify_dkim_queue = Arc::new(Semaphore::new(2 * n));
     }
 
     /// Sets how many DKIM lookups may be in flight at once: by all sessions sharing
