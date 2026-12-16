@@ -234,8 +234,8 @@ impl Worker {
         let canister_id = task.canister_id;
         // The renewal of a certificate, for the same names, which Let's Encrypt doesn't count
         // as a new order. Also without the certificate, which the canister may leave out (e.g.
-        // one too large to send): it counts every `Renew` as a renewal, as it only creates them
-        // for domains that have a certificate.
+        // one too large to send): it counts every `Renew` as a renewal, as it only creates or
+        // accepts them for domains that have a certificate.
         let renewal = task.kind == TaskKind::Renew;
 
         info!("Task execution started");

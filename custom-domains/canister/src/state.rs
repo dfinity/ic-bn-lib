@@ -1707,8 +1707,13 @@ impl CanisterState {
                     return Err(TryAddTaskError::CertificateAlreadyIssued(domain));
                 }
 
-                // Require an existing certificate for `Update` task
-                if task.kind == TaskKind::Update && entry.not_after.is_none() {
+                // Require an existing certificate for `Update` task, and for `Renew`: it orders
+                // the certificate's names again, which the workers take for a renewal (exempt
+                // from the CA's limits of new orders, see `order_need`). A registration that
+                // never got one is submitted again with `Issue`.
+                if matches!(task.kind, TaskKind::Update | TaskKind::Renew)
+                    && entry.not_after.is_none()
+                {
                     return Err(TryAddTaskError::MissingCertificateForUpdate(domain));
                 }
 
@@ -7860,6 +7865,63 @@ mod tests {
         let task = state.fetch_next_task(renewal_at).unwrap().unwrap();
         assert_eq!(task.kind, TaskKind::Renew);
         assert_eq!(task.domain, "due.com");
+    }
+
+    /// A `Renew` of a registration that never got a certificate (e.g. as its `Issue` was given up
+    /// on) is refused: the workers would take its order for a renewal. It's submitted again with
+    /// `Issue`. A `Renew` of a registered domain is accepted, also if its certificate isn't
+    /// stored (as one too large to send with the task may not be).
+    #[test]
+    fn test_explicit_renew_refused_without_issued_certificate() {
+        let mut state = create_test_empty_state();
+        state.order_budget = unlimited_order_budget();
+        let name = "x.example.com".to_string();
+        let mut now = 1_000_000;
+        state.try_add_task(issue_for(&name, &[1]), now).unwrap();
+        let renew = |state: &mut CanisterState, name: &str, now| {
+            state.try_add_task(input_task(name, TaskKind::Renew), now)
+        };
+        assert!(matches!(
+            renew(&mut state, &name, now),
+            Err(TryAddTaskError::AnotherTaskInProgress(_))
+        ));
+
+        // Its `Issue` is given up on after orders that the CA failed
+        for _ in 0..MAX_ORDER_FAILURES {
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            submit_order_result(
+                &mut state,
+                &task,
+                refused_by_the_ca(),
+                Some(true),
+                None,
+                now,
+            );
+            let entry = state.domains.get(&name).unwrap();
+            now = entry.last_fail_time.unwrap() + retry_delay(&entry);
+        }
+        let entry = state.domains.get(&name).unwrap();
+        assert_eq!((entry.task, entry.not_after), (None, None));
+        assert!(matches!(
+            renew(&mut state, &name, now),
+            Err(TryAddTaskError::MissingCertificateForUpdate(domain)) if domain == name
+        ));
+        assert_eq!(state.domains.get(&name).unwrap().task, None);
+        assert_eq!(state.fetch_next_task(now).unwrap(), None);
+        state.try_add_task(issue_for(&name, &[1]), now).unwrap();
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!((task.kind, task.domain), (TaskKind::Issue, name));
+
+        // A registered domain, without a stored certificate
+        insert_registered(&mut state, "registered.com", now + 100_000);
+        assert!(state.remove_certificate(&"registered.com".to_string()));
+        renew(&mut state, "registered.com", now).unwrap();
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.kind, TaskKind::Renew);
+        assert_eq!(
+            (task.domain.as_str(), task.enc_cert),
+            ("registered.com", None)
+        );
     }
 
     #[test]
