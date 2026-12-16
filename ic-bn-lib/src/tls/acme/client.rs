@@ -808,11 +808,19 @@ impl Client {
         debug!("Order is finalized, polling for the certificate");
 
         // Retrieve the certificate.
-        // It polls until the order is Valid, Invalid or times out.
-        let cert = order
-            .poll_certificate(&retry_policy)
-            .await
-            .map_err(Error::UnableToGetCertificate)?;
+        // It polls until the order is Valid, Invalid or times out. An order that the CA made
+        // invalid without an error failed at the CA, as above (the ACME library only tells
+        // that its state is invalid then).
+        let cert = match order.poll_certificate(&retry_policy).await {
+            Ok(cert) => cert,
+            Err(_)
+                if order.state().status == OrderStatus::Invalid
+                    && order.state().error.is_none() =>
+            {
+                return Err(Error::UnexpectedOrderStatus(OrderStatus::Invalid));
+            }
+            Err(e) => return Err(Error::UnableToGetCertificate(e)),
+        };
 
         Ok(AcmeCert {
             cert: cert.as_bytes().to_vec(),
@@ -925,6 +933,8 @@ pub(crate) mod test {
         /// Orders become invalid rather than ready, as Let's Encrypt makes them after a failed
         /// validation (without an error)
         invalid: bool,
+        /// Orders become invalid rather than valid once finalized, without an error
+        invalid_when_finalized: bool,
         /// Requests to finalize orders are answered with `badNonce`
         bad_nonce: bool,
         /// Requests to finalize orders
@@ -941,6 +951,7 @@ pub(crate) mod test {
                 finalized: AtomicBool::new(false),
                 rate_limit: None,
                 invalid: false,
+                invalid_when_finalized: false,
                 bad_nonce: false,
                 finalizations: Arc::new(AtomicUsize::new(0)),
             }
@@ -958,6 +969,11 @@ pub(crate) mod test {
 
         pub const fn with_invalid_orders(mut self) -> Self {
             self.invalid = true;
+            self
+        }
+
+        pub const fn with_orders_invalid_when_finalized(mut self) -> Self {
+            self.invalid_when_finalized = true;
             self
         }
 
@@ -1050,7 +1066,12 @@ pub(crate) mod test {
                         let n = n.parse().unwrap();
 
                         return if self.finalized.load(Ordering::SeqCst) {
-                            ok(self.order(n, "valid"))
+                            let status = if self.invalid_when_finalized {
+                                "invalid"
+                            } else {
+                                "valid"
+                            };
+                            ok(self.order(n, status))
                         } else if self.stall == Stall::OrderReady {
                             None
                         } else if self.invalid {
@@ -1324,8 +1345,9 @@ pub(crate) mod test {
     }
 
     /// An order that a failed validation made invalid failed at the CA, also if the CA doesn't
-    /// tell why (as Let's Encrypt doesn't), and isn't finalized. A request that the CA refused
-    /// for its nonce, after the ACME library's attempts, didn't fail the order.
+    /// tell why (as Let's Encrypt doesn't), and isn't finalized. So did one that the CA made
+    /// invalid without an error once finalized. A request that the CA refused for its nonce,
+    /// after the ACME library's attempts, didn't fail the order.
     #[tokio::test]
     async fn test_orders_failed_at_the_ca() {
         let stuck = Arc::new(Notify::new());
@@ -1341,6 +1363,18 @@ pub(crate) mod test {
         assert!(err.failed_at_ca(), "{err}");
         assert_eq!(err.order_created(), Some(true));
         assert_eq!(finalizations.load(Ordering::SeqCst), 0);
+
+        let ca = MockCa::new(Stall::Never, stuck.clone()).with_orders_invalid_when_finalized();
+        let finalizations = ca.finalizations();
+        let cli = mock_client(ca, tm(), |b| b).await;
+        let err = cli.issue(names(), None).await.err().unwrap();
+        assert!(
+            matches!(err, Error::UnexpectedOrderStatus(OrderStatus::Invalid)),
+            "{err}"
+        );
+        assert!(err.failed_at_ca(), "{err}");
+        assert_eq!(err.order_created(), Some(true));
+        assert_eq!(finalizations.load(Ordering::SeqCst), 1);
 
         let ca = MockCa::new(Stall::Never, stuck.clone()).with_bad_nonces();
         let finalizations = ca.finalizations();
