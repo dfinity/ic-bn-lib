@@ -8106,7 +8106,8 @@ mod tests {
 
     /// An abort is the load of its delivery while it's made, even once the
     /// delivery is over: aborts of a network's deliveries that run into the call
-    /// timeout get only that network refused. Another's aborts are still sent.
+    /// timeout get only that network refused. Its aborts aren't sent anymore,
+    /// another's still are.
     #[tokio::test(start_paused = true)]
     async fn test_aborts_are_the_load_of_their_deliveries() {
         let cfg = IcSmtpUploadConfig {
@@ -8129,6 +8130,13 @@ mod tests {
         let stalled = &agent.stalled_canisters;
         assert!(stalled.refuses(canister_id, Some(network_key(CLIENT))));
         assert!(!stalled.refuses(canister_id, None));
+
+        // The network's aborts aren't sent anymore, whichever of its clients made
+        // the delivery
+        spawn_abort(&agent, canister_id, CLIENT);
+        spawn_abort(&agent, canister_id, client_key("1.1.1.2".parse().unwrap()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
 
         spawn_abort(&agent, canister_id, client_key("2.2.2.2".parse().unwrap()));
         tokio::time::sleep(Duration::from_millis(100)).await;

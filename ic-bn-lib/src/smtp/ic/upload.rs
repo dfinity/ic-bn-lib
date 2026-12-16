@@ -43,12 +43,14 @@ pub struct IcSmtpUploadConfig {
     /// Concurrency is derived from this.
     pub max_inflight_bytes: usize,
     /// Max chunk uploads (and aborts) in flight across every session and
-    /// destination, and as many single-shot requests besides. When they're all
-    /// taken, the next one that frees up goes to a call of the network (see
-    /// `network_concurrency`) holding the fewest, not to the one waiting the longest.
-    /// Should be lower than the Agent's `max_concurrent_requests` (50 by
-    /// default) so that the capability and validate queries
-    /// aren't queued due to chunk uploads.
+    /// destination, and as many single-shot requests besides: up to twice this
+    /// many delivery calls in all. When they're all taken, the next one that
+    /// frees up goes to a call of the network (see `network_concurrency`) holding
+    /// the fewest, not to the one waiting the longest.
+    /// The commit and status calls of chunked uploads and the recipient lookups'
+    /// queries aren't counted here, and go through the same Agent: if its
+    /// `max_concurrent_requests` (50 by default) isn't well above twice this,
+    /// they're queued behind the delivery calls.
     pub global_concurrency: usize,
     /// Max chunk uploads in flight to one destination canister, across every
     /// session, and as many single-shot requests besides, whatever their size.

@@ -182,10 +182,12 @@ pub struct SmtpServerCli {
     pub smtp_server_ic_max_inflight_bytes: u64,
 
     /// Ceiling on chunk uploads in flight across all sessions and destinations.
-    /// Must be lower than the IC Agent's own concurrency limit. Also how many
-    /// single-call deliveries may be in flight, whatever their size. When they're
-    /// all taken, the next free one goes to a call of the network (see below)
-    /// that has the fewest.
+    /// Also how many single-call deliveries may be in flight besides, whatever
+    /// their size: up to twice this many delivery calls in all. When they're all
+    /// taken, the next free one goes to a call of the network (see below) that
+    /// has the fewest. If the IC Agent has a concurrency limit of its own, it
+    /// should be well above twice this: commit & status calls and recipient
+    /// lookups go through it too, and would be queued behind the deliveries.
     #[clap(env, long, default_value = "16")]
     pub smtp_server_ic_upload_global_concurrency: usize,
 
