@@ -2035,15 +2035,21 @@ impl CanisterState {
             // The CA rate-limited the whole account, which the task isn't to blame for: no task
             // that would create such an order is dispatched until the CA allows it (see
             // `OrderBudget::pause`), and the task waits for its turn as if it wasn't dispatched.
-            // A registration whose names the CA rate-limited before waits for the end of the
-            // pause as for a retry time of its names, which keeps it until then (see
-            // `registration_expires_at`): its dispatch ended the window it was kept for.
+            // A registration whose names the CA rate-limited when it was last tried waits for
+            // the end of the pause as for a retry time of its names, which keeps it until then
+            // (see `registration_expires_at`): its dispatch ended the window it was kept for.
+            // The answer becomes the task's last failure, unless the CA rate-limited its names
+            // before: then it keeps its last failure, which is that rate limit if it's still
+            // current, so that one followed by another failure isn't taken for a current one
+            // (see `rate_limited_names`), now or after further rate limits of the account.
             TaskOutcome::Failure(failure) if let Some(retry_at) = account_rate_limit => {
                 let until = self.order_budget.pause(need, retry_at, now);
-                entry.last_failure_reason = Some(failure);
                 entry.taken_at = None;
                 if entry.not_after.is_none() && rate_limited_names(&entry) {
                     entry.deferred_until = Some(until);
+                }
+                if entry.rate_limit_failures_count == 0 {
+                    entry.last_failure_reason = Some(failure);
                 }
             }
 
@@ -2836,7 +2842,8 @@ fn registration_expires_if_held_back(
 
 /// Whether the CA rate-limited the names of the task of `entry` when it was last tried, so that
 /// its `deferred_until` (if set) is the retry time that the CA said. Also if the task's registrant
-/// had no budget left when it was tried again then (see `held_back_by_budget`).
+/// had no budget left when it was tried again then (see `held_back_by_budget`), or the CA
+/// rate-limited the whole account then (which keeps its last failure, see `submit_task_result`).
 fn rate_limited_names(entry: &DomainEntry) -> bool {
     entry.task.is_some()
         && entry.last_failure_reason == Some(TaskFailReason::RateLimited)
@@ -7015,6 +7022,84 @@ mod tests {
             submit_order_result(&mut state, &task, outcome, Some(true), None, pause_end);
             assert!(state.domains.get(&name).unwrap().not_after.is_some());
             assert_eq!(state.domains.tasks().deferred, 0);
+        }
+    }
+
+    /// Rate limits of the whole account keep a registration whose names the CA rate-limited
+    /// until each pause ends, but not after a failure of another kind came since, which ended
+    /// the window it was kept for: then it expires as it would, however many follow
+    #[test]
+    fn test_account_rate_limits_keep_no_retries_that_failed_otherwise() {
+        let day = UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        let start = 1_000_000;
+        let rate_limited = || TaskOutcome::Failure(TaskFailReason::RateLimited);
+        let validation_failed = TaskFailReason::ValidationFailed("no CNAME".into());
+        let name = "x.example.com".to_string();
+        let account_rate_limit = |retry_at| {
+            Some(RateLimit {
+                account_wide: true,
+                retry_at: Some(retry_at),
+            })
+        };
+        // Its attempts that get them, and the ends of the pauses: the last one shortly before
+        // the registration expires, until after
+        let early = (start + 2 * 3600, start + 3 * 3600);
+        let late = (start + day - 600, start + day + 2 * 3600);
+
+        for scan in [false, true] {
+            for failed_otherwise in [false, true] {
+                for pauses in [vec![late], vec![early, late]] {
+                    let case = format!("{scan} {failed_otherwise} {}", pauses.len());
+                    let mut state = create_test_empty_state();
+                    state.try_add_task(issue_for(&name, &[1]), start).unwrap();
+
+                    // A rate limit of its names for an hour, and maybe a failure of another kind
+                    let task = fetch(&mut state, start, scan).unwrap();
+                    let limit = names_rate_limit(start + 3600);
+                    submit_order_result(&mut state, &task, rate_limited(), None, limit, start);
+                    if failed_otherwise {
+                        let task = fetch(&mut state, start + 3600, scan).unwrap();
+                        let failure = TaskOutcome::Failure(validation_failed.clone());
+                        submit_order_result(&mut state, &task, failure, None, None, start + 3600);
+                    }
+
+                    // Then rate limits of the account
+                    for (at, pause_end) in pauses {
+                        let task = fetch(&mut state, at, scan).unwrap();
+                        assert_eq!(task.domain, name, "{case}");
+                        let limit = account_rate_limit(pause_end);
+                        submit_order_result(&mut state, &task, rate_limited(), None, limit, at);
+                    }
+                    let entry = state.domains.get(&name).unwrap();
+                    let (last_failure, expires_at) = match failed_otherwise {
+                        true => (validation_failed.clone(), start + day),
+                        false => (
+                            TaskFailReason::RateLimited,
+                            late.1 + RATE_LIMITED_RETRY_WINDOW.as_secs(),
+                        ),
+                    };
+                    assert_eq!(entry.last_failure_reason, Some(last_failure), "{case}");
+                    assert_eq!(registration_expires_at(&entry), expires_at, "{case}");
+
+                    if failed_otherwise {
+                        // Removed once it expires
+                        state.cleanup_stale_domains(expires_at - 1, None);
+                        assert!(state.domains.contains_key(&name), "{case}");
+                        state.cleanup_stale_domains(expires_at, None);
+                        assert!(!state.domains.contains_key(&name), "{case}");
+                    } else {
+                        // Kept until the last pause ends, and tried again then
+                        state.cleanup_stale_domains(late.1 - 1, None);
+                        assert!(state.domains.contains_key(&name), "{case}");
+                        assert_eq!(fetch(&mut state, late.1 - 1, scan), None, "{case}");
+                        let task = fetch(&mut state, late.1, scan).unwrap();
+                        let outcome = issued(late.1);
+                        submit_order_result(&mut state, &task, outcome, Some(true), None, late.1);
+                        assert!(state.domains.get(&name).unwrap().not_after.is_some());
+                    }
+                    assert_eq!(state.domains.tasks().deferred, 0);
+                }
+            }
         }
     }
 
