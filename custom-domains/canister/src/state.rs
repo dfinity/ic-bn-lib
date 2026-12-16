@@ -1046,10 +1046,14 @@ impl CanisterState {
             let domain = domain.to_string();
 
             // The index mirrors `next_pending_task` (see `schedule_of`), so this only guards
-            // against a discrepancy: the entry is evaluated again later
+            // against a discrepancy: the entry is evaluated again later. An entry without a
+            // stored task is one too, even when `next_pending_task` finds none either: the index
+            // holds tasks only of entries with one (`create_renewal` stores a renewal before it's
+            // dispatched).
             let entry = self.domains.get(&domain);
             let Some(mut domain_entry) = entry.filter(|entry| {
-                next_pending_task(entry, now, self.dispatching.as_ref()) == entry.task
+                entry.task.is_some()
+                    && next_pending_task(entry, now, self.dispatching.as_ref()) == entry.task
             }) else {
                 #[cfg(target_family = "wasm")]
                 ic_cdk::println!("the task index disagrees with the entry of {domain}");
@@ -5320,6 +5324,32 @@ mod tests {
             assert!(state.fetch_next_task(at).unwrap().is_none());
         }
         assert_eq!(state.domains.tasks().deferred, 1);
+    }
+
+    /// A waiting task in the index whose entry has none stored (and no renewal due, so that
+    /// `next_pending_task` finds none either) is deferred like any other discrepancy, and the
+    /// next task is dispatched
+    #[test]
+    fn test_indexed_task_of_an_entry_without_one_is_deferred() {
+        let mut state = create_test_empty_state();
+        let now = 1000;
+        let stored = DomainEntry::new(None, now - 10);
+        state.domains.insert("a.com".to_string(), stored.clone());
+        // The index holds an older task for it, as on a discrepancy, so it's first in line
+        let indexed = DomainEntry {
+            task_created_at: Some(now - 10),
+            ..DomainEntry::new(Some(TaskKind::Issue), now - 10)
+        };
+        state
+            .domains
+            .tasks_mut()
+            .add("a.com", schedule_of(&indexed));
+        state.try_add_task(issue_for("b.com", b"b"), now).unwrap();
+
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "b.com");
+        assert_eq!(state.domains.tasks().deferred, 1);
+        assert_eq!(state.domains.get(&"a.com".to_string()), Some(stored));
     }
 
     /// Renewals due that `fetch_next_task` finds once it ran out of instructions to create them
