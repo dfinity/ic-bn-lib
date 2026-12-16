@@ -172,6 +172,18 @@ mod test {
         )
     }
 
+    /// An error of the ACME library with a problem document of `kind` (RFC 8555, section 6.7)
+    fn problem_of(kind: &str, status: Option<u16>, detail: &str) -> AcmeError {
+        AcmeError::Api(
+            serde_json::from_value(serde_json::json!({
+                "type": format!("urn:ietf:params:acme:error:{kind}"),
+                "detail": detail,
+                "status": status,
+            }))
+            .unwrap(),
+        )
+    }
+
     /// As Let's Encrypt words them (see `ratelimits/limiter.go` of Boulder)
     const NEW_ORDERS_PER_ACCOUNT: &str = "too many new orders (300) from this account in the last 3h0m0s, retry after 2025-01-02 03:04:05 UTC: see https://letsencrypt.org/docs/rate-limits/#new-orders-per-account";
     const CERTIFICATES_PER_DOMAIN: &str = "too many certificates (50) already issued for \"example.com\" in the last 168h0m0s, retry after 2024-02-29 23:59:59 UTC: see https://letsencrypt.org/docs/rate-limits/#new-certificates-per-registered-domain";
@@ -262,8 +274,9 @@ mod test {
         assert_eq!(err.order_created(), Some(true));
     }
 
-    /// Only an answer of the CA fails an order that the issuance created: not failures of steps
-    /// on our side, nor uncertain outcomes
+    /// Only an answer of the CA that refuses the order's names or fails their validation fails
+    /// an order that the issuance created: not failures of steps on our side, nor uncertain
+    /// outcomes, nor problems with a request
     #[test]
     fn test_orders_failed_at_the_ca() {
         // Steps on our side
@@ -309,11 +322,52 @@ mod test {
             assert!(err.rate_limit().is_some(), "{err}");
         }
 
-        // Answers of the CA
+        // Problems with a request rather than the order (e.g. a nonce that the ACME library got
+        // refused three times, or an order finalized before it's ready), errors of the CA, our
+        // CSR, or problems of unknown types
+        let without_type = || {
+            AcmeError::Api(
+                serde_json::from_value(serde_json::json!({ "status": 403, "detail": "no" }))
+                    .unwrap(),
+            )
+        };
         for err in [
-            Error::OrderUnableToReachReadyStatus(problem(403, "CAA record forbids issuance")),
-            Error::UnableToFinalizeOrder(problem(400, "bad CSR")),
-            Error::UnableToSetChallengeReady(problem(404, "no such challenge")),
+            Error::UnableToSetChallengeReady(problem_of("badNonce", Some(400), "bad nonce")),
+            Error::OrderUnableToReachReadyStatus(problem_of("badNonce", Some(400), "bad nonce")),
+            Error::UnableToFinalizeOrder(problem_of("badNonce", Some(400), "bad nonce")),
+            Error::UnableToGetCertificate(problem_of("badNonce", Some(400), "bad nonce")),
+            Error::UnableToGetAuthorizations(problem_of("malformed", Some(404), "expired")),
+            Error::UnableToSetChallengeReady(problem_of("malformed", Some(404), "no challenge")),
+            Error::UnableToFinalizeOrder(problem_of("orderNotReady", Some(403), "pending")),
+            Error::UnableToFinalizeOrder(problem_of("badCSR", Some(400), "bad CSR")),
+            Error::UnableToGetCertificate(problem_of("serverInternal", Some(500), "failed")),
+            Error::UnableToFinalizeOrder(problem_of("conflict", Some(409), "unknown")),
+            Error::UnableToFinalizeOrder(without_type()),
+        ] {
+            assert!(!err.failed_at_ca(), "{err}");
+            assert_eq!(err.order_created(), Some(true), "{err}");
+        }
+
+        // Answers of the CA that refuse the names or fail their validation: in the order or a
+        // challenge (with or without a status), or to a later request (e.g. CAA records checked
+        // again at finalization), and order or authorization statuses
+        for err in [
+            Error::OrderUnableToReachReadyStatus(problem_of(
+                "caa",
+                Some(403),
+                "CAA record forbids issuance",
+            )),
+            Error::OrderUnableToReachReadyStatus(problem_of(
+                "unauthorized",
+                Some(403),
+                "Incorrect TXT record",
+            )),
+            Error::UnableToSetChallengeReady(problem_of("dns", None, "SERVFAIL")),
+            Error::UnableToSetChallengeReady(problem_of("connection", Some(400), "timeout")),
+            Error::UnableToFinalizeOrder(problem_of("caa", Some(403), "CAA forbids issuance")),
+            Error::UnableToFinalizeOrder(problem_of("rejectedIdentifier", Some(400), "blocked")),
+            Error::UnableToGetCertificate(problem_of("unauthorized", Some(403), "policy")),
+            Error::UnableToGetAuthorizations(problem_of("unsupportedIdentifier", None, "ip")),
             Error::UnexpectedAuthorizationStatus(AuthorizationStatus::Invalid),
             Error::UnexpectedOrderStatus(OrderStatus::Invalid),
         ] {
@@ -324,6 +378,7 @@ mod test {
         // No order was created, or it's unknown whether one was
         for err in [
             Error::UnableToCreateOrder(problem(400, "rejected identifier")),
+            Error::UnableToCreateOrder(problem_of("rejectedIdentifier", Some(400), "blocked")),
             Error::UnableToCreateOrder(problem(503, "service unavailable")),
             Error::Generic(anyhow::anyhow!("issuance timed out")),
         ] {
@@ -466,34 +521,53 @@ impl Error {
     }
 
     /// Whether the CA failed the order that the issuance created (see [`Self::order_created`]):
-    /// it answered a later request with a problem of status 4xx, or the order or an
-    /// authorization of it had a status that the issuance couldn't go on from. Not if a step
-    /// on our side failed: setting, verifying or unsetting the challenge tokens (e.g. at the
-    /// DNS provider, which the CA had nothing to do with), or generating the key or the CSR.
-    /// Nor if the outcome is uncertain: a request failed without an answer, with one that can't
-    /// be read, with an error of the CA (5xx) or a problem without a status, or polling the
-    /// order timed out. Nor if the CA rate-limited a later request (429, see
-    /// [`Self::rate_limit`]), which leaves the order as it was.
-    pub const fn failed_at_ca(&self) -> bool {
+    /// the order or an authorization of it had a status that the issuance couldn't go on from
+    /// (e.g. an order made `invalid` by a failed validation), or the CA refused the order's
+    /// names or failed their validation with a problem (see `ORDER_FAILURES`), whether in the
+    /// order or a challenge or in answer to a later request. Not if a step on our side failed:
+    /// setting, verifying or unsetting the challenge tokens (e.g. at the DNS provider, which the
+    /// CA had nothing to do with), or generating the key or the CSR. Nor if the outcome is
+    /// uncertain: a request failed without an answer or with one that can't be read, polling
+    /// the order timed out, or the CA answered with a problem about the request rather than the
+    /// order, e.g. `badNonce` (after the ACME library's three attempts), `malformed` or
+    /// `orderNotReady`, an error of its own (`serverInternal`), a rate limit (see
+    /// [`Self::rate_limit`]), or one without a type: these leave the order as it was, or tell
+    /// nothing of it.
+    pub fn failed_at_ca(&self) -> bool {
         match self {
-            Self::UnableToGetAuthorizations(err)
-            | Self::UnableToSetChallengeReady(err)
-            | Self::UnableToFinalizeOrder(err)
-            | Self::UnableToGetCertificate(err)
-            | Self::OrderUnableToReachReadyStatus(err) => matches!(
-                err,
-                AcmeError::Api(Problem {
-                    status: Some(400..=428 | 430..=499),
-                    ..
-                })
-            ),
             Self::UnexpectedAuthorizationStatus(_)
             | Self::UnexpectedOrderStatus(_)
             | Self::NoChallengeFound(_)
             | Self::UnsupportedIdentifierType(_) => true,
-            _ => false,
+            // No order was created, or it's unknown whether one was
+            Self::UnableToCreateOrder(_) => false,
+            _ => self.problem().is_some_and(fails_order),
         }
     }
+}
+
+/// The types of the problems (RFC 8555, section 6.7) with which the CA refuses to issue for the
+/// names of an order, or fails their validation (e.g. Let's Encrypt's `unauthorized` for a wrong
+/// DNS-01 record, `dns` if their DNS servers fail, or `caa`): the order can't be completed. The
+/// others are about the request, the CA itself, its limits, or our CSR.
+const ORDER_FAILURES: [&str; 8] = [
+    "caa",
+    "connection",
+    "dns",
+    "incorrectResponse",
+    "rejectedIdentifier",
+    "tls",
+    "unauthorized",
+    "unsupportedIdentifier",
+];
+
+/// Whether the CA failed an order with `problem` (see `ORDER_FAILURES`)
+fn fails_order(problem: &Problem) -> bool {
+    problem
+        .r#type
+        .as_deref()
+        .and_then(|kind| kind.strip_prefix("urn:ietf:params:acme:error:"))
+        .is_some_and(|kind| ORDER_FAILURES.contains(&kind))
 }
 
 /// Whether the detail of a rate limit problem of Let's Encrypt names a limit of the whole

@@ -769,11 +769,15 @@ impl Client {
 
         let retry_policy = RetryPolicy::new().timeout(self.opts.order_timeout);
 
-        // Wait until the order reaches Ready state or becomes invalid
-        order
+        // Wait until the order reaches Ready state or becomes invalid. Not all CAs tell why it
+        // did: Let's Encrypt makes it invalid without an error when an authorization fails.
+        let status = order
             .poll_ready(&retry_policy)
             .await
             .map_err(Error::OrderUnableToReachReadyStatus)?;
+        if status != OrderStatus::Ready {
+            return Err(Error::UnexpectedOrderStatus(status));
+        }
 
         debug!("Order reached Ready state, creating CSR");
 
@@ -918,6 +922,13 @@ pub(crate) mod test {
         finalized: AtomicBool,
         /// The detail of the rate limit to answer requests for new orders with, if any
         rate_limit: Option<String>,
+        /// Orders become invalid rather than ready, as Let's Encrypt makes them after a failed
+        /// validation (without an error)
+        invalid: bool,
+        /// Requests to finalize orders are answered with `badNonce`
+        bad_nonce: bool,
+        /// Requests to finalize orders
+        finalizations: Arc<AtomicUsize>,
     }
 
     impl MockCa {
@@ -929,6 +940,9 @@ pub(crate) mod test {
                 orders: Arc::new(AtomicUsize::new(0)),
                 finalized: AtomicBool::new(false),
                 rate_limit: None,
+                invalid: false,
+                bad_nonce: false,
+                finalizations: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -942,9 +956,38 @@ pub(crate) mod test {
             self
         }
 
+        pub const fn with_invalid_orders(mut self) -> Self {
+            self.invalid = true;
+            self
+        }
+
+        pub const fn with_bad_nonces(mut self) -> Self {
+            self.bad_nonce = true;
+            self
+        }
+
         /// The number of requests for new orders it got
         pub fn orders(&self) -> Arc<AtomicUsize> {
             self.orders.clone()
+        }
+
+        /// The number of requests to finalize orders it got
+        pub fn finalizations(&self) -> Arc<AtomicUsize> {
+            self.finalizations.clone()
+        }
+
+        /// A problem document of `kind`, with the status of the answer
+        fn problem(
+            status: StatusCode,
+            kind: &str,
+            detail: &str,
+        ) -> (StatusCode, Option<String>, String) {
+            let body = json!({
+                "type": format!("urn:ietf:params:acme:error:{kind}"),
+                "detail": detail,
+                "status": status.as_u16(),
+            });
+            (status, None, body.to_string())
         }
 
         /// Order `n`, whose authorizations are numbered on from those of the previous ones
@@ -1010,6 +1053,8 @@ pub(crate) mod test {
                             ok(self.order(n, "valid"))
                         } else if self.stall == Stall::OrderReady {
                             None
+                        } else if self.invalid {
+                            ok(self.order(n, "invalid"))
                         } else {
                             ok(self.order(n, "ready"))
                         };
@@ -1017,6 +1062,22 @@ pub(crate) mod test {
 
                     if let Some(n) = path.strip_prefix("/finalize/") {
                         let n = n.parse().unwrap();
+                        self.finalizations.fetch_add(1, Ordering::SeqCst);
+                        // As Boulder answers
+                        if self.invalid {
+                            return Some(Self::problem(
+                                StatusCode::FORBIDDEN,
+                                "orderNotReady",
+                                "Order's status (\"invalid\") is not acceptable for finalization",
+                            ));
+                        }
+                        if self.bad_nonce {
+                            return Some(Self::problem(
+                                StatusCode::BAD_REQUEST,
+                                "badNonce",
+                                "JWS has an invalid anti-replay nonce",
+                            ));
+                        }
 
                         return (self.stall != Stall::Finalize).then(|| {
                             self.finalized.store(true, Ordering::SeqCst);
@@ -1260,6 +1321,35 @@ pub(crate) mod test {
                 None => assert_eq!(until, None, "{detail}"),
             }
         }
+    }
+
+    /// An order that a failed validation made invalid failed at the CA, also if the CA doesn't
+    /// tell why (as Let's Encrypt doesn't), and isn't finalized. A request that the CA refused
+    /// for its nonce, after the ACME library's attempts, didn't fail the order.
+    #[tokio::test]
+    async fn test_orders_failed_at_the_ca() {
+        let stuck = Arc::new(Notify::new());
+        let tm = || Arc::new(MockTokenManager::new(2, stuck.clone()));
+        let ca = MockCa::new(Stall::Never, stuck.clone()).with_invalid_orders();
+        let finalizations = ca.finalizations();
+        let cli = mock_client(ca, tm(), |b| b).await;
+        let err = cli.issue(names(), None).await.err().unwrap();
+        assert!(
+            matches!(err, Error::UnexpectedOrderStatus(OrderStatus::Invalid)),
+            "{err}"
+        );
+        assert!(err.failed_at_ca(), "{err}");
+        assert_eq!(err.order_created(), Some(true));
+        assert_eq!(finalizations.load(Ordering::SeqCst), 0);
+
+        let ca = MockCa::new(Stall::Never, stuck.clone()).with_bad_nonces();
+        let finalizations = ca.finalizations();
+        let cli = mock_client(ca, tm(), |b| b).await;
+        let err = cli.issue(names(), None).await.err().unwrap();
+        assert!(matches!(err, Error::UnableToFinalizeOrder(_)), "{err}");
+        assert!(!err.failed_at_ca(), "{err}");
+        assert_eq!(err.order_created(), Some(true));
+        assert_eq!(finalizations.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
