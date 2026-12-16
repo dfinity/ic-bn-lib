@@ -815,12 +815,14 @@ impl OrderBudget {
             }
         }
         // The account has no orders of new certificates left until the pause ends, when it has
-        // one
+        // one, and the next ones at its rate. That one isn't taken earlier, as none are
+        // dispatched (see `allowed`) or given back (see `give_back`) during the pause. Not
+        // backdated by an interval, which a very long one (up to `u64::MAX`) would clamp to 0.
         let end = self.new_orders_paused_until.max(self.orders_paused_until);
         if need != OrderNeed::None {
             self.account = Bucket {
-                tokens: 0,
-                refilled_at: end.saturating_sub(self.limits.account.interval),
+                tokens: 1,
+                refilled_at: end,
             };
         }
         match need {
@@ -1715,5 +1717,33 @@ mod tests {
         // A shorter one doesn't end a longer one
         budget.pause(OrderNeed::New, Some(now + 1), now);
         assert!(!budget.allowed(now + DEFAULT_ACCOUNT_PAUSE - 1)[OrderNeed::New as usize]);
+    }
+
+    /// When a pause ends, the account has an order of a new certificate whatever its interval,
+    /// also one longer than the time since the epoch, and the next one an interval later
+    #[test]
+    fn test_account_has_an_order_after_a_pause_whatever_its_interval() {
+        let now = 1_000_000;
+        let new = OrderNeed::New as usize;
+        for interval in [48, 86_400, 10 * now, u64::MAX] {
+            let limits = OrderLimits {
+                account: Rate { burst: 3, interval },
+                ..OrderLimits::default()
+            };
+            for need in [OrderNeed::New, OrderNeed::Renewal] {
+                let mut budget = OrderBudget::new(limits);
+                let until = budget.pause(need, Some(now + 600), now);
+                assert_eq!(until, now + 600);
+                assert!(!budget.allowed(until - 1)[new], "{interval} {need:?}");
+                assert!(budget.allowed(until)[new], "{interval} {need:?}");
+
+                budget.take(OrderNeed::New, None, until);
+                let next = until.saturating_add(interval);
+                assert!(!budget.allowed(next - 1)[new], "{interval} {need:?}");
+                if interval < u64::MAX {
+                    assert!(budget.allowed(next)[new], "{interval} {need:?}");
+                }
+            }
+        }
     }
 }
