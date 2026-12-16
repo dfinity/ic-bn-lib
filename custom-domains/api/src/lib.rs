@@ -103,7 +103,8 @@ pub struct InitArg {
 }
 
 /// The pace of some orders of certificates: at most `burst` at once, and one more every
-/// `interval_secs` seconds
+/// `interval_secs` seconds. Both must be positive: an init argument with a zero one fails the
+/// install or upgrade.
 #[derive(CandidType, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrderRate {
     pub burst: u32,

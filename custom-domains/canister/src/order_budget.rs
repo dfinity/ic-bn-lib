@@ -88,6 +88,7 @@ impl Default for OrderLimits {
 
 impl From<OrderRate> for Rate {
     fn from(rate: OrderRate) -> Self {
+        // Zeros are refused when set (see `check_order_limits`)
         Self {
             burst: rate.burst.max(1),
             interval: rate.interval_secs.max(1),
@@ -104,6 +105,24 @@ impl From<OrderLimitsArg> for OrderLimits {
             ..Self::default()
         }
     }
+}
+
+/// Checks the order limits of the init argument (see `InitArg::order_limits`): each rate needs a
+/// burst and an interval. A zero burst wouldn't stop the orders, as a budget holds at least one,
+/// and a zero interval isn't a rate.
+pub fn check_order_limits(limits: &OrderLimitsArg) -> Result<(), String> {
+    for (name, rate) in [
+        ("account", limits.account),
+        ("registrable_domain", limits.registrable_domain),
+        ("canister", limits.canister),
+    ] {
+        if rate.burst == 0 || rate.interval_secs == 0 {
+            return Err(format!(
+                "the {name} rate needs a positive burst and interval_secs ({rate:?})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The order limits set with the init argument (see `InitArg::order_limits`), if any, as kept in
@@ -932,6 +951,38 @@ mod tests {
                 interval: 1
             }
         );
+    }
+
+    /// Order limits with a zero burst or interval are refused, in any of their rates
+    #[test]
+    fn test_order_limits_need_bursts_and_intervals() {
+        let rate = |burst, interval_secs| OrderRate {
+            burst,
+            interval_secs,
+        };
+        let limits = OrderLimitsArg {
+            account: rate(1, 1),
+            registrable_domain: rate(u32::MAX, u64::MAX),
+            canister: rate(1, 1),
+        };
+        assert_eq!(check_order_limits(&limits), Ok(()));
+
+        let setters: [fn(&mut OrderLimitsArg) -> &mut OrderRate; 3] = [
+            |limits| &mut limits.account,
+            |limits| &mut limits.registrable_domain,
+            |limits| &mut limits.canister,
+        ];
+        for (set, name) in setters
+            .into_iter()
+            .zip(["account", "registrable_domain", "canister"])
+        {
+            for zero in [rate(0, 1), rate(1, 0), rate(0, 0)] {
+                let mut limits = limits;
+                *set(&mut limits) = zero;
+                let err = check_order_limits(&limits).unwrap_err();
+                assert!(err.contains(name), "{err}");
+            }
+        }
     }
 
     #[test]

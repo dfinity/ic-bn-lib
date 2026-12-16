@@ -23,7 +23,7 @@ use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 
 use crate::{
     metrics::{METRICS, export_metrics_as_http_response, refresh_domain_stats},
-    order_budget::{OrderBudget, OrderLimits, StoredOrderLimits},
+    order_budget::{OrderBudget, OrderLimits, StoredOrderLimits, check_order_limits},
     state::{
         DOMAIN_STATS_REFRESH_INTERVAL, UtcTimestamp, clear_expiring_domains,
         export_expiring_domains_as_http_response, refresh_expiring_domains, with_state,
@@ -120,6 +120,9 @@ fn init(init_arg: InitArg) {
 
     // Likewise, absent order limits keep the stored ones (the defaults, if none are stored)
     if let Some(limits) = init_arg.order_limits {
+        if let Err(err) = check_order_limits(&limits) {
+            trap(format!("invalid order_limits: {err}"));
+        }
         ORDER_LIMITS.with(|l| l.borrow_mut().set(StoredOrderLimits(Some(limits))));
     }
     let order_limits = ORDER_LIMITS

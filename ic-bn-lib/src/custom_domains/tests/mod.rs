@@ -188,7 +188,7 @@ async fn module_hash(env: &TestEnv) -> anyhow::Result<Vec<u8>> {
 const OTHER_PRINCIPAL: &str = "rrkah-fqaaa-aaaaa-aaaaq-cai";
 
 /// The order limits set with the init argument apply, and are kept by upgrades that don't set
-/// them
+/// them, or that set invalid ones (which fail)
 #[ignore]
 #[tokio::test]
 async fn test_order_limits_are_kept_across_upgrades() -> anyhow::Result<()> {
@@ -217,6 +217,37 @@ async fn test_order_limits_are_kept_across_upgrades() -> anyhow::Result<()> {
         .await
         .map_err(|err| anyhow!("Upgrade failed: {err:?}"))?;
     upgrade(&env, None).await?;
+
+    // Limits with a zero burst or interval fail the upgrade, which keeps the stored ones
+    for zero in [
+        OrderRate {
+            burst: 0,
+            interval_secs: 60,
+        },
+        OrderRate {
+            burst: 1,
+            interval_secs: 0,
+        },
+    ] {
+        let upgraded = env
+            .pic
+            .upgrade_canister(
+                env.canister_id,
+                env.wasm.clone(),
+                Encode!(&InitArg {
+                    authorized_principal: None,
+                    order_limits: Some(OrderLimits {
+                        account: rate(100),
+                        registrable_domain: zero,
+                        canister: rate(100),
+                    }),
+                })?,
+                Some(env.controller),
+            )
+            .await
+            .map_err(|err| anyhow!("Upgrade failed: {err:?}"));
+        assert_trap(upgraded, "invalid order_limits")?;
+    }
 
     for domain in [
         "a.example.com",
