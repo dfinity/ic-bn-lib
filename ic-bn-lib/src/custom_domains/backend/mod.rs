@@ -130,7 +130,7 @@ pub async fn setup(
                 dns_opts,
             )
             .context("unable to create validator")?
-            .with_caa_issuers(cli.acme_caa_issuers())
+            .with_caa_issuers(cli.acme_caa_issuers(acme_client.account_id()))
             .with_caa_account_uri(Some(acme_client.account_id().to_string())),
         )
     };

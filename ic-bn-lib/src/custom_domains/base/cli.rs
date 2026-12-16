@@ -91,8 +91,9 @@ pub struct CustomDomainsCli {
     /// Comma-separated issuer domain names that identify the ACME CA in DNS CAA records (RFC
     /// 8659). A name whose CAA records allow none of them to issue certificates (e.g. only
     /// another CA) fails validation before a certificate is ordered, as the CA would refuse it.
-    /// Defaults to "letsencrypt.org" with Let's Encrypt ("le_prod", "le_stag"), and to none,
-    /// which disables the check, with another CA.
+    /// Defaults to "letsencrypt.org" if the ACME account (see --custom-domains-acme-account) is
+    /// one of Let's Encrypt (production or staging), and to none, which disables the check, if
+    /// it's one of another CA.
     #[clap(env, long, value_delimiter = ',')]
     pub custom_domains_acme_caa_issuers: Option<Vec<String>>,
 
@@ -123,18 +124,32 @@ pub struct CustomDomainsCli {
 }
 
 impl CustomDomainsCli {
-    /// The issuer domain names that identify the ACME CA in DNS CAA records, see
-    /// `custom_domains_acme_caa_issuers`
-    pub fn acme_caa_issuers(&self) -> Vec<String> {
+    /// The issuer domain names that identify the CA of the ACME account with the URL
+    /// `account_url` in DNS CAA records, see `custom_domains_acme_caa_issuers`. That's the CA of
+    /// the account, whatever `custom_domains_acme_url` says: `setup` restores the account from
+    /// its credentials, which have the URLs of its CA.
+    pub fn acme_caa_issuers(&self, account_url: &str) -> Vec<String> {
         self.custom_domains_acme_caa_issuers
             .clone()
-            .unwrap_or_else(|| match self.custom_domains_acme_url {
-                AcmeUrl::LetsEncryptProduction | AcmeUrl::LetsEncryptStaging => {
+            .unwrap_or_else(|| {
+                if lets_encrypt_account(account_url) {
                     vec!["letsencrypt.org".into()]
+                } else {
+                    vec![]
                 }
-                AcmeUrl::Custom(_) => vec![],
             })
     }
+}
+
+/// Whether the ACME account with the URL `account_url` is one of Let's Encrypt: the URL is on the
+/// host of its production or staging API
+fn lets_encrypt_account(account_url: &str) -> bool {
+    let host = |url: &str| Url::parse(url).ok()?.host_str().map(str::to_string);
+    host(account_url).is_some_and(|account_host| {
+        [AcmeUrl::LetsEncryptProduction, AcmeUrl::LetsEncryptStaging]
+            .iter()
+            .any(|directory| host(&directory.to_string()).as_ref() == Some(&account_host))
+    })
 }
 
 #[cfg(test)]
@@ -225,7 +240,10 @@ mod test {
         // Doc comment promises the staging ACME endpoint by default
         assert_eq!(c.custom_domains_acme_url, AcmeUrl::LetsEncryptStaging);
         assert_eq!(c.custom_domains_acme_caa_issuers, None);
-        assert_eq!(c.acme_caa_issuers(), vec!["letsencrypt.org".to_string()]);
+        assert_eq!(
+            c.acme_caa_issuers(LE_STAGING_ACCOUNT),
+            vec!["letsencrypt.org".to_string()]
+        );
         assert_eq!(c.custom_domains_workers_count, 4);
         // Every API route is rate limited by default
         assert_eq!(c.custom_domains_rate_limit_get, 5);
@@ -344,24 +362,50 @@ mod test {
         assert_eq!(c.custom_domains_workers_count, 16);
     }
 
+    /// URLs of accounts of Let's Encrypt (production and staging) and of other CAs
+    const LE_PRODUCTION_ACCOUNT: &str = "https://acme-v02.api.letsencrypt.org/acme/acct/123";
+    const LE_STAGING_ACCOUNT: &str = "https://acme-staging-v02.api.letsencrypt.org/acme/acct/123";
+    const OTHER_ACCOUNTS: &[&str] = &[
+        "https://ca.example.com/acme/acct/123",
+        "https://localhost:14000/my-account/1",
+        "https://acme-v02.api.letsencrypt.org.example.com/acme/acct/123",
+        "not a URL",
+    ];
+
+    /// The default issuers follow the CA of the account that orders certificates, which its
+    /// credentials tell, whatever ACME URL is configured
     #[test]
-    fn caa_issuers_follow_the_acme_url_unless_given() {
-        let c = parse(&["--custom-domains-acme-url=le_prod"]);
-        assert_eq!(c.acme_caa_issuers(), vec!["letsencrypt.org".to_string()]);
-        let c = parse(&["--custom-domains-acme-url=https://ca.example.com/dir"]);
-        assert!(c.acme_caa_issuers().is_empty());
+    fn caa_issuers_follow_the_account_unless_given() {
+        let letsencrypt = vec!["letsencrypt.org".to_string()];
+        for acme_url in ["le_stag", "le_prod", "https://ca.example.com/dir"] {
+            let c = parse(&[format!("--custom-domains-acme-url={acme_url}").as_str()]);
+            assert_eq!(c.acme_caa_issuers(LE_PRODUCTION_ACCOUNT), letsencrypt);
+            assert_eq!(c.acme_caa_issuers(LE_STAGING_ACCOUNT), letsencrypt);
+            for account in OTHER_ACCOUNTS {
+                assert!(
+                    c.acme_caa_issuers(account).is_empty(),
+                    "{acme_url} {account}"
+                );
+            }
+        }
 
         let c = parse(&[
             "--custom-domains-acme-url=https://ca.example.com/dir",
             "--custom-domains-acme-caa-issuers=ca.example.com,example.net",
         ]);
-        assert_eq!(
-            c.acme_caa_issuers(),
-            vec!["ca.example.com".to_string(), "example.net".to_string()]
-        );
+        for account in [LE_PRODUCTION_ACCOUNT, OTHER_ACCOUNTS[0]] {
+            assert_eq!(
+                c.acme_caa_issuers(account),
+                vec!["ca.example.com".to_string(), "example.net".to_string()]
+            );
+        }
         // An empty value disables the check
         let c = parse(&["--custom-domains-acme-caa-issuers="]);
-        assert!(c.acme_caa_issuers().iter().all(String::is_empty));
+        assert!(
+            c.acme_caa_issuers(LE_PRODUCTION_ACCOUNT)
+                .iter()
+                .all(String::is_empty)
+        );
     }
 
     #[test]
