@@ -964,27 +964,23 @@ impl CanisterState {
         };
         let (refresh_limit, renewals_limit, queue_limit, discrepancies_limit) =
             (limit(1), limit(2), limit(3), limit(4));
-        let renewals =
-            self.domains
-                .tasks_mut()
-                .refresh(now, self.dispatching.as_ref(), refresh_limit);
-        if !renewals.is_empty() {
-            for domain in renewals {
-                if instructions_used() < renewals_limit {
-                    self.create_renewal(&domain, now);
-                } else {
-                    self.domains.tasks_mut().postpone(domain, now);
-                }
-            }
+        self.domains
+            .tasks_mut()
+            .refresh(now, self.dispatching.as_ref(), refresh_limit);
+        // The renewals that this call doesn't get to create stay in the index for the next ones
+        let mut renewed = false;
+        while instructions_used() < renewals_limit
+            && let Some(domain) = self.domains.tasks_mut().pop_renewal()
+        {
+            self.create_renewal(&domain, now);
+            renewed = true;
+        }
+        if renewed {
             // Evaluates the renewals created. If the first step ran out of instructions, this
             // continues it, and may find more renewals due: the next call creates them.
-            let renewals =
-                self.domains
-                    .tasks_mut()
-                    .refresh(now, self.dispatching.as_ref(), renewals_limit);
-            for domain in renewals {
-                self.domains.tasks_mut().postpone(domain, now);
-            }
+            self.domains
+                .tasks_mut()
+                .refresh(now, self.dispatching.as_ref(), renewals_limit);
         }
 
         // The tasks starved during a period of dispatches that ended are evaluated again before

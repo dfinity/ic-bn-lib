@@ -7,6 +7,8 @@ use std::{
     rc::Rc,
 };
 
+use ic_custom_domains_canister_api::MAX_DOMAIN_LEN;
+
 use crate::state::{DispatchPeriod, TaskGroup, UtcTimestamp, instructions_used};
 
 /// A domain name, shared by the structures of the index
@@ -15,6 +17,12 @@ pub type Name = Rc<str>;
 /// Most entries that `TaskIndex::may_have_task` goes through (counting each time it meets one),
 /// so that it stays well within the instruction limit of a query
 const MAX_CHECKED_CHANGES: usize = 10_000;
+
+/// Most bytes of names that `TaskIndex::may_have_task` goes through (counting each time it
+/// meets one), as what it does with a name takes instructions in proportion to its length:
+/// names registered before `MAX_DOMAIN_LEN` was enforced may be much longer. Names of at most
+/// `MAX_DOMAIN_LEN` bytes never reach it before `MAX_CHECKED_CHANGES` is reached.
+const MAX_CHECKED_NAME_BYTES: usize = MAX_CHECKED_CHANGES * MAX_DOMAIN_LEN;
 
 /// When an entry wakes up (see `TaskIndex::wakeups`): the time, a hash of the name, and the name.
 /// Entries waking up at the same time are ordered by the hash, which is cheaper to compare than
@@ -153,11 +161,15 @@ pub struct TaskIndex {
     changed_names: HashSet<Name>,
     /// When the schedule of an entry changes next, by time: for an entry with a task, after
     /// the time that `refresh` last evaluated it at. For an entry without one, when a renewal is
-    /// created for it. Also when `defer` and `postpone` make an entry wake up.
+    /// created for it. Also when `defer` makes an entry wake up.
     wakeups: BTreeSet<Wakeup>,
-    /// The times in `wakeups` that `defer` and `postpone` added, by name, which the schedule of
-    /// the entry doesn't tell, for `remove` to cancel them along with the others
+    /// The times in `wakeups` that `defer` added, by name, which the schedule of the entry
+    /// doesn't tell, for `remove` to cancel them along with the others
     extra_wakeups: HashMap<Name, BTreeSet<UtcTimestamp>>,
+    /// Entries that `refresh` found due for a renewal, by the hash of the name and name, each
+    /// once however often it found them: they wait for the caller to create their renewals (see
+    /// `pop_renewal`), and are forgotten if they change before
+    renewals: BTreeSet<(u64, Name)>,
     /// The waiting tasks of each group (only of groups with some)
     waiting: HashMap<TaskGroup, GroupTasks>,
     /// Number of waiting tasks
@@ -210,7 +222,7 @@ impl TaskIndex {
             self.wakeups.remove(&wakeup(at, name.into()));
         }
 
-        // Those that `defer` and `postpone` added
+        // Those that `defer` added
         if !self.extra_wakeups.is_empty()
             && let Some((name, times)) = self.extra_wakeups.remove_entry(name)
         {
@@ -219,29 +231,33 @@ impl TaskIndex {
                 self.wakeups.remove(&(at, hash, name.clone()));
             }
         }
+
+        // A renewal due that the caller didn't create yet
+        if !self.renewals.is_empty() {
+            let name: Name = name.into();
+            self.renewals.remove(&(name_hash(&name), name));
+        }
     }
 
     /// Brings the waiting tasks up to date at `now`, during the period of dispatches
     /// `dispatching`, if any: evaluates the starved tasks again if it ended (see
     /// `abandons_starved`), the entries that changed, in the order they did, and then those
     /// whose schedule changed by `now`, oldest changes first, until the instruction
-    /// counter reaches `instruction_limit` (the next call continues). Returns the entries for
-    /// which a renewal is due, each once, for the caller to create (which changes them).
+    /// counter reaches `instruction_limit` (the next call continues). The entries for which a
+    /// renewal is due are kept for the caller to create (see `pop_renewal`).
     pub fn refresh(
         &mut self,
         now: UtcTimestamp,
         dispatching: Option<&DispatchPeriod>,
         instruction_limit: u64,
-    ) -> Vec<Name> {
-        let mut renewals = Vec::new();
-
+    ) {
         // Starved tasks are kept only while the period of dispatches lasts. The next call
         // continues if this one runs out of instructions (see `abandons_starved`).
         while self.abandons_starved(now, dispatching) && instructions_used() < instruction_limit {
             let Some((_, name)) = self.starved.pop_first() else {
                 break;
             };
-            self.evaluate(name, now, dispatching, &mut renewals);
+            self.evaluate(name, now, dispatching);
         }
 
         while instructions_used() < instruction_limit {
@@ -249,7 +265,7 @@ impl TaskIndex {
                 break;
             };
             self.changed_names.remove(&name);
-            self.evaluate(name, now, dispatching, &mut renewals);
+            self.evaluate(name, now, dispatching);
         }
 
         while instructions_used() < instruction_limit {
@@ -270,27 +286,15 @@ impl TaskIndex {
                 }
             }
             if self.tasks.contains_key(&name) {
-                self.evaluate(name, now, dispatching, &mut renewals);
+                self.evaluate(name, now, dispatching);
             } else {
-                renewals.push(name);
+                self.renewals.insert((name_hash(&name), name));
             }
         }
-
-        // An entry may have been evaluated more than once (e.g. one that changed, with a wakeup
-        // that `defer` or `postpone` added)
-        let mut returned = HashSet::new();
-        renewals.retain(|name| returned.insert(name.clone()));
-        renewals
     }
 
     /// Updates whether the task of `name` waits at `now`, and when it may change next
-    fn evaluate(
-        &mut self,
-        name: Name,
-        now: UtcTimestamp,
-        dispatching: Option<&DispatchPeriod>,
-        renewals: &mut Vec<Name>,
-    ) {
+    fn evaluate(&mut self, name: Name, now: UtcTimestamp, dispatching: Option<&DispatchPeriod>) {
         let Some(task) = self.tasks.get(&name).cloned() else {
             return;
         };
@@ -300,7 +304,7 @@ impl TaskIndex {
             TaskState::Renewal => {
                 // Not waiting until the renewal is created, which changes the entry
                 self.set_waiting(&name, &task, None);
-                renewals.push(name);
+                self.renewals.insert((name_hash(&name), name));
                 return;
             }
             TaskState::Waiting { critical } => self.set_waiting(&name, &task, Some(critical)),
@@ -350,8 +354,9 @@ impl TaskIndex {
         }
     }
 
-    /// Takes the task of `name` (if it has one) off the waiting tasks until `at`, when it's
-    /// evaluated again (or a renewal is created for it, if it has none)
+    /// Takes the task of `name` (if it has one) off the waiting tasks, and `name` off the
+    /// renewals due, until `at`, when it's evaluated again (or a renewal is created for it, if
+    /// it has no task)
     pub fn defer(&mut self, name: &str, at: UtcTimestamp) {
         #[cfg(test)]
         {
@@ -359,17 +364,20 @@ impl TaskIndex {
         }
 
         let name: Name = name.into();
+        let hash = name_hash(&name);
+        self.renewals.remove(&(hash, name.clone()));
         if let Some(task) = self.tasks.get(&name).cloned() {
-            self.starved.remove(&(name_hash(&name), name.clone()));
+            self.starved.remove(&(hash, name.clone()));
             self.set_waiting(&name, &task, None);
         }
         self.wake_up(name, at);
     }
 
-    /// Makes `name` wake up at `at`: the caller didn't get to create the renewal of `name` that
-    /// `refresh` returned
-    pub fn postpone(&mut self, name: Name, at: UtcTimestamp) {
-        self.wake_up(name, at);
+    /// Takes one of the entries that `refresh` found due for a renewal, if any: the caller
+    /// creates their renewals one at a time (which changes them), as long as it has
+    /// instructions left, and leaves the others for later
+    pub fn pop_renewal(&mut self) -> Option<Name> {
+        self.renewals.pop_first().map(|(_, name)| name)
     }
 
     /// Makes `name` wake up at `at`, besides when its schedule tells (see `extra_wakeups`)
@@ -381,10 +389,11 @@ impl TaskIndex {
         self.wakeups.insert(wakeup(at, name));
     }
 
-    /// Whether `refresh` evaluated every change by `now`, and `pop_touched_group` returned
-    /// every group they touched
+    /// Whether `refresh` evaluated every change by `now`, `pop_touched_group` returned every
+    /// group they touched, and `pop_renewal` every renewal found due
     pub fn is_settled(&self, now: UtcTimestamp) -> bool {
         self.changed.is_empty()
+            && self.renewals.is_empty()
             && self.touched.is_empty()
             && self.taken.as_ref().is_none_or(|taken| taken.len() == 0)
             && self.wakeups.first().is_none_or(|(at, _, _)| *at > now)
@@ -426,8 +435,14 @@ impl TaskIndex {
     /// Whether a task waits for a dispatch at `now`, during the period of dispatches
     /// `dispatching`, if any: whether `fetch_next_task` would dispatch one, without changing
     /// the index. It evaluates the entries that `refresh` would, but goes through at most
-    /// `MAX_CHECKED_CHANGES` of them: if there are more, it returns true.
+    /// `MAX_CHECKED_CHANGES` of them, with at most `MAX_CHECKED_NAME_BYTES` bytes of names: if
+    /// there are more, it returns true.
     pub fn may_have_task(&self, now: UtcTimestamp, dispatching: Option<&DispatchPeriod>) -> bool {
+        // A renewal is due, which `fetch_next_task` creates
+        if !self.renewals.is_empty() {
+            return true;
+        }
+
         // The entries that may no longer be as `refresh` last evaluated them. Starved tasks
         // stay as they are while the period of dispatches lasts, so they're not gone through.
         let due = self
@@ -445,11 +460,13 @@ impl TaskIndex {
         let due = due.map(|name| (name, true));
         let starved = starved.map(|name| (name, false));
 
-        // A name may appear more than once (each counts towards the limit): one that wakes up
+        // A name may appear more than once (each counts towards the limits): one that wakes up
         // first, as one without a task is then due for a renewal
         let mut checked = HashSet::new();
+        let mut name_bytes = 0;
         for (i, (name, wakeup)) in due.chain(changed).chain(starved).enumerate() {
-            if i >= MAX_CHECKED_CHANGES {
+            name_bytes += name.len();
+            if i >= MAX_CHECKED_CHANGES || name_bytes > MAX_CHECKED_NAME_BYTES {
                 return true;
             }
             if !checked.insert(name) {
@@ -470,7 +487,7 @@ impl TaskIndex {
             }
         }
 
-        // Whether another task waits
+        // Whether another task waits (going through the names counted above once more)
         let checked_waiting = checked
             .into_iter()
             .filter(|name| self.is_waiting(name))
@@ -581,6 +598,7 @@ mod tests {
             registry.insert(entries[3].0.clone(), entries[4].1.clone());
         }
         assert!(sizes.0 > 0 && sizes.1 > 0 && sizes.2 > 0, "{sizes:?}");
+        assert!(!registry.tasks().renewals.is_empty());
 
         for (name, _) in &entries {
             registry.remove(name);
@@ -588,13 +606,14 @@ mod tests {
         assert_eq!(registry.tasks().sizes().0, 0);
         assert_eq!(registry.tasks().sizes().1, 0);
         assert_eq!(registry.tasks().sizes().2, 0);
+        assert!(registry.tasks().renewals.is_empty());
         assert!(registry.tasks().starved.is_empty());
         assert!(registry.tasks().waiting.is_empty());
         assert!(!registry.tasks().may_have_task(now + 10_000, None));
     }
 
-    /// The wakeups that `defer` and `postpone` add are cancelled when the entry is replaced or
-    /// removed, along with those of its schedule
+    /// The wakeups that `defer` adds are cancelled when the entry is replaced or removed, along
+    /// with those of its schedule
     #[test]
     fn test_index_forgets_wakeups_of_removed_entries() {
         let memory = MemoryManager::init(DefaultMemoryImpl::default());
@@ -621,7 +640,7 @@ mod tests {
         let wake_up = |registry: &mut Registry| {
             for (name, _) in &entries {
                 registry.tasks_mut().defer(name, extra[0]);
-                registry.tasks_mut().postpone(Name::from(*name), extra[1]);
+                registry.tasks_mut().defer(name, extra[1]);
             }
             assert_eq!(registry.tasks().wakeups.len(), 6);
         };
@@ -636,10 +655,13 @@ mod tests {
         assert!(registry.tasks().extra_wakeups.is_empty());
 
         // Those that were evaluated are forgotten too (the one of the entry without a task
-        // reports it for a renewal, which the caller checks)
+        // finds it due for a renewal, which the caller checks)
         wake_up(&mut registry);
-        let renewals = registry.tasks_mut().refresh(extra[0], None, u64::MAX);
-        assert_eq!(renewals, vec![Name::from("b.com")]);
+        registry.tasks_mut().refresh(extra[0], None, u64::MAX);
+        assert_eq!(
+            registry.tasks_mut().pop_renewal(),
+            Some(Name::from("b.com"))
+        );
         assert_eq!(registry.tasks().extra_wakeups.len(), 2);
         let times = BTreeSet::from([extra[1]]);
         assert!(registry.tasks().extra_wakeups.values().all(|t| *t == times));
@@ -676,22 +698,24 @@ mod tests {
         assert_eq!(registry.tasks().sizes().3, 2);
         assert!(!registry.tasks().may_have_task(now, None));
 
-        assert!(registry.tasks_mut().refresh(now, None, u64::MAX).is_empty());
+        registry.tasks_mut().refresh(now, None, u64::MAX);
         assert_eq!(registry.tasks().sizes().3, 0);
+        assert!(registry.tasks().renewals.is_empty());
 
         // Also once removed and stored again
         registry.remove(&"a.com".to_string());
         registry.insert("a.com".into(), entry.clone());
         registry.insert("a.com".into(), entry);
         assert_eq!(registry.tasks().sizes().3, 1);
-        assert!(registry.tasks_mut().refresh(now, None, u64::MAX).is_empty());
+        registry.tasks_mut().refresh(now, None, u64::MAX);
         assert_eq!(registry.tasks().sizes().3, 0);
+        assert!(registry.tasks().renewals.is_empty());
         assert!(!registry.tasks().may_have_task(now, None));
     }
 
     /// `may_have_task` goes through at most `MAX_CHECKED_CHANGES` entries, also when they're
-    /// all of the same name, and `refresh` returns a renewal due once, also when the entry
-    /// woke up more than once
+    /// all of the same name, and `refresh` keeps a renewal due once, also when the entry woke up
+    /// more than once
     #[test]
     fn test_index_counts_every_check_and_returns_renewals_once() {
         let memory = MemoryManager::init(DefaultMemoryImpl::default());
@@ -711,7 +735,8 @@ mod tests {
         }
         assert!(registry.tasks().may_have_task(now, None));
         // Until they're evaluated
-        assert!(registry.tasks_mut().refresh(now, None, u64::MAX).is_empty());
+        registry.tasks_mut().refresh(now, None, u64::MAX);
+        assert!(registry.tasks().renewals.is_empty());
         assert!(!registry.tasks().may_have_task(now, None));
 
         // A certificate due for renewal, without a task, woken up once more
@@ -719,8 +744,124 @@ mod tests {
         entry.not_before = Some(now - 100_000);
         entry.not_after = Some(now + 100);
         registry.insert("b.com".into(), entry);
-        registry.tasks_mut().postpone("b.com".into(), now);
-        let renewals = registry.tasks_mut().refresh(now, None, u64::MAX);
-        assert_eq!(renewals, vec![Name::from("b.com")]);
+        registry.tasks_mut().defer("b.com", now);
+        registry.tasks_mut().refresh(now, None, u64::MAX);
+        assert_eq!(
+            registry.tasks_mut().pop_renewal(),
+            Some(Name::from("b.com"))
+        );
+        assert_eq!(registry.tasks_mut().pop_renewal(), None);
+    }
+
+    /// Renewals due that the caller doesn't take stay in the index, each once, without being
+    /// evaluated again, until it takes them or their entries change
+    #[test]
+    fn test_index_keeps_renewals_due_until_taken() {
+        let memory = MemoryManager::init(DefaultMemoryImpl::default());
+        let mut registry = Registry::init(memory.get(MemoryId::new(0)));
+        let now = 1_000_000;
+
+        // Certificates due for renewal, without a task or with a failed one (which the renewal
+        // replaces), and one that isn't due, which replaces some of them later
+        let mut due = DomainEntry::new(None, now - 200_000);
+        due.not_before = Some(now - 100_000);
+        due.not_after = Some(now + 100);
+        let mut failed = due.clone();
+        failed.task = Some(TaskKind::Update);
+        failed.task_created_at = Some(now - 50);
+        failed.last_fail_time = Some(now - 40);
+        failed.failures_count = 1;
+        let mut not_due = due.clone();
+        not_due.not_after = Some(now + 1_000_000);
+        let names: Vec<_> = (0..10).map(|i| format!("{i}.com")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let entry = if i % 2 == 0 { &due } else { &failed };
+            registry.insert(name.clone(), entry.clone());
+        }
+        registry.tasks_mut().refresh(now, None, u64::MAX);
+        assert_eq!(registry.tasks().renewals.len(), names.len());
+        assert!(registry.tasks().wakeups.is_empty());
+        assert!(registry.tasks().may_have_task(now, None));
+        assert!(!registry.tasks().is_settled(now));
+
+        // Some are taken, and the others are kept as they are: nothing evaluates them again
+        for _ in 0..3 {
+            registry.tasks_mut().pop_renewal().unwrap();
+        }
+        registry.tasks_mut().refresh(now + 10, None, u64::MAX);
+        assert_eq!(registry.tasks().renewals.len(), names.len() - 3);
+        assert!(registry.tasks().wakeups.is_empty());
+        assert!(registry.tasks().changed.is_empty());
+
+        // Those whose entries changed or were removed since are forgotten, and one deferred
+        // is kept off until it wakes up
+        let left: Vec<_> = registry
+            .tasks()
+            .renewals
+            .iter()
+            .map(|(_, name)| name.clone())
+            .collect();
+        let (failed, idle): (Vec<_>, Vec<_>) = left
+            .iter()
+            .cloned()
+            .partition(|name| registry.tasks().tasks.contains_key(name));
+        registry.insert(failed[0].to_string(), not_due.clone());
+        registry.insert(idle[0].to_string(), not_due);
+        registry.remove(&failed[1].to_string());
+        registry.remove(&idle[1].to_string());
+        let deferred = failed.get(2).or(idle.get(2)).unwrap();
+        registry.tasks_mut().defer(deferred, now + 30);
+        let gone = [&failed[0], &failed[1], &idle[0], &idle[1], deferred];
+        let mut rest = Vec::new();
+        while let Some(name) = registry.tasks_mut().pop_renewal() {
+            rest.push(name);
+        }
+        let expected: Vec<_> = left
+            .iter()
+            .filter(|name| !gone.contains(name))
+            .cloned()
+            .collect();
+        assert_eq!(rest, expected);
+        assert!(!registry.tasks().may_have_task(now + 20, None));
+
+        registry.tasks_mut().refresh(now + 30, None, u64::MAX);
+        assert_eq!(registry.tasks_mut().pop_renewal().as_ref(), Some(deferred));
+        assert!(registry.tasks().is_settled(now + 30));
+        assert!(!registry.tasks().may_have_task(now + 30, None));
+    }
+
+    /// `may_have_task` goes through at most `MAX_CHECKED_NAME_BYTES` bytes of names, which
+    /// names of at most `MAX_DOMAIN_LEN` bytes don't reach before `MAX_CHECKED_CHANGES`
+    #[test]
+    fn test_index_bounds_the_names_checked_by_bytes() {
+        let now = 1_000_000;
+        // A task that doesn't wait (backing off after a failure)
+        let mut entry = DomainEntry::new(Some(TaskKind::Issue), now);
+        entry.task_created_at = Some(now);
+        entry.last_fail_time = Some(now);
+        entry.failures_count = 1;
+        let longest = format!("{}.com", "a".repeat(MAX_DOMAIN_LEN - 4));
+        assert_eq!(longest.len(), MAX_DOMAIN_LEN);
+        let oversized = format!("{}.com", "b".repeat(MAX_CHECKED_NAME_BYTES / 4));
+
+        for (name, wakeups, may_have_task) in [
+            (&longest, MAX_CHECKED_CHANGES, false),
+            (&longest, MAX_CHECKED_CHANGES + 1, true),
+            (&oversized, 3, false),
+            (&oversized, 4, true),
+        ] {
+            let mut index = TaskIndex::default();
+            index.add(name, crate::state::schedule_of(&entry));
+            index.refresh(now, None, u64::MAX);
+            for i in 0..wakeups as u64 {
+                index.defer(name, now - i);
+            }
+            assert_eq!(
+                index.may_have_task(now, None),
+                may_have_task,
+                "{} bytes, {wakeups} wakeups",
+                name.len()
+            );
+        }
     }
 }
