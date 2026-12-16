@@ -30,7 +30,8 @@ pub struct OrderLimits {
     pub canister: Rate,
     /// Most times that failed orders of a registrant halve its rate and burst
     pub max_shrink: u32,
-    /// Time after which a failed order of a registrant no longer shrinks its rate
+    /// Time after which one failed order of a registrant no longer shrinks its rate, counted
+    /// from its last one (see `RegistrantBudget`)
     pub failure_decay: u64,
 }
 
@@ -69,8 +70,8 @@ const CANISTER_RATE: Rate = Rate {
 /// 21 hours for a registrable domain), and one at a time
 const MAX_SHRINK: u32 = 6;
 
-/// A failed order of a registrant shrinks its budget for a day (unless a successful one makes
-/// up for it)
+/// Failed orders of a registrant are forgotten one a day after its last one (see
+/// `RegistrantBudget`)
 const FAILURE_DECAY: u64 = 24 * 60 * 60;
 
 impl Default for OrderLimits {
@@ -253,7 +254,12 @@ impl Bucket {
 
 /// The order budget of a registrant (a registrable domain or a canister): a token bucket whose
 /// rate and burst halve with every failed order (up to `OrderLimits::max_shrink` times) until
-/// the failures decay (see `OrderLimits::failure_decay`) or successful orders make up for them
+/// the failures decay or successful orders make up for them. They decay one per
+/// `OrderLimits::failure_decay` after the last one, and a new one starts that over: six failures
+/// at once take six days to be forgotten without other results, and a registrant whose orders
+/// keep failing stays at its smallest rate (e.g. one order every 21 hours for a registrable
+/// domain) as long as one of them fails every day. Each successful order makes up for one at
+/// once, so a registrant whose orders succeed again gets its rate back after as many.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RegistrantBudget {
     bucket: Bucket,

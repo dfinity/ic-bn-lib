@@ -150,8 +150,8 @@ const MAX_HELD_BACK_PER_FETCH: usize = 100;
 const MAX_RATE_LIMIT_DEFERRAL: Duration = Duration::from_hours(48);
 
 /// Time that a registration of a domain that never had a certificate is kept after the retry time
-/// that the CA rate-limited its names until, if that's after it would expire, so that its task is
-/// tried again then (see `registration_expires_at`)
+/// that the CA rate-limited its names until (or the end of its back-off, if later), if that's
+/// after it would expire, so that its task is tried again then (see `registration_expires_at`)
 const RATE_LIMITED_RETRY_WINDOW: Duration = Duration::from_hours(1);
 
 /// Minimum time after a change of a domain's canister mapping before another `Update` task is
@@ -1145,9 +1145,20 @@ impl CanisterState {
                 continue;
             };
 
+            // After its turn, the group goes to the back of the class's queue if it has other
+            // tasks of the class waiting, and leaves it otherwise
+            let next_turn = |queue: &mut GroupQueue| {
+                if pending > 1 {
+                    queue.requeue(class, &group);
+                } else {
+                    queue.remove(class, &group);
+                }
+            };
+
             // A new certificate is only ordered within the budget of its registrant: otherwise
             // the task waits until the budget allows it (see `OrderBudget::hold_back`), and the
-            // next one is dispatched
+            // next one is dispatched. That was the group's turn, so that the tasks held back of
+            // one group (e.g. a canister without budget) don't keep the others waiting.
             let need = order_need(&domain_entry);
             let registrant =
                 (need == OrderNeed::New).then(|| Registrant::of_task(&domain, &domain_entry));
@@ -1162,6 +1173,7 @@ impl CanisterState {
                 );
                 domain_entry.deferred_until = Some(until);
                 self.put_domain(domain, domain_entry);
+                next_turn(&mut self.group_queue);
                 held_back += 1;
                 continue;
             }
@@ -1176,13 +1188,7 @@ impl CanisterState {
             // Requeue its expired lease as it was when it was chosen
             requeue_expired_lease(&mut domain_entry, now);
 
-            // After its turn, the group goes to the back of the class's queue if it has other
-            // tasks of the class waiting, and leaves it otherwise
-            if pending > 1 {
-                self.group_queue.requeue(class, &group);
-            } else {
-                self.group_queue.remove(class, &group);
-            }
+            next_turn(&mut self.group_queue);
 
             self.record_dispatch(critical, now);
             if starved {
@@ -2759,8 +2765,9 @@ fn registration_expired(entry: &DomainEntry, now: UtcTimestamp) -> bool {
 
 /// When the registration of `entry`, if it never got a certificate, expires: once it is older
 /// than UNREGISTERED_DOMAIN_EXPIRATION_TIME. If the CA rate-limited the names of its task until
-/// later (see `deferred_until`), it's kept until `RATE_LIMITED_RETRY_WINDOW` after that time, at
-/// most `MAX_RATE_LIMIT_DEFERRAL` after it would expire otherwise, so that it's tried again then.
+/// later (see `deferred_until`), it's kept until `RATE_LIMITED_RETRY_WINDOW` after it's tried
+/// again (that time, or the end of its back-off if later, see `retry_delay`), at most
+/// `MAX_RATE_LIMIT_DEFERRAL` after it would expire otherwise.
 fn registration_expires_at(entry: &DomainEntry) -> UtcTimestamp {
     registration_expires_at_with(entry, entry.deferred_until)
 }
@@ -2775,8 +2782,14 @@ fn registration_expires_at_with(
         .created_at
         .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
     match deferred_until {
-        Some(retry_at) if rate_limited_names(entry) => {
+        Some(deferred_until) if rate_limited_names(entry) => {
             let latest = expires_at.saturating_add(MAX_RATE_LIMIT_DEFERRAL.as_secs());
+            // As `schedule_of` tells when it's ready
+            let retry_at = entry
+                .last_fail_time
+                .map_or(deferred_until, |last_fail_time| {
+                    deferred_until.max(last_fail_time.saturating_add(retry_delay(entry)))
+                });
             expires_at.max(
                 retry_at
                     .min(latest)
@@ -3751,9 +3764,20 @@ mod tests {
                         FetchTaskError::InternalError(format!("domain {domain} disappeared"))
                     })?;
 
+                    // After its turn, the group goes to the back of the class's queue if it has
+                    // other tasks of the class waiting, and leaves it otherwise
+                    let next_turn = |queue: &mut GroupQueue| {
+                        if pending > 1 {
+                            queue.last_seq += 1;
+                            queue.groups.insert(key, queue.last_seq);
+                        } else {
+                            queue.groups.remove(&key);
+                        }
+                    };
+
                     // A new certificate is only ordered within the budget of its registrant:
                     // otherwise the task waits until the budget allows it, and the next one is
-                    // dispatched
+                    // dispatched. That was the group's turn.
                     let need = order_need(&domain_entry);
                     let registrant = (need == OrderNeed::New)
                         .then(|| Registrant::of_task(&domain, &domain_entry));
@@ -3768,6 +3792,7 @@ mod tests {
                         );
                         domain_entry.deferred_until = Some(until);
                         self.put_domain(domain, domain_entry);
+                        next_turn(&mut self.group_queue);
                         return self.fetch_next_task_by_scan_after(now, held_back + 1);
                     }
                     let starved =
@@ -3777,16 +3802,8 @@ mod tests {
 
                     // Requeue its expired lease as it was when it was chosen
                     requeue_expired_lease(&mut domain_entry, now);
-                    let queue = &mut self.group_queue;
 
-                    // After its turn, the group goes to the back of the class's queue if it has
-                    // other tasks of the class waiting, and leaves it otherwise
-                    if pending > 1 {
-                        queue.last_seq += 1;
-                        queue.groups.insert(key, queue.last_seq);
-                    } else {
-                        queue.groups.remove(&key);
-                    }
+                    next_turn(&mut self.group_queue);
 
                     self.record_dispatch(critical, now);
 
@@ -5925,7 +5942,8 @@ mod tests {
 
     /// A call of `fetch_next_task` holds back at most `MAX_HELD_BACK_PER_FETCH` tasks for their
     /// registrants' budgets, each until a time of its own, so that the next tasks are dispatched
-    /// in the next calls
+    /// in the next calls. Holding a task back is its group's turn: the other groups' tasks
+    /// don't wait for all tasks of a group without budget to be held back.
     #[test]
     fn test_held_back_tasks_are_bounded_per_fetch() {
         let mut state = create_test_empty_state();
@@ -5958,9 +5976,6 @@ mod tests {
         state
             .try_add_task(issue_for("www.third.com", &[3]), now)
             .unwrap();
-
-        // Then a call that holds back as many as it may
-        assert_eq!(state.fetch_next_task(now).unwrap(), None);
         let held_back = |state: &CanisterState| {
             let mut times: Vec<_> = state
                 .domains
@@ -5970,14 +5985,22 @@ mod tests {
             times.sort();
             times
         };
-        let expected: Vec<_> = (1..=MAX_HELD_BACK_PER_FETCH as u64)
+
+        // The next call holds back one, which was its group's turn, then dispatches the next
+        // group's task
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "www.third.com");
+        assert_eq!(held_back(&state), [now + interval]);
+
+        // Then a call that holds back as many as it may
+        assert_eq!(state.fetch_next_task(now).unwrap(), None);
+        let expected: Vec<_> = (1..=MAX_HELD_BACK_PER_FETCH as u64 + 1)
             .map(|i| now + i * interval)
             .collect();
         assert_eq!(held_back(&state), expected);
 
-        // The next call holds back the others, then dispatches the next group's task
-        let task = state.fetch_next_task(now).unwrap().unwrap();
-        assert_eq!(task.domain, "www.third.com");
+        // The next call holds back the others
+        assert_eq!(state.fetch_next_task(now).unwrap(), None);
         let expected: Vec<_> = (1..=held as u64).map(|i| now + i * interval).collect();
         assert_eq!(held_back(&state), expected);
 
@@ -6274,6 +6297,58 @@ mod tests {
                 1 + usize::from(retry_at == u64::MAX)
             );
         }
+    }
+
+    /// A registration that the CA rate-limited near its expiration is kept until it's tried
+    /// again, also if the back-off of the orders that the CA failed ends after the retry time
+    #[test]
+    fn test_rate_limited_names_are_kept_through_their_back_off() {
+        let mut state = create_test_empty_state();
+        state.order_budget = unlimited_order_budget();
+        let start = 1_000_000;
+        let name = "x.example.com".to_string();
+        state.try_add_task(issue_for(&name, &[1]), start).unwrap();
+
+        // Orders that the CA failed, up to one less than it's given up after
+        let mut now = start;
+        for _ in 1..MAX_ORDER_FAILURES {
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            submit_order_result(
+                &mut state,
+                &task,
+                refused_by_the_ca(),
+                Some(true),
+                None,
+                now,
+            );
+            let entry = state.domains.get(&name).unwrap();
+            now = entry.last_fail_time.unwrap() + retry_delay(&entry);
+        }
+
+        // Then a rate limit of its names shortly before it expires, until shortly after
+        let now = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs() - 600;
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        let limit = Some(RateLimit {
+            account_wide: false,
+            retry_at: Some(now + 60),
+        });
+        let rate_limited = TaskOutcome::Failure(TaskFailReason::RateLimited);
+        submit_order_result(&mut state, &task, rate_limited, Some(false), limit, now);
+
+        // It's tried again after its back-off, which ends more than `RATE_LIMITED_RETRY_WINDOW`
+        // after the retry time, and kept until `RATE_LIMITED_RETRY_WINDOW` after that
+        let entry = state.domains.get(&name).unwrap();
+        let retry_at = now + retry_delay(&entry);
+        assert!(retry_at > now + 60 + RATE_LIMITED_RETRY_WINDOW.as_secs());
+        assert_eq!(
+            registration_expires_at(&entry),
+            retry_at + RATE_LIMITED_RETRY_WINDOW.as_secs()
+        );
+        assert_eq!(state.fetch_next_task(retry_at - 1).unwrap(), None);
+        state.cleanup_stale_domains(retry_at, None);
+        assert!(state.domains.get(&name).is_some());
+        let task = state.fetch_next_task(retry_at).unwrap().unwrap();
+        assert_eq!(task.domain, name);
     }
 
     /// `count` pending `Issue` tasks, each of its own canister, the older the higher its number
