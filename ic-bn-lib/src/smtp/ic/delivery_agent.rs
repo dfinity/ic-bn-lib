@@ -905,9 +905,16 @@ impl IcSmtpDeliveryAgent {
             .build_with_hasher(RandomState::default())
     }
 
-    /// Enables & configures the chunked upload protocol
+    /// Enables & configures the chunked upload protocol.
+    ///
+    /// The limits of a network and of an IPv6 /32 are raised to their least if
+    /// they're lower: the one of a client, and the one of a network. They aren't
+    /// derived from the others otherwise, see `IcSmtpUploadConfig::network_concurrency`.
     #[must_use]
-    pub fn with_upload_config(mut self, cfg: IcSmtpUploadConfig) -> Self {
+    pub fn with_upload_config(mut self, mut cfg: IcSmtpUploadConfig) -> Self {
+        cfg.network_concurrency = cfg.network_concurrency.max(cfg.client_concurrency);
+        cfg.prefix_concurrency = cfg.prefix_concurrency.max(cfg.network_concurrency);
+
         let capacity = self
             .smtp_canister_id_cache
             .policy()
@@ -8153,6 +8160,52 @@ mod tests {
         spawn_abort(&agent, canister_id, client_key("2.2.2.2".parse().unwrap()));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 3);
+    }
+
+    /// A config whose client limit was raised (as with `..Default::default()`) has
+    /// the limits of a network and an IPv6 /32 raised along, to their least: a
+    /// network's client gets as many calls as its own limit
+    #[tokio::test(start_paused = true)]
+    async fn test_upload_config_raises_the_network_and_prefix_limits() {
+        let canisters = Arc::new(Canisters::default());
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 64,
+            canister_concurrency: 2,
+            client_concurrency: 8,
+            ..Default::default()
+        };
+        assert_eq!((cfg.network_concurrency, cfg.prefix_concurrency), (4, 4));
+        let agent = canisters_agent(&canisters).with_upload_config(cfg);
+        assert_eq!(
+            (
+                agent.upload_cfg.network_concurrency,
+                agent.upload_cfg.prefix_concurrency
+            ),
+            (8, 8)
+        );
+
+        for limits in [&agent.single_shot, &agent.uploads] {
+            let client = IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
+            let mut held = vec![];
+            for i in 1..=10 {
+                let call = limits.acquire(client, canister(i));
+                if let Ok(v) = tokio::time::timeout(Duration::from_secs(1), call).await {
+                    held.push(v.unwrap());
+                }
+            }
+            assert_eq!(held.len(), 8);
+        }
+
+        // Limits that are consistent already are kept
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 64,
+            client_concurrency: 8,
+            network_concurrency: 12,
+            prefix_concurrency: 16,
+            ..Default::default()
+        };
+        let agent = canisters_agent(&canisters).with_upload_config(cfg.clone());
+        assert_eq!(agent.upload_cfg, cfg);
     }
 
     /// The calls of a network's clients that wait for a canister holding all of

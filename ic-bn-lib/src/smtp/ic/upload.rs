@@ -70,14 +70,18 @@ pub struct IcSmtpUploadConfig {
     /// with many addresses often has a whole one. Unlike `client_concurrency`, only
     /// the calls in flight count: those waiting for a canister at its limit don't
     /// hold up the network's others. At least `client_concurrency` and lower than
-    /// `global_concurrency`.
+    /// `global_concurrency`. It isn't derived from them as the CLI's default is
+    /// (`max(global/8, client)`): set it along with them.
+    /// `IcSmtpDeliveryAgent::with_upload_config()` raises it to `client_concurrency`.
     pub network_concurrency: usize,
     /// Max chunk uploads in flight for all the clients of the networks of one IPv6
     /// /32 together, and as many single-shot requests besides: a sender can have
     /// hundreds of the /48s of one, and so count as that many networks. IPv4
     /// networks aren't grouped further. Only the calls in flight count, as for
     /// `network_concurrency`. At least `network_concurrency` and lower than
-    /// `global_concurrency`.
+    /// `global_concurrency`. It isn't derived from them as the CLI's default is
+    /// (`max(global/4, network)`): set it along with them.
+    /// `IcSmtpDeliveryAgent::with_upload_config()` raises it to `network_concurrency`.
     pub prefix_concurrency: usize,
     /// For how long deliveries to a canister are refused, and aborts not sent,
     /// once a delivery call to it (single-shot, chunk, abort) ran into
