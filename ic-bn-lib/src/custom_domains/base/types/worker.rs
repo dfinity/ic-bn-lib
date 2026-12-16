@@ -717,11 +717,15 @@ async fn validate_task_caa(
     }
 }
 
-/// Seconds since the Unix epoch of `time`
-fn unix_timestamp(time: SystemTime) -> UtcTimestamp {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
+/// Seconds since the Unix epoch of a time to retry at, rounded up so that it isn't earlier: the
+/// canister takes a retry time that has passed as none, and pauses orders for its default time
+fn retry_timestamp(time: SystemTime) -> UtcTimestamp {
+    let since_epoch = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    since_epoch
         .as_secs()
+        .saturating_add(u64::from(since_epoch.subsec_nanos() > 0))
 }
 
 /// Issues a certificate for the domain of a task: of an `Issue`, or of a `Renew` (a
@@ -768,7 +772,7 @@ async fn issue_task(
     if !renewal && let Some(until) = acme_client.new_orders_paused_until() {
         let rate_limit = RateLimit {
             account_wide: true,
-            retry_at: Some(unix_timestamp(until)),
+            retry_at: Some(retry_timestamp(until)),
         };
         return no_order(domain, TaskFailReason::RateLimited).with_rate_limit(Some(rate_limit));
     }
@@ -796,7 +800,7 @@ async fn issue_task(
                 .and_then(AcmeError::rate_limit)
                 .map(|limit| RateLimit {
                     account_wide: limit.account_wide,
-                    retry_at: limit.retry_at.map(unix_timestamp),
+                    retry_at: limit.retry_at.map(retry_timestamp),
                 });
             TaskResult::failure(domain, failure, task_id, task_kind)
                 .with_order_created(order_created)
@@ -1046,7 +1050,7 @@ mod tests {
                     IssueCertificateOutput, RateLimit, ScheduledTask, TaskFailReason, TaskKind,
                     TaskOutcome, TaskOutput, TaskResult,
                 },
-                worker::{Worker, WorkerConfig, WorkerMetrics, WorkerStopped, unix_timestamp},
+                worker::{Worker, WorkerConfig, WorkerMetrics, WorkerStopped, retry_timestamp},
             },
         },
         tls::acme::{AcmeCert, AcmeCertificateClient},
@@ -1617,7 +1621,10 @@ mod tests {
         assert_eq!(orders.load(AtomicOrdering::SeqCst), 1);
 
         // No new order goes out until then (at most `MAX_ACCOUNT_RATE_LIMIT_PAUSE`)
-        let now = unix_timestamp(SystemTime::now());
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let result = worker
             .execute_task_with_timeout(task(TaskKind::Issue, None))
             .await;
@@ -1645,6 +1652,68 @@ mod tests {
             );
         }
         assert_eq!(orders.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    /// ACME client whose new orders are paused until the given time
+    struct PausedAcmeClient(SystemTime);
+
+    #[async_trait]
+    impl AcmeCertificateClient for PausedAcmeClient {
+        async fn issue(
+            &self,
+            _names: Vec<String>,
+            _private_key: Option<Vec<u8>>,
+        ) -> Result<AcmeCert, AcmeError> {
+            unreachable!("no order is created during the pause")
+        }
+
+        async fn revoke<'a>(&self, _request: &RevocationRequest<'a>) -> Result<(), AcmeError> {
+            Ok(())
+        }
+
+        fn new_orders_paused_until(&self) -> Option<SystemTime> {
+            Some(self.0)
+        }
+    }
+
+    /// A pause that ends within a second tells the canister the next whole second, not one
+    /// that may have passed
+    #[tokio::test]
+    async fn test_retry_times_of_local_pauses_round_up() {
+        let mut validator = MockValidatesDomains::new();
+        validator
+            .expect_validate_limited()
+            .returning(|_| Box::pin(async { Ok(()) }));
+        validator
+            .expect_validate_caa()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let until = SystemTime::UNIX_EPOCH + Duration::from_millis(32_472_144_000_001);
+        let worker = worker_with(validator, Arc::new(PausedAcmeClient(until)));
+        let task = ScheduledTask::new(
+            TaskKind::Issue,
+            fqdn!("example.org"),
+            123,
+            None,
+            false,
+            Some(principal!("rrkah-fqaaa-aaaaa-aaaaq-cai")),
+        );
+
+        let result = worker.execute_task_with_timeout(task).await;
+        assert_eq!(
+            result.outcome,
+            TaskOutcome::Failure(TaskFailReason::RateLimited)
+        );
+        assert_eq!(
+            result.rate_limit,
+            Some(RateLimit {
+                account_wide: true,
+                retry_at: Some(32_472_144_001),
+            })
+        );
+
+        // A whole second stays as it is
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(32_472_144_000);
+        assert_eq!(retry_timestamp(at), 32_472_144_000);
     }
 
     #[tokio::test]
