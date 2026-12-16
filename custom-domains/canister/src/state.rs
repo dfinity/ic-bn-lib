@@ -1154,8 +1154,13 @@ impl CanisterState {
             if let Some(registrant) = &registrant
                 && self.order_budget.next_order_at(registrant, now) > now
             {
-                domain_entry.deferred_until =
-                    Some(self.order_budget.hold_back(registrant, &domain, now));
+                let until = self.order_budget.hold_back(
+                    registrant,
+                    &domain,
+                    |until| registration_expires_if_held_back(&domain_entry, until),
+                    now,
+                );
+                domain_entry.deferred_until = Some(until);
                 self.put_domain(domain, domain_entry);
                 held_back += 1;
                 continue;
@@ -1267,17 +1272,17 @@ impl CanisterState {
     }
 
     /// Lets go the tasks that the order budget held back before the registry was loaded (e.g.
-    /// before an upgrade, see `Registry::held_back_at_load`), up to `MAX_HELD_BACK_PER_FETCH` of
-    /// them. The budget is kept on the heap only, so it starts anew: it holds them back again
-    /// when they get their turns, if it has no orders left for them.
+    /// before an upgrade, see `Registry::held_back_at_load`), going through up to
+    /// `MAX_HELD_BACK_PER_FETCH` of them, whose times came already or not. The budget is kept on
+    /// the heap only, so it starts anew: it holds them back again when they get their turns, if
+    /// it has no orders left for them.
     fn release_held_back_at_load(&mut self, now: UtcTimestamp) {
-        let mut released = 0;
-        while released < MAX_HELD_BACK_PER_FETCH
-            && let Some((name, until)) = self.domains.held_back_at_load.pop_front()
-        {
+        for _ in 0..MAX_HELD_BACK_PER_FETCH {
+            let Some((name, until)) = self.domains.held_back_at_load.pop_front() else {
+                break;
+            };
             if until > now {
                 self.release_held_back_until(name, until, now);
-                released += 1;
             }
         }
     }
@@ -2002,11 +2007,17 @@ impl CanisterState {
 
             // The CA rate-limited the whole account, which the task isn't to blame for: no task
             // that would create such an order is dispatched until the CA allows it (see
-            // `OrderBudget::pause`), and the task waits for its turn as if it wasn't dispatched
+            // `OrderBudget::pause`), and the task waits for its turn as if it wasn't dispatched.
+            // A registration whose names the CA rate-limited before waits for the end of the
+            // pause as for a retry time of its names, which keeps it until then (see
+            // `registration_expires_at`): its dispatch ended the window it was kept for.
             TaskOutcome::Failure(failure) if let Some(retry_at) = account_rate_limit => {
-                self.order_budget.pause(need, retry_at, now);
+                let until = self.order_budget.pause(need, retry_at, now);
                 entry.last_failure_reason = Some(failure);
                 entry.taken_at = None;
+                if entry.not_after.is_none() && rate_limited_names(&entry) {
+                    entry.deferred_until = Some(until);
+                }
             }
 
             TaskOutcome::Failure(failure) => {
@@ -2752,10 +2763,19 @@ fn registration_expired(entry: &DomainEntry, now: UtcTimestamp) -> bool {
 /// later (see `deferred_until`), it's kept until `RATE_LIMITED_RETRY_WINDOW` after that time, at
 /// most `MAX_RATE_LIMIT_DEFERRAL` after it would expire otherwise, so that it's tried again then.
 fn registration_expires_at(entry: &DomainEntry) -> UtcTimestamp {
+    registration_expires_at_with(entry, entry.deferred_until)
+}
+
+/// When the registration of `entry` expires (see `registration_expires_at`) if its task is
+/// deferred until `deferred_until`
+fn registration_expires_at_with(
+    entry: &DomainEntry,
+    deferred_until: Option<UtcTimestamp>,
+) -> UtcTimestamp {
     let expires_at = entry
         .created_at
         .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs());
-    match entry.deferred_until {
+    match deferred_until {
         Some(retry_at) if rate_limited_names(entry) => {
             let latest = expires_at.saturating_add(MAX_RATE_LIMIT_DEFERRAL.as_secs());
             expires_at.max(
@@ -2766,6 +2786,18 @@ fn registration_expires_at(entry: &DomainEntry) -> UtcTimestamp {
         }
         _ => expires_at,
     }
+}
+
+/// When the registration of `entry`, if it never got a certificate, expires if the order budget of
+/// its registrant holds its task back until `until` (see `OrderBudget::hold_back`)
+fn registration_expires_if_held_back(
+    entry: &DomainEntry,
+    until: UtcTimestamp,
+) -> Option<UtcTimestamp> {
+    entry
+        .not_after
+        .is_none()
+        .then(|| registration_expires_at_with(entry, Some(until)))
 }
 
 /// Whether the CA rate-limited the names of the task of `entry` when it was last tried, so that
@@ -3729,8 +3761,13 @@ mod tests {
                     if let Some(registrant) = &registrant
                         && self.order_budget.next_order_at(registrant, now) > now
                     {
-                        domain_entry.deferred_until =
-                            Some(self.order_budget.hold_back(registrant, &domain, now));
+                        let until = self.order_budget.hold_back(
+                            registrant,
+                            &domain,
+                            |until| registration_expires_if_held_back(&domain_entry, until),
+                            now,
+                        );
+                        domain_entry.deferred_until = Some(until);
                         self.put_domain(domain, domain_entry);
                         return self.fetch_next_task_by_scan_after(now, held_back + 1);
                     }
@@ -6597,6 +6634,55 @@ mod tests {
         }
     }
 
+    /// A rate limit of the whole account on the retry of a registration kept for the retry time
+    /// of a rate limit of its names doesn't end it: it's kept until the account's pause ends,
+    /// and tried again then
+    #[test]
+    fn test_account_rate_limits_keep_rate_limited_retries() {
+        let window = RATE_LIMITED_RETRY_WINDOW.as_secs();
+        let start = 1_000_000;
+        let rate_limited = || TaskOutcome::Failure(TaskFailReason::RateLimited);
+        let name = "x.example.com".to_string();
+        let retry_at = start + 34 * 3600;
+        let pause_end = retry_at + 2 * 3600;
+
+        for scan in [false, true] {
+            let mut state = create_test_empty_state();
+            state.try_add_task(issue_for(&name, &[1]), start).unwrap();
+            let task = fetch(&mut state, start, scan).unwrap();
+            let limit = names_rate_limit(retry_at);
+            submit_order_result(&mut state, &task, rate_limited(), Some(false), limit, start);
+
+            // Its retry gets a rate limit of the account
+            let task = fetch(&mut state, retry_at, scan).unwrap();
+            let limit = Some(RateLimit {
+                account_wide: true,
+                retry_at: Some(pause_end),
+            });
+            submit_order_result(
+                &mut state,
+                &task,
+                rate_limited(),
+                Some(false),
+                limit,
+                retry_at,
+            );
+
+            // Kept until the account allows new orders again, and tried again then
+            for at in [retry_at + window, pause_end - 1] {
+                state.cleanup_stale_domains(at, None);
+                assert!(state.domains.contains_key(&name), "{scan} {at}");
+                assert_eq!(fetch(&mut state, at, scan), None, "{scan} {at}");
+            }
+            let task = fetch(&mut state, pause_end, scan).unwrap();
+            assert_eq!(task.domain, name);
+            let outcome = issued(pause_end);
+            submit_order_result(&mut state, &task, outcome, Some(true), None, pause_end);
+            assert!(state.domains.get(&name).unwrap().not_after.is_some());
+            assert_eq!(state.domains.tasks().deferred, 0);
+        }
+    }
+
     /// Fetches that find only tasks that the orders of the account don't allow yet (see
     /// `OrderBudget::allowed`) don't end the period of dispatches: a registration that waits
     /// behind others for them is starved, not abandoned, once it expires
@@ -6691,6 +6777,63 @@ mod tests {
         }
     }
 
+    /// Registrations that their registrant's budget would hold back until after they expire
+    /// reserve none of its orders: once they're gone, the registrant's next registration waits
+    /// only for the budget's next order, not behind them
+    #[test]
+    fn test_held_back_registrations_that_expire_reserve_nothing() {
+        let start = 1_000_000;
+        let interval = 10 * 3600;
+        let unlimited = Rate {
+            burst: u32::MAX,
+            interval: 1,
+        };
+        let names: Vec<_> = (0..5).map(|i| format!("x{i}.a.com")).collect();
+        for scan in [false, true] {
+            let mut state = create_test_empty_state();
+            state.order_budget = OrderBudget::new(OrderLimits {
+                account: unlimited,
+                domain: Rate { burst: 1, interval },
+                canister: unlimited,
+                ..OrderLimits::default()
+            });
+            for name in &names {
+                state.try_add_task(issue_for(name, &[1]), start).unwrap();
+            }
+
+            // One order now, and then one every 10 hours: the third and the fourth held back
+            // would get theirs after they expire
+            let task = fetch(&mut state, start, scan).unwrap();
+            assert_eq!(task.domain, names[0]);
+            submit_order_result(&mut state, &task, issued(start), Some(true), None, start);
+            assert_eq!(fetch(&mut state, start, scan), None);
+            let deferred_until = |state: &CanisterState, name: &String| {
+                state.domains.get(name).unwrap().deferred_until.unwrap()
+            };
+            assert_eq!(deferred_until(&state, &names[1]), start + interval);
+            assert_eq!(deferred_until(&state, &names[2]), start + 2 * interval);
+            for name in &names[1..3] {
+                let at = deferred_until(&state, name);
+                let task = fetch(&mut state, at, scan).unwrap();
+                assert_eq!(&task.domain, name);
+                submit_order_result(&mut state, &task, issued(at), Some(true), None, at);
+            }
+            let expired = start + UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+            state.cleanup_stale_domains(expired, None);
+            assert!(!state.domains.contains_key(&names[3]), "{scan}");
+            assert!(!state.domains.contains_key(&names[4]), "{scan}");
+
+            // A registration submitted then gets the next order
+            let later = expired + 3600;
+            let name = "y.a.com".to_string();
+            state.try_add_task(issue_for(&name, &[1]), later).unwrap();
+            assert_eq!(fetch(&mut state, later, scan), None);
+            assert_eq!(deferred_until(&state, &name), start + 3 * interval);
+            let task = fetch(&mut state, start + 3 * interval, scan).unwrap();
+            assert_eq!(task.domain, name, "{scan}");
+        }
+    }
+
     /// The order budget is kept on the heap only, so it starts anew after an upgrade: the tasks
     /// that it held back before go in their turns, rather than at the times they were held back
     /// until, while a task that waits for the retry time of a rate limit of its names keeps
@@ -6741,6 +6884,24 @@ mod tests {
         let entry = state.domains.get(&rate_limited).unwrap();
         assert_eq!(entry.deferred_until, Some(retry_at));
         assert_eq!(state.domains.tasks().deferred, 0);
+    }
+
+    /// After an upgrade, a fetch goes through at most `MAX_HELD_BACK_PER_FETCH` of the tasks that
+    /// the order budget held back before, also of those whose times came already: its work is
+    /// bounded however many there are
+    #[test]
+    fn test_tasks_held_back_before_an_upgrade_go_in_bounded_steps() {
+        let now = 1_000_000;
+        let mut state = create_test_empty_state();
+        state.domains.held_back_at_load = (0..2 * MAX_HELD_BACK_PER_FETCH + 50)
+            .map(|i| (format!("x{i}.example.com"), now - 1))
+            .collect();
+        for left in [MAX_HELD_BACK_PER_FETCH + 50, 50, 0] {
+            assert!(state.has_next_task(now).unwrap());
+            assert_eq!(state.fetch_next_task(now).unwrap(), None);
+            assert_eq!(state.domains.held_back_at_load.len(), left);
+        }
+        assert!(!state.has_next_task(now).unwrap());
     }
 
     /// A renewal orders the names of the stored certificate (see `order_need`): `wildcard`

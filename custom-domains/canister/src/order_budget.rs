@@ -179,6 +179,14 @@ pub struct HeldBack {
     pub until: UtcTimestamp,
     /// Its registrant, whose other budget has to let it go as well
     pub registrant: Registrant,
+    /// When its registration expires if it's still held back then, if it does (see
+    /// `OrderBudget::hold_back`)
+    pub expires_at: Option<UtcTimestamp>,
+    /// The time that it reserved of the budget that holds it back (see
+    /// `RegistrantBudget::held_back_until`): one interval of the budget's rate then, or none if
+    /// its registration expires before its time. A task let go gives it back (see
+    /// `RegistrantBudgets::release`).
+    pub reserved: u64,
 }
 
 /// A token bucket, refilled as time goes on (see `Rate`)
@@ -255,8 +263,9 @@ struct RegistrantBudget {
     failed_at: UtcTimestamp,
     /// The time up to which the tasks that this budget holds back have its orders reserved,
     /// one interval of its rate after each other (see `OrderBudget::hold_back`): the next one
-    /// is held back until an interval later. A task let go for an order given back gives its
-    /// time back (see `RegistrantBudgets::release`).
+    /// is held back until an interval later. Only tasks whose registrations don't expire before
+    /// their times reserve them. A task let go for an order given back gives its time back
+    /// (see `RegistrantBudgets::release`).
     held_back_until: UtcTimestamp,
     /// The tasks that this budget holds back, by time, up to `MAX_KEPT_HELD_BACK` (see
     /// `HeldBack`)
@@ -366,10 +375,20 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
     }
 
     /// Holds back `task` (until `task.until`, see `hold_back_until`), reserving that time of
-    /// `key`, and keeps it for an order given back to it to let go earlier (see `release`)
-    fn hold_back(&mut self, key: &K, task: HeldBack, limits: &OrderLimits, now: UtcTimestamp) {
-        self.update(key, limits, now, |budget, _| {
-            budget.held_back_until = budget.held_back_until.max(task.until);
+    /// `key` (see `HeldBack::reserved`), and keeps it for an order given back to it to let go
+    /// earlier (see `release`). One whose registration expires before then (see
+    /// `HeldBack::expires_at`) reserves nothing, as it won't use the time: the next one is held
+    /// back until the same time. A reservation thus never outlives its task, as a pending task
+    /// can't be removed or replaced before its registration expires.
+    fn hold_back(&mut self, key: &K, mut task: HeldBack, limits: &OrderLimits, now: UtcTimestamp) {
+        self.update(key, limits, now, |budget, rate| {
+            let lives = task
+                .expires_at
+                .is_none_or(|expires_at| task.until < expires_at);
+            task.reserved = if lives { rate.interval } else { 0 };
+            if lives {
+                budget.held_back_until = budget.held_back_until.max(task.until);
+            }
             // Those whose time came are dispatched as any other task
             while budget
                 .held_back
@@ -390,18 +409,16 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
 
     /// Lets go the first task that `key` holds back until later than `now` that the registrant's
     /// other budget lets go earlier, for an order given back to it, and gives its time back: the
-    /// next task held back waits an interval less (see `held_back_until`). `other` tells the
-    /// time that the other budget would hold a task back until, if any (see
-    /// `hold_back_until`). Returns the task, and that time. The tasks before it stay held back
-    /// as they are.
+    /// next task held back waits the time that it reserved less (see `HeldBack::reserved`),
+    /// whatever the rate is now. `other` tells the time that the other budget would hold a task
+    /// back until, if any (see `hold_back_until`). Returns the task, and that time. The tasks
+    /// before it stay held back as they are.
     fn release(
         &mut self,
         key: &K,
-        limits: &OrderLimits,
         now: UtcTimestamp,
         other: impl Fn(&HeldBack) -> Option<UtcTimestamp>,
     ) -> Option<(HeldBack, Option<UtcTimestamp>)> {
-        let base = self.base;
         let budget = self.budgets.get_mut(key)?;
         while budget
             .held_back
@@ -417,8 +434,7 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
                 .then_some((at, until))
         })?;
         let task = budget.held_back.remove(at)?;
-        let rate = budget.rate(base, limits, now);
-        budget.held_back_until = budget.held_back_until.saturating_sub(rate.interval);
+        budget.held_back_until = budget.held_back_until.saturating_sub(task.reserved);
         Some((task, until))
     }
 
@@ -562,11 +578,14 @@ impl OrderBudget {
     /// longer does, and keeps it, for an order given back to it to let it go earlier (see
     /// `give_back`). The other one is asked again when that time comes, and holds it back then
     /// if its other tasks took its orders meanwhile: a time that it reserved now would be one
-    /// that the task can't use, but other tasks could.
+    /// that the task can't use, but other tasks could. Neither reserves one if the task's
+    /// registration expires before then: `expires_at` tells when it does if it's held back
+    /// until a time, if it does.
     pub fn hold_back(
         &mut self,
         registrant: &Registrant,
         name: &str,
+        expires_at: impl FnOnce(UtcTimestamp) -> Option<UtcTimestamp>,
         now: UtcTimestamp,
     ) -> UtcTimestamp {
         let by_domain = self
@@ -581,6 +600,8 @@ impl OrderBudget {
             name: name.to_string(),
             until,
             registrant: registrant.clone(),
+            expires_at: expires_at(until),
+            reserved: 0,
         };
         match (by_domain, by_canister, registrant.canister) {
             (_, Some(until), Some(canister)) if by_domain.is_none_or(|at| at < until) => {
@@ -644,12 +665,10 @@ impl OrderBudget {
         // A task of the registrable domain, which waits for its canister
         let mut released = Vec::new();
         let canisters = &self.canisters;
-        let task = self
-            .domains
-            .release(&registrant.domain, &limits, now, |task| {
-                let canister = task.registrant.canister?;
-                canisters.hold_back_until(&canister, 0, &limits, now)
-            });
+        let task = self.domains.release(&registrant.domain, now, |task| {
+            let canister = task.registrant.canister?;
+            canisters.hold_back_until(&canister, 0, &limits, now)
+        });
         if let Some((task, until)) = task {
             if let (Some(until), Some(canister)) = (until, task.registrant.canister) {
                 let held_back = HeldBack {
@@ -679,7 +698,7 @@ impl OrderBudget {
             return released;
         }
         let domains = &self.domains;
-        let task = self.canisters.release(canister, &limits, now, |task| {
+        let task = self.canisters.release(canister, now, |task| {
             let domain = &task.registrant.domain;
             let taken = u32::from(
                 goes_now
@@ -723,7 +742,8 @@ impl OrderBudget {
 
     /// Pauses the orders with the need `need` after the CA rate-limited the whole account for
     /// one, until `retry_at` (if the CA said, see `DEFAULT_ACCOUNT_PAUSE` and
-    /// `MAX_ACCOUNT_PAUSE`). Returns the end of the pause.
+    /// `MAX_ACCOUNT_PAUSE`). Returns when orders with that need may be dispatched again, after
+    /// this pause and any longer one.
     pub fn pause(
         &mut self,
         need: OrderNeed,
@@ -747,14 +767,18 @@ impl OrderBudget {
         }
         // The account has no orders of new certificates left until the pause ends, when it has
         // one
+        let end = self.new_orders_paused_until.max(self.orders_paused_until);
         if need != OrderNeed::None {
-            let end = self.new_orders_paused_until.max(self.orders_paused_until);
             self.account = Bucket {
                 tokens: 0,
                 refilled_at: end.saturating_sub(self.limits.account.interval),
             };
         }
-        until
+        match need {
+            OrderNeed::None => now,
+            OrderNeed::Renewal => self.orders_paused_until,
+            OrderNeed::New => end,
+        }
     }
 
     /// When orders of new certificates and when any orders are paused until, if they are at
@@ -1004,13 +1028,18 @@ mod tests {
         assert_eq!(budget.next_order_at(&held, now), now + interval);
 
         // One after the other, at the rate of the budget
-        let times: Vec<_> = (0..3).map(|_| budget.hold_back(&held, "x", now)).collect();
+        let times: Vec<_> = (0..3)
+            .map(|_| budget.hold_back(&held, "x", |_| None, now))
+            .collect();
         assert_eq!(
             times,
             [now + interval, now + 2 * interval, now + 3 * interval]
         );
         // ...and after those already held back, later on
-        assert_eq!(budget.hold_back(&held, "x", now + 10), now + 4 * interval);
+        assert_eq!(
+            budget.hold_back(&held, "x", |_| None, now + 10),
+            now + 4 * interval
+        );
 
         // Others of the same canister aren't held back
         let other = registrant("b.other.com", Some(1));
@@ -1021,7 +1050,7 @@ mod tests {
         let refilled = now + u64::from(limits.domain.burst) * interval;
         let mut last = 0;
         while last <= refilled {
-            last = budget.hold_back(&held, "x", now + 10);
+            last = budget.hold_back(&held, "x", |_| None, now + 10);
         }
         budget.prune(refilled);
         assert_eq!(budget.registrants(), (1, 0));
@@ -1045,7 +1074,10 @@ mod tests {
             budget.take(OrderNeed::New, Some(&a), now);
         }
         for i in 1..=90 {
-            assert_eq!(budget.hold_back(&a, "x.a.com", now), now + i * interval);
+            assert_eq!(
+                budget.hold_back(&a, "x.a.com", |_| None, now),
+                now + i * interval
+            );
         }
 
         // Another registrable domain of the canister uses its own burst, and its next task
@@ -1055,7 +1087,10 @@ mod tests {
             assert_eq!(budget.next_order_at(&b, now), now);
             budget.take(OrderNeed::New, Some(&b), now);
         }
-        assert_eq!(budget.hold_back(&b, "x.b.com", now), now + interval);
+        assert_eq!(
+            budget.hold_back(&b, "x.b.com", |_| None, now),
+            now + interval
+        );
 
         // A task held back by the canister as well waits for both
         let mut budget = OrderBudget::new(OrderLimits {
@@ -1068,10 +1103,10 @@ mod tests {
         for _ in 0..limits.domain.burst {
             budget.take(OrderNeed::New, Some(&a), now);
         }
-        assert_eq!(budget.hold_back(&a, "x", now), now + 3 * interval);
-        assert_eq!(budget.hold_back(&a, "y", now), now + 6 * interval);
+        assert_eq!(budget.hold_back(&a, "x", |_| None, now), now + 3 * interval);
+        assert_eq!(budget.hold_back(&a, "y", |_| None, now), now + 6 * interval);
         // ...and one of another registrable domain waits for the canister only
-        assert_eq!(budget.hold_back(&b, "z", now), now + 9 * interval);
+        assert_eq!(budget.hold_back(&b, "z", |_| None, now), now + 9 * interval);
     }
 
     /// Only the budget that holds a task back longer reserves a time for it: the tasks that a
@@ -1097,12 +1132,15 @@ mod tests {
         // 90 tasks are held back for the registrable domain
         for i in 1..=90 {
             let name = format!("x{i}.a.com");
-            assert_eq!(budget.hold_back(&a, &name, now), now + i * domain);
+            assert_eq!(budget.hold_back(&a, &name, |_| None, now), now + i * domain);
         }
         // Another registrable domain's task waits for the canister's next order, not behind
         // 90 orders of the canister
         let b = registrant("x.b.com", Some(1));
-        assert_eq!(budget.hold_back(&b, "x.b.com", now), now + canister);
+        assert_eq!(
+            budget.hold_back(&b, "x.b.com", |_| None, now),
+            now + canister
+        );
         budget.take(OrderNeed::New, Some(&b), now + canister);
         // ...and the canister has an order for the first of the 90 when its time comes
         assert_eq!(budget.next_order_at(&a, now + domain), now + domain);
@@ -1121,19 +1159,21 @@ mod tests {
             budget.take(OrderNeed::New, Some(&a), now);
         }
         for i in 1..=3 {
-            budget.hold_back(&a, &format!("x{i}.a.com"), now);
+            budget.hold_back(&a, &format!("x{i}.a.com"), |_| None, now);
         }
 
         // One per order given back, first held back first
         let released = budget.give_back(OrderNeed::New, Some(&a), now + 1);
-        let held_back = |name: &str, until, registrant: &Registrant| HeldBack {
+        let held_back = |name: &str, until, registrant: &Registrant, reserved| HeldBack {
             name: name.into(),
             until,
             registrant: registrant.clone(),
+            expires_at: None,
+            reserved,
         };
         assert_eq!(
             released,
-            [(held_back("x1.a.com", now + interval, &a), now + 1)]
+            [(held_back("x1.a.com", now + interval, &a, interval), now + 1)]
         );
         // Those whose time came aren't
         let released = budget.give_back(OrderNeed::New, Some(&a), now + 2 * interval);
@@ -1144,7 +1184,7 @@ mod tests {
                 .is_empty()
         );
         // Nor anything for orders that take nothing from the budgets
-        budget.hold_back(&a, "x4.a.com", now + 2 * interval);
+        budget.hold_back(&a, "x4.a.com", |_| None, now + 2 * interval);
         assert!(
             budget
                 .give_back(OrderNeed::Renewal, Some(&a), now + 2 * interval)
@@ -1163,12 +1203,15 @@ mod tests {
         for _ in 0..limits.domain.burst {
             budget.take(OrderNeed::New, Some(&a), now);
         }
-        budget.hold_back(&a, "x", now);
+        budget.hold_back(&a, "x", |_| None, now);
         let other = registrant("y.b.com", Some(1));
         let released = budget.give_back(OrderNeed::New, Some(&other), now + 1);
         assert_eq!(
             released,
-            [(held_back("x", now + 3 * interval, &a), now + interval)]
+            [(
+                held_back("x", now + 3 * interval, &a, 3 * interval),
+                now + interval
+            )]
         );
     }
 
@@ -1190,18 +1233,23 @@ mod tests {
         };
         let now = 1_000_000;
         let a = registrant("x.a.com", Some(1));
-        let held_back = |name: &str, until, registrant: &Registrant| HeldBack {
+        let held_back = |name: &str, until, registrant: &Registrant, reserved| HeldBack {
             name: name.into(),
             until,
             registrant: registrant.clone(),
+            expires_at: None,
+            reserved,
         };
 
         // An order given back to both budgets of the registrant, which hold the task back
         let mut budget = OrderBudget::new(limits);
         budget.take(OrderNeed::New, Some(&a), now);
-        assert_eq!(budget.hold_back(&a, "y.a.com", now), now + 1200);
+        assert_eq!(budget.hold_back(&a, "y.a.com", |_| None, now), now + 1200);
         let released = budget.give_back(OrderNeed::New, Some(&a), now + 1);
-        assert_eq!(released, [(held_back("y.a.com", now + 1200, &a), now + 1)]);
+        assert_eq!(
+            released,
+            [(held_back("y.a.com", now + 1200, &a, 1200), now + 1)]
+        );
 
         // An order given back to the registrable domain only (by a task of another canister):
         // the task waits for its canister's next order, and the canister holds it back
@@ -1210,12 +1258,18 @@ mod tests {
         let of_other_domain = registrant("w.b.com", Some(1));
         budget.take(OrderNeed::New, Some(&of_other_canister), now);
         budget.take(OrderNeed::New, Some(&of_other_domain), now);
-        assert_eq!(budget.hold_back(&a, "y.a.com", now), now + 1200);
+        assert_eq!(budget.hold_back(&a, "y.a.com", |_| None, now), now + 1200);
         let released = budget.give_back(OrderNeed::New, Some(&of_other_canister), now + 1);
-        assert_eq!(released, [(held_back("y.a.com", now + 1200, &a), now + 90)]);
+        assert_eq!(
+            released,
+            [(held_back("y.a.com", now + 1200, &a, 1200), now + 90)]
+        );
         // ...and an order given back to the canister lets it go now
         let released = budget.give_back(OrderNeed::New, Some(&of_other_domain), now + 2);
-        assert_eq!(released, [(held_back("y.a.com", now + 90, &a), now + 2)]);
+        assert_eq!(
+            released,
+            [(held_back("y.a.com", now + 90, &a, 90), now + 2)]
+        );
     }
 
     /// The tasks let go for orders given back give their times back: once they all went, the
@@ -1231,7 +1285,7 @@ mod tests {
             budget.take(OrderNeed::New, Some(&a), now);
         }
         for i in 1..=90 {
-            budget.hold_back(&a, &format!("x{i}.a.com"), now);
+            budget.hold_back(&a, &format!("x{i}.a.com"), |_| None, now);
         }
 
         // Each order given back lets the next one go, which takes it (and creates none either)
@@ -1242,7 +1296,110 @@ mod tests {
             assert_eq!(released[0].1, now + 1);
             budget.take(OrderNeed::New, Some(&a), now + 1);
         }
-        assert_eq!(budget.hold_back(&a, "y.a.com", now + 1), now + interval);
+        assert_eq!(
+            budget.hold_back(&a, "y.a.com", |_| None, now + 1),
+            now + interval
+        );
+    }
+
+    /// Tasks whose registrations expire before the times that their budget would hold them back
+    /// until reserve none: a day later, the registrant's next task waits only for the tasks
+    /// that live to use their times, not behind ones that are gone
+    #[test]
+    fn test_tasks_that_expire_first_reserve_nothing() {
+        let limits = OrderLimits::default();
+        let mut budget = OrderBudget::new(limits);
+        let now = 1_000_000;
+        let day = 24 * 60 * 60;
+        let a = registrant("x.a.com", Some(1));
+
+        // A registrable domain whose orders keep failing: one order every 21 hours
+        for _ in 0..limits.max_shrink {
+            budget.record_failure(&a, now);
+        }
+        budget.take(OrderNeed::New, Some(&a), now);
+        let interval = limits.domain.interval << limits.max_shrink;
+        assert_eq!(budget.next_order_at(&a, now), now + interval);
+
+        // 90 registrations that expire in a day are held back: only the first one lives to its
+        // time, and the others don't reserve the times after it
+        let expires = |_| Some(now + day);
+        assert_eq!(
+            budget.hold_back(&a, "x0.a.com", expires, now),
+            now + interval
+        );
+        for i in 1..90 {
+            let name = format!("x{i}.a.com");
+            assert_eq!(
+                budget.hold_back(&a, &name, expires, now),
+                now + 2 * interval
+            );
+        }
+
+        // The first one is dispatched at its time, and the others expire
+        budget.take(OrderNeed::New, Some(&a), now + interval);
+        let later = now + day;
+        assert!(budget.next_order_at(&a, later) > later);
+        assert_eq!(
+            budget.hold_back(&a, "y.a.com", |_| None, later),
+            budget.next_order_at(&a, later)
+        );
+
+        // Those that reserve nothing are still let go for orders given back
+        let mut budget = OrderBudget::new(limits);
+        for _ in 0..limits.domain.burst {
+            budget.take(OrderNeed::New, Some(&a), now);
+        }
+        let interval = limits.domain.interval;
+        budget.hold_back(&a, "x0.a.com", |_| None, now);
+        budget.hold_back(&a, "x1.a.com", |_| Some(now + interval), now);
+        let released = budget.give_back(OrderNeed::New, Some(&a), now + 1);
+        assert_eq!(released[0].0.reserved, interval);
+        budget.take(OrderNeed::New, Some(&a), now + 1);
+        let released = budget.give_back(OrderNeed::New, Some(&a), now + 1);
+        assert_eq!(released[0].0.name, "x1.a.com");
+        assert_eq!(released[0].0.reserved, 0);
+    }
+
+    /// A task let go gives back the time that it reserved, at the rate of its budget then: after
+    /// the rate grew (as a successful order made up for a failed one), the next task held back
+    /// doesn't wait behind a time that no task holds
+    #[test]
+    fn test_tasks_let_go_give_back_the_times_they_reserved() {
+        let limits = OrderLimits::default();
+        let mut budget = OrderBudget::new(limits);
+        let now = 1_000_000;
+        let a = registrant("x.a.com", Some(1));
+
+        // A failed order halves the burst and the rate of the registrable domain
+        budget.record_failure(&a, now);
+        for _ in 0..limits.domain.burst / 2 {
+            budget.take(OrderNeed::New, Some(&a), now);
+        }
+        let slow = 2 * limits.domain.interval;
+        assert_eq!(budget.hold_back(&a, "x1.a.com", |_| None, now), now + slow);
+        assert_eq!(
+            budget.hold_back(&a, "x2.a.com", |_| None, now),
+            now + 2 * slow
+        );
+
+        // A successful one makes up for it, and both tasks are let go for orders given back
+        budget.record_success(&a, now + 1);
+        for name in ["x1.a.com", "x2.a.com"] {
+            let released = budget.give_back(OrderNeed::New, Some(&a), now + 2);
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].0.name, name);
+            assert_eq!(released[0].0.reserved, slow);
+            budget.take(OrderNeed::New, Some(&a), now + 2);
+        }
+        assert_eq!(
+            budget.next_order_at(&a, now + 3),
+            now + limits.domain.interval
+        );
+        assert_eq!(
+            budget.hold_back(&a, "y.a.com", |_| None, now + 3),
+            now + limits.domain.interval
+        );
     }
 
     #[test]
