@@ -685,7 +685,12 @@ impl IcSmtpDeliveryAgent {
                 Some(v)
             }
 
-            Ok(Err(e)) if is_missing_method(&e) => {
+            // The canister doesn't implement the method, or the executor doesn't
+            // (the trait's default, see `ExecutesIcSmtpRequest`)
+            Ok(Err(e))
+                if is_missing_method(&e)
+                    || matches!(e, IcSmtpDeliveryAgentError::Unsupported(_)) =>
+            {
                 debug!("{self}: {canister_id}: no smtp_capabilities, assuming legacy");
                 let v = Arc::new(SmtpCapabilities::default());
                 self.caps_cache.insert(canister_id, v.clone());
@@ -1641,6 +1646,10 @@ fn stalled_error(canister_id: Principal) -> DeliveryError {
     ))
 }
 
+/// Why a message whose recipients don't go to the destination they were accepted
+/// for anymore is sent to none, see `IcSmtpDeliveryAgent::deliver_mail_inner()`
+const DESTINATION_CHANGED: &str = "the recipients' destination changed, try again later";
+
 /// Maps a transport-level error from a delivery call to an SMTP outcome
 fn map_delivery_error(canister_id: Principal, e: &IcSmtpDeliveryAgentError) -> DeliveryError {
     if is_missing_method(e) {
@@ -1727,11 +1736,17 @@ impl IcSmtpDeliveryAgent {
         // Before the mail is delivered it goes through an RCPT TO sequence which populates the cache.
         // So making it concurrent isn't worth it probably currently.
         for rcpt in &message.rcpt_to {
-            // Figure out which canister we should talk to
-            let dest = self
-                .resolve_canister_id(rcpt)
-                .await
-                .ok_or_else(|| DeliveryError::Permanent("Unknown domain".into()))?;
+            // Figure out which canister we should talk to. One that was accepted for
+            // the transaction's destination and has none now (its custom domain was
+            // removed since) is a routing change as below: the others aren't refused
+            // for good with it, the sender's next attempt refuses it at RCPT TO.
+            let dest = self.resolve_canister_id(rcpt).await.ok_or_else(|| {
+                if meta.destination.is_some() {
+                    DeliveryError::Temporary(DESTINATION_CHANGED.into())
+                } else {
+                    DeliveryError::Permanent("Unknown domain".into())
+                }
+            })?;
 
             let entry = mapping.entry(dest.smtp).or_insert_with(|| Destination {
                 smtp: dest.smtp,
@@ -1756,9 +1771,7 @@ impl IcSmtpDeliveryAgent {
                 "{self}: recipients accepted for {v} go to {} destinations now",
                 mapping.len()
             );
-            return Err(DeliveryError::Temporary(
-                "the recipients' destination changed, try again later".into(),
-            ));
+            return Err(DeliveryError::Temporary(DESTINATION_CHANGED.into()));
         }
 
         let message_id = message.id.to_string();
@@ -2074,6 +2087,17 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
             }
 
             return Err(RecipientResolveError::Temporary(message));
+        }
+
+        // It's accepted only if it still goes to the canister that accepted it: its
+        // custom domain may have been removed or moved meanwhile. Then the session
+        // takes its destination right after this, without awaiting anything (see
+        // `recipient_destination()`): it's the one that it was validated for.
+        if self.canister_of(rcpt).map(|(x, _)| x) != Some(dest.orig) {
+            info!("{self}: {rcpt}: destination changed during the lookup");
+            return Err(RecipientResolveError::Temporary(
+                "the recipient's destination changed, try again later".into(),
+            ));
         }
 
         Ok(RecipientPolicy::Accept)
@@ -3436,6 +3460,29 @@ mod tests {
         assert!(err.to_string().contains("does not support chunked upload"));
         assert_eq!(exec.single_shot.lock().unwrap().len(), 1, "no extra calls");
         assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// An executor without `canister_capabilities()` (the trait's default) makes
+    /// for legacy canisters, as one that doesn't implement the method: a message
+    /// too big for one call is refused for good, not as if the lookup failed
+    #[tokio::test]
+    async fn test_executor_without_capabilities_has_legacy_canisters() {
+        let (agent, _, exec, _) = create_agent();
+        let canister_id = principal!("qoctq-giaaa-aaaaa-aaaea-cai");
+
+        for _ in 0..2 {
+            let err = agent
+                .deliver_mail(test_meta(), Arc::new(big_message(3_000_000)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DeliveryError::Permanent(v) if v.contains("does not support chunked upload")),
+                "{err:?}"
+            );
+        }
+        assert!(exec.0.lock().unwrap().is_empty());
+        assert!(agent.caps_cache.contains_key(&canister_id));
+        assert!(!agent.failed_capabilities.contains_key(&canister_id));
     }
 
     /// A legacy canister keeps the single call for everything that fits the
@@ -5710,6 +5757,10 @@ mod tests {
         fn set(&self, domain: &str, canister_id: Principal) {
             self.0.lock().unwrap().insert(fqdn!(domain), canister_id);
         }
+
+        fn remove(&self, domain: &str) {
+            self.0.lock().unwrap().remove(&fqdn!(domain));
+        }
     }
 
     impl LooksUpCustomDomain for MovingDomains {
@@ -6430,6 +6481,138 @@ mod tests {
             assert_eq!(canisters.deliveries(canister_id).len(), 1);
         }
         assert_eq!(Canisters::count(&canisters.capability_lookups), 2);
+    }
+
+    /// Custom domains that are known for one lookup only, their second one: as one
+    /// that was added while its recipient waited for a lookup slot, and was removed
+    /// again while the recipient was resolved
+    #[derive(Debug)]
+    struct FlappingDomains(Mutex<HashMap<FQDN, (Principal, usize)>>);
+
+    impl LooksUpCustomDomain for FlappingDomains {
+        fn lookup_custom_domain(&self, hostname: &fqdn::Fqdn) -> Option<Principal> {
+            self.0
+                .lock()
+                .unwrap()
+                .get_mut(hostname)
+                .and_then(|(canister_id, lookups)| {
+                    *lookups += 1;
+                    (*lookups == 2).then_some(*canister_id)
+                })
+        }
+    }
+
+    /// A recipient whose destination changed while it was resolved (its custom
+    /// domain was removed meanwhile) gets a temporary error: one accepted has the
+    /// destination that it was validated for. So recipients whose custom domains
+    /// came and went can't share a transaction without one.
+    #[tokio::test]
+    async fn test_recipient_routed_elsewhere_during_its_lookup_gets_a_temporary_error() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(FlappingDomains(Mutex::new(HashMap::from_iter([
+            (fqdn!("one.example"), (canister(7), 0)),
+            (fqdn!("two.example"), (canister(8), 0)),
+        ]))));
+        let cfg = Arc::new(agent_session_config(canisters_agent_with(
+            &canisters, domains,
+        )));
+
+        let (mut mta, session) = connect(&cfg, "1.1.1.1").await;
+        assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+        for rcpt in ["a@one.example", "b@two.example"] {
+            let reply = mta.cmd(&format!("RCPT TO:<{rcpt}>")).await;
+            assert!(reply.starts_with("451 4.4.3"), "{reply}");
+            assert!(reply.contains("destination changed"), "{reply}");
+        }
+        assert_eq!(Canisters::count(&canisters.validations), 2);
+        mta.cmd("QUIT").await;
+        session.await.unwrap();
+    }
+
+    /// The same for one whose custom domain moves to another canister while it's
+    /// validated: it's accepted where it goes then
+    #[tokio::test(start_paused = true)]
+    async fn test_recipient_moved_during_its_validation_gets_a_temporary_error() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(MovingDomains::default());
+        domains.set(CUSTOM_DOMAIN, canister(7));
+        canisters.slow_validations.lock().unwrap().push(canister(7));
+        let agent = canisters_agent_with(&canisters, domains.clone());
+        let (from, rcpt) = (
+            email!("jane@doe.com"),
+            email!(&format!("a@{CUSTOM_DOMAIN}")),
+        );
+        let (res, ()) = tokio::join!(agent.resolve_recipient(&from, &rcpt), async {
+            tokio::time::sleep(SLOW_VALIDATION / 2).await;
+            domains.set(CUSTOM_DOMAIN, canister(8));
+        });
+        assert!(
+            matches!(&res, Err(RecipientResolveError::Temporary(v)) if v.contains("destination changed")),
+            "{res:?}"
+        );
+
+        assert!(matches!(
+            agent.resolve_recipient(&from, &rcpt).await,
+            Ok(RecipientPolicy::Accept)
+        ));
+    }
+
+    /// Recipients accepted for one canister one of which has no destination when
+    /// the message is delivered (its custom domain was removed meanwhile) get it
+    /// delivered to none of them, with a temporary error: the sender's next attempt
+    /// refuses that one at RCPT TO, and the others get it then. A caller of the
+    /// agent without a session still gets a permanent error for it.
+    #[tokio::test]
+    async fn test_recipients_whose_domain_is_gone_after_rcpt_to_get_a_temporary_error() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(MovingDomains::default());
+        domains.set(CUSTOM_DOMAIN, canister(7));
+        let cfg = Arc::new(agent_session_config(canisters_agent_with(
+            &canisters,
+            domains.clone(),
+        )));
+        let (a, b) = (
+            format!("a@{CUSTOM_DOMAIN}"),
+            format!("b@{}.icp0.io", canister(7)),
+        );
+
+        let (mut mta, session) = connect(&cfg, "1.1.1.1").await;
+        assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+        for rcpt in [&a, &b] {
+            let reply = mta.cmd(&format!("RCPT TO:<{rcpt}>")).await;
+            assert!(reply.starts_with("250"), "{reply}");
+        }
+
+        // The custom domain is removed before the message is sent
+        domains.remove(CUSTOM_DOMAIN);
+        assert!(mta.cmd("DATA").await.starts_with("354"));
+        let reply = mta.cmd(&format!("{BODY}\r\n.")).await;
+        assert!(reply.starts_with("450 4.5.0"), "{reply}");
+        assert!(reply.contains("destination changed"), "{reply}");
+        mta.cmd("QUIT").await;
+        session.await.unwrap();
+        assert!(canisters.deliveries(canister(7)).is_empty());
+
+        // The next attempt
+        let (replies, data) = send(&cfg, "1.1.1.1", &[a.clone(), b], BODY).await;
+        assert!(replies[0].starts_with("550 5.1.1"), "{replies:?}");
+        assert!(replies[1].starts_with("250"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(canister(7)).len(), 1);
+
+        // Without a session
+        let message = EmailMessage {
+            rcpt_to: vec![email!(&a)],
+            ..big_message(1000)
+        };
+        let err = canisters_agent_with(&canisters, domains)
+            .deliver_mail(test_meta(), Arc::new(message))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Permanent(v) if v == "Unknown domain"),
+            "{err:?}"
+        );
     }
 
     /// Recipients accepted for one canister that go to several when the message is

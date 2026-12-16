@@ -1,6 +1,6 @@
 use std::{
     fmt::Display,
-    io,
+    io::{self, Write as _},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -134,7 +134,10 @@ impl Server {
                 // anything is set up for it: with a `421` reply in place of the
                 // greeting (service not available, closing the channel: RFC 5321
                 // section 4.2.3), as busy MTAs do, so that the sender knows to try
-                // again later. Only if it can be written without waiting.
+                // again later. Only if it can be written without waiting: straight to
+                // the non-blocking socket. Tokio's `try_write()` doesn't try before the
+                // reactor reported the socket writable, unless the tokio version takes
+                // that for granted for accepted sockets.
                 let slots = match self.limits.try_acquire(remote_ip) {
                     Ok(v) => v,
                     Err(limit) => {
@@ -146,7 +149,9 @@ impl Server {
                             .with_label_values(&[remote_ip.family(), limit])
                             .inc();
 
-                        let _ = stream.try_write(&self.busy_reply);
+                        if let Ok(stream) = stream.into_std() {
+                            let _ = (&stream).write(&self.busy_reply);
+                        }
                         return;
                     }
                 };
@@ -512,5 +517,30 @@ mod test {
 
         let mut a4 = connect("10.0.0.1:1003").await;
         assert_eq!(read_reply(&mut a4, GREETING.len()).await, GREETING);
+    }
+
+    /// The 421 reply doesn't wait for the reactor to report the new socket writable
+    #[tokio::test]
+    async fn test_refused_connection_gets_the_reply_before_any_readiness_event() {
+        let mut cfg = cfg();
+        cfg.max_client_sessions = 1;
+        let server = Server::new(loopback(), cfg, metrics()).unwrap();
+        let _slots = server.limits.try_acquire(ip("10.0.0.1")).unwrap();
+
+        let mut client = TcpStream::connect(server.listen_addr).await.unwrap();
+        let (stream, _) = server.listener.accept().await.unwrap();
+        // Registered anew: the reactor reported nothing about it yet
+        let stream = TcpStream::from_std(stream.into_std().unwrap()).unwrap();
+        server
+            .handle_connection(
+                Ok((stream, "10.0.0.1:1000".parse().unwrap())),
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            read_reply(&mut client, 4096).await,
+            "421 4.7.0 mx.test.local Too many connections, try again later.\r\n"
+        );
     }
 }
