@@ -192,7 +192,8 @@ impl Wake for UnreadGuardWaker {
 
 /// State shared by an `UnreadGuardBody` and its watchdog
 struct UnreadGuardState {
-    /// The response body. The watchdog drops it to abort the response.
+    /// The response body. The watchdog drops it to abort the response, and so does a poll
+    /// that times out.
     body: Option<TimeoutBody>,
     /// What was taken from the body for the consumer, outside of its reads: the end of the
     /// body, a frame of data that woke the consumer while the watchdog took it, or the frame
@@ -336,6 +337,8 @@ impl UnreadGuardState {
 /// to abort the response: that resets only its stream, and returns the window of its unread data
 /// to the connection.
 ///
+/// A read that times out aborts the response too, as the body gives nothing more after that.
+///
 /// It keeps the request counted by `HyperClientLeastLoaded`, if any, until the response has
 /// ended or has been aborted, even if the consumer keeps the body without polling it.
 struct UnreadGuardBody {
@@ -388,7 +391,7 @@ impl Body for UnreadGuardBody {
         let mut guard = self.lock();
         let st = &mut *guard;
 
-        // The watchdog has aborted the response
+        // The watchdog has aborted the response, or a poll has timed out
         let Some(body) = st.body.as_mut() else {
             return Poll::Ready(Some(Err(Error::BodyTimedOut)));
         };
@@ -397,8 +400,6 @@ impl Body for UnreadGuardBody {
             // What the watchdog took from the body. The timers apply to it as they would have
             // if the consumer had taken it from the body, where it waited.
             if body.timed_out(cx) {
-                // It stays timed out
-                st.checked = Some(v);
                 Poll::Ready(Some(Err(Error::BodyTimedOut)))
             } else {
                 body.read_armed = false;
@@ -414,7 +415,14 @@ impl Body for UnreadGuardBody {
         if let Poll::Ready(v) = &res {
             st.wake.give();
 
-            if !matches!(v, Some(Ok(_))) || body.is_end_stream() {
+            if matches!(v, Some(Err(Error::BodyTimedOut))) {
+                // Past its read or overall timeout the body gives nothing more. Kept, it would
+                // hold its unread data's window on the connection, and each further poll would
+                // postpone the watchdog. So drop it, which resets only its stream, and with it
+                // the request stops counting.
+                st.body = None;
+                st.inflight = None;
+            } else if !matches!(v, Some(Ok(_))) || body.is_end_stream() {
                 // The request stops counting once its body is done
                 st.inflight = None;
             } else {
@@ -2160,6 +2168,49 @@ mod test {
             assert!(!body.is_end_stream());
 
             read_end(&mut body).await;
+        }
+
+        /// A poll that times out drops the body, which gives nothing more: kept, its unread
+        /// data would hold the connection's window after the request stopped counting, and a
+        /// consumer that polls it again more often than the unread timeout would keep the
+        /// watchdog from aborting it
+        #[tokio::test(start_paused = true)]
+        async fn timed_out_poll_drops_the_body() {
+            // The unread data is in the body, or was kept by the watchdog
+            for kept in [false, true] {
+                let resp = h2_response(Duration::from_secs(10), Duration::from_secs(120)).await;
+                let counter = Arc::new(AtomicUsize::new(0));
+                let inflight = InflightGuard::new(counter.clone(), None);
+                let mut body = UnreadGuardBody::new(resp.body, UNREAD, Some(inflight));
+
+                resp.chunks.send("a").unwrap();
+                if kept {
+                    resp.chunks.send("b").unwrap();
+                    // Lets both come, so that the read finds the next frame there
+                    sleep(Duration::from_millis(1)).await;
+                    assert_eq!(next_data(&mut body).await, "a");
+                    assert!(body.lock().checked.is_some());
+                }
+
+                // The consumer comes back after the deadline, while data waits
+                sleep(Duration::from_secs(11)).await;
+                assert!(!aborted(&body));
+                assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+                // And keeps coming back more often than the unread timeout
+                for _ in 0..3 {
+                    let err = body.frame().await.unwrap().unwrap_err();
+                    assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+                    assert!(!body.is_end_stream());
+                    // The response is aborted at once, as the request stops counting
+                    assert!(aborted(&body), "kept: {kept}");
+                    assert_eq!(counter.load(Ordering::SeqCst), 0);
+                    sleep(UNREAD / 2).await;
+                }
+
+                // Only its stream is reset: the server stops sending it
+                wait_for(|| resp.chunks.is_closed()).await;
+            }
         }
     }
 
