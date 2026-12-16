@@ -249,7 +249,14 @@ impl UnreadGuardState {
             Some(_) => return None,
         };
         if body.is_end_stream() {
-            return None;
+            if !holds_data {
+                return None;
+            }
+            // Received in full, though the consumer hasn't taken the last frame, which was
+            // kept for it: the response holds nothing on the connection anymore (the body gives
+            // a frame's window back as it hands the frame out), so the request stops counting.
+            // But the frame is timed like any other.
+            self.inflight = None;
         }
 
         // While the consumer waits for the server it's not the one holding up the data,
@@ -1867,17 +1874,36 @@ mod test {
         }
 
         async fn h2_response(timeout: Duration, timeout_read: Duration) -> H2Response {
-            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
             let (chunks, rx) = mpsc::unbounded_channel();
-            let rx = Mutex::new(Some(rx));
+            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                let chunk = rx.recv().await?;
+                Some((Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))), rx))
+            });
+            let (body, conn) = h2_serve(StreamBody::new(stream), timeout, timeout_read).await;
+
+            H2Response {
+                body,
+                chunks,
+                _conn: conn,
+            }
+        }
+
+        /// A response with the body `body`, being received over an in-memory HTTP/2
+        /// connection, with the timers of `request_with_timeouts()`
+        async fn h2_serve<B>(
+            body: B,
+            timeout: Duration,
+            timeout_read: Duration,
+        ) -> (TimeoutBody, SendRequest<Empty<Bytes>>)
+        where
+            B: Body<Data = Bytes, Error = Infallible> + Send + 'static,
+        {
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let body = Mutex::new(Some(body));
 
             let service = service_fn(move |_| {
-                let rx = rx.lock().unwrap().take().expect("one request only");
-                let stream = futures::stream::unfold(rx, |mut rx| async move {
-                    let chunk = rx.recv().await?;
-                    Some((Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))), rx))
-                });
-                async move { Ok::<_, Infallible>(Response::new(StreamBody::new(stream))) }
+                let body = body.lock().unwrap().take().expect("one request only");
+                async move { Ok::<_, Infallible>(Response::new(body)) }
             });
             let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(server_io), service);
@@ -1896,17 +1922,64 @@ mod test {
                 .unwrap();
             let resp = conn.send_request(req).await.unwrap();
 
-            H2Response {
-                body: TimeoutBody {
-                    inner: resp.into_body(),
-                    timeout_read,
-                    read: Box::pin(sleep(timeout_read)),
-                    read_armed: false,
-                    deadline,
-                },
-                chunks,
-                _conn: conn,
+            let body = TimeoutBody {
+                inner: resp.into_body(),
+                timeout_read,
+                read: Box::pin(sleep(timeout_read)),
+                read_armed: false,
+                deadline,
+            };
+            (body, conn)
+        }
+
+        /// A streamed response body whose chunks are sent with whether they're the last: the
+        /// last one ends the stream (its DATA frame has END_STREAM set), as a body of a known
+        /// length ends
+        struct LastChunk {
+            chunks: mpsc::UnboundedReceiver<(&'static str, bool)>,
+            ended: bool,
+        }
+
+        impl Body for LastChunk {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+                if self.ended {
+                    return Poll::Ready(None);
+                }
+                match self.chunks.poll_recv(cx) {
+                    Poll::Ready(Some((chunk, last))) => {
+                        self.ended = last;
+                        Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk)))))
+                    }
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
             }
+
+            fn is_end_stream(&self) -> bool {
+                self.ended
+            }
+        }
+
+        /// A response with a `LastChunk` body
+        async fn h2_response_with_last_chunk() -> (
+            TimeoutBody,
+            mpsc::UnboundedSender<(&'static str, bool)>,
+            SendRequest<Empty<Bytes>>,
+        ) {
+            let (chunks, rx) = mpsc::unbounded_channel();
+            let body = LastChunk {
+                chunks: rx,
+                ended: false,
+            };
+            let (body, conn) =
+                h2_serve(body, Duration::from_secs(120), Duration::from_secs(15)).await;
+            (body, chunks, conn)
         }
 
         fn aborted(body: &UnreadGuardBody) -> bool {
@@ -2106,6 +2179,79 @@ mod test {
             let err = body.frame().await.unwrap().unwrap_err();
             assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
             assert!(!body.is_end_stream());
+        }
+
+        /// The last frame of a stream that it ends (with no empty DATA frame after it), which
+        /// the watchdog kept for the consumer: the response has been received in full, and
+        /// stops counting once a check finds it, but the consumer has the timeout to take that
+        /// frame, as any other
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_applies_to_the_kept_last_frame() {
+            for in_time in [false, true] {
+                let (body, chunks, _conn) = h2_response_with_last_chunk().await;
+                let start = Instant::now();
+                let counter = Arc::new(AtomicUsize::new(0));
+                let inflight = InflightGuard::new(counter.clone(), None);
+                let mut body = UnreadGuardBody::new(body, UNREAD, Some(inflight));
+
+                // The consumer reads a frame after 10s, and the watchdog keeps the last one,
+                // which came with it
+                sleep_until(start + Duration::from_secs(10)).await;
+                chunks.send(("a", false)).unwrap();
+                chunks.send(("b", true)).unwrap();
+                sleep(Duration::from_millis(1)).await;
+                assert_eq!(next_data(&mut body).await, "a");
+                let given = Instant::now();
+                assert!(body.lock().checked.is_some());
+                assert!(body.lock().body.as_ref().unwrap().is_end_stream());
+                assert!(!body.is_end_stream());
+                assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+                // The first check, 30s after the start, releases the request, and leaves the
+                // consumer the rest of its timeout
+                sleep_until(start + UNREAD + Duration::from_millis(100)).await;
+                assert_eq!(counter.load(Ordering::SeqCst), 0);
+                assert!(!aborted(&body));
+                sleep_until(given + UNREAD - Duration::from_millis(100)).await;
+                assert!(!aborted(&body));
+
+                if in_time {
+                    assert_eq!(next_data(&mut body).await, "b");
+                    assert!(body.frame().await.is_none());
+                    assert!(body.is_end_stream());
+                    continue;
+                }
+
+                sleep_until(given + UNREAD + Duration::from_millis(100)).await;
+                assert!(aborted(&body));
+                let err = body.frame().await.unwrap().unwrap_err();
+                assert!(matches!(err, Error::BodyTimedOut), "{err:?}");
+                assert!(!body.is_end_stream());
+            }
+        }
+
+        /// Also when the whole response came before the consumer's first read, and it never
+        /// reads it
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_applies_to_a_whole_response_never_read() {
+            let (body, chunks, _conn) = h2_response_with_last_chunk().await;
+            chunks.send(("a", true)).unwrap();
+            // Lets the frame come before the body is wrapped
+            sleep(Duration::from_millis(1)).await;
+
+            let counter = Arc::new(AtomicUsize::new(0));
+            let inflight = InflightGuard::new(counter.clone(), None);
+            let body = UnreadGuardBody::new(body, UNREAD, Some(inflight));
+            let start = Instant::now();
+            assert!(body.lock().checked.is_some());
+            assert!(body.lock().body.as_ref().unwrap().is_end_stream());
+
+            sleep_until(start + UNREAD - Duration::from_millis(100)).await;
+            assert!(!aborted(&body));
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            sleep_until(start + UNREAD + Duration::from_millis(100)).await;
+            assert!(aborted(&body));
+            assert_eq!(counter.load(Ordering::SeqCst), 0);
         }
 
         /// A consumer that comes back after the overall deadline doesn't get the end of the
