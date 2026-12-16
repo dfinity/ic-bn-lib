@@ -338,7 +338,9 @@ pub struct CanisterClient {
     /// Whether a poll found a certified state that differs from the cached one and held back
     /// its download (see `change_download_due`), with no download since. The first poll that may
     /// download then does so, whatever state it finds: from the newest verified one on (see
-    /// `certified_floor`), as replicas may lag behind or replay older states for a while.
+    /// `certified_floor`), as replicas may lag behind or replay older states for a while. Also
+    /// the cached state, as a loaded snapshot or a reinstall can set `last_change` back (see
+    /// `CertifiedListingState::last_change`), so that two states have the same one.
     #[new(default)]
     certified_download_held_back: AtomicBool,
     /// Whether a poll with plain queries found a timestamp of the last change that differs from
@@ -439,7 +441,7 @@ impl CanisterClient {
     /// bounds them per domain only), so one is downloaded only once `min_download_interval`
     /// passed since the caches were last filled. A change found sooner isn't lost: the caches
     /// keep the older state, which every poll compares with the canister's again, so the first
-    /// poll after that time downloads it, also if it gets an older state (see
+    /// poll after that time downloads it, also if it gets an older or the cached state (see
     /// `certified_download_held_back`) or the cached timestamp again (see
     /// `plain_download_held_back`). Forced downloads (see `refresh`) aren't held back, nor are
     /// the first certified ones of plain registrations (see `certified_download_due`).
@@ -776,10 +778,14 @@ impl CanisterClient {
             self.certified_floor
                 .fetch_max(last_change, Ordering::SeqCst);
 
+            // A state that a poll found, but held back the download of, is downloaded once it may
+            // be, also if this poll finds the cached state again: a loaded snapshot or a reinstall
+            // can give another state the cached `last_change` (see `certified_download_held_back`)
             let cached_root = self.certified_root.load_full();
             if !force
                 && cached_root.as_deref() == Some(&root)
                 && last_change == self.last_change_time.load(Ordering::SeqCst)
+                && !self.certified_download_held_back.load(Ordering::SeqCst)
             {
                 return Ok(());
             }
@@ -5444,6 +5450,49 @@ mod test {
         assert_eq!(downloads, [6]);
         assert_eq!(count(&mock, "list_certificates_page_certified"), 3);
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 501);
+        assert_eq!(
+            client.certified_root.load_full().as_deref(),
+            Some(&new.root())
+        );
+        assert_eq!(cached_certs(&client), certs_of(&DOMAINS[..2]));
+    }
+
+    /// Same as `held_back_downloads_are_not_left_to_newer_probes`, with a state of the cached
+    /// `last_change` (e.g. after a snapshot was loaded into the canister), while the polls then
+    /// get the cached state again (from replicas that lag behind)
+    #[tokio::test]
+    async fn held_back_downloads_of_a_state_of_the_cached_timestamp_are_made() {
+        let mock = Mock::start().await;
+        let old = FakeCanister::new(DOMAINS, 500);
+        let mut client = certified_client(&mock, &old).await;
+        let clock = virtual_clock(&mut client, PACING);
+
+        let new = FakeCanister::new(&DOMAINS[..2], 500);
+        assert_ne!(new.root(), old.root());
+        advance(&clock, POLL);
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(new.state()));
+        let from = calls(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(
+            downloads_since(&mock, "list_certificates_page_certified", from),
+            0
+        );
+        new.program_pages(&mock);
+
+        let mut downloads = vec![];
+        for poll in 2..=7 {
+            advance(&clock, POLL);
+            mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(old.state()));
+            let from = calls(&mock);
+            client.refresh(false).await.unwrap();
+            if downloads_since(&mock, "list_certificates_page_certified", from) > 0 {
+                downloads.push(poll);
+            }
+        }
+
+        // At the poll that would have downloaded it, had it found it
+        assert_eq!(downloads, [6]);
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 500);
         assert_eq!(
             client.certified_root.load_full().as_deref(),
             Some(&new.root())
