@@ -263,7 +263,9 @@ impl Validator {
                 .contains(&caa_domain_name(&issuer.to_ascii()))
                 && parameters.iter().all(|parameter| {
                     let value = parameter.value();
-                    match parameter.key().to_ascii_lowercase().as_str() {
+                    // Names of parameters match exactly, as at Let's Encrypt (Boulder): others,
+                    // e.g. `AccountURI`, are unknown ones, which don't restrict issuance
+                    match parameter.key() {
                         // Only DNS-01 is used to validate custom domains
                         "validationmethods" => value
                             .split(',')
@@ -1034,6 +1036,23 @@ mod test {
                 &[],
                 false,
                 Some(name),
+            ),
+            (
+                "parameters named in another case are unknown ones",
+                vec![(
+                    "example.com.",
+                    caa(
+                        "issue",
+                        Some("letsencrypt.org"),
+                        &[
+                            ("AccountUri", "https://acme.test/acct/2"),
+                            ("ValidationMethods", "http-01"),
+                        ],
+                    ),
+                )],
+                &[],
+                false,
+                None,
             ),
             (
                 "a malformed value",
