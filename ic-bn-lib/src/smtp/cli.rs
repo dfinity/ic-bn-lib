@@ -1141,11 +1141,16 @@ mod test {
         .unwrap();
         assert_eq!(v.network_concurrency, 8);
 
+        // Refused by the network's own check: the default /32 limit (16) would be
+        // refused next for 16, and its error names the network's as well
         for n in ["3", "16"] {
             let err = cfg(&["--smtp-server-ic-upload-network-concurrency", n])
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("network_concurrency"), "{err}");
+            assert!(
+                err.starts_with("`smtp_server_ic_upload_network_concurrency`"),
+                "{n}: {err}"
+            );
         }
 
         // The client's one must be lower than the global one, or by default the
