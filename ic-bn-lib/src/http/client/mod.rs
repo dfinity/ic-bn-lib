@@ -70,7 +70,10 @@ pub struct ClientOptions {
     /// At least 16 KiB.
     pub http2_stream_window: u32,
     /// HTTP/2 receive window of each connection, in bytes: how much received but unread data all the
-    /// responses on a connection can hold together. Should be several times `http2_stream_window`,
+    /// responses on a connection can hold together. With `http2_unread_body_timeout`, each open
+    /// response can hold one more frame on top of it (at most 16 KiB, the frame size the client
+    /// allows), which its watchdog took from the connection, returning that frame's share of the
+    /// window. Should be several times `http2_stream_window`,
     /// so that a few responses that aren't read can't stall the others on the same connection.
     /// At least 65,535 bytes, the protocol's initial connection window, and raised to
     /// `http2_stream_window` if lower.

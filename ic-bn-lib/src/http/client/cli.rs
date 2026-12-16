@@ -98,6 +98,9 @@ pub struct HttpClientCli {
 
     /// HTTP2 receive window of each connection: how much received but unread data
     /// all the responses on a connection can hold together, so up to this much memory per connection.
+    /// On top of that, with the unread body timeout, each open response can hold one more frame
+    /// (at most 16KiB, the frame size that the client allows) that its watchdog took
+    /// from the connection, which returns that frame's share of the window.
     /// Should be several times the stream window: then a few responses that are read slowly
     /// or not at all can't stall the other responses on the same connection.
     /// At least 65535 bytes, HTTP2's initial connection window. Raised to the stream window if lower.
