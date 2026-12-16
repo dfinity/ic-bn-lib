@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     fmt::{self, Write as _},
     io::Write as _,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,7 @@ use smtp_proto::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     select,
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, time::FutureExt};
@@ -925,10 +925,13 @@ impl<S: AsyncReadWrite> Session<S> {
 
 /// Runs CPU-bound verification work on a blocking thread once a permit is free.
 ///
-/// The permit is held until the work is really over, even if nobody waits for
-/// its result anymore: the work never waits on anything, so that's soon. The
-/// limits on the messages that are verified bound it (see `verify_dkim()`):
-/// at the default ones, a fraction of a second for the worst message.
+/// Once the work started, the permit is held until it's really over, even if
+/// nobody waits for its result anymore: the work never waits on anything, so
+/// that's soon. The limits on the messages that are verified bound it (see
+/// `verify_dkim()`): at the default ones, a fraction of a second for the worst
+/// message. Before it started, it may wait for a blocking thread, which other
+/// work can hold up: if nobody waits for it anymore (e.g. its deadline passed),
+/// its permit is released right away, and the work is skipped.
 async fn run_with_permit<T: Send + 'static>(
     permits: &Arc<Semaphore>,
     f: impl FnOnce() -> T + Send + 'static,
@@ -939,12 +942,31 @@ async fn run_with_permit<T: Send + 'static>(
         .await
         .map_err(|_| "verifier is shut down")?;
 
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        f()
+    // The work takes the permit when it starts, the guard when nobody waits anymore
+    let permit = UnstartedPermit(Arc::new(Mutex::new(Some(permit))));
+    let slot = permit.0.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        Some(f())
     })
-    .await
-    .map_err(|_| "verifier failed")
+    .await;
+
+    match res {
+        Ok(Some(v)) => Ok(v),
+        // Not possible: the guard is only dropped below
+        Ok(None) => Err("verification cancelled"),
+        Err(_) => Err("verifier failed"),
+    }
+}
+
+/// The permit of work on a blocking thread, until the work takes it when it starts.
+/// Releases it if it's dropped first: then the work won't run.
+struct UnstartedPermit(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl Drop for UnstartedPermit {
+    fn drop(&mut self) {
+        drop(self.0.lock().unwrap_or_else(PoisonError::into_inner).take());
+    }
 }
 
 #[cfg(test)]
@@ -2408,5 +2430,47 @@ mod test {
         let (res, out) = verification.await.unwrap();
         assert!(res.is_none(), "{res:?}");
         assert_eq!(Capture::take(&out), "");
+    }
+
+    /// Work that waits for a blocking thread, which other work holds, gives its
+    /// permit back as soon as nobody waits for it anymore, and doesn't run then
+    #[test]
+    fn run_with_permit_releases_the_permit_of_work_not_started() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Holds the only blocking thread
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+
+            let permits = Arc::new(Semaphore::new(1));
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let res = run_with_permit(&permits, {
+                let ran = ran.clone();
+                move || ran.store(true, std::sync::atomic::Ordering::SeqCst)
+            })
+            .timeout(Duration::from_millis(50))
+            .await;
+            assert!(res.is_err(), "{res:?}");
+
+            // The permit is free while the blocking thread is still held
+            assert_eq!(permits.available_permits(), 1);
+
+            // And the work doesn't run once the thread is free
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(permits.available_permits(), 1);
+
+            // Work that runs gives its result, and its permit back after it
+            let res = run_with_permit(&permits, || 42).await;
+            assert_eq!(res, Ok(42));
+            assert_eq!(permits.available_permits(), 1);
+        });
     }
 }
