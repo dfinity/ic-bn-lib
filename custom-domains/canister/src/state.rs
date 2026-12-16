@@ -1319,10 +1319,12 @@ impl CanisterState {
                 // pending task as it is has nothing to do. Anyone may submit one for any
                 // registered domain, so it's accepted without taking the domain's task slot or
                 // a worker's time. With a task pending, which may still change the mapping or
-                // remove the domain, it is handled as any other `Update`.
+                // remove the domain, it is handled as any other `Update`. So it is with a due
+                // renewal, which the next dispatch creates (see `next_pending_task`).
                 if task.kind == TaskKind::Update
                     && entry.task.is_none()
                     && entry.not_after.is_some()
+                    && !renewal_due(&entry, now)
                     && update_keeps_mapping(&entry, task.canister_id, task.validated_canister_id)
                 {
                     return Ok(());
@@ -7526,13 +7528,18 @@ mod tests {
         );
 
         // Neither is a pending `Delete`, which would remove the domain, nor a renewal, which
-        // could change the mapping too, hidden by one
+        // could change the mapping too, hidden by one: a renewal that is due (created by the
+        // next dispatch) or being executed
         let mut state = create_test_empty_state();
         insert_registered(&mut state, "d.com", now + 100_000);
         state
             .try_add_task(input_task("d.com", TaskKind::Delete), now)
             .unwrap();
         insert_registered(&mut state, "r.com", now);
+        let entry = state.domains.get(&"r.com".to_string()).unwrap();
+        assert_eq!(entry.task, None);
+        assert!(refused(state.try_add_task(update_to("r.com", stored), now)));
+        assert_eq!(state.domains.get(&"r.com".to_string()).unwrap(), entry);
         let task = state.fetch_next_task(now).unwrap().unwrap();
         assert_eq!(
             (task.domain.as_str(), task.kind),
