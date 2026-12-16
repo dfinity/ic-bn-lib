@@ -786,7 +786,8 @@ async fn issue_task(
             // registrant, see `TaskResult::order_created`) only if the CA failed it, not if a
             // step on our side did (e.g. setting the challenge at the DNS provider, or
             // processing the certificate that the CA issued, which any other error comes from),
-            // nor if the outcome is uncertain (e.g. the CA's answer didn't come or was a 5xx)
+            // nor if the outcome is uncertain (e.g. the CA's answer didn't come or was a 5xx),
+            // nor if the CA rate-limited a later request (see `AcmeError::failed_at_ca`)
             let order_created = acme_err.and_then(|err| match err.order_created() {
                 Some(true) => err.failed_at_ca().then_some(true),
                 created => created,

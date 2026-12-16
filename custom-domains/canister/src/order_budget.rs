@@ -259,7 +259,8 @@ struct RegistrantBudget {
     bucket: Bucket,
     /// Failed orders at `failed_at`
     failures: u32,
-    /// Time of the last failed order
+    /// Time of the last failed order, or a whole number of decay intervals after it (see
+    /// `RegistrantBudgets::record_success`), from which the failures decay
     failed_at: UtcTimestamp,
     /// The time up to which the tasks that this budget holds back have its orders reserved,
     /// one interval of its rate after each other (see `OrderBudget::hold_back`): the next one
@@ -305,6 +306,19 @@ impl RegistrantBudget {
             && self.held_back_until <= now
             && self.held_back.back().is_none_or(|task| task.until <= now)
             && self.bucket.available(self.rate(base, limits, now), now) >= base.burst
+    }
+
+    /// Forgets the tasks that it holds back whose times came at `now`, which are dispatched as
+    /// any other task, and if `expired`, those whose registrations expired while held back
+    /// (see `HeldBack::expires_at`), which are gone
+    fn forget_held_back(&mut self, now: UtcTimestamp, expired: bool) {
+        while self.held_back.front().is_some_and(|held| held.until <= now) {
+            self.held_back.pop_front();
+        }
+        if expired {
+            self.held_back
+                .retain(|held| held.expires_at.is_none_or(|at| at > now));
+        }
     }
 }
 
@@ -389,13 +403,11 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
             if lives {
                 budget.held_back_until = budget.held_back_until.max(task.until);
             }
-            // Those whose time came are dispatched as any other task
-            while budget
-                .held_back
-                .front()
-                .is_some_and(|held| held.until <= now)
-            {
-                budget.held_back.pop_front();
+            // Those whose times came are dispatched as any other task, and those whose
+            // registrations expired make room if it keeps too many
+            budget.forget_held_back(now, false);
+            if budget.held_back.len() >= MAX_KEPT_HELD_BACK {
+                budget.forget_held_back(now, true);
             }
             if budget.held_back.len() < MAX_KEPT_HELD_BACK {
                 // After those held back until the same time, which came first
@@ -407,12 +419,13 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
         });
     }
 
-    /// Lets go the first task that `key` holds back until later than `now` that the registrant's
-    /// other budget lets go earlier, for an order given back to it, and gives its time back: the
-    /// next task held back waits the time that it reserved less (see `HeldBack::reserved`),
-    /// whatever the rate is now. `other` tells the time that the other budget would hold a task
-    /// back until, if any (see `hold_back_until`). Returns the task, and that time. The tasks
-    /// before it stay held back as they are.
+    /// Lets go the first task that `key` holds back until later than `now` (whose registration
+    /// hasn't expired) that the registrant's other budget lets go earlier, for an order given
+    /// back to it, and gives its time back: the next task held back waits the time that it
+    /// reserved less (see `HeldBack::reserved`), whatever the rate is now. `other` tells the
+    /// time that the other budget would hold a task back until, if any (see
+    /// `hold_back_until`). Returns the task, and that time. The tasks before it stay held back
+    /// as they are.
     fn release(
         &mut self,
         key: &K,
@@ -420,13 +433,7 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
         other: impl Fn(&HeldBack) -> Option<UtcTimestamp>,
     ) -> Option<(HeldBack, Option<UtcTimestamp>)> {
         let budget = self.budgets.get_mut(key)?;
-        while budget
-            .held_back
-            .front()
-            .is_some_and(|held| held.until <= now)
-        {
-            budget.held_back.pop_front();
-        }
+        budget.forget_held_back(now, true);
         let (at, until) = budget.held_back.iter().enumerate().find_map(|(at, task)| {
             let until = other(task);
             until
@@ -483,12 +490,18 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
         });
     }
 
+    /// Records a successful order, which makes up for a failed one. The others keep decaying as
+    /// they did: the time since the last whole decay interval still counts.
     fn record_success(&mut self, key: &K, limits: &OrderLimits, now: UtcTimestamp) {
         if let Some(budget) = self.budgets.get_mut(key) {
             let rate = budget.rate(self.base, limits, now);
             budget.bucket.refill(rate, now);
+            let decay = limits.failure_decay.max(1);
+            let decayed = now.saturating_sub(budget.failed_at) / decay;
             budget.failures = budget.failures_at(limits, now).saturating_sub(1);
-            budget.failed_at = now;
+            budget.failed_at = budget
+                .failed_at
+                .saturating_add(decayed.saturating_mul(decay));
         }
     }
 
@@ -1015,6 +1028,31 @@ mod tests {
         assert_eq!(budget.registrants(), (0, 0));
     }
 
+    /// A success makes up for one failure, and the others keep decaying as they did: one just
+    /// before a failure would decay doesn't put that off by a day
+    #[test]
+    fn test_successes_keep_the_decay_of_other_failures() {
+        let limits = OrderLimits::default();
+        let decay = limits.failure_decay;
+        let registrant = registrant("a.example.com", Some(1));
+        let canister = registrant.canister.unwrap();
+
+        for (failures, success_at) in [(2, decay - 60), (3, decay + decay / 2)] {
+            let mut budget = OrderBudget::new(limits);
+            for _ in 0..failures {
+                budget.record_failure(&registrant, 0);
+            }
+            budget.record_success(&registrant, success_at);
+
+            let next_decay = (success_at / decay + 1) * decay;
+            let domain = &budget.domains.budgets[&registrant.domain];
+            assert_eq!(domain.failures_at(&limits, next_decay - 1), 1, "{failures}");
+            assert_eq!(domain.failures_at(&limits, next_decay), 0, "{failures}");
+            let canister = &budget.canisters.budgets[&canister];
+            assert_eq!(canister.failures_at(&limits, next_decay), 0, "{failures}");
+        }
+    }
+
     #[test]
     fn test_held_back_tasks_take_turns() {
         let limits = OrderLimits::default();
@@ -1359,6 +1397,48 @@ mod tests {
         let released = budget.give_back(OrderNeed::New, Some(&a), now + 1);
         assert_eq!(released[0].0.name, "x1.a.com");
         assert_eq!(released[0].0.reserved, 0);
+    }
+
+    /// Tasks whose registrations expired while held back are gone: an order given back lets the
+    /// next live task go instead, and they make room for tasks held back later
+    #[test]
+    fn test_tasks_that_expired_are_not_let_go() {
+        let limits = OrderLimits::default();
+        let now = 1_000_000;
+        let interval = limits.domain.interval;
+        let a = registrant("x.a.com", None);
+        let exhausted = || {
+            let mut budget = OrderBudget::new(limits);
+            for _ in 0..limits.domain.burst {
+                budget.take(OrderNeed::New, Some(&a), now);
+            }
+            budget
+        };
+
+        let mut budget = exhausted();
+        let expires = |_| Some(now + 100);
+        assert_eq!(
+            budget.hold_back(&a, "x0.a.com", expires, now),
+            now + interval
+        );
+        assert_eq!(
+            budget.hold_back(&a, "x1.a.com", |_| None, now),
+            now + interval
+        );
+        let released = budget.give_back(OrderNeed::New, Some(&a), now + 100);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].0.name, "x1.a.com");
+        assert_eq!(released[0].1, now + 100);
+
+        // As many as it keeps
+        let mut budget = exhausted();
+        for i in 0..MAX_KEPT_HELD_BACK {
+            budget.hold_back(&a, &format!("x{i}.a.com"), expires, now);
+        }
+        budget.hold_back(&a, "y.a.com", |_| None, now + 100);
+        let released = budget.give_back(OrderNeed::New, Some(&a), now + 101);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].0.name, "y.a.com");
     }
 
     /// A task let go gives back the time that it reserved, at the rate of its budget then: after

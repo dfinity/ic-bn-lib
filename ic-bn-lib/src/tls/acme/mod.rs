@@ -297,6 +297,18 @@ mod test {
             assert_eq!(err.order_created(), Some(true), "{err}");
         }
 
+        // Rate limits of later requests, which leave the order as it was
+        for err in [
+            Error::UnableToGetAuthorizations(problem(429, "slow down")),
+            Error::UnableToSetChallengeReady(problem(429, "slow down")),
+            Error::UnableToFinalizeOrder(problem(429, "slow down")),
+            Error::OrderUnableToReachReadyStatus(problem(429, "slow down")),
+        ] {
+            assert!(!err.failed_at_ca(), "{err}");
+            assert_eq!(err.order_created(), Some(true), "{err}");
+            assert!(err.rate_limit().is_some(), "{err}");
+        }
+
         // Answers of the CA
         for err in [
             Error::OrderUnableToReachReadyStatus(problem(403, "CAA record forbids issuance")),
@@ -460,7 +472,8 @@ impl Error {
     /// DNS provider, which the CA had nothing to do with), or generating the key or the CSR.
     /// Nor if the outcome is uncertain: a request failed without an answer, with one that can't
     /// be read, with an error of the CA (5xx) or a problem without a status, or polling the
-    /// order timed out.
+    /// order timed out. Nor if the CA rate-limited a later request (429, see
+    /// [`Self::rate_limit`]), which leaves the order as it was.
     pub const fn failed_at_ca(&self) -> bool {
         match self {
             Self::UnableToGetAuthorizations(err)
@@ -470,7 +483,7 @@ impl Error {
             | Self::OrderUnableToReachReadyStatus(err) => matches!(
                 err,
                 AcmeError::Api(Problem {
-                    status: Some(400..=499),
+                    status: Some(400..=428 | 430..=499),
                     ..
                 })
             ),

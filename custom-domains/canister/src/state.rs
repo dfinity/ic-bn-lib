@@ -1900,10 +1900,10 @@ impl CanisterState {
             )));
         }
 
-        // What the attempt took from the orders that the CA allows (see `OrderBudget`): the
-        // CA rate-limited the whole account, the attempt created no order (as the worker tells,
-        // or as validation, which comes first, failed), or it did (if unknown, as older workers
-        // don't tell, it may have)
+        // What the attempt took from the orders that the CA allows (see `OrderBudget`): it
+        // created no order (as the worker tells, or as validation, which comes first, failed),
+        // or it did (if unknown, as older workers don't tell, it may have), whatever rate limit
+        // the CA answered with: one of the whole account may come after the order was created
         let need = order_need(&entry);
         let registrant = (need == OrderNeed::New).then(|| Registrant::of_task(&domain, &entry));
         let account_rate_limit = match (&task_result.outcome, &task_result.rate_limit) {
@@ -1914,8 +1914,7 @@ impl CanisterState {
             }
             _ => None,
         };
-        let order_spent = account_rate_limit.is_none()
-            && task_result.order_created != Some(false)
+        let order_spent = task_result.order_created != Some(false)
             && !matches!(
                 task_result.outcome,
                 TaskOutcome::Failure(TaskFailReason::ValidationFailed(_))
@@ -6112,6 +6111,43 @@ mod tests {
             [first.kind, second.kind, third.kind],
             [TaskKind::Renew, TaskKind::Renew, TaskKind::Issue]
         );
+    }
+
+    /// A rate limit of the whole account gives the registrant's order back only if the attempt
+    /// created none: the CA may answer one after it created the order
+    #[test]
+    fn test_account_rate_limits_give_back_only_orders_not_created() {
+        let now = 1_000_000;
+        let unlimited = Rate {
+            burst: u32::MAX,
+            interval: 1,
+        };
+        for (order_created, given_back) in [(Some(false), true), (Some(true), false), (None, false)]
+        {
+            let mut state = create_test_empty_state();
+            state.order_budget = OrderBudget::new(OrderLimits {
+                domain: Rate {
+                    burst: 1,
+                    interval: 24 * 3600,
+                },
+                canister: unlimited,
+                account: unlimited,
+                ..OrderLimits::default()
+            });
+            for name in ["x.example.com", "y.example.com"] {
+                state.try_add_task(issue_for(name, &[1]), now).unwrap();
+            }
+
+            let task = state.fetch_next_task(now).unwrap().unwrap();
+            let rate_limited = TaskOutcome::Failure(TaskFailReason::RateLimited);
+            let limit = account_rate_limit(now + 60);
+            submit_order_result(&mut state, &task, rate_limited, order_created, limit, now);
+
+            // After the pause, a registration of the registrable domain goes only if its order
+            // was given back
+            let task = state.fetch_next_task(now + 60).unwrap();
+            assert_eq!(task.is_some(), given_back, "{order_created:?}");
+        }
     }
 
     /// Orders that the CA refused are retried on a longer schedule, and a new registration is
