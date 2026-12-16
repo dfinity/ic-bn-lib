@@ -204,8 +204,8 @@ pub struct HeldBack {
     pub expires_at: Option<UtcTimestamp>,
     /// The time that it reserved of the budget that holds it back (see
     /// `RegistrantBudget::held_back_until`): one interval of the budget's rate then, or none if
-    /// its registration expires before its time. A task let go gives it back (see
-    /// `RegistrantBudgets::release`).
+    /// its registration expires before its time. A task let go gives it back if no task held
+    /// back after it reserved one (see `RegistrantBudgets::release`).
     pub reserved: u64,
 }
 
@@ -290,8 +290,8 @@ struct RegistrantBudget {
     /// The time up to which the tasks that this budget holds back have its orders reserved,
     /// one interval of its rate after each other (see `OrderBudget::hold_back`): the next one
     /// is held back until an interval later. Only tasks whose registrations don't expire before
-    /// their times reserve them. A task let go for an order given back gives its time back
-    /// (see `RegistrantBudgets::release`).
+    /// their times reserve them. A task let go for an order given back gives its time back if
+    /// it's the last one (see `RegistrantBudgets::release`).
     held_back_until: UtcTimestamp,
     /// The tasks that this budget holds back, by time, up to `MAX_KEPT_HELD_BACK` (see
     /// `HeldBack`)
@@ -446,11 +446,13 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
 
     /// Lets go the first task that `key` holds back until later than `now` (whose registration
     /// hasn't expired) that the registrant's other budget lets go earlier, for an order given
-    /// back to it, and gives its time back: the next task held back waits the time that it
-    /// reserved less (see `HeldBack::reserved`), whatever the rate is now. `other` tells the
-    /// time that the other budget would hold a task back until, if any (see
-    /// `hold_back_until`). Returns the task, and that time. The tasks before it stay held back
-    /// as they are.
+    /// back to it. If it had the last time reserved (see `HeldBack::reserved`), it gives that
+    /// back: the next task held back comes after the last one that a task held back still has.
+    /// Otherwise the tasks held back after it keep their times, and the next one comes after
+    /// them, so that no two have the same: its time isn't reserved anymore, and the order that
+    /// the budget gains then goes to whichever task asks first. `other` tells the time that the
+    /// other budget would hold a task back until, if any (see `hold_back_until`). Returns the
+    /// task, and that time. The tasks before it stay held back as they are.
     fn release(
         &mut self,
         key: &K,
@@ -466,7 +468,16 @@ impl<K: Hash + Eq + Clone> RegistrantBudgets<K> {
                 .then_some((at, until))
         })?;
         let task = budget.held_back.remove(at)?;
-        budget.held_back_until = budget.held_back_until.saturating_sub(task.reserved);
+        // The tasks held back after it keep their times, which the next one mustn't get as well.
+        // If it had the last one, the last one is now that of the last task that reserved one.
+        if task.reserved > 0 && task.until >= budget.held_back_until {
+            budget.held_back_until = budget
+                .held_back
+                .iter()
+                .rev()
+                .find(|held| held.reserved > 0)
+                .map_or(0, |held| held.until);
+        }
         Some((task, until))
     }
 
@@ -1536,6 +1547,76 @@ mod tests {
         assert_eq!(
             budget.hold_back(&a, "y.a.com", |_| None, now + 3),
             now + limits.domain.interval
+        );
+    }
+
+    /// A task let go before others held back after it doesn't give its time back: the next task
+    /// held back comes after theirs, rather than at the time of the last one, which would then
+    /// have the budget's order for only one of the two. The last time is given back, to the
+    /// time before it that a task held back still has.
+    #[test]
+    fn test_tasks_let_go_keep_the_times_of_those_after_them() {
+        let limits = OrderLimits {
+            domain: Rate {
+                burst: 1,
+                interval: 1200,
+            },
+            canister: Rate {
+                burst: 1,
+                interval: 5000,
+            },
+            ..OrderLimits::default()
+        };
+        let now = 1_000_000;
+        let a = registrant("x.a.com", None);
+
+        let mut budget = OrderBudget::new(limits);
+        budget.take(OrderNeed::New, Some(&a), now);
+        assert_eq!(budget.hold_back(&a, "x1.a.com", |_| None, now), now + 1200);
+        assert_eq!(budget.hold_back(&a, "x2.a.com", |_| None, now), now + 2400);
+        // The first one is let go for an order given back, and takes it
+        let released = budget.give_back(OrderNeed::New, Some(&a), now + 1);
+        assert_eq!(released[0].0.name, "x1.a.com");
+        budget.take(OrderNeed::New, Some(&a), now + 1);
+        // The next one held back comes after the second one, and each has an order at its time
+        assert_eq!(
+            budget.hold_back(&a, "x3.a.com", |_| None, now + 2),
+            now + 3600
+        );
+        for at in [now + 2400, now + 3600] {
+            assert_eq!(budget.next_order_at(&a, at), at);
+            budget.take(OrderNeed::New, Some(&a), at);
+        }
+
+        // The last one is let go (the canister of the others has no order left), and the next
+        // one held back gets its time
+        let mut budget = OrderBudget::new(limits);
+        let [of_1, of_2, of_3] = [1, 2, 3].map(|c| registrant("x.a.com", Some(c)));
+        budget.take(OrderNeed::New, Some(&of_3), now);
+        assert_eq!(
+            budget.hold_back(&of_1, "x1.a.com", |_| None, now),
+            now + 1200
+        );
+        assert_eq!(
+            budget.hold_back(&of_1, "x2.a.com", |_| None, now),
+            now + 2400
+        );
+        assert_eq!(
+            budget.hold_back(&of_2, "x3.a.com", |_| None, now),
+            now + 3600
+        );
+        budget.take(
+            OrderNeed::New,
+            Some(&registrant("y.b.com", Some(1))),
+            now + 1,
+        );
+        let released = budget.give_back(OrderNeed::New, Some(&of_3), now + 2);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].0.name, "x3.a.com");
+        budget.take(OrderNeed::New, Some(&of_2), now + 2);
+        assert_eq!(
+            budget.hold_back(&a, "x4.a.com", |_| None, now + 3),
+            now + 3600
         );
     }
 
