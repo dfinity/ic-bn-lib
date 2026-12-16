@@ -4998,6 +4998,7 @@ mod tests {
             let mut scanned = create_test_empty_state();
             let mut now = 1_000_000;
             let mut leased: Vec<ScheduledTask> = Vec::new();
+            let mut deferred = 0;
 
             for step in 0..600 {
                 // Time goes on by seconds to hours, sometimes by a day
@@ -5097,6 +5098,8 @@ mod tests {
                         scanned.cleanup_stale_domains(now, None);
                     }
                     _ if rng.below(4) == 0 => {
+                        // Rebuilding the index resets its counter: add up its deferrals so far
+                        deferred += indexed.domains.tasks().deferred;
                         indexed = CanisterState::new(&MemoryManager::init(memory.clone()));
                         scanned.group_queue = GroupQueue::default();
                         scanned.consecutive_renewal_dispatches = 0;
@@ -5115,8 +5118,10 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(entries(&indexed), entries(&scanned), "seed {seed}");
-            // The index never disagreed with the registry (see `TaskIndex::defer`)
-            assert_eq!(indexed.domains.tasks().deferred, 0, "seed {seed}");
+            // The index never disagreed with the registry (see `TaskIndex::defer`), also
+            // before an upgrade
+            deferred += indexed.domains.tasks().deferred;
+            assert_eq!(deferred, 0, "seed {seed}");
         }
 
         // The runs dispatched many tasks, renewals among them
