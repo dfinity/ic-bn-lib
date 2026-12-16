@@ -633,6 +633,48 @@ async fn test_max_recipients() {
     ));
 }
 
+/// A sender that pipelines sends all of its recipients before it sees any reply.
+/// More of them past the limit than `max_errors` don't end the session: the
+/// accepted ones get the message.
+#[tokio::test]
+async fn test_max_recipients_pipelined() {
+    let mut rcpts = b"MAIL FROM:<foo@bar>\r\n".to_vec();
+    let mut replies = b"250 2.1.0 OK\r\n".to_vec();
+    for (i, rcpt) in ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+        .iter()
+        .enumerate()
+    {
+        rcpts.extend_from_slice(format!("RCPT TO:<{rcpt}@b>\r\n").as_bytes());
+        replies.extend_from_slice(if i < 3 {
+            b"250 2.1.5 OK\r\n".as_slice()
+        } else {
+            b"455 4.5.3 Too many recipients.\r\n".as_slice()
+        });
+    }
+    rcpts.extend_from_slice(b"DATA\r\n");
+    replies.extend_from_slice(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n");
+
+    let mut builder = create_basic_stream();
+    let stream = builder
+        .read(&rcpts)
+        .write(&replies)
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(
+            b"250 2.0.0 Message (15 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let mut session = create_session(stream, None);
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+    assert_eq!(session.counters.errors, 0);
+}
+
 #[tokio::test]
 async fn test_max_message_size() {
     let stream = create_basic_stream()

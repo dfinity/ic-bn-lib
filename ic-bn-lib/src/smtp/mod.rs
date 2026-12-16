@@ -166,8 +166,11 @@ pub trait ResolvesRecipient: Send + Sync + Debug {
     /// It's asked again for the addresses that go into the envelope (those of a
     /// `RecipientPolicy::Rewrite` or `Expand`): their destination is the
     /// recipient's, and a recipient whose addresses have several (the sender can't
-    /// split those up) is refused. A lookup that finds the destination itself
-    /// names it with `RecipientPolicy::AcceptFor`, which then is the recipient's.
+    /// split those up) is refused. Those it names none for are taken to have the
+    /// others': the delivery agent sends the message to the transaction's
+    /// destination or to none (see `SessionMeta::destination`). A lookup that finds
+    /// the destination itself names it with `RecipientPolicy::AcceptFor`, which
+    /// then is the recipient's.
     fn recipient_destination(&self, _rcpt: &EmailAddress) -> Option<String> {
         None
     }

@@ -1,5 +1,6 @@
 use std::{borrow::Cow, fmt::Write as _, iter, pin::pin, str::FromStr};
 
+use ahash::AHashSet;
 use smtp_proto::{
     RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE, RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS, RcptTo,
 };
@@ -62,13 +63,19 @@ impl<S: AsyncReadWrite> Session<S> {
             return self.defer_recipient(&to.address, &new).await;
         }
 
+        // A full envelope defers the recipient to another transaction, as above,
+        // and isn't an error of the client either: a sender that pipelines sends
+        // all of its recipients before it sees any reply, and the session must
+        // get to DATA for those that were accepted. It isn't resolved first, so
+        // the recipients past the limit cost no lookup: that defers an alias of
+        // an accepted recipient, and one whose destination isn't known yet, too.
         if self.data.rcpt_to.len() >= self.cfg.max_recipients {
-            info!("{self}: {}: too many recipients", to.address);
-            self.set_error(ProtocolError::RecipientValidationFailed(format!(
-                "Too many recipients: {} > {}",
+            info!(
+                "{self}: {}: too many recipients: {} >= {}",
+                to.address,
                 self.data.rcpt_to.len(),
                 self.cfg.max_recipients
-            )));
+            );
             return self.reply("455", "4.5.3", "Too many recipients.").await;
         }
 
@@ -146,12 +153,16 @@ impl<S: AsyncReadWrite> Session<S> {
                 }
 
                 // An address that is in the envelope already (an alias of one
-                // accepted before) gets the message once
-                for rcpt in rcpts {
-                    if !self.data.rcpt_to.contains(&rcpt) {
-                        self.data.rcpt_to.push(rcpt);
-                    }
-                }
+                // accepted before, or one listed twice) gets the message once.
+                // Checked against a set: an expansion can be big (a mailing list).
+                let mut seen: AHashSet<&EmailAddress> = self.data.rcpt_to.iter().collect();
+                let new = rcpts.iter().map(|x| seen.insert(x)).collect::<Vec<_>>();
+                self.data.rcpt_to.extend(
+                    rcpts
+                        .into_iter()
+                        .zip(new)
+                        .filter_map(|(rcpt, new)| new.then_some(rcpt)),
+                );
             }
 
             Err(e) => {
@@ -189,7 +200,9 @@ impl<S: AsyncReadWrite> Session<S> {
     }
 
     /// The destination of the addresses that go into the envelope for a recipient,
-    /// if the resolver knows one, or `None` if they have several
+    /// if the resolver knows one, or `None` if they have several. Those that it
+    /// names none for aren't known to have another: the delivery agent checks
+    /// them against the transaction's, see `SessionMeta::destination`.
     fn destination_of(&self, rcpts: &[EmailAddress]) -> Option<Option<String>> {
         let mut destinations = rcpts
             .iter()
@@ -568,13 +581,11 @@ mod test {
             .unwrap();
         assert_eq!(out.take(), "455 4.5.3 Too many recipients.\r\n");
         assert_eq!(session.data.rcpt_to.len(), 2);
-        // The rejected recipient never reaches the resolver
+        // The rejected recipient never reaches the resolver, and it isn't an
+        // error of the client
         assert_eq!(resolver.calls(), 2);
-        assert!(matches!(
-            session.data.last_error,
-            Some(ProtocolError::RecipientValidationFailed(ref v))
-                if v == "Too many recipients: 2 > 2"
-        ));
+        assert_eq!(session.counters.errors, 0);
+        assert!(session.data.last_error.is_none());
 
         // An already-accepted recipient is still fine at the limit,
         // because the duplicate check runs before the limit check
@@ -917,11 +928,7 @@ mod test {
             .unwrap();
         assert_eq!(out.take(), "455 4.5.3 Too many recipients.\r\n");
         assert_eq!(resolver.calls(), 1);
-        assert!(matches!(
-            session.data.last_error,
-            Some(ProtocolError::RecipientValidationFailed(ref v))
-                if v == "Too many recipients: 3 > 3"
-        ));
+        assert_eq!(session.counters.errors, 0);
 
         // An address that the expansion already added is a duplicate, so it's
         // accepted even though the list is full
@@ -932,6 +939,65 @@ mod test {
         assert_eq!(out.take(), "250 2.1.5 OK\r\n");
         assert_eq!(session.data.rcpt_to.len(), 3);
         assert_eq!(resolver.calls(), 1);
+    }
+
+    /// An expansion's addresses go into the envelope in their order, once each:
+    /// those listed twice, and those that are in the envelope already, aren't
+    /// added again
+    #[tokio::test]
+    async fn test_rcpt_to_expansion_is_added_once_in_order() {
+        let (mut session, out, _) = session_ready(
+            Outcome::Expand(vec![
+                email!("b@example.com"),
+                email!("a@example.com"),
+                email!("c@example.com"),
+                email!("b@example.com"),
+            ]),
+            10,
+        )
+        .await;
+
+        for address in ["a@example.com", "list@example.com"] {
+            session.handle_rcpt_to(rcpt_to(address)).await.unwrap();
+            assert_eq!(out.take(), "250 2.1.5 OK\r\n");
+        }
+
+        assert_eq!(
+            recipients(&session),
+            [
+                "a@example.com",
+                "b@example.com",
+                "c@example.com",
+                "list@example.com"
+            ]
+        );
+    }
+
+    /// Recipients past a full envelope are deferred without a lookup, also an
+    /// alias of an accepted one and one whose destination isn't known: none of
+    /// them is an error of the client, so they don't end the session
+    #[tokio::test]
+    async fn test_rcpt_to_full_envelope_is_not_an_error() {
+        let mut cfg = test_config();
+        cfg.max_recipients = 1;
+        cfg.max_errors = 2;
+        cfg.recipient_resolver = Arc::new(AliasResolver);
+        let (mut session, out) = session_with_ehlo(cfg);
+        ready(&mut session, &out).await;
+
+        session
+            .handle_rcpt_to(rcpt_to("x@two.example"))
+            .await
+            .unwrap();
+        assert_eq!(out.take(), "250 2.1.5 OK\r\n");
+
+        for rcpt in ["alias@one.example", "y@two.example", "alias@one.example"] {
+            session.handle_rcpt_to(rcpt_to(rcpt)).await.unwrap();
+            assert_eq!(out.take(), "455 4.5.3 Too many recipients.\r\n", "{rcpt}");
+        }
+
+        assert_eq!(session.data.rcpt_to, vec![email!("x@two.example")]);
+        assert_eq!(session.counters.errors, 0);
     }
 
     /// `MAX_REPLY_LEN - 32` bytes of resolver text still fit verbatim

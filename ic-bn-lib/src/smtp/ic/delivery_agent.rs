@@ -6962,4 +6962,67 @@ mod tests {
         assert_eq!(canisters.deliveries(other).len(), 1);
         assert_eq!(Canisters::count(&canisters.validations), 4);
     }
+
+    /// Has the agent resolve every recipient, and expands `list@...` with `extra`
+    /// afterwards, an address whose SMTP canister isn't cached then: a resolver
+    /// that names no destination for an address of an expansion
+    #[derive(Debug)]
+    struct ExpandingResolver {
+        agent: Arc<IcSmtpDeliveryAgent>,
+        extra: EmailAddress,
+    }
+
+    #[async_trait]
+    impl ResolvesRecipient for ExpandingResolver {
+        async fn resolve_recipient(
+            &self,
+            from: &EmailAddress,
+            rcpt: &EmailAddress,
+        ) -> Result<RecipientPolicy, RecipientResolveError> {
+            let res = self.agent.resolve_recipient(from, rcpt).await?;
+            Ok(if rcpt.local() == "list" {
+                RecipientPolicy::Expand(vec![self.extra.clone()])
+            } else {
+                res
+            })
+        }
+
+        fn recipient_destination(&self, rcpt: &EmailAddress) -> Option<String> {
+            self.agent.recipient_destination(rcpt)
+        }
+    }
+
+    /// An address of an expansion whose destination isn't known at RCPT TO is
+    /// taken to go to the transaction's. If it goes to another SMTP canister, the
+    /// message is delivered to none, with a temporary error. The sender's next
+    /// attempt has the expansion refused, as its destinations are known then.
+    #[tokio::test]
+    async fn test_expansion_to_another_smtp_canister_is_delivered_to_none() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = Arc::new(canisters_agent(&canisters));
+        let (one, two) = (canister(1), canister(2));
+        let mut cfg = agent_session_config_arc(agent.clone());
+        cfg.recipient_resolver = Arc::new(ExpandingResolver {
+            agent,
+            extra: email!(&format!("b@{two}.icp0.io")),
+        });
+        let cfg = Arc::new(cfg);
+        let rcpts = [format!("a@{one}.icp0.io"), format!("list@{one}.icp0.io")];
+
+        let (replies, data) = send(&cfg, "1.1.1.1", &rcpts, BODY).await;
+        assert!(replies.iter().all(|x| x.starts_with("250")), "{replies:?}");
+        let data = data.unwrap();
+        assert!(data.starts_with("450 4.5.0"), "{data}");
+        assert!(data.contains("destination changed"), "{data}");
+        assert!(canisters.deliveries(one).is_empty());
+        assert!(canisters.deliveries(two).is_empty());
+
+        // The next attempt
+        let (replies, data) = send(&cfg, "1.1.1.1", &rcpts, BODY).await;
+        assert!(replies[0].starts_with("250"), "{replies:?}");
+        assert!(replies[1].starts_with("550 5.5.3"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(one).len(), 1);
+        assert!(canisters.deliveries(two).is_empty());
+    }
 }
