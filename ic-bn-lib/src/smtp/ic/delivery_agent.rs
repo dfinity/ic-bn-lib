@@ -5787,8 +5787,9 @@ mod tests {
 
     /// A canister that let single-shot calls run into the call timeout is refused
     /// deliveries for a while: repeated deliveries to it, from however many clients,
-    /// stop taking the single-shot budget after its first calls. Other canisters
-    /// aren't affected.
+    /// stop taking the single-shot budget after its first calls. Each comes from a
+    /// network of its own, so the load is no network's: the canister is refused for
+    /// everyone. Other canisters aren't affected.
     #[tokio::test]
     async fn test_stalling_canister_stops_taking_the_single_shot_budget() {
         let cfg = IcSmtpUploadConfig {
@@ -5807,7 +5808,7 @@ mod tests {
             async move {
                 agent
                     .deliver_mail(
-                        meta_from(&format!("10.0.0.{i}")),
+                        meta_from(&format!("10.0.{i}.1")),
                         Arc::new(big_message(1000)),
                     )
                     .await
@@ -5823,6 +5824,7 @@ mod tests {
             );
         }
         assert_eq!(exec.single_shot_calls.load(Ordering::SeqCst), 3);
+        assert!(agent.stalled_canisters.contains(principal!(STALLING)));
 
         // The next ones are refused right away, without a call or any of the budget
         for round in 1..4 {
