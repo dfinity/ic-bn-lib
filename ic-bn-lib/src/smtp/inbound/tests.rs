@@ -54,6 +54,7 @@ pub struct TestNotificationsReceiver {
     msg: Mutex<Option<(SessionMeta, Arc<EmailMessage>, Option<MessageError>)>>,
     sess: Mutex<Option<(SessionMeta, Option<SessionError>)>>,
     proto_error: Mutex<Option<(SessionMeta, ProtocolError)>>,
+    proto_errors: AtomicUsize,
 }
 
 #[async_trait]
@@ -69,6 +70,7 @@ impl ReceivesSmtpNotifications for TestNotificationsReceiver {
     }
 
     async fn notify_protocol_error(&self, meta: SessionMeta, error: ProtocolError) {
+        self.proto_errors.fetch_add(1, Ordering::SeqCst);
         *self.proto_error.lock().unwrap() = Some((meta, error));
     }
 
@@ -696,7 +698,8 @@ impl ResolvesRecipient for BusyResolver {
 
 /// Recipients whose lookups fail temporarily aren't errors of the client either:
 /// more of them than `max_errors` from a sender that pipelines don't end the
-/// session, the accepted ones get the message
+/// session, the accepted ones get the message. Each is counted in the metrics,
+/// the first `max_errors` are notified.
 #[tokio::test]
 async fn test_temporary_lookup_failures_pipelined() {
     let mut rcpts = b"MAIL FROM:<foo@bar>\r\nRCPT TO:<ok@b>\r\n".to_vec();
@@ -720,7 +723,10 @@ async fn test_temporary_lookup_failures_pipelined() {
         .build();
 
     let (mut session, agent) = create_delivering_session(stream);
-    Arc::get_mut(&mut session.cfg).unwrap().recipient_resolver = Arc::new(BusyResolver);
+    let notifications = Arc::new(TestNotificationsReceiver::default());
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.recipient_resolver = Arc::new(BusyResolver);
+    cfg.notifications_handler = Some(notifications.clone());
 
     assert!(matches!(
         session.handle(CancellationToken::new()).await.unwrap_err(),
@@ -729,6 +735,20 @@ async fn test_temporary_lookup_failures_pipelined() {
     assert_eq!(session.counters.errors, 0);
     let message = agent.0.lock().unwrap().clone().unwrap();
     assert_eq!(message.rcpt_to, vec![email!("ok@b")]);
+
+    // The notifications are sent by tasks of their own
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(notifications.proto_errors.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        session
+            .metrics
+            .protocol_errors
+            .with_label_values(&["v4", "", "recipient_validation_failed"])
+            .get(),
+        8
+    );
 }
 
 #[tokio::test]

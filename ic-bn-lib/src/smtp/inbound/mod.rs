@@ -613,6 +613,8 @@ pub struct Session<S: AsyncReadWrite> {
     state: SessionState,
     data: SessionData,
     counters: SessionCounters,
+    /// Errors of the session that aren't the client's, see `report_temporary_error()`
+    temporary_errors: usize,
     cfg: Arc<SessionConfig>,
     tls_info: Option<TlsInfo>,
     labels: [&'static str; 2],
@@ -650,6 +652,7 @@ impl<S: AsyncReadWrite> Session<S> {
             state: SessionState::Greeting,
             data: SessionData::default(),
             counters: SessionCounters::new(),
+            temporary_errors: 0,
             cfg,
             tls_info: None,
             labels: [ip_family, ""],
@@ -688,13 +691,23 @@ impl<S: AsyncReadWrite> Session<S> {
     /// Reports an error of the client, which counts towards `SessionConfig::max_errors`
     fn set_error(&mut self, error: ProtocolError) {
         self.counters.errors += 1;
-        self.report_error(error);
+        self.report_error(error, true);
     }
 
-    /// Reports an error (metrics, notifications) without counting it towards
-    /// `SessionConfig::max_errors`: one that isn't the client's, e.g. a temporary
-    /// failure of a lookup
-    fn report_error(&mut self, error: ProtocolError) {
+    /// Reports an error that isn't the client's, e.g. a temporary failure of a
+    /// lookup, without counting it towards `SessionConfig::max_errors`: a session
+    /// may have any number of them. Each is counted in the metrics, but only the
+    /// first `max_errors` (at least one) of a session are notified, as many as the
+    /// client's errors that end one: so a session can't queue up any number of
+    /// notifications.
+    fn report_temporary_error(&mut self, error: ProtocolError) {
+        self.temporary_errors += 1;
+        let notify = self.temporary_errors <= self.cfg.max_errors.max(1);
+        self.report_error(error, notify);
+    }
+
+    /// Reports an error in the metrics, and to the notifications handler if `notify`
+    fn report_error(&mut self, error: ProtocolError, notify: bool) {
         let error_lbl: &'static str = (&error).into();
         self.metrics
             .protocol_errors
@@ -703,7 +716,7 @@ impl<S: AsyncReadWrite> Session<S> {
 
         self.data.last_error = Some(error.clone());
 
-        if let Some(v) = self.cfg.notifications_handler.clone() {
+        if notify && let Some(v) = self.cfg.notifications_handler.clone() {
             let meta = self.meta();
             tokio::spawn(async move { v.notify_protocol_error(meta, error).await });
         }

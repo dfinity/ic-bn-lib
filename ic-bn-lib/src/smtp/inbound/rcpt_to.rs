@@ -172,7 +172,7 @@ impl<S: AsyncReadWrite> Session<S> {
                 // towards those that end the session: as for a full envelope, a
                 // sender that pipelines must get to DATA for the accepted recipients.
                 if matches!(e, RecipientResolveError::Temporary(_)) {
-                    self.report_error(error);
+                    self.report_temporary_error(error);
                 } else {
                     self.set_error(error);
                 }
@@ -262,7 +262,7 @@ impl<S: AsyncReadWrite> Session<S> {
     ///
     /// If the sender declared the message's size, the lookup gets the largest that
     /// the recipient's destination takes too (see
-    /// `ResolvesRecipient::recipient_max_message_size()`), as part of it.
+    /// `ResolvesRecipient::recipient_max_message_size_for()`), as part of it.
     async fn lookup_recipient(
         &self,
         from: &EmailAddress,
@@ -298,7 +298,9 @@ impl<S: AsyncReadWrite> Session<S> {
                     RecipientPolicy::AcceptFor(v) => Some(v.as_str()),
                     _ => None,
                 };
-                let max_size = resolver.recipient_max_message_size(rcpt, destination).await;
+                let max_size = resolver
+                    .recipient_max_message_size_for(rcpt, destination)
+                    .await;
                 Ok((policy, max_size))
             });
 
@@ -1116,6 +1118,8 @@ mod test {
     }
 
     /// Resolver that accepts everyone but caps how much each recipient can take.
+    /// It overrides only `recipient_max_message_size()`, as resolvers written
+    /// before `recipient_max_message_size_for()` do: its limits apply all the same.
     #[derive(Debug)]
     struct SizeLimitedResolver {
         limits: Vec<(String, Option<usize>)>,
@@ -1141,11 +1145,7 @@ mod test {
             Ok(RecipientPolicy::Accept)
         }
 
-        async fn recipient_max_message_size(
-            &self,
-            rcpt: &EmailAddress,
-            _destination: Option<&str>,
-        ) -> Option<usize> {
+        async fn recipient_max_message_size(&self, rcpt: &EmailAddress) -> Option<usize> {
             self.size_calls.fetch_add(1, Ordering::SeqCst);
             self.limits
                 .iter()
@@ -1284,7 +1284,7 @@ mod test {
             Ok(RecipientPolicy::AcceptFor("a".into()))
         }
 
-        async fn recipient_max_message_size(
+        async fn recipient_max_message_size_for(
             &self,
             _rcpt: &EmailAddress,
             destination: Option<&str>,

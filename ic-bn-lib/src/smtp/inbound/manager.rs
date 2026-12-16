@@ -222,6 +222,7 @@ impl<S: AsyncReadWrite> Session<S> {
             // https://datatracker.ietf.org/doc/html/rfc3207#section-4.2
             data: SessionData::default(),
             counters: self.counters,
+            temporary_errors: self.temporary_errors,
             cfg: self.cfg,
             tls_info: Some(tls_info),
             labels: [ip_family, tls_proto],

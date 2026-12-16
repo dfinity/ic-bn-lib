@@ -2007,26 +2007,17 @@ impl IcSmtpDeliveryAgent {
             self.upload_cfg.max_ingress_size
         )))
     }
-}
 
-#[async_trait]
-impl ResolvesRecipient for IcSmtpDeliveryAgent {
-    async fn resolve_recipient(
+    /// Asks the recipient's SMTP canister whether it takes the recipient, see
+    /// `resolve_recipient()`. Its capabilities are looked up meanwhile, and waited
+    /// for until `capabilities_deadline` if it does.
+    async fn validate_recipient(
         &self,
         from: &EmailAddress,
         rcpt: &EmailAddress,
-    ) -> Result<RecipientPolicy, RecipientResolveError> {
-        debug!("{self}: looking up recipient, from: '{from}', to: '{rcpt}'");
-
-        // Until when the capabilities may be waited for, see below
-        let capabilities_deadline = tokio::time::Instant::now() + CAPABILITY_PREFETCH_BUDGET;
-
-        // Figure out which canister we should talk to
-        let dest = self
-            .resolve_canister_id(rcpt)
-            .await
-            .ok_or(RecipientResolveError::UnknownDomain)?;
-
+        dest: DestCanister,
+        capabilities_deadline: tokio::time::Instant,
+    ) -> Result<(), RecipientResolveError> {
         // A canister that is refused deliveries for now isn't asked either: its
         // recipients are deferred right away, the others are unaffected
         if self.refuses_deliveries(dest.smtp) {
@@ -2121,9 +2112,40 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
             return Err(RecipientResolveError::Temporary(message));
         }
 
-        // It's accepted only if it still goes to the canister that it was looked
-        // up for: its custom domain may have been removed or moved meanwhile
-        if self.canister_of(rcpt).map(|(x, _)| x) != Some(dest.orig) {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResolvesRecipient for IcSmtpDeliveryAgent {
+    async fn resolve_recipient(
+        &self,
+        from: &EmailAddress,
+        rcpt: &EmailAddress,
+    ) -> Result<RecipientPolicy, RecipientResolveError> {
+        debug!("{self}: looking up recipient, from: '{from}', to: '{rcpt}'");
+
+        // Until when the capabilities may be waited for, see `validate_recipient()`
+        let capabilities_deadline = tokio::time::Instant::now() + CAPABILITY_PREFETCH_BUDGET;
+
+        // Figure out which canister we should talk to
+        let dest = self
+            .resolve_canister_id(rcpt)
+            .await
+            .ok_or(RecipientResolveError::UnknownDomain)?;
+
+        let res = self
+            .validate_recipient(from, rcpt, dest, capabilities_deadline)
+            .await;
+
+        // It's accepted, or refused for good, only if it still goes to the canister
+        // that it was looked up for: its custom domain may have been removed or
+        // moved meanwhile (while its SMTP canister was looked up or validated it).
+        // What that canister answered, or a failure cached for it, then doesn't
+        // tell whether the one that the domain goes to now takes the recipient.
+        if !matches!(res, Err(RecipientResolveError::Temporary(_)))
+            && self.canister_of(rcpt).map(|(x, _)| x) != Some(dest.orig)
+        {
             info!("{self}: {rcpt}: destination changed during the lookup");
             return Err(RecipientResolveError::Temporary(
                 "the recipient's destination changed, try again later".into(),
@@ -2132,13 +2154,18 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
 
         // For the SMTP canister that accepted it: its message goes there, or nowhere
         // (see `deliver_mail_inner()`), whatever the SMTP canister cache holds by then
-        Ok(RecipientPolicy::AcceptFor(dest.smtp.to_text()))
+        res.map(|()| RecipientPolicy::AcceptFor(dest.smtp.to_text()))
     }
 
     /// Largest message that the recipient's SMTP canister will take, if its
-    /// capabilities are cached: the one that accepted the recipient (its message
-    /// goes there or nowhere, see `resolve_recipient()`), else the cached one
-    async fn recipient_max_message_size(
+    /// capabilities are cached: the cached SMTP canister's
+    async fn recipient_max_message_size(&self, rcpt: &EmailAddress) -> Option<usize> {
+        self.recipient_max_message_size_for(rcpt, None).await
+    }
+
+    /// The same for the SMTP canister that accepted the recipient, if named (its
+    /// message goes there or nowhere, see `resolve_recipient()`), else the cached one
+    async fn recipient_max_message_size_for(
         &self,
         rcpt: &EmailAddress,
         destination: Option<&str>,
@@ -3591,7 +3618,7 @@ mod tests {
         let rcpt = email!("jane.doe@foo.bar");
 
         // Nothing resolved yet, so nothing is enforced
-        assert_eq!(agent.recipient_max_message_size(&rcpt, None).await, None);
+        assert_eq!(agent.recipient_max_message_size(&rcpt).await, None);
 
         agent
             .resolve_recipient(&email!("john@doe.com"), &rcpt)
@@ -3599,7 +3626,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            agent.recipient_max_message_size(&rcpt, None).await,
+            agent.recipient_max_message_size(&rcpt).await,
             Some(50 * 1024 * 1024)
         );
     }
@@ -3625,7 +3652,7 @@ mod tests {
         let limit = agent.upload_cfg.max_ingress_size;
         assert_eq!(
             agent
-                .recipient_max_message_size(&rcpt, Some(&destination))
+                .recipient_max_message_size_for(&rcpt, Some(&destination))
                 .await,
             Some(limit)
         );
@@ -3641,20 +3668,17 @@ mod tests {
         );
         assert_eq!(
             agent
-                .recipient_max_message_size(&rcpt, Some(&destination))
+                .recipient_max_message_size_for(&rcpt, Some(&destination))
                 .await,
             Some(limit)
         );
-        assert_eq!(
-            agent.recipient_max_message_size(&rcpt, None).await,
-            Some(100)
-        );
+        assert_eq!(agent.recipient_max_message_size(&rcpt).await, Some(100));
 
         // Unknown capabilities of the accepting one: nothing is enforced
         agent.caps_cache.invalidate(&accepting);
         assert_eq!(
             agent
-                .recipient_max_message_size(&rcpt, Some(&destination))
+                .recipient_max_message_size_for(&rcpt, Some(&destination))
                 .await,
             None
         );
@@ -6823,6 +6847,68 @@ mod tests {
             agent.resolve_recipient(&from, &rcpt).await.unwrap(),
             RecipientPolicy::AcceptFor(canister(8).to_text())
         );
+    }
+
+    /// Nor is one refused for good whose canister refused it, or whose canister's
+    /// failure is cached, while its custom domain moved to another canister: it gets
+    /// a temporary error, and the canister that it goes to then decides. One whose
+    /// domain stays is refused.
+    #[tokio::test(start_paused = true)]
+    async fn test_recipient_moved_during_its_validation_is_not_refused() {
+        let (from, rcpt) = (
+            email!("jane@doe.com"),
+            email!(&format!("a@{CUSTOM_DOMAIN}")),
+        );
+
+        for (behaviour, cached) in [
+            (Behaviour::RefuseValidation(550), false),
+            (Behaviour::RefuseValidation(554), false),
+            (Behaviour::NoSmtp, false),
+            // Its failure is cached, the domain moves while its SMTP canister is
+            // looked up
+            (Behaviour::SlowLookup(SLOW_LOOKUP), true),
+        ] {
+            for moves in [false, true] {
+                let canisters = Arc::new(Canisters::default());
+                let domains = Arc::new(MovingDomains::default());
+                domains.set(CUSTOM_DOMAIN, canister(7));
+                canisters.set(canister(7), behaviour);
+                canisters.slow_validations.lock().unwrap().push(canister(7));
+                let agent = canisters_agent_with(&canisters, domains.clone());
+                if cached {
+                    agent
+                        .failed_validations
+                        .insert(canister(7), FailedValidation::Unsupported);
+                }
+
+                let (res, ()) = tokio::join!(agent.resolve_recipient(&from, &rcpt), async {
+                    if moves {
+                        tokio::time::sleep(SLOW_VALIDATION / 2).await;
+                        domains.set(CUSTOM_DOMAIN, canister(8));
+                    }
+                });
+
+                if !moves {
+                    assert!(
+                        matches!(
+                            &res,
+                            Err(RecipientResolveError::UnknownRecipient
+                                | RecipientResolveError::Permanent(_))
+                        ),
+                        "{behaviour:?}: {res:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    matches!(&res, Err(RecipientResolveError::Temporary(v)) if v.contains("destination changed")),
+                    "{behaviour:?}: {res:?}"
+                );
+                assert_eq!(
+                    agent.resolve_recipient(&from, &rcpt).await.unwrap(),
+                    RecipientPolicy::AcceptFor(canister(8).to_text())
+                );
+            }
+        }
     }
 
     /// Recipients accepted for one canister one of which has no destination when
