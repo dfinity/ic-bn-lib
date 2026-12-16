@@ -147,7 +147,16 @@ pub trait ResolvesRecipient: Send + Sync + Debug {
 
     /// Largest message this particular recipient can accept, if known.
     /// Lets the server answer `552` during RCPT TO - when the sender declared a size.
-    async fn recipient_max_message_size(&self, _rcpt: &EmailAddress) -> Option<usize> {
+    ///
+    /// It's asked right after `resolve_recipient()` accepted the recipient, and
+    /// within the same deadline and lookup slots. `destination` is the one that the
+    /// lookup accepted it for (`RecipientPolicy::AcceptFor`), if it named one: the
+    /// message goes there or nowhere, so the limit must be that destination's.
+    async fn recipient_max_message_size(
+        &self,
+        _rcpt: &EmailAddress,
+        _destination: Option<&str>,
+    ) -> Option<usize> {
         None
     }
 

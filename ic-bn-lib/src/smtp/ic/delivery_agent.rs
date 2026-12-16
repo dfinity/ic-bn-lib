@@ -84,14 +84,20 @@ const FAILED_LOOKUP_TTL: Duration = Duration::from_secs(60);
 /// recipient validation call, within the deadline of the recipient lookup
 /// (`SessionConfig::recipient_lookup_timeout`, that leaves 5s for the queries by
 /// default), and when the message is delivered, if they aren't known then.
+const CAPABILITY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long after its own start a recipient lookup waits for the capability lookup
+/// made with its validation call. A little longer than the capability lookup may
+/// take, which starts a bit later: one that doesn't answer runs into its own
+/// timeout first and is kept as a failed one, unless the lookup of the SMTP
+/// canister id took more than the difference.
 ///
-/// A recipient lookup waits for it until this long after its own start, so that
-/// it ends before the recipient lookup gets slow, with the default deadline: then
+/// It ends before the recipient lookup gets slow, with the default deadline: then
 /// it may be given up, see `SessionConfig::set_recipient_lookup_limits()`, and the
 /// recipient refused although its canister accepted it.
-const CAPABILITY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPABILITY_PREFETCH_BUDGET: Duration =
+    CAPABILITY_LOOKUP_TIMEOUT.saturating_add(Duration::from_millis(250));
 const _: () = assert!(
-    CAPABILITY_LOOKUP_TIMEOUT.as_millis() < DEFAULT_RECIPIENT_LOOKUP_TIMEOUT.as_millis() / 4
+    CAPABILITY_PREFETCH_BUDGET.as_millis() < DEFAULT_RECIPIENT_LOOKUP_TIMEOUT.as_millis() / 4
 );
 
 /// Domains that mail for canisters is accepted for by default.
@@ -733,7 +739,16 @@ impl IcSmtpDeliveryAgent {
         caps
     }
 
-    /// Creates a new `IcSmtpDeliveryAgent` with an IC Agent
+    /// Creates a new `IcSmtpDeliveryAgent` with an IC Agent.
+    ///
+    /// All of its canister calls go through the Agent: the queries of the recipient
+    /// lookups (a validation and a capability query each, see
+    /// `SessionConfig::set_recipient_lookup_limits()`), the delivery calls (see
+    /// `IcSmtpUploadConfig`) and the commit & status calls. The Agent's own limit,
+    /// `max_concurrent_requests` (50 by default), is shared by all of them, and its
+    /// requests can be stalled by the canisters that the SMTP clients pick: build it
+    /// with a limit well above twice the recipient lookups plus the delivery calls,
+    /// or with none (a very large one), and let those limits bound the load.
     pub fn new_with_agent(
         agent: Agent,
         custom_domains: Arc<dyn LooksUpCustomDomain>,
@@ -2004,7 +2019,7 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
         debug!("{self}: looking up recipient, from: '{from}', to: '{rcpt}'");
 
         // Until when the capabilities may be waited for, see below
-        let capabilities_deadline = tokio::time::Instant::now() + CAPABILITY_LOOKUP_TIMEOUT;
+        let capabilities_deadline = tokio::time::Instant::now() + CAPABILITY_PREFETCH_BUDGET;
 
         // Figure out which canister we should talk to
         let dest = self
@@ -2064,7 +2079,7 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
 
         // The capabilities are looked up meanwhile, ahead of the delivery, if they
         // aren't known. That has a deadline of its own, and is only waited for if
-        // the canister accepts the recipient, until `CAPABILITY_LOOKUP_TIMEOUT`
+        // the canister accepts the recipient, until `CAPABILITY_PREFETCH_BUDGET`
         // after the start of this lookup (the SMTP canister's may have taken some
         // of it): it's given up otherwise, the delivery looks them up then.
         let res = match select(pin!(validation), pin!(self.capabilities(dest.smtp))).await {
@@ -2120,11 +2135,21 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
         Ok(RecipientPolicy::AcceptFor(dest.smtp.to_text()))
     }
 
-    /// Largest message this recipient's canister will take
-    async fn recipient_max_message_size(&self, rcpt: &EmailAddress) -> Option<usize> {
-        let (canister_id, _) = self.canister_of(rcpt)?;
-
-        let smtp_canister_id = self.smtp_canister_id_cache.get(&canister_id)?;
+    /// Largest message that the recipient's SMTP canister will take, if its
+    /// capabilities are cached: the one that accepted the recipient (its message
+    /// goes there or nowhere, see `resolve_recipient()`), else the cached one
+    async fn recipient_max_message_size(
+        &self,
+        rcpt: &EmailAddress,
+        destination: Option<&str>,
+    ) -> Option<usize> {
+        let smtp_canister_id = match destination {
+            Some(v) => Principal::from_text(v).ok()?,
+            None => {
+                let (canister_id, _) = self.canister_of(rcpt)?;
+                self.smtp_canister_id_cache.get(&canister_id)?
+            }
+        };
         let caps = self.caps_cache.get(&smtp_canister_id)?;
 
         // Advertised max size or default otherwise
@@ -3566,7 +3591,7 @@ mod tests {
         let rcpt = email!("jane.doe@foo.bar");
 
         // Nothing resolved yet, so nothing is enforced
-        assert_eq!(agent.recipient_max_message_size(&rcpt).await, None);
+        assert_eq!(agent.recipient_max_message_size(&rcpt, None).await, None);
 
         agent
             .resolve_recipient(&email!("john@doe.com"), &rcpt)
@@ -3574,8 +3599,64 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            agent.recipient_max_message_size(&rcpt).await,
+            agent.recipient_max_message_size(&rcpt, None).await,
             Some(50 * 1024 * 1024)
+        );
+    }
+
+    /// The limit is the one of the SMTP canister that accepted the recipient, which
+    /// its message goes to or none: not the one of another SMTP canister that the
+    /// cache names by then
+    #[tokio::test]
+    async fn test_recipient_max_message_size_of_the_accepting_smtp_canister() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let (accepting, other) = (canister(2), canister(3));
+        canisters.delegate(canister(1), Some(accepting));
+        let rcpt = email!(&format!("a@{}.icp0.io", canister(1)));
+
+        let res = agent
+            .resolve_recipient(&email!("jane@doe.com"), &rcpt)
+            .await;
+        let Ok(RecipientPolicy::AcceptFor(destination)) = res else {
+            panic!("{res:?}");
+        };
+        assert_eq!(destination, accepting.to_text());
+        let limit = agent.upload_cfg.max_ingress_size;
+        assert_eq!(
+            agent
+                .recipient_max_message_size(&rcpt, Some(&destination))
+                .await,
+            Some(limit)
+        );
+
+        // The canister moved to another SMTP canister, which takes less
+        agent.smtp_canister_id_cache.insert(canister(1), other);
+        agent.caps_cache.insert(
+            other,
+            Arc::new(SmtpCapabilities {
+                max_message_size: Some(100),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            agent
+                .recipient_max_message_size(&rcpt, Some(&destination))
+                .await,
+            Some(limit)
+        );
+        assert_eq!(
+            agent.recipient_max_message_size(&rcpt, None).await,
+            Some(100)
+        );
+
+        // Unknown capabilities of the accepting one: nothing is enforced
+        agent.caps_cache.invalidate(&accepting);
+        assert_eq!(
+            agent
+                .recipient_max_message_size(&rcpt, Some(&destination))
+                .await,
+            None
         );
     }
 
@@ -5546,8 +5627,8 @@ mod tests {
         Accept,
         /// The lookup of its SMTP canister id never answers
         HangLookup,
-        /// The lookup of its SMTP canister id takes `SLOW_LOOKUP`
-        SlowLookup,
+        /// The lookup of its SMTP canister id takes this long
+        SlowLookup(Duration),
         /// The recipient validation query never answers
         HangValidation,
         /// The recipient validation query fails
@@ -5663,7 +5744,7 @@ mod tests {
 
             match self.behaviour(canister_id) {
                 Behaviour::HangLookup => std::future::pending::<()>().await,
-                Behaviour::SlowLookup => tokio::time::sleep(SLOW_LOOKUP).await,
+                Behaviour::SlowLookup(v) => tokio::time::sleep(v).await,
                 _ => {}
             }
 
@@ -6510,8 +6591,35 @@ mod tests {
         }
     }
 
+    /// A capability lookup that starts a little after the recipient lookup (here,
+    /// as the SMTP canister id takes a moment to look up) still runs into its own
+    /// timeout before the recipient lookup stops waiting for it: it's kept as a
+    /// failed one, and the next recipient lookup doesn't wait for it again
+    #[tokio::test(start_paused = true)]
+    async fn test_capability_lookup_that_starts_late_is_kept_as_failed() {
+        let canisters = Arc::new(Canisters::default());
+        let cfg = agent_session_config(canisters_agent(&canisters));
+        let rcpt = format!("a@{}.icp0.io", canister(1));
+        let delay = Duration::from_millis(100);
+        assert!(delay < CAPABILITY_PREFETCH_BUDGET - CAPABILITY_LOOKUP_TIMEOUT);
+        canisters.set(canister(1), Behaviour::SlowLookup(delay));
+        canisters.hang_capabilities(canister(1));
+
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 0, 1]), rcpt.clone()).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), delay + CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
+
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg, IpAddr::from([10, 0, 1, 1]), rcpt).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
+    }
+
     /// The capability lookup made along with the validation call is waited for only
-    /// until `CAPABILITY_LOOKUP_TIMEOUT` after the start of the recipient lookup,
+    /// until `CAPABILITY_PREFETCH_BUDGET` after the start of the recipient lookup,
     /// which a slow lookup of the SMTP canister id takes some of: the recipient
     /// isn't refused for it, not even when slow lookups hold all the slots they may.
     /// The capability lookup is given up then, the next one runs into its own
@@ -6533,13 +6641,13 @@ mod tests {
         }
         tokio::time::sleep(DEFAULT_RECIPIENT_LOOKUP_TIMEOUT / 3).await;
 
-        canisters.set(canister(4), Behaviour::SlowLookup);
+        canisters.set(canister(4), Behaviour::SlowLookup(SLOW_LOOKUP));
         canisters.hang_capabilities(canister(4));
         let lookups = Canisters::count(&canisters.capability_lookups);
         let start = tokio::time::Instant::now();
         let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 4, 1]), rcpt(4)).await;
         assert_eq!(reply, "250 2.1.5 OK\r\n");
-        assert_eq!(start.elapsed(), CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(start.elapsed(), CAPABILITY_PREFETCH_BUDGET);
         assert_eq!(Canisters::count(&canisters.capability_lookups), lookups + 1);
 
         // The SMTP canister id is cached now

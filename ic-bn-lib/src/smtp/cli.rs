@@ -129,6 +129,9 @@ pub struct SmtpServerCli {
     /// has the fewest. Slow lookups (that take more than a quarter of the timeout
     /// above, and those of a network that had one in the last 12 timeouts) hold at
     /// most three quarters of them: one that gets slow past that is given up.
+    /// Each can have two canister queries in flight through the IC Agent: if it has
+    /// a concurrency limit of its own, it should be well above twice this plus the
+    /// delivery calls, or the lookups and the deliveries are queued behind each other.
     #[clap(env, long, default_value = "64")]
     pub smtp_server_max_recipient_lookups: usize,
 

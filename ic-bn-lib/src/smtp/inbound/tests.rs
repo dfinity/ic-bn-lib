@@ -675,6 +675,62 @@ async fn test_max_recipients_pipelined() {
     assert_eq!(session.counters.errors, 0);
 }
 
+/// Accepts the recipients named `ok`, the lookups of the others fail temporarily
+#[derive(Debug)]
+struct BusyResolver;
+
+#[async_trait]
+impl ResolvesRecipient for BusyResolver {
+    async fn resolve_recipient(
+        &self,
+        _from: &EmailAddress,
+        rcpt: &EmailAddress,
+    ) -> Result<RecipientPolicy, RecipientResolveError> {
+        if rcpt.local() == "ok" {
+            Ok(RecipientPolicy::Accept)
+        } else {
+            Err(RecipientResolveError::Temporary("busy".into()))
+        }
+    }
+}
+
+/// Recipients whose lookups fail temporarily aren't errors of the client either:
+/// more of them than `max_errors` from a sender that pipelines don't end the
+/// session, the accepted ones get the message
+#[tokio::test]
+async fn test_temporary_lookup_failures_pipelined() {
+    let mut rcpts = b"MAIL FROM:<foo@bar>\r\nRCPT TO:<ok@b>\r\n".to_vec();
+    let mut replies = b"250 2.1.0 OK\r\n250 2.1.5 OK\r\n".to_vec();
+    for i in 0..8 {
+        rcpts.extend_from_slice(format!("RCPT TO:<r{i}@b>\r\n").as_bytes());
+        replies.extend_from_slice(b"451 4.4.3 Temporary error: busy\r\n");
+    }
+    rcpts.extend_from_slice(b"DATA\r\n");
+    replies.extend_from_slice(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n");
+
+    let stream = create_basic_stream()
+        .read(&rcpts)
+        .write(&replies)
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(
+            b"250 2.0.0 Message (15 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let (mut session, agent) = create_delivering_session(stream);
+    Arc::get_mut(&mut session.cfg).unwrap().recipient_resolver = Arc::new(BusyResolver);
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+    assert_eq!(session.counters.errors, 0);
+    let message = agent.0.lock().unwrap().clone().unwrap();
+    assert_eq!(message.rcpt_to, vec![email!("ok@b")]);
+}
+
 #[tokio::test]
 async fn test_max_message_size() {
     let stream = create_basic_stream()

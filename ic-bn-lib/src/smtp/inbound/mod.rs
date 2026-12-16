@@ -397,6 +397,10 @@ impl SessionConfig {
     ///
     /// The limit of each IPv6 /32 is set to its default, see
     /// [`Self::set_recipient_prefix_lookups`] for changing it afterwards.
+    ///
+    /// A lookup of the IC delivery agent can have two queries in flight through
+    /// its IC Agent, whose own limit must leave room for them, see
+    /// `IcSmtpDeliveryAgent::new_with_agent()`.
     pub fn set_recipient_lookup_limits(
         &mut self,
         max: usize,
@@ -681,7 +685,16 @@ impl<S: AsyncReadWrite> Session<S> {
         Ok(())
     }
 
+    /// Reports an error of the client, which counts towards `SessionConfig::max_errors`
     fn set_error(&mut self, error: ProtocolError) {
+        self.counters.errors += 1;
+        self.report_error(error);
+    }
+
+    /// Reports an error (metrics, notifications) without counting it towards
+    /// `SessionConfig::max_errors`: one that isn't the client's, e.g. a temporary
+    /// failure of a lookup
+    fn report_error(&mut self, error: ProtocolError) {
         let error_lbl: &'static str = (&error).into();
         self.metrics
             .protocol_errors
@@ -689,7 +702,6 @@ impl<S: AsyncReadWrite> Session<S> {
             .inc();
 
         self.data.last_error = Some(error.clone());
-        self.counters.errors += 1;
 
         if let Some(v) = self.cfg.notifications_handler.clone() {
             let meta = self.meta();

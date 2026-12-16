@@ -80,7 +80,7 @@ impl<S: AsyncReadWrite> Session<S> {
         }
 
         match self.lookup_recipient(mail_from, &address).await {
-            Ok(v) => {
+            Ok((v, max_size)) => {
                 debug!("{self}: {}: recipient resolved: {v}", to.address);
 
                 // What goes into the envelope: a rewrite or an expansion has other
@@ -124,11 +124,7 @@ impl<S: AsyncReadWrite> Session<S> {
                 // than after the whole body has been transferred. Other
                 // recipients in the same transaction are unaffected.
                 if let Some(declared) = self.data.declared_size
-                    && let Some(limit) = self
-                        .cfg
-                        .recipient_resolver
-                        .recipient_max_message_size(&address)
-                        .await
+                    && let Some(limit) = max_size
                     && declared > limit
                 {
                     info!(
@@ -167,9 +163,19 @@ impl<S: AsyncReadWrite> Session<S> {
 
             Err(e) => {
                 info!("{self}: {}: recipient resolution error: {e:#}", to.address);
-                self.set_error(ProtocolError::RecipientValidationFailed(format!(
+                let error = ProtocolError::RecipientValidationFailed(format!(
                     "Recipient resolution failed: {e:#}",
-                )));
+                ));
+
+                // A temporary failure (no lookup slot in time, a timeout, a busy or
+                // changed destination) isn't the client's error, and doesn't count
+                // towards those that end the session: as for a full envelope, a
+                // sender that pipelines must get to DATA for the accepted recipients.
+                if matches!(e, RecipientResolveError::Temporary(_)) {
+                    self.report_error(error);
+                } else {
+                    self.set_error(error);
+                }
 
                 return match e {
                     RecipientResolveError::UnknownDomain => {
@@ -253,11 +259,15 @@ impl<S: AsyncReadWrite> Session<S> {
     /// A lookup that holds its global slot for more than a quarter of the lookup
     /// timeout is a slow one, see `LookupSlots`: it goes on only if slow lookups
     /// may hold one more slot, so that some are always left for quick ones.
+    ///
+    /// If the sender declared the message's size, the lookup gets the largest that
+    /// the recipient's destination takes too (see
+    /// `ResolvesRecipient::recipient_max_message_size()`), as part of it.
     async fn lookup_recipient(
         &self,
         from: &EmailAddress,
         rcpt: &EmailAddress,
-    ) -> Result<RecipientPolicy, RecipientResolveError> {
+    ) -> Result<(RecipientPolicy, Option<usize>), RecipientResolveError> {
         let network = network_key(self.remote_ip);
         let client_slots = self
             .cfg
@@ -276,7 +286,21 @@ impl<S: AsyncReadWrite> Session<S> {
             };
 
             resolving = true;
-            let mut lookup = pin!(self.cfg.recipient_resolver.resolve_recipient(from, rcpt));
+            let resolver = &self.cfg.recipient_resolver;
+            let mut lookup = pin!(async {
+                let policy = resolver.resolve_recipient(from, rcpt).await?;
+                if self.data.declared_size.is_none() {
+                    return Ok((policy, None));
+                }
+
+                // The limit of the destination that it's accepted for, if named
+                let destination = match &policy {
+                    RecipientPolicy::AcceptFor(v) => Some(v.as_str()),
+                    _ => None,
+                };
+                let max_size = resolver.recipient_max_message_size(rcpt, destination).await;
+                Ok((policy, max_size))
+            });
 
             // A slow one goes on only if slow ones may hold one more slot. Its
             // network is a slow one for a while: it comes after the others.
@@ -642,6 +666,13 @@ mod test {
                 session.data.last_error,
                 Some(ProtocolError::RecipientValidationFailed(_))
             ));
+            // Only a temporary failure isn't an error of the client
+            let temporary = matches!(outcome, Outcome::Temporary(_));
+            assert_eq!(
+                session.counters.errors,
+                usize::from(!temporary),
+                "{outcome:?}"
+            );
         }
     }
 
@@ -1110,7 +1141,11 @@ mod test {
             Ok(RecipientPolicy::Accept)
         }
 
-        async fn recipient_max_message_size(&self, rcpt: &EmailAddress) -> Option<usize> {
+        async fn recipient_max_message_size(
+            &self,
+            rcpt: &EmailAddress,
+            _destination: Option<&str>,
+        ) -> Option<usize> {
             self.size_calls.fetch_add(1, Ordering::SeqCst);
             self.limits
                 .iter()
@@ -1120,7 +1155,7 @@ mod test {
     }
 
     async fn session_with_declared_size(
-        resolver: Arc<SizeLimitedResolver>,
+        resolver: Arc<dyn ResolvesRecipient>,
         size: usize,
     ) -> (Session<Capture>, Capture) {
         let mut cfg = test_config();
@@ -1227,6 +1262,90 @@ mod test {
             out.take(),
             "552 5.3.4 Recipient accepts at most 200 bytes.\r\n"
         );
+    }
+
+    /// Accepts every recipient for destination `a`, although `recipient_destination()`
+    /// names `b` by then (as a cache would whose entry was looked up again meanwhile).
+    /// The largest message that `a` takes is 1000 bytes, that `b` or an unnamed one
+    /// takes 100. With `hang`, the size limit is never answered.
+    #[derive(Debug, Default)]
+    struct MovedResolver {
+        hang: bool,
+        destinations: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl ResolvesRecipient for MovedResolver {
+        async fn resolve_recipient(
+            &self,
+            _from: &EmailAddress,
+            _rcpt: &EmailAddress,
+        ) -> Result<RecipientPolicy, RecipientResolveError> {
+            Ok(RecipientPolicy::AcceptFor("a".into()))
+        }
+
+        async fn recipient_max_message_size(
+            &self,
+            _rcpt: &EmailAddress,
+            destination: Option<&str>,
+        ) -> Option<usize> {
+            self.destinations
+                .lock()
+                .unwrap()
+                .push(destination.map(ToString::to_string));
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
+
+            Some(if destination == Some("a") { 1000 } else { 100 })
+        }
+
+        fn recipient_destination(&self, _rcpt: &EmailAddress) -> Option<String> {
+            Some("b".into())
+        }
+    }
+
+    /// The size limit is the one of the destination that the lookup accepted the
+    /// recipient for, which the message goes to or none: not another one's that
+    /// the resolver names by then
+    #[tokio::test]
+    async fn test_rcpt_to_size_limit_of_the_accepting_destination() {
+        let resolver = Arc::new(MovedResolver::default());
+        let (mut session, out) = session_with_declared_size(resolver.clone(), 500).await;
+
+        session
+            .handle_rcpt_to(rcpt_to("a@example.com"))
+            .await
+            .unwrap();
+        assert_eq!(out.take(), "250 2.1.5 OK\r\n");
+        assert_eq!(session.data.destination.as_deref(), Some("a"));
+        assert_eq!(
+            *resolver.destinations.lock().unwrap(),
+            vec![Some("a".to_string())]
+        );
+    }
+
+    /// Getting the size limit is part of the recipient's lookup: it has its deadline
+    #[tokio::test(start_paused = true)]
+    async fn test_rcpt_to_size_limit_has_the_lookup_deadline() {
+        let resolver = Arc::new(MovedResolver {
+            hang: true,
+            ..Default::default()
+        });
+        let (mut session, out) = session_with_declared_size(resolver.clone(), 500).await;
+
+        let start = tokio::time::Instant::now();
+        session
+            .handle_rcpt_to(rcpt_to("a@example.com"))
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), session.cfg.recipient_lookup_timeout);
+        assert_eq!(
+            out.take(),
+            "451 4.4.3 Temporary error: recipient lookup timed out, try again later\r\n"
+        );
+        assert!(session.data.rcpt_to.is_empty());
+        assert_eq!(resolver.destinations.lock().unwrap().len(), 1);
     }
 
     /// Accepts every recipient, after a while for those of `slow.example`, and
@@ -1554,7 +1673,12 @@ mod test {
                 "451 4.4.3 Temporary error: recipient lookup timed out, try again later\r\n"
             );
             assert!(session.data.rcpt_to.is_empty());
-            assert_eq!(session.counters.errors, 1);
+            // A temporary failure, not an error of the client
+            assert_eq!(session.counters.errors, 0);
+            assert!(matches!(
+                session.data.last_error,
+                Some(ProtocolError::RecipientValidationFailed(_))
+            ));
         }
     }
 
