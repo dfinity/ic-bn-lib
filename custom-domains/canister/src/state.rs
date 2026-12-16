@@ -140,8 +140,11 @@ const MAX_ORDER_FAILURES: u32 = 5;
 
 /// Most tasks that one call of `fetch_next_task` holds back for their registrants' order budgets
 /// (see `OrderBudget::hold_back`), each of which it stores: if it reaches this many, it
-/// dispatches none, and the next calls go on. Each task is held back until a time of its own, so
-/// this only bounds the calls right after many tasks of exhausted budgets became due.
+/// dispatches a task of the other kind (renewal-critical or not, see
+/// `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`) if one is waiting, or else none, and the next calls go
+/// on. So tasks of one kind that are held back, however many, don't keep the other kind waiting.
+/// Each task is held back until a time of its own, so this only bounds the calls right after many
+/// tasks of exhausted budgets became due.
 const MAX_HELD_BACK_PER_FETCH: usize = 100;
 
 /// Longest time that a task is held back after the CA rate-limited its names (e.g. the 34 hours
@@ -1071,7 +1074,7 @@ impl CanisterState {
         loop {
             // Every discrepancy that `defer` handles below, and every task held back for its
             // registrant's budget, takes its share of the instructions
-            if instructions_used() >= discrepancies_limit || held_back >= MAX_HELD_BACK_PER_FETCH {
+            if instructions_used() >= discrepancies_limit || held_back > MAX_HELD_BACK_PER_FETCH {
                 return Ok(None);
             }
 
@@ -1087,11 +1090,19 @@ impl CanisterState {
             // class's queue: groups take turns, so however many tasks one group (e.g. a
             // registrant's canister) has pending, the others' tasks don't wait behind them.
             // Only tasks whose orders the CA allows now are dispatched (see
-            // `OrderBudget::allowed`), the others keep their places.
+            // `OrderBudget::allowed`), the others keep their places. Holding a task back isn't a
+            // dispatch, so the kind whose turn it is keeps it, unless this call held back as many
+            // as it may (see `MAX_HELD_BACK_PER_FETCH`): then the other kind goes.
             let allowed = self.order_budget.allowed(now);
-            let critical = self.group_queue.has_waiting(classes(true, &allowed))
+            let mut critical = self.group_queue.has_waiting(classes(true, &allowed))
                 && (!self.group_queue.has_waiting(classes(false, &allowed))
                     || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
+            if held_back == MAX_HELD_BACK_PER_FETCH {
+                if !self.group_queue.has_waiting(classes(!critical, &allowed)) {
+                    return Ok(None);
+                }
+                critical = !critical;
+            }
             let Some((place, group, class)) = self.group_queue.first(classes(critical, &allowed))
             else {
                 // No task is waiting (unless the index or the queue isn't up to date yet), so
@@ -3659,7 +3670,7 @@ mod tests {
             now: UtcTimestamp,
             held_back: usize,
         ) -> FetchTaskResult {
-            if held_back >= MAX_HELD_BACK_PER_FETCH {
+            if held_back > MAX_HELD_BACK_PER_FETCH {
                 return Ok(None);
             }
             let mut domains_to_update = Vec::new();
@@ -3733,13 +3744,22 @@ mod tests {
             // take turns, so however many tasks one group (e.g. a registrant's canister) has
             // pending, the others' tasks don't wait behind them. Only tasks whose orders the CA
             // allows now are dispatched (see `OrderBudget::allowed`), the others keep their places.
+            // Holding a task back isn't a dispatch, so the kind whose turn it is keeps it, unless
+            // this call held back as many as it may (see `MAX_HELD_BACK_PER_FETCH`): then the
+            // other kind goes.
             let allowed = self.order_budget.allowed(now);
             let of_classes = |critical| classes(critical, &allowed).collect::<Vec<_>>();
             let waiting_in =
                 |classes: &[usize]| waiting.keys().any(|(class, _)| classes.contains(class));
-            let critical = waiting_in(&of_classes(true))
+            let mut critical = waiting_in(&of_classes(true))
                 && (!waiting_in(&of_classes(false))
                     || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
+            if held_back == MAX_HELD_BACK_PER_FETCH {
+                if !waiting_in(&of_classes(!critical)) {
+                    return Ok(None);
+                }
+                critical = !critical;
+            }
             let dispatched = of_classes(critical);
             let next_task = waiting
                 .iter()
@@ -6012,6 +6032,81 @@ mod tests {
             None
         );
         assert_eq!(state.domains.tasks().deferred, 0);
+    }
+
+    /// Tasks held back for their registrants' budgets don't keep the other kind of tasks
+    /// (renewal-critical or not) waiting: a call that held back as many as it may dispatches
+    /// one of the other kind. Holding a task back isn't a dispatch: the other tasks keep their
+    /// turns after it, so the renewals don't take them either. The index and the scan agree.
+    #[test]
+    fn test_held_back_tasks_dont_keep_renewals_waiting() {
+        let fetches: [fn(&mut CanisterState, UtcTimestamp) -> FetchTaskResult; 2] = [
+            CanisterState::fetch_next_task,
+            CanisterState::fetch_next_task_with_scan,
+        ];
+        for fetch in fetches {
+            let mut state = create_test_empty_state();
+            let unlimited = Rate {
+                burst: u32::MAX,
+                interval: 1,
+            };
+            state.order_budget = OrderBudget::new(OrderLimits {
+                canister: Rate {
+                    burst: 1,
+                    interval: 60,
+                },
+                domain: unlimited,
+                account: unlimited,
+                ..OrderLimits::default()
+            });
+            let now = 1_000_000;
+            for i in 0..6 {
+                insert_registered(&mut state, &format!("r{i}.com"), now);
+            }
+            let held = MAX_HELD_BACK_PER_FETCH + 50;
+            for i in 0..=held {
+                let name = format!("x{i:03}.d{}.com", i % 3);
+                state.try_add_task(issue_for(&name, &[1]), now).unwrap();
+            }
+            let next = |state: &mut CanisterState| {
+                fetch(state, now).unwrap().map(|task| match task.kind {
+                    TaskKind::Renew => "renewal".to_string(),
+                    _ => task.domain,
+                })
+            };
+            let held_back = |state: &CanisterState| {
+                state
+                    .domains
+                    .iter()
+                    .filter(|entry| entry.value().deferred_until.is_some())
+                    .count()
+            };
+
+            // Two renewals, the one task within the budget of the canister, and two renewals
+            let dispatched: Vec<_> = (0..5).map(|_| next(&mut state)).collect();
+            let expected = ["renewal", "renewal", "x000.d0.com", "renewal", "renewal"];
+            assert_eq!(dispatched, expected.map(|task| Some(task.to_string())));
+            let renewal = Some("renewal".to_string());
+
+            // Then the other tasks' turn: the call holds back as many as it may, and
+            // dispatches a renewal
+            assert_eq!(next(&mut state), renewal);
+            assert_eq!(held_back(&state), MAX_HELD_BACK_PER_FETCH);
+
+            // That wasn't their turn: the next call holds back one more, which is its group's
+            // turn, and dispatches another group's task, before the renewals
+            state
+                .try_add_task(issue_for("www.other.com", &[2]), now)
+                .unwrap();
+            assert_eq!(next(&mut state), Some("www.other.com".to_string()));
+            assert_eq!(held_back(&state), MAX_HELD_BACK_PER_FETCH + 1);
+            assert_eq!(next(&mut state), renewal);
+
+            // The others are held back, and nothing is left
+            assert_eq!(next(&mut state), None);
+            assert_eq!(held_back(&state), held);
+            assert_eq!(state.domains.tasks().deferred, 0);
+        }
     }
 
     /// After the CA rate-limited the whole account, no task that would order a new certificate
