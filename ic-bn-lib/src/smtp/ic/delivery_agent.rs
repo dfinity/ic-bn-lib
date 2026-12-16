@@ -7831,7 +7831,9 @@ mod tests {
     /// next slots that free up and is done well inside the delivery timeout, on both
     /// paths. Without the network's share, with the slots handed out first come,
     /// first served, it would wait for most of the others' calls. Without the
-    /// /32's, for a call of each of its /48s.
+    /// /32's, for a call of each of its /48s. The same when many /48s of /32s that
+    /// hold all of the slots between them make the load: without the /32s' turns,
+    /// as their slots free up, it would wait for a call of each of their /48s.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_networks_with_many_clients_dont_hold_up_other_deliveries() {
         let cfg = small_ingress(IcSmtpUploadConfig {
@@ -7848,7 +7850,7 @@ mod tests {
         let slow = (1..=40).map(canister).collect::<Vec<_>>();
         let healthy = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
 
-        let scenario = |chunked: bool| {
+        let scenario = |chunked: bool, only_prefixes: bool| {
             let (cfg, slow) = (cfg.clone(), slow.clone());
 
             async move {
@@ -7869,12 +7871,16 @@ mod tests {
                     .iter()
                     .enumerate()
                     .flat_map(|(i, &canister_id)| {
-                        [
-                            format!("2001:db8:1:{i}::1"),
-                            format!("10.1.1.{i}"),
-                            format!("3fff:0:{i}::1"),
-                        ]
-                        .map(|ip| (ip, canister_id))
+                        let ips = if only_prefixes {
+                            vec![format!("3fff:0:{i}::1"), format!("3ffe:0:{i}::1")]
+                        } else {
+                            vec![
+                                format!("2001:db8:1:{i}::1"),
+                                format!("10.1.1.{i}"),
+                                format!("3fff:0:{i}::1"),
+                            ]
+                        };
+                        ips.into_iter().map(move |ip| (ip, canister_id))
                     })
                     .enumerate()
                     .map(|(n, (ip, canister_id))| {
@@ -7911,6 +7917,7 @@ mod tests {
                 assert!(slots.held(net("2001:db8:1::1")) <= cfg.network_concurrency);
                 assert!(slots.held(net("10.1.1.1")) <= cfg.network_concurrency);
                 assert!(slots.held_in_prefix(net("3fff::1")) <= cfg.prefix_concurrency);
+                assert!(slots.held_in_prefix(net("3ffe::1")) <= cfg.prefix_concurrency);
                 assert!(busy.iter().any(|v| !v.is_finished()));
                 for v in busy {
                     v.abort();
@@ -7920,15 +7927,18 @@ mod tests {
             }
         };
 
-        let scenarios = [false, true].map(|chunked| tokio::spawn(scenario(chunked)));
+        let scenarios = [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(chunked, only_prefixes)| tokio::spawn(scenario(chunked, only_prefixes)));
         let mut elapsed = vec![];
         for v in scenarios {
             elapsed.push(v.await.unwrap());
         }
         // A slot frees up within a call's time, the chunked one needs 3 turns of
         // two chunks, all in a few of the calls' time rather than 80 of them
-        assert!(elapsed[0] < 3 * delay, "{elapsed:?}");
-        assert!(elapsed[1] < 6 * delay, "{elapsed:?}");
+        for v in elapsed.chunks(2) {
+            assert!(v[0] < 3 * delay, "{elapsed:?}");
+            assert!(v[1] < 6 * delay, "{elapsed:?}");
+        }
     }
 
     /// However small the messages, the single-shot calls in flight are bounded per

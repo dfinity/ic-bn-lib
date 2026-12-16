@@ -21,24 +21,27 @@ use crate::smtp::inbound::prefix_key;
 /// their slots, up to the call timeout. When they're all taken they are not
 /// handed out first come, first served: else a sender with enough clients and
 /// canisters, each with its share of calls queued up, would be ahead of everyone
-/// else for good. A slot that frees up goes to the network (see `network_key()`)
-/// holding the fewest, among those to the one that got or gave back a slot the
-/// longest ago (or came the longest ago, if it did neither yet), and then to its
-/// call that waits the longest. A call to a canister that holds all of its own
-/// slots is passed over, it doesn't hold up the others: it gets a slot in the
-/// same order once one of its canister's frees up. So is a call of a network
-/// that holds all of its own, or whose prefix's networks do: only the slots held
-/// count, so its calls waiting for a canister don't keep its calls to the others
-/// waiting.
+/// else for good. A slot that frees up goes to the prefix (an IPv6 /32, or an
+/// IPv4 network on its own) whose networks hold the fewest, among those to the
+/// one whose networks got or gave back a slot the longest ago (or that came the
+/// longest ago, if they did neither yet). Among its networks (see
+/// `network_key()`) it goes to the one holding the fewest in the same order, and
+/// then to that one's call that waits the longest. A call to a canister that
+/// holds all of its own slots is passed over, it doesn't hold up the others: it
+/// gets a slot in the same order once one of its canister's frees up. So is a
+/// call of a network that holds all of its own, or whose prefix's networks do:
+/// only the slots held count, so its calls waiting for a canister don't keep its
+/// calls to the others waiting.
 ///
 /// So however many calls the others have waiting, whatever their clients,
-/// networks and canisters, a call of a network holding none (to a canister, and
-/// of a prefix, with slots left) waits only for one call of each network that
-/// held none and had calls waiting when it came, and whose prefix had slots
-/// left: as long as there are fewer such networks than slots, at most for as
-/// long as a call may hold its slot. However many networks of a prefix there
-/// are (a sender can have hundreds of the /48s of an IPv6 /32), they hold no
-/// more than its slots.
+/// networks, prefixes and canisters, a prefix whose networks hold none gets a
+/// slot for its first call that can take one (to a canister, and of a network,
+/// with slots left) after at most one call of each prefix that held none and
+/// had calls waiting when it came: as long as there are fewer such prefixes
+/// than slots, at most for as long as a call may hold its slot. However many
+/// networks a prefix has (a sender can have hundreds of the /48s of an IPv6
+/// /32), they hold no more than its slots, and get its turns between them: no
+/// more turns than the prefix of a single network gets.
 pub struct CallSlots {
     state: Mutex<SlotsState>,
     canister_slots: usize,
@@ -48,22 +51,33 @@ pub struct CallSlots {
 
 struct SlotsState {
     /// Slots nobody holds. There are some while calls wait only when their
-    /// canisters or networks hold all of their own.
+    /// canisters, networks or prefixes hold all of their own.
     free: usize,
     /// Slots held by the calls to each canister
     canisters: AHashMap<Principal, usize>,
-    /// Slots held by the networks of each prefix (see `prefix_key()`)
-    prefixes: AHashMap<IpAddr, usize>,
+    /// The prefixes (see `prefix_key()`) whose networks hold slots or have calls
+    /// waiting for one
+    prefixes: AHashMap<IpAddr, PrefixSlots>,
     /// The networks that hold slots or have calls waiting for one
     networks: AHashMap<IpAddr, NetworkSlots>,
-    /// The networks that have calls waiting, in the order they get slots
+    /// The prefixes that have calls waiting, in the order they get slots
     queue: BTreeSet<QueueKey>,
-    /// Counter for the networks' turns & the waiting calls
+    /// Counter for the turns & the waiting calls
     counter: u64,
 }
 
-/// Slots held, turn & the network
+/// Slots held, turn & the prefix or network
 type QueueKey = (usize, u64, IpAddr);
+
+struct PrefixSlots {
+    /// Slots held by its networks
+    held: usize,
+    /// When one of its networks last got or gave back a slot, or it came if
+    /// none did since
+    turn: u64,
+    /// Its networks that have calls waiting, in the order they get slots
+    queue: BTreeSet<QueueKey>,
+}
 
 struct NetworkSlots {
     held: usize,
@@ -104,12 +118,11 @@ impl SlotsState {
     fn held_in_prefix(&self, network: IpAddr) -> usize {
         self.prefixes
             .get(&prefix_key(network))
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |x| x.held)
     }
 
-    /// Changes what a network has, and its place in the queue with it.
-    /// It's forgotten once it holds no slot & has no call waiting.
+    /// Changes what a network has, and its place & its prefix's in the queues
+    /// with it. Each is forgotten once it holds no slot & has no call waiting.
     fn update<T>(&mut self, network: IpAddr, f: impl FnOnce(&mut NetworkSlots) -> T) -> T {
         let counter = &mut self.counter;
         let slots = self.networks.entry(network).or_insert_with(|| {
@@ -120,18 +133,44 @@ impl SlotsState {
                 waiting: VecDeque::new(),
             }
         });
+        let prefix_net = prefix_key(network);
+        let prefix = self.prefixes.entry(prefix_net).or_insert_with(|| {
+            *counter += 1;
+            PrefixSlots {
+                held: 0,
+                turn: *counter,
+                queue: BTreeSet::new(),
+            }
+        });
 
-        let key = |x: &NetworkSlots| (x.held, x.turn, network);
+        // Out of the queues while they change
+        if !prefix.queue.is_empty() {
+            self.queue.remove(&(prefix.held, prefix.turn, prefix_net));
+        }
         if !slots.waiting.is_empty() {
-            self.queue.remove(&key(slots));
+            prefix.queue.remove(&(slots.held, slots.turn, network));
         }
 
+        let (held, turn) = (slots.held, slots.turn);
         let out = f(slots);
 
+        // A network's turn changes when it gets or gives back a slot, and so
+        // does its prefix's then
+        prefix.held = prefix.held + slots.held - held;
+        if slots.turn != turn {
+            prefix.turn = slots.turn;
+        }
+
         if !slots.waiting.is_empty() {
-            self.queue.insert(key(slots));
+            prefix.queue.insert((slots.held, slots.turn, network));
         } else if slots.held == 0 {
             self.networks.remove(&network);
+        }
+
+        if !prefix.queue.is_empty() {
+            self.queue.insert((prefix.held, prefix.turn, prefix_net));
+        } else if prefix.held == 0 {
+            self.prefixes.remove(&prefix_net);
         }
 
         out
@@ -141,7 +180,6 @@ impl SlotsState {
     fn take(&mut self, network: IpAddr, canister_id: Principal) {
         self.free -= 1;
         *self.canisters.entry(canister_id).or_default() += 1;
-        *self.prefixes.entry(prefix_key(network)).or_default() += 1;
 
         let turn = self.tick();
         self.update(network, |x| {
@@ -150,8 +188,8 @@ impl SlotsState {
         });
     }
 
-    /// Gives a free slot to the first waiting call, in the queue's order, whose
-    /// network, its prefix and canister don't hold all of their own
+    /// Gives a free slot to the first waiting call, in the queues' order, whose
+    /// prefix, network and canister don't hold all of their own
     fn grant_next(
         &mut self,
         canister_slots: usize,
@@ -162,20 +200,27 @@ impl SlotsState {
             return None;
         }
 
-        // In the queue's order, the networks that hold all of their own come last
+        // In the queues' order, the prefixes & networks that hold all of their
+        // own come last
         let (network, index) = self
             .queue
             .iter()
-            .take_while(|&&(held, ..)| held < network_slots)
-            .filter(|&&(.., network)| self.held_in_prefix(network) < prefix_slots)
-            .find_map(|&(.., network)| {
-                let index = self
-                    .networks
-                    .get(&network)?
-                    .waiting
+            .take_while(|&&(held, ..)| held < prefix_slots)
+            .find_map(|&(.., prefix)| {
+                self.prefixes
+                    .get(&prefix)?
+                    .queue
                     .iter()
-                    .position(|x| self.held_by(x.canister_id) < canister_slots)?;
-                Some((network, index))
+                    .take_while(|&&(held, ..)| held < network_slots)
+                    .find_map(|&(.., network)| {
+                        let index = self
+                            .networks
+                            .get(&network)?
+                            .waiting
+                            .iter()
+                            .position(|x| self.held_by(x.canister_id) < canister_slots)?;
+                        Some((network, index))
+                    })
             })?;
 
         let waiter = self.update(network, |x| x.waiting.remove(index))?;
@@ -206,12 +251,6 @@ impl SlotsState {
             Some(v) if *v > 1 => *v -= 1,
             _ => {
                 self.canisters.remove(&canister_id);
-            }
-        }
-        match self.prefixes.get_mut(&prefix_key(network)) {
-            Some(v) if *v > 1 => *v -= 1,
-            _ => {
-                self.prefixes.remove(&prefix_key(network));
             }
         }
         self.free += 1;
@@ -624,6 +663,54 @@ mod test {
         assert_eq!(slots.available(), 6);
         assert!(slots.lock().networks.is_empty());
         assert!(slots.lock().prefixes.is_empty());
+        assert!(slots.lock().canisters.is_empty());
+    }
+
+    /// A slot that frees up goes to the prefix whose networks hold the fewest,
+    /// however many of its networks have calls waiting: prefixes that hold all of
+    /// their own, each with many networks queued up before another network came,
+    /// don't keep that one waiting once one of their slots frees up. A prefix's
+    /// networks get its turns between them.
+    #[test]
+    fn test_prefixes_get_turns_however_many_networks_they_have() {
+        let slots = Arc::new(CallSlots::new(4, 4, 1).with_prefix_slots(1));
+        // Networks of 4 IPv6 /32s
+        let net = |p: u8, i: u8| ip(&format!("2001:{p:x}:{i:x}::"));
+        let call = |p: u8, i: u8| slots.acquire(net(p, i), canister(p * 20 + i));
+
+        // A network of each prefix holds the prefix's slot, they hold all of them.
+        // Many other networks of each wait, and then one more network comes.
+        let mut held = (1..=4)
+            .map(|p| assert_ready!(spawn(call(p, 0)).poll()).unwrap())
+            .collect::<Vec<_>>();
+        let mut queued = (1..=4)
+            .flat_map(|p| (1..=10).map(move |i| (p, i)))
+            .map(|(p, i)| spawn(call(p, i)))
+            .collect::<Vec<_>>();
+        for v in &mut queued {
+            assert_pending!(v.poll());
+        }
+        let mut newcomer = spawn(slots.acquire(ip("10.0.0.0"), canister(200)));
+        assert_pending!(newcomer.poll());
+
+        // A prefix's slot that frees up goes to the newcomer
+        held.remove(0);
+        let newcomer = assert_ready!(newcomer.poll()).unwrap();
+        assert!(queued.iter_mut().all(|v| v.poll().is_pending()));
+
+        // The next one to the prefix whose networks gave back theirs the longest
+        // ago, to its first network waiting
+        held.remove(0);
+        let first = assert_ready!(queued[0].poll()).unwrap();
+        assert!(queued.iter_mut().skip(1).all(|v| v.poll().is_pending()));
+        assert_eq!(slots.held_in_prefix(net(1, 0)), 1);
+        assert_eq!(slots.held_in_prefix(net(2, 0)), 0);
+
+        drop((held, newcomer, first, queued));
+        assert_eq!(slots.available(), 4);
+        assert!(slots.lock().networks.is_empty());
+        assert!(slots.lock().prefixes.is_empty());
+        assert!(slots.lock().queue.is_empty());
         assert!(slots.lock().canisters.is_empty());
     }
 

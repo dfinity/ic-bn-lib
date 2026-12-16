@@ -45,8 +45,9 @@ pub struct IcSmtpUploadConfig {
     /// Max chunk uploads (and aborts) in flight across every session and
     /// destination, and as many single-shot requests besides: up to twice this
     /// many delivery calls in all. When they're all taken, the next one that
-    /// frees up goes to a call of the network (see `network_concurrency`) holding
-    /// the fewest, not to the one waiting the longest.
+    /// frees up goes to a call of the IPv6 /32 or IPv4 network (see
+    /// `prefix_concurrency`) holding the fewest, and of its network (see
+    /// `network_concurrency`) holding the fewest, not to the one waiting the longest.
     /// The commit and status calls of chunked uploads and the recipient lookups'
     /// queries aren't counted here, and go through the same Agent: if its
     /// `max_concurrent_requests` (50 by default) isn't well above twice this,
