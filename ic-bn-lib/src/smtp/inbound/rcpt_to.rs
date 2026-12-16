@@ -69,8 +69,10 @@ impl<S: AsyncReadWrite> Session<S> {
         // get to DATA for those that were accepted. It isn't resolved first, so
         // the recipients past the limit cost no lookup: that defers an alias of
         // an accepted recipient, and one whose destination isn't known yet, too.
+        // Logged at debug level only, as the deferral above: nothing bounds how
+        // many of them a session gets but its deadline.
         if self.data.rcpt_to.len() >= self.cfg.max_recipients {
-            info!(
+            debug!(
                 "{self}: {}: too many recipients: {} >= {}",
                 to.address,
                 self.data.rcpt_to.len(),
@@ -162,7 +164,6 @@ impl<S: AsyncReadWrite> Session<S> {
             }
 
             Err(e) => {
-                info!("{self}: {}: recipient resolution error: {e:#}", to.address);
                 let error = ProtocolError::RecipientValidationFailed(format!(
                     "Recipient resolution failed: {e:#}",
                 ));
@@ -171,9 +172,14 @@ impl<S: AsyncReadWrite> Session<S> {
                 // changed destination) isn't the client's error, and doesn't count
                 // towards those that end the session: as for a full envelope, a
                 // sender that pipelines must get to DATA for the accepted recipients.
+                // So it's logged at debug level only, as a full envelope is: a
+                // failure cached for the destination fails any number of them
+                // without a lookup.
                 if matches!(e, RecipientResolveError::Temporary(_)) {
+                    debug!("{self}: {}: recipient resolution error: {e:#}", to.address);
                     self.report_temporary_error(error);
                 } else {
+                    info!("{self}: {}: recipient resolution error: {e:#}", to.address);
                     self.set_error(error);
                 }
 

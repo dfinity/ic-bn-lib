@@ -2141,10 +2141,22 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
         // It's accepted, or refused for good, only if it still goes to the canister
         // that it was looked up for: its custom domain may have been removed or
         // moved meanwhile (while its SMTP canister was looked up or validated it).
-        // What that canister answered, or a failure cached for it, then doesn't
-        // tell whether the one that the domain goes to now takes the recipient.
+        // Or its canister's SMTP canister changed: the cached one expired, and
+        // another lookup found a new one. What the SMTP canister answered, or a
+        // failure cached for it, then doesn't tell whether the one that the mail
+        // goes to now takes the recipient.
+        //
+        // One that isn't cached anymore (it expired or was evicted, and wasn't
+        // looked up since) doesn't count as a change: nothing newer is known, so
+        // its answer stands as it would have had the validation ended a moment
+        // sooner. An accepted recipient gets the message only if that one is
+        // still its SMTP canister then (`deliver_mail_inner()` looks it up again).
         if !matches!(res, Err(RecipientResolveError::Temporary(_)))
-            && self.canister_of(rcpt).map(|(x, _)| x) != Some(dest.orig)
+            && (self.canister_of(rcpt).map(|(x, _)| x) != Some(dest.orig)
+                || self
+                    .smtp_canister_id_cache
+                    .get(&dest.orig)
+                    .is_some_and(|x| x != dest.smtp))
         {
             info!("{self}: {rcpt}: destination changed during the lookup");
             return Err(RecipientResolveError::Temporary(
@@ -6906,6 +6918,74 @@ mod tests {
                 assert_eq!(
                     agent.resolve_recipient(&from, &rcpt).await.unwrap(),
                     RecipientPolicy::AcceptFor(canister(8).to_text())
+                );
+            }
+        }
+    }
+
+    /// The same for one whose canister's SMTP canister changes while it's validated
+    /// (the cached one expires, another lookup finds a new one): it gets a temporary
+    /// error, and the new one decides. What the old one answered stands if it's
+    /// still cached, or if nothing is (it expired, and wasn't looked up since).
+    #[tokio::test(start_paused = true)]
+    async fn test_recipient_whose_smtp_canister_changed_during_its_validation_is_not_refused() {
+        let (from, rcpt) = (
+            email!("jane@doe.com"),
+            email!(&format!("a@{}.icp0.io", canister(7))),
+        );
+        let (old, new) = (canister(9), canister(10));
+
+        for behaviour in [
+            Behaviour::Accept,
+            Behaviour::RefuseValidation(550),
+            Behaviour::RefuseValidation(554),
+            Behaviour::NoSmtp,
+        ] {
+            // Whether the cached SMTP canister expires, and whether a new one is
+            // looked up then
+            for (expires, changes) in [(false, false), (true, false), (true, true)] {
+                let canisters = Arc::new(Canisters::default());
+                canisters.delegate(canister(7), Some(old));
+                canisters.set(old, behaviour);
+                canisters.slow_validations.lock().unwrap().push(old);
+                let agent = canisters_agent(&canisters);
+
+                let (res, ()) = tokio::join!(agent.resolve_recipient(&from, &rcpt), async {
+                    tokio::time::sleep(SLOW_VALIDATION / 2).await;
+                    if expires {
+                        agent.smtp_canister_id_cache.invalidate(&canister(7));
+                    }
+                    if changes {
+                        canisters.delegate(canister(7), Some(new));
+                        assert_eq!(agent.resolve_smtp_canister_id(canister(7)).await.0, new);
+                    }
+                });
+
+                if !changes {
+                    match behaviour {
+                        Behaviour::Accept => assert_eq!(
+                            res.unwrap(),
+                            RecipientPolicy::AcceptFor(old.to_text()),
+                            "{behaviour:?}, expires: {expires}"
+                        ),
+                        _ => assert!(
+                            matches!(
+                                &res,
+                                Err(RecipientResolveError::UnknownRecipient
+                                    | RecipientResolveError::Permanent(_))
+                            ),
+                            "{behaviour:?}, expires: {expires}: {res:?}"
+                        ),
+                    }
+                    continue;
+                }
+                assert!(
+                    matches!(&res, Err(RecipientResolveError::Temporary(v)) if v.contains("destination changed")),
+                    "{behaviour:?}: {res:?}"
+                );
+                assert_eq!(
+                    agent.resolve_recipient(&from, &rcpt).await.unwrap(),
+                    RecipientPolicy::AcceptFor(new.to_text())
                 );
             }
         }
