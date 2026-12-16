@@ -39,6 +39,11 @@ pub mod server;
 pub enum RecipientPolicy {
     #[strum(to_string = "Accept")]
     Accept,
+    /// Accepted for the given destination, see
+    /// `ResolvesRecipient::recipient_destination()`: the one that the lookup
+    /// found and that accepted the recipient, which its mail is delivered to then
+    #[strum(to_string = "AcceptFor({0})")]
+    AcceptFor(String),
     #[strum(to_string = "Rewrite({0})")]
     Rewrite(EmailAddress),
     #[strum(to_string = "Expand({0:?})")]
@@ -155,10 +160,14 @@ pub trait ResolvesRecipient: Send + Sync + Debug {
     /// on what its own destination did with it.
     ///
     /// It's asked before `resolve_recipient()` and must be cheap: no lookups over
-    /// the network, a deferred recipient costs nothing. It's asked again for the
-    /// addresses that go into the envelope (those of a `RecipientPolicy::Rewrite`
-    /// or `Expand`): their destination is the recipient's, and a recipient whose
-    /// addresses have several (the sender can't split those up) is refused.
+    /// the network, a recipient that it defers costs nothing. It names where mail for
+    /// the address ends up (for an alias, where its target's does), or `None` if
+    /// that isn't known without the lookup: the recipient is checked after it then.
+    /// It's asked again for the addresses that go into the envelope (those of a
+    /// `RecipientPolicy::Rewrite` or `Expand`): their destination is the
+    /// recipient's, and a recipient whose addresses have several (the sender can't
+    /// split those up) is refused. A lookup that finds the destination itself
+    /// names it with `RecipientPolicy::AcceptFor`, which then is the recipient's.
     fn recipient_destination(&self, _rcpt: &EmailAddress) -> Option<String> {
         None
     }
@@ -232,8 +241,9 @@ pub struct SessionMeta {
     pub rcpt_to: Vec<EmailAddress>,
     /// The destination of the recipients of the transaction, if the recipient
     /// resolver tells them apart (see `ResolvesRecipient::recipient_destination()`):
-    /// a transaction carries the recipients of one destination. The message must
-    /// then be delivered to that destination only, or not at all.
+    /// a transaction carries the recipients of one destination, the one they were
+    /// accepted for. The message must then be delivered to that destination only,
+    /// or not at all.
     pub destination: Option<String>,
 }
 
@@ -484,6 +494,10 @@ mod test {
     #[test]
     fn test_recipient_policy_display() {
         assert_eq!(RecipientPolicy::Accept.to_string(), "Accept");
+        assert_eq!(
+            RecipientPolicy::AcceptFor("one".into()).to_string(),
+            "AcceptFor(one)"
+        );
         assert_eq!(
             RecipientPolicy::Rewrite(email!("foo@bar.com")).to_string(),
             "Rewrite(foo@bar.com)"

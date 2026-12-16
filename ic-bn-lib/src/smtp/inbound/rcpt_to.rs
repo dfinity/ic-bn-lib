@@ -55,7 +55,8 @@ impl<S: AsyncReadWrite> Session<S> {
         // what each destination does with the message decides the reply for its
         // own recipients only. Those of the others are deferred: the sending MTA
         // sends them in a transaction of their own (RFC 5321 section 4.5.3.1.10).
-        // Not an error of the client, and decided without any lookup.
+        // Not an error of the client, and decided without any lookup if the
+        // destination is known without one (else after the lookup, below).
         let destination = self.cfg.recipient_resolver.recipient_destination(&address);
         if let Some(new) = self.other_destination(destination.as_deref()) {
             return self.defer_recipient(&to.address, &new).await;
@@ -76,13 +77,20 @@ impl<S: AsyncReadWrite> Session<S> {
                 debug!("{self}: {}: recipient resolved: {v}", to.address);
 
                 // What goes into the envelope: a rewrite or an expansion has other
-                // addresses than the one asked for
-                let rcpts = match v {
-                    RecipientPolicy::Accept => vec![address.clone()],
-                    RecipientPolicy::Rewrite(new_address) => vec![new_address],
-                    RecipientPolicy::Expand(additional_addresses) => iter::once(address.clone())
-                        .chain(additional_addresses)
-                        .collect(),
+                // addresses than the one asked for. And the destination that the
+                // lookup accepted the recipient for, if it names one.
+                let (rcpts, accepted_for) = match v {
+                    RecipientPolicy::Accept => (vec![address.clone()], None),
+                    RecipientPolicy::AcceptFor(destination) => {
+                        (vec![address.clone()], Some(destination))
+                    }
+                    RecipientPolicy::Rewrite(new_address) => (vec![new_address], None),
+                    RecipientPolicy::Expand(additional_addresses) => (
+                        iter::once(address.clone())
+                            .chain(additional_addresses)
+                            .collect(),
+                        None,
+                    ),
                 };
 
                 // Their destination may have become known (a new custom domain) or
@@ -99,7 +107,7 @@ impl<S: AsyncReadWrite> Session<S> {
                         .reply("550", "5.5.3", "Recipient expands to several destinations.")
                         .await;
                 };
-                let destination = known.or(destination);
+                let destination = accepted_for.or(known).or(destination);
                 if let Some(new) = self.other_destination(destination.as_deref()) {
                     return self.defer_recipient(&to.address, &new).await;
                 }
@@ -137,7 +145,13 @@ impl<S: AsyncReadWrite> Session<S> {
                     self.data.destination = destination;
                 }
 
-                self.data.rcpt_to.extend(rcpts);
+                // An address that is in the envelope already (an alias of one
+                // accepted before) gets the message once
+                for rcpt in rcpts {
+                    if !self.data.rcpt_to.contains(&rcpt) {
+                        self.data.rcpt_to.push(rcpt);
+                    }
+                }
             }
 
             Err(e) => {
@@ -838,15 +852,11 @@ mod test {
         assert_eq!(out.take(), "250 2.1.5 OK\r\n");
     }
 
-    /// `Rewrite` pushes the new address without re-checking for duplicates, so the
-    /// same target can end up in the list twice.
-    ///
-    /// NOTE: documents the current behaviour. Two aliases resolving to one mailbox
-    /// therefore yield two entries (and, depending on the delivery agent, two
-    /// copies) - if the duplicate check ever moves after the resolution, update
-    /// this expectation.
+    /// The address that a `Rewrite` puts into the envelope is checked for
+    /// duplicates after the resolution: two aliases resolving to one mailbox
+    /// yield one entry, so the mailbox gets one copy.
     #[tokio::test]
-    async fn test_rcpt_to_rewrite_bypasses_the_duplicate_check() {
+    async fn test_rcpt_to_rewrite_is_added_once() {
         let (mut session, out, resolver) =
             session_ready(Outcome::Rewrite("new@example.com".try_into().unwrap()), 5).await;
 
@@ -856,7 +866,7 @@ mod test {
         }
 
         assert_eq!(resolver.calls(), 2);
-        assert_eq!(recipients(&session), ["new@example.com", "new@example.com"]);
+        assert_eq!(recipients(&session), ["new@example.com"]);
 
         // The dedup check looks at the *rewritten* list, so repeating the original
         // address still reaches the resolver
@@ -866,7 +876,7 @@ mod test {
             .unwrap();
         assert_eq!(out.take(), "250 2.1.5 OK\r\n");
         assert_eq!(resolver.calls(), 3);
-        assert_eq!(session.data.rcpt_to.len(), 3);
+        assert_eq!(session.data.rcpt_to.len(), 1);
     }
 
     /// An empty expansion list leaves just the original recipient
@@ -1301,9 +1311,61 @@ mod test {
         assert_eq!(session.counters.errors, 0);
     }
 
+    /// Accepts every recipient for the destination that its lookup names: `b` for
+    /// those of `other.example`, `a` for the others. The destinations aren't
+    /// known before the lookups, as an SMTP canister shared by several canisters.
+    #[derive(Debug, Default)]
+    struct SharedDestinationResolver(AtomicUsize);
+
+    #[async_trait]
+    impl ResolvesRecipient for SharedDestinationResolver {
+        async fn resolve_recipient(
+            &self,
+            _from: &EmailAddress,
+            rcpt: &EmailAddress,
+        ) -> Result<RecipientPolicy, RecipientResolveError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let destination = match rcpt.domain().to_string().as_str() {
+                "other.example" => "b",
+                _ => "a",
+            };
+            Ok(RecipientPolicy::AcceptFor(destination.into()))
+        }
+    }
+
+    /// The destination that a lookup accepted a recipient for is the recipient's:
+    /// recipients of several domains can share one, and one of another is deferred
+    #[tokio::test]
+    async fn test_rcpt_to_destination_named_by_the_lookup() {
+        let resolver = Arc::new(SharedDestinationResolver::default());
+        let mut cfg = test_config();
+        cfg.max_recipients = 10;
+        cfg.recipient_resolver = resolver.clone();
+        let (mut session, out) = session_with_ehlo(cfg);
+        ready(&mut session, &out).await;
+
+        for (rcpt, reply) in [
+            ("a@one.example", "250 2.1.5 OK\r\n"),
+            ("b@other.example", DEFERRED),
+            ("c@two.example", "250 2.1.5 OK\r\n"),
+        ] {
+            session.handle_rcpt_to(rcpt_to(rcpt)).await.unwrap();
+            assert_eq!(out.take(), reply, "{rcpt}");
+        }
+
+        assert_eq!(session.data.destination.as_deref(), Some("a"));
+        assert_eq!(
+            session.data.rcpt_to,
+            vec![email!("a@one.example"), email!("c@two.example")]
+        );
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 3);
+        assert_eq!(session.counters.errors, 0);
+    }
+
     /// Rewrites `alias@one.example` to `x@two.example`, expands `list@one.example`
     /// with `y@one.example` and `mixed@one.example` with `z@two.example`, accepts
-    /// the others. The destination of a recipient is its domain.
+    /// the others. The destination of a recipient is its domain, but that of the
+    /// alias isn't known before it's resolved.
     #[derive(Debug)]
     struct AliasResolver;
 
@@ -1323,13 +1385,14 @@ mod test {
         }
 
         fn recipient_destination(&self, rcpt: &EmailAddress) -> Option<String> {
-            Some(rcpt.domain().to_string())
+            (rcpt.to_string().as_str() != "alias@one.example").then(|| rcpt.domain().to_string())
         }
     }
 
     /// The destination of a recipient is that of the addresses that go into the
     /// envelope for it: of a rewritten one the new address's, and those of an
-    /// expansion must have one
+    /// expansion must have one. One that is in the envelope already isn't added
+    /// again.
     #[tokio::test]
     async fn test_rcpt_to_destination_of_rewrites_and_expansions() {
         let mut cfg = test_config();
@@ -1363,6 +1426,15 @@ mod test {
                     email!("list@one.example"),
                     email!("y@one.example"),
                 ],
+            ),
+            (
+                vec![
+                    ("x@two.example", "250 2.1.5 OK\r\n"),
+                    ("alias@one.example", "250 2.1.5 OK\r\n"),
+                    ("y@one.example", DEFERRED),
+                ],
+                "two.example",
+                vec![email!("x@two.example")],
             ),
         ] {
             session.reset_message();
