@@ -256,26 +256,26 @@ impl Validator {
 
         properties.iter().any(|caa| {
             // A malformed value, or an empty issuer (`;`), allows no CA
-            let Ok((Some(issuer), parameters)) = caa.value_as_issue() else {
+            let Some((issuer, parameters)) = caa_issue_value(&caa.value) else {
                 return false;
             };
-            self.caa_issuers
-                .contains(&caa_domain_name(&issuer.to_ascii()))
-                && parameters.iter().all(|parameter| {
-                    let value = parameter.value();
-                    // Names of parameters match exactly, as at Let's Encrypt (Boulder): others,
-                    // e.g. `AccountURI`, are unknown ones, which don't restrict issuance
-                    match parameter.key() {
-                        // Only DNS-01 is used to validate custom domains
-                        "validationmethods" => value
-                            .split(',')
-                            .any(|method| method.trim().eq_ignore_ascii_case("dns-01")),
-                        "accounturi" => self
-                            .caa_account_uri
-                            .as_ref()
-                            .is_none_or(|account_uri| account_uri == value),
-                        _ => true,
-                    }
+            // Names of parameters match exactly, as at Let's Encrypt (Boulder): others, e.g.
+            // `AccountURI`, are unknown ones, which don't restrict issuance. One that it knows
+            // given more than once allows no account or method.
+            let once = |name| parameters.iter().filter(|(tag, _)| *tag == name).count() <= 1;
+            self.caa_issuers.contains(&caa_domain_name(issuer))
+                && once("validationmethods")
+                && once("accounturi")
+                && parameters.iter().all(|(tag, value)| match *tag {
+                    // Only DNS-01 is used to validate custom domains
+                    "validationmethods" => value
+                        .split(',')
+                        .any(|method| method.trim().eq_ignore_ascii_case("dns-01")),
+                    "accounturi" => self
+                        .caa_account_uri
+                        .as_ref()
+                        .is_none_or(|account_uri| same_account_uri(account_uri, value)),
+                    _ => true,
                 })
         })
     }
@@ -576,6 +576,49 @@ fn caa_domain_name(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The issuer domain name and the parameters (tag and value) of the value of an `issue` or
+/// `issuewild` CAA property (RFC 8659, section 4.2), as Let's Encrypt (Boulder's
+/// `parseCAARecord`) parses it: spaces and tabs around the issuer, the tags and the values don't
+/// count. `None` if it's malformed, which allows no CA. Empty parameters (e.g. after a trailing
+/// `;`) are left out, which Boulder only does after the issuer: that can only let through an
+/// order that the CA refuses.
+fn caa_issue_value(value: &[u8]) -> Option<(&str, Vec<(&str, &str)>)> {
+    let is_space = |c: char| c == ' ' || c == '\t';
+    let value = std::str::from_utf8(value).ok()?;
+    let mut parts = value.split(';');
+    let issuer = parts.next()?.trim_matches(is_space);
+    let parameters = parts
+        .filter(|parameter| !parameter.trim_matches(is_space).is_empty())
+        .map(|parameter| {
+            let (tag, value) = parameter.split_once('=')?;
+            let (tag, value) = (tag.trim_matches(is_space), value.trim_matches(is_space));
+            // tag = (ALPHA / DIGIT) *( *("-") (ALPHA / DIGIT)), value = *(%x21-3A / %x3C-7E)
+            let valid_tag = tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                && tag.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && tag.ends_with(|c: char| c.is_ascii_alphanumeric());
+            let valid_value = value
+                .bytes()
+                .all(|c| matches!(c, 0x21..=0x3a | 0x3c..=0x7e));
+            (valid_tag && valid_value).then_some((tag, value))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((issuer, parameters))
+}
+
+/// Whether the `accounturi` parameter `value` names the ACME account with the URL `account_uri`:
+/// that URL, or another one with the same account ID (its last path segment). Let's Encrypt also
+/// accepts the URL of the account at its older API, e.g. `.../acme/reg/<id>` for
+/// `.../acme/acct/<id>`. Another prefix that the CA doesn't accept can only let through an order
+/// that it refuses.
+fn same_account_uri(account_uri: &str, value: &str) -> bool {
+    fn account_id(uri: &str) -> Option<&str> {
+        uri.rsplit_once('/')
+            .map(|(_, id)| id)
+            .filter(|id| !id.is_empty())
+    }
+    value == account_uri || account_id(value).is_some_and(|id| account_id(account_uri) == Some(id))
+}
+
 /// Parses the given name to compare the records' owners with it
 fn dns_name(name: &str) -> Result<Name, ValidationError> {
     Ok(Name::from_utf8(name).context(format!("unable to parse '{name}' as DNS name"))?)
@@ -825,6 +868,12 @@ mod test {
     async fn caa_records_allow_or_forbid_issuance_by_the_ca() {
         let le = || caa("issue", Some("letsencrypt.org"), &[]);
         let other = || caa("issue", Some("other-ca.example"), &[]);
+        // An `issue` property with the value as it's in the record
+        let raw = |value: &str| {
+            let mut caa = le();
+            caa.value = value.as_bytes().to_vec();
+            caa
+        };
         let name = "www.example.com";
         let wild = "*.www.example.com";
 
@@ -1055,12 +1104,73 @@ mod test {
                 None,
             ),
             (
+                "spaces and tabs around the issuer and the parameters",
+                vec![(
+                    "example.com.",
+                    raw(
+                        " letsencrypt.org\t; validationmethods = dns-01 ;\taccounturi =\thttps://acme.test/acct/1 ",
+                    ),
+                )],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "an empty parameter",
+                vec![(
+                    "example.com.",
+                    raw("letsencrypt.org; validationmethods=dns-01;"),
+                )],
+                &[],
+                false,
+                None,
+            ),
+            (
+                "the account given twice",
+                vec![(
+                    "example.com.",
+                    raw(&format!(
+                        "letsencrypt.org; accounturi={ACCOUNT}; accounturi={ACCOUNT}"
+                    )),
+                )],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "the validation methods given twice",
+                vec![(
+                    "example.com.",
+                    raw("letsencrypt.org; validationmethods=dns-01; validationmethods=dns-01"),
+                )],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "our account at the CA's older API",
+                vec![(
+                    "example.com.",
+                    caa(
+                        "issue",
+                        Some("letsencrypt.org"),
+                        &[("accounturi", "https://acme-v1.acme.test/reg/1")],
+                    ),
+                )],
+                &[],
+                false,
+                None,
+            ),
+            (
                 "a malformed value",
-                vec![("example.com.", {
-                    let mut caa = le();
-                    caa.value = b"letsencrypt.org; =x".to_vec();
-                    caa
-                })],
+                vec![("example.com.", raw("letsencrypt.org; =x"))],
+                &[],
+                false,
+                Some(name),
+            ),
+            (
+                "a value with a space in it",
+                vec![("example.com.", raw("letsencrypt.org; foo=a b"))],
                 &[],
                 false,
                 Some(name),
