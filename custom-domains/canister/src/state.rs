@@ -267,8 +267,11 @@ pub struct DomainEntry {
     /// (see `MIN_CANISTER_UPDATE_INTERVAL`)
     #[serde(default)]
     pub canister_changed_at: Option<UtcTimestamp>,
-    /// Canister the domain was last validated to point to when a task was submitted for it.
-    /// Only used to share task execution fairly between canisters (see `task_group`).
+    /// Canister the domain was last validated to point to when a task was submitted for it
+    /// (see `InputTask::validated_canister_id`). Used to group tasks by canister (see
+    /// `task_group`), to bound the registrations without a certificate per canister (see
+    /// `Registrant::of_unissued`), and to tell an `Update` the same as the pending one (see
+    /// `same_update`).
     #[serde(default)]
     pub validated_canister_id: Option<Principal>,
 }
