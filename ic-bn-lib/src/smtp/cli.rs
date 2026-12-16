@@ -566,10 +566,7 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
 }
 
 /// Checks a global, per-IPv6 /32, per-network & per-client limit of something
-/// (`smtp_server_max_{what}` & co): each must be lower than the one before (the
-/// per-/32 one at least the per-network one), so that a client, a network or the
-/// holder of a /32 can't take all of it. The per-/32 one defaults to `prefix_share()`,
-/// the per-network one to `network_share()`.
+/// (`smtp_server_max_{what}` & co), see `named_limits()`
 fn limits(
     what: &str,
     max: usize,
@@ -577,13 +574,33 @@ fn limits(
     max_per_network: Option<usize>,
     max_per_client: usize,
 ) -> Result<[usize; 4], anyhow::Error> {
-    let (global, prefix, network, client) = (
-        format!("smtp_server_max_{what}"),
-        format!("smtp_server_max_prefix_{what}"),
-        format!("smtp_server_max_network_{what}"),
-        format!("smtp_server_max_client_{what}"),
-    );
+    named_limits(
+        [
+            &format!("smtp_server_max_{what}"),
+            &format!("smtp_server_max_prefix_{what}"),
+            &format!("smtp_server_max_network_{what}"),
+            &format!("smtp_server_max_client_{what}"),
+        ],
+        max,
+        max_per_prefix,
+        max_per_network,
+        max_per_client,
+    )
+}
 
+/// Checks a global, per-IPv6 /32, per-network & per-client limit of something,
+/// set by the options named `[global, prefix, network, client]`: each must be
+/// lower than the one before (the per-/32 one at least the per-network one), so
+/// that a client, a network or the holder of a /32 can't take all of it. The
+/// per-/32 one defaults to `prefix_share()`, the per-network one to
+/// `network_share()`.
+fn named_limits(
+    [global, prefix, network, client]: [&str; 4],
+    max: usize,
+    max_per_prefix: Option<usize>,
+    max_per_network: Option<usize>,
+    max_per_client: usize,
+) -> Result<[usize; 4], anyhow::Error> {
     if max == 0 || max_per_client == 0 {
         return Err(anyhow!("`{global}` and `{client}` must be at least 1"));
     }
@@ -621,60 +638,24 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
         let max_ingress_size = v.smtp_server_ic_max_ingress_size as usize;
         let chunk_size = v.smtp_server_ic_upload_chunk_size as usize;
 
-        if v.smtp_server_ic_upload_global_concurrency == 0 {
-            return Err(anyhow!(
-                "`smtp_server_ic_upload_global_concurrency` must be at least 1"
-            ));
-        }
-
         if v.smtp_server_ic_upload_canister_concurrency == 0 {
             return Err(anyhow!(
                 "`smtp_server_ic_upload_canister_concurrency` must be at least 1"
             ));
         }
 
-        if v.smtp_server_ic_upload_client_concurrency == 0 {
-            return Err(anyhow!(
-                "`smtp_server_ic_upload_client_concurrency` must be at least 1"
-            ));
-        }
-
-        let (global, client) = (
+        let [_, prefix_concurrency, network_concurrency, _] = named_limits(
+            [
+                "smtp_server_ic_upload_global_concurrency",
+                "smtp_server_ic_upload_prefix_concurrency",
+                "smtp_server_ic_upload_network_concurrency",
+                "smtp_server_ic_upload_client_concurrency",
+            ],
             v.smtp_server_ic_upload_global_concurrency,
+            v.smtp_server_ic_upload_prefix_concurrency,
+            v.smtp_server_ic_upload_network_concurrency,
             v.smtp_server_ic_upload_client_concurrency,
-        );
-        if client >= global {
-            return Err(anyhow!(
-                "`smtp_server_ic_upload_client_concurrency` ({client}) must be lower than \
-                 `smtp_server_ic_upload_global_concurrency` ({global}), so that a client \
-                 can't take all of the capacity"
-            ));
-        }
-
-        // Checked once defaulted, as the default is a share of the others
-        let network_concurrency = v
-            .smtp_server_ic_upload_network_concurrency
-            .unwrap_or_else(|| network_share(global, client));
-        if network_concurrency < client || network_concurrency >= global {
-            return Err(anyhow!(
-                "`smtp_server_ic_upload_network_concurrency` ({network_concurrency}) must be at \
-                 least `smtp_server_ic_upload_client_concurrency` ({client}) and lower than \
-                 `smtp_server_ic_upload_global_concurrency` ({global}), so that a network \
-                 can't take all of the capacity"
-            ));
-        }
-
-        let prefix_concurrency = v
-            .smtp_server_ic_upload_prefix_concurrency
-            .unwrap_or_else(|| prefix_share(global, network_concurrency));
-        if prefix_concurrency < network_concurrency || prefix_concurrency >= global {
-            return Err(anyhow!(
-                "`smtp_server_ic_upload_prefix_concurrency` ({prefix_concurrency}) must be at \
-                 least `smtp_server_ic_upload_network_concurrency` ({network_concurrency}) and \
-                 lower than `smtp_server_ic_upload_global_concurrency` ({global}), so that an \
-                 IPv6 /32 can't take all of the capacity"
-            ));
-        }
+        )?;
 
         if v.smtp_server_ic_upload_call_timeout >= v.smtp_server_ic_delivery_timeout {
             return Err(anyhow!(
