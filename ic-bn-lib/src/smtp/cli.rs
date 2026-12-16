@@ -117,7 +117,8 @@ pub struct SmtpServerCli {
     /// How long resolving a recipient (`RCPT TO`) may take, waiting for a lookup
     /// slot (see below) included: at most the session TTL left. Past it the recipient
     /// gets a temporary error. Should leave room for the lookup of the canister's
-    /// SMTP canister (5s at most) and the queries to it.
+    /// SMTP canister (5s at most) and the queries to it, and a quarter of it for
+    /// the queries alone (the capability query takes 2s at most), see below.
     #[clap(env, long, default_value = "10s", value_parser = parse_duration)]
     pub smtp_server_recipient_lookup_timeout: Duration,
 

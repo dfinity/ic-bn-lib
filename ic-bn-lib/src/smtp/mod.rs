@@ -155,7 +155,10 @@ pub trait ResolvesRecipient: Send + Sync + Debug {
     /// on what its own destination did with it.
     ///
     /// It's asked before `resolve_recipient()` and must be cheap: no lookups over
-    /// the network, a deferred recipient costs nothing.
+    /// the network, a deferred recipient costs nothing. It's asked again for the
+    /// addresses that go into the envelope (those of a `RecipientPolicy::Rewrite`
+    /// or `Expand`): their destination is the recipient's, and a recipient whose
+    /// addresses have several (the sender can't split those up) is refused.
     fn recipient_destination(&self, _rcpt: &EmailAddress) -> Option<String> {
         None
     }
@@ -230,7 +233,7 @@ pub struct SessionMeta {
     /// The destination of the recipients of the transaction, if the recipient
     /// resolver tells them apart (see `ResolvesRecipient::recipient_destination()`):
     /// a transaction carries the recipients of one destination. The message must
-    /// then be delivered to a single destination, or not at all.
+    /// then be delivered to that destination only, or not at all.
     pub destination: Option<String>,
 }
 

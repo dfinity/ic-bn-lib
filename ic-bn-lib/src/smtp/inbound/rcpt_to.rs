@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fmt::Write as _, pin::pin, str::FromStr};
+use std::{borrow::Cow, fmt::Write as _, iter, pin::pin, str::FromStr};
 
 use smtp_proto::{
     RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE, RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS, RcptTo,
@@ -75,13 +75,31 @@ impl<S: AsyncReadWrite> Session<S> {
             Ok(v) => {
                 debug!("{self}: {}: recipient resolved: {v}", to.address);
 
-                // Its destination may have become known (a new custom domain) or
-                // changed while it was resolved: it's the one it was accepted for
-                let destination = self
-                    .cfg
-                    .recipient_resolver
-                    .recipient_destination(&address)
-                    .or(destination);
+                // What goes into the envelope: a rewrite or an expansion has other
+                // addresses than the one asked for
+                let rcpts = match v {
+                    RecipientPolicy::Accept => vec![address.clone()],
+                    RecipientPolicy::Rewrite(new_address) => vec![new_address],
+                    RecipientPolicy::Expand(additional_addresses) => iter::once(address.clone())
+                        .chain(additional_addresses)
+                        .collect(),
+                };
+
+                // Their destination may have become known (a new custom domain) or
+                // changed while it was resolved: it's the one they're accepted for.
+                // Unlike separate recipients, those of an expansion can't be sent
+                // in separate transactions by the sender: they must have one.
+                let Some(known) = self.destination_of(&rcpts) else {
+                    info!("{self}: {}: expands to several destinations", to.address);
+                    self.set_error(ProtocolError::RecipientValidationFailed(format!(
+                        "{} expands to several destinations",
+                        to.address
+                    )));
+                    return self
+                        .reply("550", "5.5.3", "Recipient expands to several destinations.")
+                        .await;
+                };
+                let destination = known.or(destination);
                 if let Some(new) = self.other_destination(destination.as_deref()) {
                     return self.defer_recipient(&to.address, &new).await;
                 }
@@ -119,18 +137,7 @@ impl<S: AsyncReadWrite> Session<S> {
                     self.data.destination = destination;
                 }
 
-                match v {
-                    RecipientPolicy::Accept => {
-                        self.data.rcpt_to.push(address);
-                    }
-                    RecipientPolicy::Rewrite(new_address) => {
-                        self.data.rcpt_to.push(new_address);
-                    }
-                    RecipientPolicy::Expand(additional_addresses) => {
-                        self.data.rcpt_to.push(address);
-                        self.data.rcpt_to.extend(additional_addresses);
-                    }
-                }
+                self.data.rcpt_to.extend(rcpts);
             }
 
             Err(e) => {
@@ -165,6 +172,19 @@ impl<S: AsyncReadWrite> Session<S> {
         }
 
         self.reply("250", "2.1.5", "OK").await
+    }
+
+    /// The destination of the addresses that go into the envelope for a recipient,
+    /// if the resolver knows one, or `None` if they have several
+    fn destination_of(&self, rcpts: &[EmailAddress]) -> Option<Option<String>> {
+        let mut destinations = rcpts
+            .iter()
+            .filter_map(|x| self.cfg.recipient_resolver.recipient_destination(x));
+
+        let first = destinations.next();
+        destinations
+            .all(|x| Some(&x) == first.as_ref())
+            .then_some(first)
     }
 
     /// The recipient's destination, if it's known and another than the
@@ -1279,6 +1299,83 @@ mod test {
             vec![email!("a@one.example"), email!("c@one.example")]
         );
         assert_eq!(session.counters.errors, 0);
+    }
+
+    /// Rewrites `alias@one.example` to `x@two.example`, expands `list@one.example`
+    /// with `y@one.example` and `mixed@one.example` with `z@two.example`, accepts
+    /// the others. The destination of a recipient is its domain.
+    #[derive(Debug)]
+    struct AliasResolver;
+
+    #[async_trait]
+    impl ResolvesRecipient for AliasResolver {
+        async fn resolve_recipient(
+            &self,
+            _from: &EmailAddress,
+            rcpt: &EmailAddress,
+        ) -> Result<RecipientPolicy, RecipientResolveError> {
+            Ok(match rcpt.to_string().as_str() {
+                "alias@one.example" => RecipientPolicy::Rewrite(email!("x@two.example")),
+                "list@one.example" => RecipientPolicy::Expand(vec![email!("y@one.example")]),
+                "mixed@one.example" => RecipientPolicy::Expand(vec![email!("z@two.example")]),
+                _ => RecipientPolicy::Accept,
+            })
+        }
+
+        fn recipient_destination(&self, rcpt: &EmailAddress) -> Option<String> {
+            Some(rcpt.domain().to_string())
+        }
+    }
+
+    /// The destination of a recipient is that of the addresses that go into the
+    /// envelope for it: of a rewritten one the new address's, and those of an
+    /// expansion must have one
+    #[tokio::test]
+    async fn test_rcpt_to_destination_of_rewrites_and_expansions() {
+        let mut cfg = test_config();
+        cfg.max_recipients = 10;
+        cfg.recipient_resolver = Arc::new(AliasResolver);
+        let (mut session, out) = session_with_ehlo(cfg);
+
+        for (rcpts, destination, envelope) in [
+            (
+                vec![
+                    ("alias@one.example", "250 2.1.5 OK\r\n"),
+                    ("c@one.example", DEFERRED),
+                    ("d@two.example", "250 2.1.5 OK\r\n"),
+                ],
+                "two.example",
+                vec![email!("x@two.example"), email!("d@two.example")],
+            ),
+            (
+                vec![
+                    ("a@one.example", "250 2.1.5 OK\r\n"),
+                    ("alias@one.example", DEFERRED),
+                    ("list@one.example", "250 2.1.5 OK\r\n"),
+                    (
+                        "mixed@one.example",
+                        "550 5.5.3 Recipient expands to several destinations.\r\n",
+                    ),
+                ],
+                "one.example",
+                vec![
+                    email!("a@one.example"),
+                    email!("list@one.example"),
+                    email!("y@one.example"),
+                ],
+            ),
+        ] {
+            session.reset_message();
+            ready(&mut session, &out).await;
+            for (rcpt, reply) in rcpts {
+                session.handle_rcpt_to(rcpt_to(rcpt)).await.unwrap();
+                assert_eq!(out.take(), reply, "{rcpt}");
+            }
+
+            assert_eq!(session.data.destination.as_deref(), Some(destination));
+            assert_eq!(session.data.rcpt_to, envelope);
+        }
+        assert_eq!(session.counters.errors, 1);
     }
 
     /// Resolving a recipient has a deadline, which the session TTL cuts short
