@@ -194,8 +194,9 @@ impl Wake for UnreadGuardWaker {
 struct UnreadGuardState {
     /// The response body. The watchdog drops it to abort the response.
     body: Option<TimeoutBody>,
-    /// What the watchdog took from the body while checking it, for the consumer: the end of
-    /// the body, or a frame of data that woke the consumer while the watchdog took it
+    /// What was taken from the body for the consumer, outside of its reads: the end of the
+    /// body, a frame of data that woke the consumer while the watchdog took it, or the frame
+    /// that `watch()` found
     checked: Option<Option<Result<Frame<Bytes>, Error>>>,
     /// Keeps the request counted by `HyperClientLeastLoaded` until the response is done
     inflight: Option<InflightGuard>,
@@ -206,6 +207,36 @@ struct UnreadGuardState {
 }
 
 impl UnreadGuardState {
+    /// Makes sure that the next frame is noticed when it comes, even if the consumer doesn't
+    /// come back for it: the body records a frame's arrival only by waking the waker of a poll
+    /// that found nothing, and none is left after a poll that got a frame, or before the first.
+    /// So polls the body with its waker, and keeps a frame that is already there for the
+    /// consumer, which has the timeout from now to take it.
+    fn watch(&mut self) {
+        if self.checked.is_some() {
+            return;
+        }
+        let Some(body) = self.body.as_mut() else {
+            return;
+        };
+        if body.is_end_stream() {
+            return;
+        }
+
+        let mut cx = Context::from_waker(&self.waker);
+        loop {
+            match body.poll_inner(&mut cx) {
+                Poll::Pending => return,
+                // An empty DATA frame holds no window and gives the consumer nothing
+                Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
+                Poll::Ready(v) => {
+                    self.checked = Some(v);
+                    return;
+                }
+            }
+        }
+    }
+
     /// Aborts the response if its consumer has left received data unread for `timeout`.
     /// Returns when to check again, or `None` if there's nothing more to check.
     fn check(&mut self, timeout: Duration) -> Option<Duration> {
@@ -316,13 +347,16 @@ impl UnreadGuardBody {
     /// Wraps the body and spawns its watchdog. Has to be called within a Tokio runtime.
     fn new(body: TimeoutBody, timeout: Duration, inflight: Option<InflightGuard>) -> Self {
         let wake = Arc::new(UnreadGuardWaker::new());
-        let state = Arc::new(Mutex::new(UnreadGuardState {
+        let mut state = UnreadGuardState {
             body: Some(body),
             checked: None,
             inflight,
             waker: Waker::from(wake.clone()),
             wake,
-        }));
+        };
+        // The consumer hasn't polled the body yet, and may not for a while
+        state.watch();
+        let state = Arc::new(Mutex::new(state));
 
         let watchdog = tokio::spawn(unread_watchdog(Arc::downgrade(&state), timeout));
 
@@ -380,9 +414,12 @@ impl Body for UnreadGuardBody {
         if let Poll::Ready(v) = &res {
             st.wake.give();
 
-            // The request stops counting once its body is done
             if !matches!(v, Some(Ok(_))) || body.is_end_stream() {
+                // The request stops counting once its body is done
                 st.inflight = None;
+            } else {
+                // The consumer may not come back for the next frame for a while
+                st.watch();
             }
         }
         drop(guard);
@@ -633,7 +670,8 @@ where
         Self {
             timeout: opts.timeout,
             timeout_read: opts.timeout_read,
-            http2_unread_body_timeout: opts.http2_unread_body_timeout,
+            // Zero disables it, as with the CLI
+            http2_unread_body_timeout: opts.http2_unread_body_timeout.filter(|x| !x.is_zero()),
             cli: new(opts, resolver),
         }
     }
@@ -1695,6 +1733,28 @@ mod test {
         assert_eq!(inflight(), 0.0);
     }
 
+    /// Zero disables the unread-body timeout, as `0s` does on the command line
+    #[tokio::test]
+    async fn zero_unread_body_timeout_disables_it() {
+        let timeout = |v| {
+            TestClient::new(
+                ClientOptions {
+                    http2_unread_body_timeout: v,
+                    ..opts()
+                },
+                empty_resolver(),
+            )
+            .http2_unread_body_timeout
+        };
+
+        assert_eq!(timeout(Some(Duration::ZERO)), None);
+        assert_eq!(timeout(None), None);
+        assert_eq!(
+            timeout(Some(Duration::from_secs(30))),
+            Some(Duration::from_secs(30))
+        );
+    }
+
     /// An HTTP/1.1 response has its connection to itself, so leaving it unread holds up nobody.
     #[tokio::test]
     async fn unread_body_timeout_does_not_apply_to_http1() {
@@ -1904,6 +1964,71 @@ mod test {
             assert!(!aborted(&body));
             sleep_until(given + UNREAD + Duration::from_millis(100)).await;
             assert!(aborted(&body));
+        }
+
+        /// Data that comes to a body that the consumer hasn't polled yet: the consumer has the
+        /// timeout from when it came, not from when the response came
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_counts_from_when_data_comes_to_a_body_never_read() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let start = Instant::now();
+            let body = UnreadGuardBody::new(resp.body, UNREAD, None);
+
+            let came = start + UNREAD - Duration::from_secs(1);
+            sleep_until(came).await;
+            resp.chunks.send("a").unwrap();
+
+            sleep_until(came + UNREAD - Duration::from_millis(100)).await;
+            assert!(!aborted(&body));
+            sleep_until(came + UNREAD + Duration::from_millis(100)).await;
+            assert!(aborted(&body));
+        }
+
+        /// Nor from when it last got a frame, if it didn't come back for the next one
+        #[tokio::test(start_paused = true)]
+        async fn unread_body_timeout_counts_from_when_data_comes_after_a_read() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+
+            resp.chunks.send("a").unwrap();
+            assert_eq!(next_data(&mut body).await, "a");
+            let given = Instant::now();
+
+            let came = given + UNREAD - Duration::from_secs(1);
+            sleep_until(came).await;
+            resp.chunks.send("b").unwrap();
+
+            sleep_until(came + UNREAD - Duration::from_millis(100)).await;
+            assert!(!aborted(&body));
+            assert_eq!(next_data(&mut body).await, "b");
+
+            // And the response goes on
+            resp.chunks.send("c").unwrap();
+            assert_eq!(next_data(&mut body).await, "c");
+            drop(resp.chunks);
+            read_end(&mut body).await;
+        }
+
+        /// The frames that were already there when the body was polled for the consumer
+        /// outside of its reads are given in order, and nothing is lost
+        #[tokio::test(start_paused = true)]
+        async fn frames_found_outside_of_reads_are_given_in_order() {
+            let resp = h2_response(Duration::from_secs(120), Duration::from_secs(15)).await;
+            for chunk in ["a", "b", "c"] {
+                resp.chunks.send(chunk).unwrap();
+            }
+            drop(resp.chunks);
+            // Lets the frames come before the body is wrapped
+            sleep(Duration::from_millis(1)).await;
+
+            let mut body = UnreadGuardBody::new(resp.body, UNREAD, None);
+            assert!(body.lock().checked.is_some());
+            assert_eq!(body.size_hint().lower(), 1);
+
+            for chunk in ["a", "b", "c"] {
+                assert_eq!(next_data(&mut body).await, chunk);
+            }
+            read_end(&mut body).await;
         }
 
         /// Data that wakes the consumer while the watchdog checks the body: the check found the

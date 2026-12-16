@@ -69,7 +69,8 @@ pub struct ClientOptions {
     /// Raised to `http2_stream_window` if lower.
     pub http2_connection_window: u32,
     /// How long the consumer of an HTTP/2 response can leave its received data unread before the
-    /// response is aborted, which resets only its stream. `None` disables it. Hyper-based clients only.
+    /// response is aborted, which resets only its stream. `None` or zero disables it.
+    /// Hyper-based clients only.
     pub http2_unread_body_timeout: Option<Duration>,
     pub happy_eyeballs_timeout: Duration,
     pub http_version: HttpVersion,
