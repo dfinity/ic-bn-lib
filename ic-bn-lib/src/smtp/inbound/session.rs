@@ -813,6 +813,8 @@ impl<S: AsyncReadWrite> Session<S> {
             rcpt_to: std::mem::take(&mut self.data.rcpt_to),
             body: std::mem::take(&mut self.data.message).into(),
         });
+        // Their set goes with them
+        self.data.rcpt_to_set = Default::default();
 
         // Run configured verification steps on the message body
         if let Some(e) = self.verify_message(&msg).await? {
@@ -918,6 +920,7 @@ impl<S: AsyncReadWrite> Session<S> {
 
         self.data.mail_from = None;
         self.data.rcpt_to.clear();
+        self.data.rcpt_to_set.clear();
         // Release the memory too, it could have been reserved for a large chunk
         self.data.message = Vec::new();
         self.data.declared_size = None;

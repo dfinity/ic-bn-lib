@@ -1,6 +1,5 @@
 use std::{borrow::Cow, fmt::Write as _, iter, pin::pin, str::FromStr};
 
-use ahash::AHashSet;
 use smtp_proto::{
     RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE, RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS, RcptTo,
 };
@@ -48,7 +47,7 @@ impl<S: AsyncReadWrite> Session<S> {
             return self.reply("550", "5.1.2", "Incorrect address.").await;
         };
 
-        if self.data.rcpt_to.contains(&address) {
+        if self.data.rcpt_to_set.contains(&address) {
             return self.reply("250", "2.1.5", "OK").await;
         }
 
@@ -153,14 +152,11 @@ impl<S: AsyncReadWrite> Session<S> {
                 // An address that is in the envelope already (an alias of one
                 // accepted before, or one listed twice) gets the message once.
                 // Checked against a set: an expansion can be big (a mailing list).
-                let mut seen: AHashSet<&EmailAddress> = self.data.rcpt_to.iter().collect();
-                let new = rcpts.iter().map(|x| seen.insert(x)).collect::<Vec<_>>();
-                self.data.rcpt_to.extend(
-                    rcpts
-                        .into_iter()
-                        .zip(new)
-                        .filter_map(|(rcpt, new)| new.then_some(rcpt)),
-                );
+                for rcpt in rcpts {
+                    if self.data.rcpt_to_set.insert(rcpt.clone()) {
+                        self.data.rcpt_to.push(rcpt);
+                    }
+                }
             }
 
             Err(e) => {

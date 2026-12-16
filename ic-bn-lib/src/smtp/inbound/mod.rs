@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use anyhow::Context;
 use bytes::Bytes;
 use fqdn::FQDN;
@@ -576,6 +577,9 @@ pub struct SessionData {
     ehlo_hostname: Option<FQDN>,
     mail_from: Option<EmailAddress>,
     rcpt_to: Vec<EmailAddress>,
+    /// The addresses in `rcpt_to`, to tell whether one is there without a scan of
+    /// the envelope, which an expansion can make big. Changed along with it.
+    rcpt_to_set: AHashSet<EmailAddress>,
     message: Vec<u8>,
     /// Message size the sender declared with `MAIL FROM ... SIZE=` command, if any.
     /// Needed so that RCPT TO can refuse the transfer for a recipient that cannot
@@ -598,6 +602,7 @@ impl Default for SessionData {
             ehlo_hostname: None,
             mail_from: None,
             rcpt_to: vec![],
+            rcpt_to_set: AHashSet::new(),
             message: vec![],
             declared_size: None,
             destination: None,

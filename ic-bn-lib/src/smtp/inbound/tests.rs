@@ -608,6 +608,114 @@ async fn test_expand() {
     )
 }
 
+/// Expands `list@x` into 1000 addresses, accepts any other recipient
+#[derive(Debug, Default)]
+struct ListResolver(AtomicUsize);
+
+#[async_trait]
+impl ResolvesRecipient for ListResolver {
+    async fn resolve_recipient(
+        &self,
+        _from: &EmailAddress,
+        rcpt: &EmailAddress,
+    ) -> Result<RecipientPolicy, RecipientResolveError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if rcpt.local() != "list" {
+            return Ok(RecipientPolicy::Accept);
+        }
+
+        Ok(RecipientPolicy::Expand(
+            (0..1000).map(|i| email!(&format!("m{i}@x"))).collect(),
+        ))
+    }
+}
+
+/// Keeps the recipients of every message
+#[derive(Debug, Default)]
+struct RecordingDeliveryAgent(Mutex<Vec<Vec<EmailAddress>>>);
+
+#[async_trait]
+impl DeliversMail for RecordingDeliveryAgent {
+    async fn deliver_mail(
+        &self,
+        _meta: SessionMeta,
+        message: Arc<EmailMessage>,
+    ) -> Result<(), DeliveryError> {
+        self.0.lock().unwrap().push(message.rcpt_to.clone());
+        Ok(())
+    }
+}
+
+/// The addresses of an expansion are duplicates for the rest of their transaction
+/// only, past a full envelope too: once the message is queued or RSET, they're
+/// looked up & accepted in the next one as any other recipient
+#[tokio::test]
+async fn test_expanded_recipients_are_duplicates_in_their_transaction_only() {
+    let mut builder = create_basic_stream();
+    builder
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<list@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"RCPT TO:<m5@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"RCPT TO:<new@x>\r\n")
+        .write(b"455 4.5.3 Too many recipients.\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(&queued(15))
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<m5@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(&queued(15))
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<list@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"RSET\r\n")
+        .write(b"250 2.0.0 OK\r\n")
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<m7@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(&queued(15));
+    let stream = builder
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let agent = Arc::new(RecordingDeliveryAgent::default());
+    let resolver = Arc::new(ListResolver::default());
+    let mut session = create_session(stream, None);
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.delivery_agent = agent.clone();
+    cfg.recipient_resolver = resolver.clone();
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+
+    let messages = agent.0.lock().unwrap().clone();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].len(), 1001);
+    assert_eq!(messages[0][0], email!("list@x"));
+    assert_eq!(messages[1], vec![email!("m5@x")]);
+    assert_eq!(messages[2], vec![email!("m7@x")]);
+    // The list twice, m5 in the second transaction & m7: no lookup for the
+    // duplicate, nor for the recipient past the full envelope
+    assert_eq!(resolver.0.load(Ordering::SeqCst), 4);
+    assert_eq!(session.counters.errors, 0);
+}
+
 #[tokio::test]
 async fn test_max_recipients() {
     let stream = create_basic_stream()

@@ -83,7 +83,8 @@ const FAILED_LOOKUP_TTL: Duration = Duration::from_secs(60);
 /// How long a capability lookup may take. It's made ahead of a delivery with the
 /// recipient validation call, within the deadline of the recipient lookup
 /// (`SessionConfig::recipient_lookup_timeout`, that leaves 5s for the queries by
-/// default), and when the message is delivered, if they aren't known then.
+/// default), and when a message that doesn't fit a single call is delivered, if
+/// they aren't known then.
 const CAPABILITY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long after its own start a recipient lookup waits for the capability lookup
 /// made with its validation call. A little longer than the capability lookup may
@@ -1891,10 +1892,17 @@ impl IcSmtpDeliveryAgent {
                 return refused;
             }
 
-            let Some((dest, _)) = envelopes.get(caps.len()) else {
+            let Some((dest, envelope)) = envelopes.get(caps.len()) else {
                 break;
             };
-            caps.push(self.capabilities(dest.smtp).await);
+
+            // Only a message that doesn't fit a single call needs them, see
+            // `route_for()`: the others aren't sent a query that may hang meanwhile
+            caps.push(if too_big(envelope) {
+                self.capabilities(dest.smtp).await
+            } else {
+                None
+            });
         }
 
         let prepared = envelopes
@@ -6785,6 +6793,48 @@ mod tests {
             assert_eq!(canisters.deliveries(canister_id).len(), 1);
         }
         assert_eq!(Canisters::count(&canisters.capability_lookups), 2);
+    }
+
+    /// Messages that fit a single call are delivered without their canisters'
+    /// capabilities, which only decide how a bigger one is sent: deliveries to
+    /// canisters whose capabilities aren't known (their lookup at RCPT TO was given
+    /// up) make no capability query, so ones that hang hold up none of them. One
+    /// that needs chunking looks them up.
+    #[tokio::test(start_paused = true)]
+    async fn test_message_that_fits_a_single_call_doesnt_look_up_capabilities() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        for i in 1..=5 {
+            canisters.hang_capabilities(canister(i));
+        }
+
+        let start = tokio::time::Instant::now();
+        join_all((1..=5).map(|i| {
+            let small = EmailMessage {
+                rcpt_to: vec![email!(&format!("a@{}.icp0.io", canister(i)))],
+                ..big_message(1000)
+            };
+            agent.deliver_mail(test_meta(), Arc::new(small))
+        }))
+        .await
+        .into_iter()
+        .for_each(|res| res.unwrap());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        for i in 1..=5 {
+            assert_eq!(canisters.deliveries(canister(i)).len(), 1);
+        }
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 0);
+
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(message_for(canister(1))))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.contains("could not be looked up")),
+            "{err:?}"
+        );
+        assert_eq!(start.elapsed(), CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
     }
 
     /// Custom domains that are known for one lookup only, their second one: as one
