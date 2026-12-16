@@ -233,8 +233,10 @@ impl Worker {
         let wildcard = task.wildcard;
         let canister_id = task.canister_id;
         // The renewal of a certificate, for the same names, which Let's Encrypt doesn't count
-        // as a new order
-        let renewal = task.kind == TaskKind::Renew && certificate.is_some();
+        // as a new order. Also without the certificate, which the canister may leave out (e.g.
+        // one too large to send): it counts every `Renew` as a renewal, as it only creates them
+        // for domains that have a certificate.
+        let renewal = task.kind == TaskKind::Renew;
 
         info!("Task execution started");
 
@@ -722,10 +724,10 @@ fn unix_timestamp(time: SystemTime) -> UtcTimestamp {
         .as_secs()
 }
 
-/// Issues a certificate for the domain of a task: of an `Issue`, or of a `Renew` (a `renewal`
-/// if the task holds the certificate to renew). The result tells whether the attempt created
-/// an order at the CA, and which rate limit the CA answered with, if any: the canister paces
-/// the tasks that create orders with them.
+/// Issues a certificate for the domain of a task: of an `Issue`, or of a `Renew` (a
+/// `renewal`). The result tells whether the attempt created an order at the CA, and which rate
+/// limit the CA answered with, if any: the canister paces the tasks that create orders with
+/// them.
 #[allow(clippy::too_many_arguments)]
 async fn issue_task(
     domain: FQDN,
@@ -783,11 +785,12 @@ async fn issue_task(
             // The order that the attempt created counts as failed at the CA (against the
             // registrant, see `TaskResult::order_created`) only if the CA failed it, not if a
             // step on our side did (e.g. setting the challenge at the DNS provider, or
-            // processing the certificate that the CA issued, which any other error comes from)
-            let order_created = match acme_err {
-                Some(err) if !err.failed_locally() => err.order_created(),
-                _ => None,
-            };
+            // processing the certificate that the CA issued, which any other error comes from),
+            // nor if the outcome is uncertain (e.g. the CA's answer didn't come or was a 5xx)
+            let order_created = acme_err.and_then(|err| match err.order_created() {
+                Some(true) => err.failed_at_ca().then_some(true),
+                created => created,
+            });
             let rate_limit = acme_err
                 .and_then(AcmeError::rate_limit)
                 .map(|limit| RateLimit {
@@ -1466,9 +1469,10 @@ mod tests {
     }
 
     /// Attempts that fail at a step on our side after the order was created (at the DNS
-    /// provider, or processing the certificate that the CA issued) report the order as spent
-    /// but not failed, unlike those that fail at the CA: the canister counts only the latter
-    /// against the registrant
+    /// provider, or processing the certificate that the CA issued), or with an uncertain
+    /// outcome (an error of the CA, or a timeout), report the order as spent but not failed,
+    /// unlike those that the CA fails: the canister counts only the latter against the
+    /// registrant
     #[tokio::test]
     async fn test_failures_on_our_side_are_not_failed_orders() {
         let validator = || {
@@ -1519,6 +1523,28 @@ mod tests {
             .await;
         assert!(failed(&result), "{:?}", result.outcome);
         assert_eq!(result.order_created, None);
+
+        // The CA answered with an error of its own, or didn't make the order ready in time
+        let uncertain: [fn() -> AcmeError; 2] = [
+            || {
+                let problem = serde_json::from_value(serde_json::json!({
+                    "type": "urn:ietf:params:acme:error:serverInternal",
+                    "detail": "internal error",
+                    "status": 500,
+                }))
+                .unwrap();
+                AcmeError::UnableToFinalizeOrder(instant_acme::Error::Api(problem))
+            },
+            || AcmeError::OrderUnableToReachReadyStatus(instant_acme::Error::Timeout(None)),
+        ];
+        for error in uncertain {
+            let worker = worker_with(validator(), Arc::new(FailingAcmeClient(error)));
+            let result = worker
+                .execute_task_with_timeout(task(fqdn!("example.org")))
+                .await;
+            assert!(failed(&result), "{:?}", result.outcome);
+            assert_eq!(result.order_created, None, "{:?}", result.outcome);
+        }
 
         // The CA failed the order
         let worker = worker_with(
@@ -1591,29 +1617,33 @@ mod tests {
 
         // No new order goes out until then (at most `MAX_ACCOUNT_RATE_LIMIT_PAUSE`)
         let now = unix_timestamp(SystemTime::now());
-        for kind in [TaskKind::Issue, TaskKind::Renew] {
-            let result = worker.execute_task_with_timeout(task(kind, None)).await;
-            assert_eq!(
-                result.outcome,
-                TaskOutcome::Failure(TaskFailReason::RateLimited)
-            );
-            assert_eq!(result.order_created, Some(false));
-            let limit = result.rate_limit.unwrap();
-            assert!(limit.account_wide);
-            let retry_at = limit.retry_at.unwrap();
-            assert!(retry_at > now + 3 * 3600 - 60 && retry_at <= now + 3 * 3600 + 60);
-        }
-        assert_eq!(orders.load(AtomicOrdering::SeqCst), 1);
-
-        // But renewals are ordered (Let's Encrypt exempts them)
         let result = worker
-            .execute_task_with_timeout(task(TaskKind::Renew, Some(b"cert".to_vec())))
+            .execute_task_with_timeout(task(TaskKind::Issue, None))
             .await;
         assert_eq!(
             result.outcome,
             TaskOutcome::Failure(TaskFailReason::RateLimited)
         );
-        assert_eq!(orders.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(result.order_created, Some(false));
+        let limit = result.rate_limit.unwrap();
+        assert!(limit.account_wide);
+        let retry_at = limit.retry_at.unwrap();
+        assert!(retry_at > now + 3 * 3600 - 60 && retry_at <= now + 3 * 3600 + 60);
+        assert_eq!(orders.load(AtomicOrdering::SeqCst), 1);
+
+        // But renewals are ordered (Let's Encrypt exempts them), also one without the
+        // certificate (which the canister leaves out if it's too large to send), which the
+        // canister counts as a renewal too
+        for cert in [Some(b"cert".to_vec()), None] {
+            let result = worker
+                .execute_task_with_timeout(task(TaskKind::Renew, cert))
+                .await;
+            assert_eq!(
+                result.outcome,
+                TaskOutcome::Failure(TaskFailReason::RateLimited)
+            );
+        }
+        assert_eq!(orders.load(AtomicOrdering::SeqCst), 3);
     }
 
     #[tokio::test]

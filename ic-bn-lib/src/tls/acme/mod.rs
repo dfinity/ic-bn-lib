@@ -262,26 +262,61 @@ mod test {
         assert_eq!(err.order_created(), Some(true));
     }
 
-    /// Failures of steps on our side, which the CA didn't fail the order with
+    /// Only an answer of the CA fails an order that the issuance created: not failures of steps
+    /// on our side, nor uncertain outcomes
     #[test]
-    fn test_failures_on_our_side() {
+    fn test_orders_failed_at_the_ca() {
+        // Steps on our side
         for err in [
             Error::UnableToSetChallengeToken(anyhow::anyhow!("DNS provider unavailable")),
             Error::UnableToVerifyChallengeToken(anyhow::anyhow!("record not found")),
             Error::UnableToUnsetChallengeToken(vec![anyhow::anyhow!("DNS provider unavailable")]),
             Error::UnableToGeneratePrivateKey(rcgen::Error::KeyGenerationUnavailable),
         ] {
-            assert!(err.failed_locally(), "{err}");
+            assert!(!err.failed_at_ca(), "{err}");
             assert_eq!(err.order_created(), Some(true), "{err}");
         }
+
+        // Uncertain outcomes: a request that failed without an answer, with one that can't be
+        // read, with an error of the CA or a problem without a status, or polling that timed out
+        let without_status = || {
+            AcmeError::Api(serde_json::from_value(serde_json::json!({ "detail": "no" })).unwrap())
+        };
+        for err in [
+            Error::UnableToGetCertificate(AcmeError::Other("connection reset".into())),
+            Error::UnableToFinalizeOrder(AcmeError::Json(
+                serde_json::from_str::<u8>("{").unwrap_err(),
+            )),
+            Error::UnableToSetChallengeReady(problem(500, "internal error")),
+            Error::UnableToGetAuthorizations(problem(503, "service unavailable")),
+            Error::OrderUnableToReachReadyStatus(AcmeError::Timeout(None)),
+            Error::UnableToGetCertificate(AcmeError::Timeout(None)),
+            Error::OrderUnableToReachReadyStatus(without_status()),
+        ] {
+            assert!(!err.failed_at_ca(), "{err}");
+            assert_eq!(err.order_created(), Some(true), "{err}");
+        }
+
+        // Answers of the CA
         for err in [
             Error::OrderUnableToReachReadyStatus(problem(403, "CAA record forbids issuance")),
             Error::UnableToFinalizeOrder(problem(400, "bad CSR")),
+            Error::UnableToSetChallengeReady(problem(404, "no such challenge")),
             Error::UnexpectedAuthorizationStatus(AuthorizationStatus::Invalid),
+            Error::UnexpectedOrderStatus(OrderStatus::Invalid),
+        ] {
+            assert!(err.failed_at_ca(), "{err}");
+            assert_eq!(err.order_created(), Some(true), "{err}");
+        }
+
+        // No order was created, or it's unknown whether one was
+        for err in [
             Error::UnableToCreateOrder(problem(400, "rejected identifier")),
+            Error::UnableToCreateOrder(problem(503, "service unavailable")),
             Error::Generic(anyhow::anyhow!("issuance timed out")),
         ] {
-            assert!(!err.failed_locally(), "{err}");
+            assert!(!err.failed_at_ca(), "{err}");
+            assert_ne!(err.order_created(), Some(true), "{err}");
         }
     }
 
@@ -418,22 +453,33 @@ impl Error {
         }
     }
 
-    /// Whether the issuance failed with this error at a step on our side rather than at the
-    /// CA: setting, verifying or unsetting the challenge tokens (e.g. at the DNS provider,
-    /// which the CA had nothing to do with), or generating the key or the CSR. An order that it
-    /// created (see [`Self::order_created`]) wasn't failed by the CA, even if the CA issued no
-    /// certificate for it.
-    pub const fn failed_locally(&self) -> bool {
-        matches!(
-            self,
-            Self::UnableToSetChallengeToken(_)
-                | Self::UnableToVerifyChallengeToken(_)
-                | Self::UnableToUnsetChallengeToken(_)
-                | Self::UnableToGenerateCertificateParams(_)
-                | Self::UnableToGeneratePrivateKey(_)
-                | Self::UnableToParsePrivateKey(_)
-                | Self::UnableToCreateCSR(_)
-        )
+    /// Whether the CA failed the order that the issuance created (see [`Self::order_created`]):
+    /// it answered a later request with a problem of status 4xx, or the order or an
+    /// authorization of it had a status that the issuance couldn't go on from. Not if a step
+    /// on our side failed: setting, verifying or unsetting the challenge tokens (e.g. at the
+    /// DNS provider, which the CA had nothing to do with), or generating the key or the CSR.
+    /// Nor if the outcome is uncertain: a request failed without an answer, with one that can't
+    /// be read, with an error of the CA (5xx) or a problem without a status, or polling the
+    /// order timed out.
+    pub const fn failed_at_ca(&self) -> bool {
+        match self {
+            Self::UnableToGetAuthorizations(err)
+            | Self::UnableToSetChallengeReady(err)
+            | Self::UnableToFinalizeOrder(err)
+            | Self::UnableToGetCertificate(err)
+            | Self::OrderUnableToReachReadyStatus(err) => matches!(
+                err,
+                AcmeError::Api(Problem {
+                    status: Some(400..=499),
+                    ..
+                })
+            ),
+            Self::UnexpectedAuthorizationStatus(_)
+            | Self::UnexpectedOrderStatus(_)
+            | Self::NoChallengeFound(_)
+            | Self::UnsupportedIdentifierType(_) => true,
+            _ => false,
+        }
     }
 }
 

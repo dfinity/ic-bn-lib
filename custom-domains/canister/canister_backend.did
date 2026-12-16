@@ -98,9 +98,10 @@ type TaskResult = record {
   // Total task execution time in seconds
   duration_secs: nat64;
   // For an `Issue`/`Renew` task: whether the attempt created an order at the CA, which spends
-  // from the order limits of the CA. `true` if it did and the CA answered it: a failure is then
-  // the CA's, which counts against the registrant. null if unknown (e.g. from older workers), or
-  // if a step on the worker's side failed after it created one (e.g. at the DNS provider): spent,
+  // from the order limits of the CA. `true` if it did, and for a failure only if the CA failed the
+  // order: it then counts against the registrant. null if unknown (e.g. from older workers), if a
+  // step on the worker's side failed after it created one (e.g. at the DNS provider), or if the
+  // outcome is uncertain (e.g. the CA's answer didn't come, or was an error of the CA): spent,
   // but not counted as failed.
   order_created: opt bool;
   // For a `RateLimited` failure: the rate limit that the CA answered with (null if unknown)
