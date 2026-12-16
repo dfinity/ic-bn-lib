@@ -931,22 +931,25 @@ impl<S: AsyncReadWrite> Session<S> {
 /// `verify_dkim()`): at the default ones, a fraction of a second for the worst
 /// message. Before it started, it may wait for a blocking thread, which other
 /// work can hold up: if nobody waits for it anymore (e.g. its deadline passed),
-/// its permit is released right away, and the work is skipped.
-async fn run_with_permit<T: Send + 'static>(
+/// its permit is released right away, and so is `f` with what it holds (e.g.
+/// the message), and the work is skipped. So the permits also bound the
+/// messages that wait for a blocking thread.
+async fn run_with_permit<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
     permits: &Arc<Semaphore>,
-    f: impl FnOnce() -> T + Send + 'static,
+    f: F,
 ) -> Result<T, &'static str> {
-    let permit = permits
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "verifier is shut down")?;
-
-    // The work takes the permit when it starts, the guard when nobody waits anymore
-    let permit = UnstartedPermit(Arc::new(Mutex::new(Some(permit))));
-    let slot = permit.0.clone();
+    // The work takes the permit & itself when it starts, the guard when nobody waits anymore
+    let unstarted = Unstarted(Arc::new(Mutex::new(Some((
+        permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "verifier is shut down")?,
+        f,
+    )))));
+    let slot = unstarted.0.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let _permit = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let (_permit, f) = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         Some(f())
     })
     .await;
@@ -959,13 +962,15 @@ async fn run_with_permit<T: Send + 'static>(
     }
 }
 
-/// The permit of work on a blocking thread, until the work takes it when it starts.
-/// Releases it if it's dropped first: then the work won't run.
-struct UnstartedPermit(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+/// The permit of work on a blocking thread and the work itself, until the work
+/// takes them when it starts. Releases both if it's dropped first: then the work
+/// won't run.
+struct Unstarted<F>(Arc<Mutex<Option<(OwnedSemaphorePermit, F)>>>);
 
-impl Drop for UnstartedPermit {
+impl<F> Drop for Unstarted<F> {
     fn drop(&mut self) {
-        drop(self.0.lock().unwrap_or_else(PoisonError::into_inner).take());
+        let unstarted = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(unstarted);
     }
 }
 
@@ -2433,7 +2438,8 @@ mod test {
     }
 
     /// Work that waits for a blocking thread, which other work holds, gives its
-    /// permit back as soon as nobody waits for it anymore, and doesn't run then
+    /// permit back, and drops what it holds, as soon as nobody waits for it
+    /// anymore, and doesn't run then
     #[test]
     fn run_with_permit_releases_the_permit_of_work_not_started() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2449,16 +2455,22 @@ mod test {
 
             let permits = Arc::new(Semaphore::new(1));
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let message = Arc::new(Bytes::from_static(b"message"));
             let res = run_with_permit(&permits, {
-                let ran = ran.clone();
-                move || ran.store(true, std::sync::atomic::Ordering::SeqCst)
+                let (ran, message) = (ran.clone(), message.clone());
+                move || {
+                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(message);
+                }
             })
             .timeout(Duration::from_millis(50))
             .await;
             assert!(res.is_err(), "{res:?}");
 
-            // The permit is free while the blocking thread is still held
+            // The permit is free while the blocking thread is still held, and so
+            // is what the work held
             assert_eq!(permits.available_permits(), 1);
+            assert_eq!(Arc::strong_count(&message), 1);
 
             // And the work doesn't run once the thread is free
             release.send(()).unwrap();
