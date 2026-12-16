@@ -140,9 +140,10 @@ const MAX_ORDER_FAILURES: u32 = 5;
 
 /// Most tasks that one call of `fetch_next_task` holds back for their registrants' order budgets
 /// (see `OrderBudget::hold_back`), each of which it stores: if it reaches this many, it
-/// dispatches a task of the other kind (renewal-critical or not, see
-/// `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`) if one is waiting, or else none, and the next calls go
-/// on. So tasks of one kind that are held back, however many, don't keep the other kind waiting.
+/// dispatches a task of the other kind than the last one it held back (renewal-critical or not,
+/// see `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`) if one is waiting, or else none, and the next calls
+/// go on. So tasks of one kind that are held back, however many, don't keep the other kind
+/// waiting.
 /// Each task is held back until a time of its own, so this only bounds the calls right after many
 /// tasks of exhausted budgets became due.
 const MAX_HELD_BACK_PER_FETCH: usize = 100;
@@ -1070,7 +1071,9 @@ impl CanisterState {
             return Ok(None);
         }
 
-        let mut held_back = 0;
+        // The tasks held back for their registrants' budgets, and whether the last one was
+        // renewal-critical
+        let (mut held_back, mut held_back_critical) = (0, false);
         loop {
             // Every discrepancy that `defer` handles below, and every task held back for its
             // registrant's budget, takes its share of the instructions
@@ -1092,12 +1095,14 @@ impl CanisterState {
             // Only tasks whose orders the CA allows now are dispatched (see
             // `OrderBudget::allowed`), the others keep their places. Holding a task back isn't a
             // dispatch, so the kind whose turn it is keeps it, unless this call held back as many
-            // as it may (see `MAX_HELD_BACK_PER_FETCH`): then the other kind goes.
+            // as it may (see `MAX_HELD_BACK_PER_FETCH`): then the other kind than the one it held
+            // back goes. That may be the kind whose turn it is already (e.g. as the last task
+            // held back was the last of its kind waiting).
             let allowed = self.order_budget.allowed(now);
             let mut critical = self.group_queue.has_waiting(classes(true, &allowed))
                 && (!self.group_queue.has_waiting(classes(false, &allowed))
                     || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
-            if held_back == MAX_HELD_BACK_PER_FETCH {
+            if held_back == MAX_HELD_BACK_PER_FETCH && critical == held_back_critical {
                 if !self.group_queue.has_waiting(classes(!critical, &allowed)) {
                     return Ok(None);
                 }
@@ -1186,6 +1191,7 @@ impl CanisterState {
                 self.put_domain(domain, domain_entry);
                 next_turn(&mut self.group_queue);
                 held_back += 1;
+                held_back_critical = critical;
                 continue;
             }
             // A registration dispatched after it expired was starved (see
@@ -3673,14 +3679,16 @@ mod tests {
         /// the whole registry. The model that `fetch_next_task` must agree with.
         fn fetch_next_task_by_scan(&mut self, now: UtcTimestamp) -> FetchTaskResult {
             self.release_held_back_at_load(now);
-            self.fetch_next_task_by_scan_after(now, 0)
+            self.fetch_next_task_by_scan_after(now, 0, false)
         }
 
-        /// `fetch_next_task_by_scan` after it held `held_back` tasks back
+        /// `fetch_next_task_by_scan` after it held `held_back` tasks back, the last of which was
+        /// renewal-critical if `held_back_critical`
         fn fetch_next_task_by_scan_after(
             &mut self,
             now: UtcTimestamp,
             held_back: usize,
+            held_back_critical: bool,
         ) -> FetchTaskResult {
             if held_back > MAX_HELD_BACK_PER_FETCH {
                 return Ok(None);
@@ -3758,7 +3766,7 @@ mod tests {
             // allows now are dispatched (see `OrderBudget::allowed`), the others keep their places.
             // Holding a task back isn't a dispatch, so the kind whose turn it is keeps it, unless
             // this call held back as many as it may (see `MAX_HELD_BACK_PER_FETCH`): then the
-            // other kind goes.
+            // other kind than the one it held back goes, which may be the kind whose turn it is.
             let allowed = self.order_budget.allowed(now);
             let of_classes = |critical| classes(critical, &allowed).collect::<Vec<_>>();
             let waiting_in =
@@ -3766,7 +3774,7 @@ mod tests {
             let mut critical = waiting_in(&of_classes(true))
                 && (!waiting_in(&of_classes(false))
                     || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
-            if held_back == MAX_HELD_BACK_PER_FETCH {
+            if held_back == MAX_HELD_BACK_PER_FETCH && critical == held_back_critical {
                 if !waiting_in(&of_classes(!critical)) {
                     return Ok(None);
                 }
@@ -3825,7 +3833,7 @@ mod tests {
                         domain_entry.deferred_until = Some(until);
                         self.put_domain(domain, domain_entry);
                         next_turn(&mut self.group_queue);
-                        return self.fetch_next_task_by_scan_after(now, held_back + 1);
+                        return self.fetch_next_task_by_scan_after(now, held_back + 1, critical);
                     }
                     let starved =
                         registration_starved(&domain_entry, now, self.dispatching.as_ref());
@@ -6118,6 +6126,110 @@ mod tests {
             assert_eq!(next(&mut state), None);
             assert_eq!(held_back(&state), held);
             assert_eq!(state.domains.tasks().deferred, 0);
+        }
+    }
+
+    /// Whichever kind of tasks (renewal-critical or not) a call holds back, and however many of
+    /// them are waiting (one less than, as many as, or one more than `MAX_HELD_BACK_PER_FETCH`),
+    /// it dispatches a task of the other kind that is waiting: also when the last task it may
+    /// hold back is the last of its kind waiting. The index and the scan agree.
+    #[test]
+    fn test_held_back_tasks_up_to_the_cap_dont_keep_the_other_kind_waiting() {
+        let fetches: [fn(&mut CanisterState, UtcTimestamp) -> FetchTaskResult; 2] = [
+            CanisterState::fetch_next_task,
+            CanisterState::fetch_next_task_with_scan,
+        ];
+        let now = 1_000_000;
+        let unlimited = Rate {
+            burst: u32::MAX,
+            interval: 1,
+        };
+        // One order per minute for each canister
+        let order_budget = || {
+            OrderBudget::new(OrderLimits {
+                canister: Rate {
+                    burst: 1,
+                    interval: 60,
+                },
+                domain: unlimited,
+                account: unlimited,
+                ..OrderLimits::default()
+            })
+        };
+        let held_back = |state: &CanisterState| {
+            state
+                .domains
+                .iter()
+                .filter(|entry| entry.value().deferred_until.is_some())
+                .count()
+        };
+        let renewal = || Some("renewal".to_string());
+
+        for fetch in fetches {
+            let next = |state: &mut CanisterState| {
+                fetch(state, now).unwrap().map(|task| match task.kind {
+                    TaskKind::Renew => "renewal".to_string(),
+                    _ => task.domain,
+                })
+            };
+            for held in [
+                MAX_HELD_BACK_PER_FETCH - 1,
+                MAX_HELD_BACK_PER_FETCH,
+                MAX_HELD_BACK_PER_FETCH + 1,
+            ] {
+                // Other tasks held back, while renewals wait: after two renewals, the one task
+                // within the budget of the canister, and two renewals, it's the other tasks'
+                // turn
+                let mut state = create_test_empty_state();
+                state.order_budget = order_budget();
+                for i in 0..6 {
+                    insert_registered(&mut state, &format!("r{i}.com"), now);
+                }
+                for i in 0..=held {
+                    let name = format!("x{i:03}.d{}.com", i % 3);
+                    state.try_add_task(issue_for(&name, &[1]), now).unwrap();
+                }
+                let dispatched: Vec<_> = (0..5).map(|_| next(&mut state)).collect();
+                let expected = ["renewal", "renewal", "x000.d0.com", "renewal", "renewal"];
+                assert_eq!(dispatched, expected.map(|task| Some(task.to_string())));
+                // The call holds back as many as it may, and dispatches a renewal
+                assert_eq!(next(&mut state), renewal(), "{held}");
+                assert_eq!(held_back(&state), held.min(MAX_HELD_BACK_PER_FETCH));
+                // The next one holds back the one left, if any, and dispatches the last renewal
+                assert_eq!(next(&mut state), renewal(), "{held}");
+                assert_eq!(held_back(&state), held);
+                assert_eq!(next(&mut state), None, "{held}");
+                assert_eq!(state.domains.tasks().deferred, 0);
+
+                // Renewal-critical tasks held back (`Issue`s of names whose certificates are due
+                // for renewal), while other tasks wait (of canisters with orders left)
+                let mut state = create_test_empty_state();
+                state.order_budget = order_budget();
+                for i in 0..=held {
+                    let name = format!("c{i:03}.com");
+                    insert_registered(&mut state, &name, now);
+                    let mut entry = state.domains.get(&name).unwrap();
+                    entry.task = Some(TaskKind::Issue);
+                    entry.task_created_at = Some(now);
+                    entry.validated_canister_id = Some(Principal::from_slice(&[1]));
+                    state.put_domain(name, entry);
+                }
+                for (name, canister) in [("www.a.com", 2), ("www.b.com", 3)] {
+                    state
+                        .try_add_task(issue_for(name, &[canister]), now)
+                        .unwrap();
+                }
+                // The one within the budget of the canister, then a call that holds back as many
+                // as it may, and dispatches another task
+                assert_eq!(next(&mut state), Some("c000.com".to_string()), "{held}");
+                assert_eq!(next(&mut state), Some("www.a.com".to_string()), "{held}");
+                assert_eq!(held_back(&state), held.min(MAX_HELD_BACK_PER_FETCH));
+                // The next one holds back the one left, if any, and dispatches the other task
+                assert_eq!(next(&mut state), Some("www.b.com".to_string()), "{held}");
+                assert_eq!(held_back(&state), held);
+                assert_eq!(next(&mut state), None, "{held}");
+                assert_eq!(state.domains.tasks().deferred, 0);
+            }
         }
     }
 
