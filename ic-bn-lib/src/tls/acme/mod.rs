@@ -343,6 +343,10 @@ mod test {
             Error::UnableToGetCertificate(problem_of("serverInternal", Some(500), "failed")),
             Error::UnableToFinalizeOrder(problem_of("conflict", Some(409), "unknown")),
             Error::UnableToFinalizeOrder(without_type()),
+            // A rate limit or an error of the CA, whatever the type
+            Error::UnableToFinalizeOrder(problem_of("caa", Some(429), "slow down")),
+            Error::UnableToSetChallengeReady(problem_of("dns", Some(500), "resolver failed")),
+            Error::OrderUnableToReachReadyStatus(problem_of("unauthorized", Some(503), "busy")),
         ] {
             assert!(!err.failed_at_ca(), "{err}");
             assert_eq!(err.order_created(), Some(true), "{err}");
@@ -532,7 +536,8 @@ impl Error {
     /// order, e.g. `badNonce` (after the ACME library's three attempts), `malformed` or
     /// `orderNotReady`, an error of its own (`serverInternal`), a rate limit (see
     /// [`Self::rate_limit`]), or one without a type: these leave the order as it was, or tell
-    /// nothing of it.
+    /// nothing of it. So does any problem with the status of a rate limit (429) or of an error
+    /// of the CA (5xx), whatever its type.
     pub fn failed_at_ca(&self) -> bool {
         match self {
             Self::UnexpectedAuthorizationStatus(_)
@@ -561,13 +566,16 @@ const ORDER_FAILURES: [&str; 8] = [
     "unsupportedIdentifier",
 ];
 
-/// Whether the CA failed an order with `problem` (see `ORDER_FAILURES`)
+/// Whether the CA failed an order with `problem` (see `ORDER_FAILURES`): not with the status of
+/// a rate limit or of an error of its own, whatever the type says. A problem in a challenge or an
+/// order may have no status.
 fn fails_order(problem: &Problem) -> bool {
-    problem
-        .r#type
-        .as_deref()
-        .and_then(|kind| kind.strip_prefix("urn:ietf:params:acme:error:"))
-        .is_some_and(|kind| ORDER_FAILURES.contains(&kind))
+    !matches!(problem.status, Some(429 | 500..=599))
+        && problem
+            .r#type
+            .as_deref()
+            .and_then(|kind| kind.strip_prefix("urn:ietf:params:acme:error:"))
+            .is_some_and(|kind| ORDER_FAILURES.contains(&kind))
 }
 
 /// Whether the detail of a rate limit problem of Let's Encrypt names a limit of the whole
