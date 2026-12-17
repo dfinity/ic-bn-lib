@@ -30,7 +30,7 @@ use governor::{
 };
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
-    header::{HOST, RETRY_AFTER},
+    header::{COOKIE, HOST, RETRY_AFTER},
 };
 use itertools::Itertools;
 use regex::Regex;
@@ -161,7 +161,17 @@ impl FromStr for StatusRange {
     }
 }
 
-/// Matches headers
+/// Matches headers: the regex against each value of the header with the name.
+///
+/// A header can be repeated, and the router or a backend could act on any of its values.
+/// So like for the spellings of the host & path (see `Target`), the rules that block or
+/// rate-limit apply if any of the values matches, and the rules that exempt from the later
+/// rules only if all of them do. A missing header doesn't match. Values that aren't visible
+/// ASCII only count for the rules that block or rate-limit, see `matches_value`.
+///
+/// HTTP/2 clients can split `cookie` into a header per cookie, which is the same as the
+/// values joined with `; ` (RFC 9113 section 8.2.3). So the values of `cookie` are also
+/// matched joined like that, and the rules that exempt need that to match instead of each one.
 #[serde_as]
 #[derive(Debug, Clone, Deserialize)]
 pub struct HeaderMatcher {
@@ -196,9 +206,18 @@ impl HeaderMatcher {
         self.matches(name, value) != Match::No
     }
 
-    /// Check if the header map matches
+    /// Check if any value of the header matches (see `matches_headermap`).
+    /// That's what the rules that block or rate-limit use.
     pub fn evaluate_headermap(&self, map: &HeaderMap) -> bool {
         self.matches_headermap(map) != Match::No
+    }
+
+    fn matches(&self, name: &HeaderName, value: &HeaderValue) -> Match {
+        if name != self.name {
+            return Match::No;
+        }
+
+        self.matches_value(value)
     }
 
     /// Header values can contain any bytes except control characters, so they're not
@@ -206,11 +225,7 @@ impl HeaderMatcher {
     /// to the value made the rule not match. Now they're decoded lossily (invalid UTF-8
     /// sequences become U+FFFD), but that only counts for the rules that block or rate-limit:
     /// otherwise e.g. any garbage would satisfy `.+` and get the request exempted.
-    fn matches(&self, name: &HeaderName, value: &HeaderValue) -> Match {
-        if name != self.name {
-            return Match::No;
-        }
-
+    fn matches_value(&self, value: &HeaderValue) -> Match {
         match value.to_str() {
             Ok(v) if self.regex.is_match(v) => Match::Full,
             Ok(_) => Match::No,
@@ -225,12 +240,38 @@ impl HeaderMatcher {
         }
     }
 
-    /// Best match of any of the headers
+    /// Matches each value of the header (see `matches_value`): fully if all of them match
+    /// fully, partially if any of them matches. Like the spellings (see `Match::spellings`)
+    /// with each value required, except for `cookie` (see `HeaderMatcher`): the values joined
+    /// are required, and each one on its own is one of the other spellings.
     fn matches_headermap(&self, map: &HeaderMap) -> Match {
-        map.iter()
-            .map(|(name, value)| self.matches(name, value))
-            .max()
-            .unwrap_or(Match::No)
+        let values = map.get_all(&self.name);
+        let (mut any, mut all) = (Match::No, Match::Full);
+        for v in &values {
+            let matched = self.matches_value(v);
+            any = any.max(matched);
+            all = all.min(matched);
+        }
+
+        if self.name == COOKIE && values.iter().nth(1).is_some() {
+            let joined = values
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect::<Vec<_>>()
+                .join(&b"; "[..]);
+            // Can't fail, since the values are valid
+            let matched =
+                HeaderValue::from_bytes(&joined).map_or(Match::No, |v| self.matches_value(&v));
+            any = any.max(matched);
+            all = matched;
+        }
+
+        match (any, all) {
+            // None of the values match, or there are none
+            (Match::No, _) => Match::No,
+            (_, Match::Full) => Match::Full,
+            _ => Match::Partial,
+        }
     }
 }
 
@@ -826,6 +867,7 @@ pub struct RequestMatcher {
     pub query: Option<Regex>,
     #[serde_as(as = "Option<Vec<DisplayFromStr>>")]
     pub methods: Option<Vec<Method>>,
+    /// Each has to match, see `HeaderMatcher` for how the repeated headers are matched
     pub headers: Option<Vec<HeaderMatcher>>,
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub country_code: Option<Regex>,
@@ -937,6 +979,7 @@ impl RequestMatcher {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ResponseMatcher {
+    /// Each has to match, see `HeaderMatcher` for how the repeated headers are matched
     pub headers: Option<Vec<HeaderMatcher>>,
     pub status: Option<Vec<StatusRange>>,
 }
@@ -4290,6 +4333,333 @@ mod test {
                 decision,
                 "{value:?}"
             );
+        }
+    }
+
+    /// Header map with the values of the header in this order
+    fn repeated_headers(name: &'static str, values: &[&[u8]]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for v in values {
+            map.append(name, HeaderValue::from_bytes(v).unwrap());
+        }
+        map
+    }
+
+    fn request_with_headers(headers: HeaderMap) -> Request<()> {
+        let mut req = Request::builder().uri("/").body(()).unwrap();
+        *req.headers_mut() = headers;
+        req
+    }
+
+    fn response_with_headers(headers: HeaderMap) -> Response<()> {
+        let mut resp = Response::new(());
+        *resp.headers_mut() = headers;
+        resp
+    }
+
+    #[test]
+    fn test_header_matcher_repeated() {
+        let m = HeaderMatcher {
+            name: hname!("foo"),
+            regex: regex!("^bar"),
+        };
+
+        for (values, expected) in [
+            (&[][..], Match::No),
+            // A single value is matched as before
+            (&[&b"bar"[..]][..], Match::Full),
+            (&[b"nope"], Match::No),
+            (&[b"bar\xff"], Match::Partial),
+            // A repeated one fully only if every value matches fully
+            (&[b"bar", b"barfuss"], Match::Full),
+            (&[b"bar", b"nope"], Match::Partial),
+            (&[b"nope", b"bar"], Match::Partial),
+            (&[b"bar", b"bar\xff"], Match::Partial),
+            (&[b"bar\xff", b"bar"], Match::Partial),
+            (&[b"bar", b"\xff"], Match::Partial),
+            (&[b"\xff", b"bar"], Match::Partial),
+            (&[b"nope", b"bar", b"bar"], Match::Partial),
+            (&[b"bar", b"bar", b"nope"], Match::Partial),
+            (&[b"nope", b"nope"], Match::No),
+            (&[b"nope", b"\xff"], Match::No),
+        ] {
+            let mut map = repeated_headers("foo", values);
+            map.append(hname!("other"), hval!("bar"));
+            assert_eq!(m.matches_headermap(&map), expected, "{values:?}");
+            assert_eq!(
+                m.evaluate_headermap(&map),
+                expected != Match::No,
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_header_repeated_exemptions() {
+        // A repeated header exempts only if each of its values does: the router or a backend
+        // could act on any of them
+        for (values, exempted) in [
+            (&[&b"yes"[..]][..], true),
+            (&[b"yes", b"yes"], true),
+            (&[b"yes", b"no"], false),
+            (&[b"no", b"yes"], false),
+            (&[b"yes", b"yes\xff"], false),
+            (&[b"yes\xff", b"yes"], false),
+            (&[b"no", b"yes", b"yes"], false),
+            (&[b"no"], false),
+            (&[], false),
+        ] {
+            let headers = repeated_headers("x-trusted", values);
+            let req = request_with_headers(headers.clone());
+            let expected = if exempted {
+                Decision::Pass
+            } else {
+                Decision::Block(StatusCode::FORBIDDEN)
+            };
+
+            // An exemption followed by a catch-all block, and an allowed rate limit likewise
+            for action in ["pass", "limit:global:1000/1h"] {
+                let yaml = format!(
+                    "requests:\n- match:\n    headers:\n    - name: x-trusted\n      regex: ^yes\n  action: {action}\n- match: {{}}\n  action: block\n"
+                );
+                let ruleset = parse_ruleset(yaml.as_bytes()).unwrap();
+                assert_eq!(
+                    ruleset.evaluate_request(&req),
+                    expected,
+                    "{action} {values:?}"
+                );
+            }
+
+            // Response exemptions on the request headers
+            let ruleset = parse_ruleset(
+                b"responses:
+- match_req:
+    headers:
+    - name: x-trusted
+      regex: ^yes
+  match_resp: {}
+  action: pass
+- match_resp: {}
+  action: block
+",
+            )
+            .unwrap();
+            assert_eq!(
+                ruleset.evaluate_response(&req, &Response::new(())),
+                expected,
+                "response, request headers {values:?}"
+            );
+
+            // ... and on the response headers
+            let ruleset = parse_ruleset(
+                b"responses:
+- match_resp:
+    headers:
+    - name: x-trusted
+      regex: ^yes
+  action: pass
+- match_resp: {}
+  action: block
+",
+            )
+            .unwrap();
+            let req = Request::builder().uri("/").body(()).unwrap();
+            assert_eq!(
+                ruleset.evaluate_response(&req, &response_with_headers(headers)),
+                expected,
+                "response {values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_header_repeated_restrictions() {
+        // Blocking rules apply if any value of a repeated header matches
+        let ruleset = parse_ruleset(
+            b"requests:
+- match:
+    headers:
+    - name: x-evil
+      regex: ^evil
+  action: block:451
+responses:
+- match_resp:
+    headers:
+    - name: x-evil
+      regex: ^evil
+  action: block:502
+",
+        )
+        .unwrap();
+
+        for (values, blocked) in [
+            (&[&b"evil"[..]][..], true),
+            (&[b"evil", b"ok"], true),
+            (&[b"ok", b"evil"], true),
+            (&[b"ok", b"evil\xff"], true),
+            (&[b"evil\xff", b"ok"], true),
+            (&[b"ok"], false),
+            (&[b"ok", b"ok"], false),
+            (&[], false),
+        ] {
+            let req = request_with_headers(repeated_headers("x-evil", values));
+            assert_eq!(
+                ruleset.evaluate_request(&req),
+                if blocked {
+                    Decision::Block(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS)
+                } else {
+                    Decision::Pass
+                },
+                "request {values:?}"
+            );
+
+            let resp = response_with_headers(repeated_headers("x-evil", values));
+            assert_eq!(
+                ruleset.evaluate_response(&req, &resp),
+                if blocked {
+                    Decision::Block(StatusCode::BAD_GATEWAY)
+                } else {
+                    Decision::Pass
+                },
+                "response {values:?}"
+            );
+        }
+
+        // Rate limits count each request in which any value matches, but exempt only the ones
+        // in which all of them do
+        let ruleset = parse_ruleset(
+            b"requests:
+- match:
+    headers:
+    - name: x-client
+      regex: ^a$
+  action: limit:global:2/1h
+- match: {}
+  action: block
+",
+        )
+        .unwrap();
+
+        for (values, decision) in [
+            (&[&b"a"[..]][..], Some(Decision::Pass)),
+            // Charged, but not exempted from the later rules
+            (&[b"a", b"b"], Some(Decision::Block(StatusCode::FORBIDDEN))),
+            // So the limit is reached in either order
+            (&[b"b", b"a"], None),
+            (&[b"a"], None),
+            // Not limited if no value matches
+            (&[b"b", b"c"], Some(Decision::Block(StatusCode::FORBIDDEN))),
+        ] {
+            let req = request_with_headers(repeated_headers("x-client", values));
+            let result = ruleset.evaluate_request(&req);
+            match decision {
+                Some(v) => assert_eq!(result, v, "{values:?}"),
+                None => assert!(
+                    matches!(result, Decision::Throttle(_)),
+                    "{values:?}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn test_header_cookie_crumbs() {
+        // HTTP/2 clients can send each cookie in its own header: they're matched joined with
+        // `; ` like in a single header, and each on its own for the rules that block
+        let cookies = |values: &[&str]| {
+            let values = values.iter().map(|x| x.as_bytes()).collect::<Vec<_>>();
+            request_with_headers(repeated_headers("cookie", &values))
+        };
+
+        let decide = |rules: &str, values: &[&str]| {
+            parse_ruleset(rules.as_bytes())
+                .unwrap()
+                .evaluate_request(&cookies(values))
+        };
+
+        let exemption = |regex: &str| {
+            format!(
+                "requests:\n- match:\n    headers:\n    - name: cookie\n      regex: '{regex}'\n  action: pass\n- match: {{}}\n  action: block\n"
+            )
+        };
+
+        const BLOCKED: Decision = Decision::Block(StatusCode::FORBIDDEN);
+        for (regex, values, decision) in [
+            (
+                "(^|; )session=abc(;|$)",
+                &["session=abc"][..],
+                Decision::Pass,
+            ),
+            (
+                "(^|; )session=abc(;|$)",
+                &["a=1; session=abc"],
+                Decision::Pass,
+            ),
+            (
+                "(^|; )session=abc(;|$)",
+                &["a=1", "session=abc"],
+                Decision::Pass,
+            ),
+            (
+                "(^|; )session=abc(;|$)",
+                &["session=abc", "a=1"],
+                Decision::Pass,
+            ),
+            ("(^|; )session=abc(;|$)", &["a=1", "b=2"], BLOCKED),
+            // Like `session=abc; session=evil` in a single header
+            ("^session=abc$", &["session=abc"], Decision::Pass),
+            ("^session=abc$", &["session=abc", "session=evil"], BLOCKED),
+            ("^session=abc$", &["session=evil", "session=abc"], BLOCKED),
+        ] {
+            assert_eq!(
+                decide(&exemption(regex), values),
+                decision,
+                "{regex} {values:?}"
+            );
+        }
+
+        let block = |regex: &str| {
+            format!(
+                "requests:\n- match:\n    headers:\n    - name: cookie\n      regex: '{regex}'\n  action: block\n"
+            )
+        };
+
+        for (regex, values, decision) in [
+            // Joined
+            ("a=1; b=2", &["a=1; b=2"][..], BLOCKED),
+            ("a=1; b=2", &["a=1", "b=2"], BLOCKED),
+            ("a=1; b=2", &["b=2", "a=1"], Decision::Pass),
+            // Each on its own
+            ("^session=evil$", &["a=1", "session=evil"], BLOCKED),
+            ("^session=evil$", &["session=evil", "a=1"], BLOCKED),
+            ("^session=evil$", &["a=1; session=evil"], Decision::Pass),
+        ] {
+            assert_eq!(
+                decide(&block(regex), values),
+                decision,
+                "{regex} {values:?}"
+            );
+        }
+
+        // With a cookie that isn't visible ASCII, the joined value counts only for the rules
+        // that block too, in either order
+        let crumbs: [&[&[u8]]; 2] = [&[b"session=abc", b"x=\xff"], &[b"x=\xff", b"session=abc"]];
+        for values in crumbs {
+            let req = request_with_headers(repeated_headers("cookie", values));
+            let decide = |rules: &str| {
+                parse_ruleset(rules.as_bytes())
+                    .unwrap()
+                    .evaluate_request(&req)
+            };
+
+            for regex in [".+", "(^|; )session=abc(;|$)"] {
+                assert_eq!(decide(&exemption(regex)), BLOCKED, "{regex} {values:?}");
+                assert_eq!(decide(&block(regex)), BLOCKED, "{regex} {values:?}");
+            }
+
+            // Matched only by the joined value, decoded lossily
+            let regex = "^(session=abc; x=.|x=.; session=abc)$";
+            assert_eq!(decide(&block(regex)), BLOCKED, "{values:?}");
         }
     }
 
