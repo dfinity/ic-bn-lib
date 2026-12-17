@@ -60,8 +60,18 @@ fn target() -> Principal {
     Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap()
 }
 
-/// Registers `domains` with a certificate through the canister's methods, as workers do
+/// Registers `domains` with a certificate through the canister's methods, as workers do. The
+/// canister holds at most 100 registrations without a certificate per registrable domain, so
+/// they're registered 100 at a time.
 async fn seed(env: &TestEnv, domains: &[String]) -> anyhow::Result<()> {
+    for domains in domains.chunks(100) {
+        seed_chunk(env, domains).await?;
+    }
+
+    Ok(())
+}
+
+async fn seed_chunk(env: &TestEnv, domains: &[String]) -> anyhow::Result<()> {
     for domain in domains {
         add_task(env, domain, TaskKindApi::Issue).await?;
     }

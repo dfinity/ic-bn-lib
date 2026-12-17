@@ -331,8 +331,10 @@ async fn spawn_api_server(
 }
 
 async fn submit_domains_for_registration(ctx: &TestContext) -> anyhow::Result<Vec<String>> {
+    // Under two registrable domains, as the canister holds at most 100 registrations without a
+    // certificate per registrable domain
     let domains = (0..DOMAINS_COUNT)
-        .map(|i| format!("custom-domain-{i}.example.com"))
+        .map(|i| format!("custom-domain-{i}.example-{}.com", i % 2))
         .collect::<Vec<_>>();
 
     let mut task_handles = vec![];

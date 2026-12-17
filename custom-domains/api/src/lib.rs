@@ -117,8 +117,15 @@ pub struct InputTask {
     pub wildcard: Option<bool>,
     /// The canister ID associated with the domain (if known at submission time)
     pub canister_id: Option<Principal>,
-    /// The canister the domain was validated to point to at submission. Only used to share
-    /// task execution fairly between canisters, it does not affect validation.
+    /// The canister the domain was validated to point to at submission. It doesn't replace
+    /// validation (the worker validates the domain again when executing the task). The custom
+    /// domains canister uses it to:
+    /// - group tasks by canister, to share task execution fairly between canisters
+    /// - bound the registrations without a certificate pending per canister (for an `Issue`)
+    /// - accept, without scheduling it, an `Update` that changes nothing: one validated against
+    ///   the canister the domain points to already, or the same as the pending `Update`
+    /// - keep an `Update` without it (and without `canister_id`) from replacing a pending
+    ///   `Update`, as it has no target to tell it apart
     pub validated_canister_id: Option<Principal>,
 }
 
@@ -468,7 +475,12 @@ pub enum TryAddTaskError {
     Unauthorized,
     #[error("Domain not found: {0}")]
     DomainNotFound(String),
-    #[error("Another task is already in progress for domain: {0}")]
+    /// Another task is in progress for the domain, its canister was changed recently (for an
+    /// `Update`), or its registrant (registrable domain or canister) already has too many
+    /// registrations without a certificate pending (for an `Issue`)
+    #[error(
+        "Another task is already in progress for the domain, its canister was changed recently, or too many registrations of its registrable domain or canister are pending: {0}"
+    )]
     AnotherTaskInProgress(String),
     #[error("Certificate already issued for domain: {0}")]
     CertificateAlreadyIssued(String),
@@ -1418,7 +1430,7 @@ mod test {
             (
                 TryAddTaskError::AnotherTaskInProgress("a.com".into()),
                 "another_task_in_progress",
-                "Another task is already in progress for domain: a.com",
+                "Another task is already in progress for the domain, its canister was changed recently, or too many registrations of its registrable domain or canister are pending: a.com",
             ),
             (
                 TryAddTaskError::CertificateAlreadyIssued("a.com".into()),

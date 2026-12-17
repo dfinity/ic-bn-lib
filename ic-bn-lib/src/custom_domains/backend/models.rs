@@ -126,7 +126,7 @@ impl From<RepositoryError> for ApiError {
                 "Certificate for {domain} already exists; reissuance is not permitted."
             )),
             RepositoryError::AnotherTaskInProgress(domain) => Self::Conflict(format!(
-                "Another task for {domain} is already in progress, or its canister was changed recently. Please retry later."
+                "Another task for {domain} is already in progress, its canister was changed recently, or too many registrations of its registrable domain or canister are pending. Please retry later."
             )),
             RepositoryError::DomainNotFound(domain) => {
                 Self::NotFound(format!("Domain {domain} not found."))
@@ -385,7 +385,7 @@ mod test {
         assert!(matches!(err, ApiError::Conflict(_)));
         assert_eq!(
             err.to_string(),
-            "conflict: Another task for example.org is already in progress, or its canister was changed recently. Please retry later."
+            "conflict: Another task for example.org is already in progress, its canister was changed recently, or too many registrations of its registrable domain or canister are pending. Please retry later."
         );
 
         let err = ApiError::from(RepositoryError::DomainNotFound(fqdn("example.org")));
