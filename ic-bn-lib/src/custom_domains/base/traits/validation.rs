@@ -30,6 +30,9 @@ pub enum ValidationError {
     /// Domain is not listed in the canister's known domains
     #[error("domain is missing from canister {id} list of known domains")]
     MissingKnownDomains { id: String },
+    /// The CAA records (RFC 8659) of the name don't allow the CA to issue certificates for it
+    #[error("DNS CAA records of {name} don't allow the CA to issue certificates for it")]
+    CaaForbidsIssuance { name: String },
     /// Unexpected error during validation
     #[error(transparent)]
     UnexpectedError(#[from] anyhow::Error),
@@ -56,6 +59,13 @@ pub trait ValidatesDomains: Send + Sync {
     ///
     /// Ensures DNS records are properly cleaned up before certificate revocation.
     async fn validate_deletion(&self, domain: &FQDN) -> Result<(), ValidationError>;
+
+    /// Validates that the CA may issue a certificate for the domain (and for `*.domain` if
+    /// `wildcard`): that their CAA records (RFC 8659) don't exclude it, which would make it
+    /// refuse the order. Lookups that fail don't fail the validation.
+    async fn validate_caa(&self, _domain: &FQDN, _wildcard: bool) -> Result<(), ValidationError> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +151,14 @@ mod test {
             }
             .to_string(),
             "domain is missing from canister aaaaa-aa list of known domains"
+        );
+
+        assert_eq!(
+            ValidationError::CaaForbidsIssuance {
+                name: "*.foo.bar".into()
+            }
+            .to_string(),
+            "DNS CAA records of *.foo.bar don't allow the CA to issue certificates for it"
         );
     }
 

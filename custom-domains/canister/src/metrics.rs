@@ -34,6 +34,8 @@ pub struct CanisterMetrics {
     pub domains_total: GaugeVec,
     pub last_upgrade_time: IntGauge,
     pub last_stale_domains_cleanup_time: IntGauge,
+    pub orders_paused_until: GaugeVec,
+    pub order_budget_registrants: GaugeVec,
     pub task_failures: CounterVec,
     pub tasks_total: GaugeVec,
     pub stable_memory_size: Gauge,
@@ -113,6 +115,20 @@ impl CanisterMetrics {
             &registry,
         )?;
 
+        let orders_paused_until = register_gauge_vec_with_registry!(
+            "orders_paused_until",
+            "The Unix timestamp (seconds) until which no tasks are dispatched that would order new certificates (orders=\"new\") or any certificates (orders=\"all\") after a rate limit of the whole ACME account, 0 if they aren't paused.",
+            &["orders"],
+            &registry,
+        )?;
+
+        let order_budget_registrants = register_gauge_vec_with_registry!(
+            "order_budget_registrants",
+            "Number of registrants (registrable domains or canisters) whose order budgets are kept, as they ordered certificates recently.",
+            &["registrant"],
+            &registry,
+        )?;
+
         Ok(Self {
             registry,
             canister_api_calls,
@@ -123,6 +139,8 @@ impl CanisterMetrics {
             domains_total,
             last_upgrade_time,
             last_stale_domains_cleanup_time,
+            orders_paused_until,
+            order_budget_registrants,
             task_failures,
             tasks_total,
             stable_memory_size,
@@ -163,6 +181,23 @@ pub fn recompute_metrics(now: UtcTimestamp) {
             with_state(|state| (state.listing.len(), state.listing_build.is_none()));
         cell.certified_listing_entries.set(entries as i64);
         cell.certified_listing_ready.set(ready.into());
+
+        let ((new_orders, all_orders), (domains, canisters)) = with_state(|state| {
+            (
+                state.order_budget.paused_until(now),
+                state.order_budget.registrants(),
+            )
+        });
+        for (orders, until) in [("new", new_orders), ("all", all_orders)] {
+            cell.orders_paused_until
+                .with_label_values(&[orders])
+                .set(until.unwrap_or_default() as f64);
+        }
+        for (registrant, count) in [("domain", domains), ("canister", canisters)] {
+            cell.order_budget_registrants
+                .with_label_values(&[registrant])
+                .set(count as f64);
+        }
 
         // If the registry is too large for a query to scan (see `query_scan_exhausted`), the
         // stats last stored by `refresh_domain_stats` are exported instead

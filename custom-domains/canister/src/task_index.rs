@@ -40,6 +40,41 @@ fn name_hash(name: &str) -> u64 {
     hasher.finish()
 }
 
+/// What dispatching a task takes from the orders that the CA allows (see `OrderBudget`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OrderNeed {
+    /// It creates no order (`Update`, `Delete`)
+    None = 0,
+    /// It orders the renewal of a certificate: for the same names, which Let's Encrypt exempts
+    /// from the new orders per account (see `state::order_need`)
+    Renewal = 1,
+    /// It orders a new certificate
+    New = 2,
+}
+
+impl OrderNeed {
+    pub const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::None, Self::Renewal, Self::New];
+}
+
+/// Number of classes of waiting tasks (see `class`)
+pub const CLASSES: usize = 2 * OrderNeed::COUNT;
+
+/// The class of a waiting task, renewal-critical or not, with the order need `need`: the
+/// dispatcher takes the classes it may dispatch from (see `OrderBudget::allowed`) without
+/// reading the others
+pub const fn class(critical: bool, need: OrderNeed) -> usize {
+    critical as usize * OrderNeed::COUNT + need as usize
+}
+
+/// The classes of the tasks, renewal-critical or not, whose order needs are allowed
+pub fn classes(critical: bool, allowed: &[bool; OrderNeed::COUNT]) -> impl Iterator<Item = usize> {
+    OrderNeed::ALL
+        .into_iter()
+        .filter(|need| allowed[*need as usize])
+        .map(move |need| class(critical, need))
+}
+
 /// How the dispatcher treats a registry entry over time (see `state::schedule_of`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Schedule {
@@ -57,6 +92,8 @@ pub enum Schedule {
 pub struct TaskSchedule {
     /// Its group (see `state::task_group`)
     pub group: TaskGroup,
+    /// What dispatching it takes from the orders that the CA allows
+    pub order: OrderNeed,
     /// When it was queued, which orders it within its group (see `requeue_expired_lease`). One
     /// without it is never dispatched.
     pub queued_at: Option<UtcTimestamp>,
@@ -131,16 +168,15 @@ impl TaskSchedule {
     }
 }
 
-/// The waiting tasks of a group, by (`queued_at`, name)
+/// The waiting tasks of a group, by class (see `class`), by (`queued_at`, name)
 #[derive(Debug, Default)]
 pub struct GroupTasks {
-    pub critical: BTreeSet<(UtcTimestamp, Name)>,
-    pub other: BTreeSet<(UtcTimestamp, Name)>,
+    pub by_class: [BTreeSet<(UtcTimestamp, Name)>; CLASSES],
 }
 
 impl GroupTasks {
     pub fn is_empty(&self) -> bool {
-        self.critical.is_empty() && self.other.is_empty()
+        self.by_class.iter().all(BTreeSet::is_empty)
     }
 }
 
@@ -172,8 +208,8 @@ pub struct TaskIndex {
     renewals: BTreeSet<(u64, Name)>,
     /// The waiting tasks of each group (only of groups with some)
     waiting: HashMap<TaskGroup, GroupTasks>,
-    /// Number of waiting tasks
-    waiting_count: usize,
+    /// Number of waiting tasks of each class (see `class`)
+    waiting_count: [usize; CLASSES],
     /// Waiting tasks kept only as they were starved, by the hash of the name and name: once the
     /// period of dispatches ends, `refresh` takes them one at a time and evaluates them again
     /// (which abandons them)
@@ -331,25 +367,25 @@ impl TaskIndex {
         let key = (queued_at, name.clone());
 
         let tasks = self.waiting.entry(task.group.clone()).or_default();
-        let was_critical = tasks.critical.remove(&key);
-        let was_other = tasks.other.remove(&key);
-        let was_waiting = was_critical || was_other;
-        match critical {
-            Some(true) => tasks.critical.insert(key),
-            Some(false) => tasks.other.insert(key),
-            None => false,
-        };
+        let was = [false, true]
+            .into_iter()
+            .map(|critical| class(critical, task.order))
+            .find(|class| tasks.by_class[*class].remove(&key));
+        let is = critical.map(|critical| class(critical, task.order));
+        if let Some(class) = is {
+            tasks.by_class[class].insert(key);
+        }
         if tasks.is_empty() {
             self.waiting.remove(&task.group);
         }
 
-        if was_waiting {
-            self.waiting_count -= 1;
+        if let Some(class) = was {
+            self.waiting_count[class] -= 1;
         }
-        if critical.is_some() {
-            self.waiting_count += 1;
+        if let Some(class) = is {
+            self.waiting_count[class] += 1;
         }
-        if (was_critical, was_other) != (critical == Some(true), critical == Some(false)) {
+        if was != is {
             self.touched.insert(task.group.clone());
         }
     }
@@ -432,12 +468,17 @@ impl TaskIndex {
         }
     }
 
-    /// Whether a task waits for a dispatch at `now`, during the period of dispatches
-    /// `dispatching`, if any: whether `fetch_next_task` would dispatch one, without changing
-    /// the index. It evaluates the entries that `refresh` would, but goes through at most
-    /// `MAX_CHECKED_CHANGES` of them, with at most `MAX_CHECKED_NAME_BYTES` bytes of names: if
-    /// there are more, it returns true.
-    pub fn may_have_task(&self, now: UtcTimestamp, dispatching: Option<&DispatchPeriod>) -> bool {
+    /// Whether a task with one of the `allowed` order needs (see `OrderBudget::allowed`) waits
+    /// for a dispatch at `now`, during the period of dispatches `dispatching`, if any: whether
+    /// `fetch_next_task` would dispatch one, without changing the index. It evaluates the
+    /// entries that `refresh` would, but goes through at most `MAX_CHECKED_CHANGES` of them,
+    /// with at most `MAX_CHECKED_NAME_BYTES` bytes of names: if there are more, it returns true.
+    pub fn may_have_task(
+        &self,
+        now: UtcTimestamp,
+        dispatching: Option<&DispatchPeriod>,
+        allowed: &[bool; OrderNeed::COUNT],
+    ) -> bool {
         // A renewal is due, which `fetch_next_task` creates
         if !self.renewals.is_empty() {
             return true;
@@ -475,10 +516,17 @@ impl TaskIndex {
 
             match self.tasks.get(name) {
                 Some(task) => match task.state_at(now, dispatching) {
-                    TaskState::Renewal | TaskState::Waiting { .. } | TaskState::Starved => {
+                    // Creating the renewal changes the entry
+                    TaskState::Renewal => return true,
+                    TaskState::Waiting { .. } | TaskState::Starved
+                        if allowed[task.order as usize] =>
+                    {
                         return true;
                     }
-                    TaskState::Later | TaskState::Abandoned => {}
+                    TaskState::Waiting { .. }
+                    | TaskState::Starved
+                    | TaskState::Later
+                    | TaskState::Abandoned => {}
                 },
                 // Without a task, an entry is due for a renewal when it wakes up (and one that
                 // changed was removed since)
@@ -487,24 +535,29 @@ impl TaskIndex {
             }
         }
 
-        // Whether another task waits (going through the names counted above once more)
+        // Whether another task of an allowed class waits (going through the names counted above
+        // once more)
+        let allowed_class = |class: usize| allowed[class % OrderNeed::COUNT];
         let checked_waiting = checked
             .into_iter()
-            .filter(|name| self.is_waiting(name))
+            .filter(|name| self.waiting_class(name).is_some_and(allowed_class))
             .count();
-        self.waiting_count > checked_waiting
+        let waiting: usize = (0..CLASSES)
+            .filter(|class| allowed_class(*class))
+            .map(|class| self.waiting_count[class])
+            .sum();
+        waiting > checked_waiting
     }
 
-    /// Whether the task of `name` waits for a dispatch, as `refresh` last evaluated it
-    fn is_waiting(&self, name: &Name) -> bool {
-        self.tasks.get(name).is_some_and(|task| {
-            let (Some(queued_at), Some(tasks)) = (task.queued_at, self.waiting.get(&task.group))
-            else {
-                return false;
-            };
-            let key = (queued_at, name.clone());
-            tasks.critical.contains(&key) || tasks.other.contains(&key)
-        })
+    /// The class of the task of `name` if it waits for a dispatch, as `refresh` last evaluated it
+    fn waiting_class(&self, name: &Name) -> Option<usize> {
+        let task = self.tasks.get(name)?;
+        let (queued_at, tasks) = (task.queued_at?, self.waiting.get(&task.group)?);
+        let key = (queued_at, name.clone());
+        [false, true]
+            .into_iter()
+            .map(|critical| class(critical, task.order))
+            .find(|class| tasks.by_class[*class].contains(&key))
     }
 
     /// Number of starved tasks (see `starved`)
@@ -519,7 +572,7 @@ impl TaskIndex {
     pub fn sizes(&self) -> (usize, usize, usize, usize) {
         (
             self.tasks.len(),
-            self.waiting_count,
+            self.waiting_count.iter().sum(),
             self.wakeups.len(),
             self.changed.len(),
         )
@@ -537,6 +590,9 @@ mod tests {
 
     use super::*;
     use crate::{registry::Registry, state::DomainEntry};
+
+    /// Every order need allowed (see `OrderBudget::allowed`)
+    const ALL: [bool; OrderNeed::COUNT] = [true; OrderNeed::COUNT];
 
     /// Entries in all kinds of states, as indexed by the registry, leave nothing behind when
     /// they're replaced or removed, however far the index evaluated them
@@ -609,7 +665,7 @@ mod tests {
         assert!(registry.tasks().renewals.is_empty());
         assert!(registry.tasks().starved.is_empty());
         assert!(registry.tasks().waiting.is_empty());
-        assert!(!registry.tasks().may_have_task(now + 10_000, None));
+        assert!(!registry.tasks().may_have_task(now + 10_000, None, &ALL));
     }
 
     /// The wakeups that `defer` adds are cancelled when the entry is replaced or removed, along
@@ -672,7 +728,7 @@ mod tests {
         }
         assert!(registry.tasks().wakeups.is_empty());
         assert!(registry.tasks().extra_wakeups.is_empty());
-        assert!(!registry.tasks().may_have_task(extra[1], None));
+        assert!(!registry.tasks().may_have_task(extra[1], None, &ALL));
     }
 
     /// An entry that changes again and again before `refresh` evaluates it (e.g. an `Update`
@@ -696,7 +752,7 @@ mod tests {
         }
         registry.insert("b.com".into(), entry.clone());
         assert_eq!(registry.tasks().sizes().3, 2);
-        assert!(!registry.tasks().may_have_task(now, None));
+        assert!(!registry.tasks().may_have_task(now, None, &ALL));
 
         registry.tasks_mut().refresh(now, None, u64::MAX);
         assert_eq!(registry.tasks().sizes().3, 0);
@@ -710,7 +766,7 @@ mod tests {
         registry.tasks_mut().refresh(now, None, u64::MAX);
         assert_eq!(registry.tasks().sizes().3, 0);
         assert!(registry.tasks().renewals.is_empty());
-        assert!(!registry.tasks().may_have_task(now, None));
+        assert!(!registry.tasks().may_have_task(now, None, &ALL));
     }
 
     /// `may_have_task` goes through at most `MAX_CHECKED_CHANGES` entries, also when they're
@@ -729,15 +785,15 @@ mod tests {
         entry.failures_count = 1;
         registry.insert("a.com".into(), entry);
         registry.tasks_mut().refresh(now, None, u64::MAX);
-        assert!(!registry.tasks().may_have_task(now, None));
+        assert!(!registry.tasks().may_have_task(now, None, &ALL));
         for i in 0..=MAX_CHECKED_CHANGES as u64 {
             registry.tasks_mut().defer("a.com", now - i);
         }
-        assert!(registry.tasks().may_have_task(now, None));
+        assert!(registry.tasks().may_have_task(now, None, &ALL));
         // Until they're evaluated
         registry.tasks_mut().refresh(now, None, u64::MAX);
         assert!(registry.tasks().renewals.is_empty());
-        assert!(!registry.tasks().may_have_task(now, None));
+        assert!(!registry.tasks().may_have_task(now, None, &ALL));
 
         // A certificate due for renewal, without a task, woken up once more
         let mut entry = DomainEntry::new(None, now);
@@ -781,7 +837,7 @@ mod tests {
         registry.tasks_mut().refresh(now, None, u64::MAX);
         assert_eq!(registry.tasks().renewals.len(), names.len());
         assert!(registry.tasks().wakeups.is_empty());
-        assert!(registry.tasks().may_have_task(now, None));
+        assert!(registry.tasks().may_have_task(now, None, &ALL));
         assert!(!registry.tasks().is_settled(now));
 
         // Some are taken, and the others are kept as they are: nothing evaluates them again
@@ -822,12 +878,12 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(rest, expected);
-        assert!(!registry.tasks().may_have_task(now + 20, None));
+        assert!(!registry.tasks().may_have_task(now + 20, None, &ALL));
 
         registry.tasks_mut().refresh(now + 30, None, u64::MAX);
         assert_eq!(registry.tasks_mut().pop_renewal().as_ref(), Some(deferred));
         assert!(registry.tasks().is_settled(now + 30));
-        assert!(!registry.tasks().may_have_task(now + 30, None));
+        assert!(!registry.tasks().may_have_task(now + 30, None, &ALL));
     }
 
     /// `may_have_task` goes through at most `MAX_CHECKED_NAME_BYTES` bytes of names, which
@@ -857,7 +913,7 @@ mod tests {
                 index.defer(name, now - i);
             }
             assert_eq!(
-                index.may_have_task(now, None),
+                index.may_have_task(now, None, &ALL),
                 may_have_task,
                 "{} bytes, {wakeups} wakeups",
                 name.len()

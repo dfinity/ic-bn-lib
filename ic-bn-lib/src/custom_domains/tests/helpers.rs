@@ -5,7 +5,7 @@ use candid::{Decode, Encode};
 use hex::encode;
 use ic_custom_domains_canister_api::{
     FetchTaskResult, GetDomainEntryResult, GetDomainStatusResult, HasNextTaskResult, InitArg,
-    InputTask, SubmitTaskResult, TaskKind, TaskResult, TryAddTaskResult,
+    InputTask, OrderLimits, OrderRate, SubmitTaskResult, TaskKind, TaskResult, TryAddTaskResult,
 };
 use pocket_ic::{PocketIcBuilder, nonblocking::PocketIc};
 use tracing::info;
@@ -13,6 +13,21 @@ use tracing::info;
 use crate::ic_agent::export::Principal;
 
 static INIT_LOGGING: Once = Once::new();
+
+/// Order limits that the tests don't reach, unlike the canister's defaults (which follow Let's
+/// Encrypt's), as they issue many certificates at once for the same registrable domains (the
+/// defaults have tests of their own)
+pub fn unreached_order_limits() -> Option<OrderLimits> {
+    let rate = OrderRate {
+        burst: 1_000_000,
+        interval_secs: 1,
+    };
+    Some(OrderLimits {
+        account: rate,
+        registrable_domain: rate,
+        canister: rate,
+    })
+}
 
 pub fn init_logging() {
     INIT_LOGGING.call_once(|| {
@@ -194,6 +209,7 @@ pub async fn install_canister(
         canister_wasm_module,
         Encode!(&InitArg {
             authorized_principal,
+            order_limits: unreached_order_limits(),
         })?,
         Some(controller),
     )

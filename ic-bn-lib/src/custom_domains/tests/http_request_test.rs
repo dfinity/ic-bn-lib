@@ -109,7 +109,8 @@ async fn test_http_request_execution_mode_guard() -> anyhow::Result<()> {
             env.canister_id,
             env.wasm.clone(),
             Encode!(&InitArg {
-                authorized_principal: Some(caller)
+                authorized_principal: Some(caller),
+                order_limits: None,
             })?,
             Some(env.controller),
         )

@@ -121,11 +121,12 @@ fn bench_seed_exhausted_domains(count: u64, start_index: u64, reason_len: u64) {
 }
 
 /// Inserts `count` never-issued domain entries (keyed `{prefix}{start_index..start_index+count}
-/// .r{i % groups}.pending.test`, with a long common prefix) with a pending `Issue` task, shaped to
+/// .r{i % groups}-pending.test`, with a long common prefix) with a pending `Issue` task, shaped to
 /// be costly to read: long names, and a failure reason of `reason_len` bytes from an attempt that
 /// failed long enough ago to be retried. They're spread over `groups` canisters (and as many
-/// registrable domains). Then evaluates them in the index of the tasks, as `fetch_next_task` does,
-/// so that what it measures next doesn't depend on how many were seeded.
+/// registrable domains, `r{i % groups}-pending.test`, as `test` isn't a public suffix). Then
+/// evaluates them in the index of the tasks, as `fetch_next_task` does, so that what it measures
+/// next doesn't depend on how many were seeded.
 #[update]
 fn bench_seed_pending_domains(count: u64, start_index: u64, groups: u64, reason_len: u64) {
     let now = get_time_secs();
@@ -141,7 +142,7 @@ fn bench_seed_pending_domains(count: u64, start_index: u64, groups: u64, reason_
             entry.last_failure_reason = Some(TaskFailReason::GenericFailure(reason.clone()));
             entry.validated_canister_id = Some(Principal::from_slice(&(i % groups).to_be_bytes()));
             state.domains.insert(
-                format!("{prefix}{i:07}.r{}.pending.test", i % groups),
+                format!("{prefix}{i:07}.r{}-pending.test", i % groups),
                 entry,
             );
         }

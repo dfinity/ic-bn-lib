@@ -5,8 +5,8 @@ use derive_new::new;
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
     InputTask as ApiInputTask, IssueCertificateOutput as ApiIssueCertificateOutput,
-    TaskFailReason as ApiTaskFailReason, TaskKind as ApiTaskKind, TaskOutcome as ApiTaskOutcome,
-    TaskOutput as ApiTaskOutput, TaskResult as ApiTaskResult,
+    RateLimit as ApiRateLimit, TaskFailReason as ApiTaskFailReason, TaskKind as ApiTaskKind,
+    TaskOutcome as ApiTaskOutcome, TaskOutput as ApiTaskOutput, TaskResult as ApiTaskResult,
 };
 use strum::{AsRefStr, Display, IntoStaticStr};
 
@@ -92,6 +92,34 @@ pub struct TaskResult {
     pub task_kind: TaskKind,
     /// Time taken to execute the task
     pub duration: Duration,
+    /// For an `Issue`/`Renew` task: whether the attempt created an order at the CA, which
+    /// spends from the order limits of the CA. `Some(true)` if it did, and for a failure only if
+    /// the CA failed the order: it then counts against the registrant. `None` if unknown, if a
+    /// step on our side failed after it created one (e.g. at the DNS provider), or if the
+    /// outcome is uncertain (e.g. the CA's answer didn't come, or was an error of the CA):
+    /// spent, but not counted as failed.
+    pub order_created: Option<bool>,
+    /// For a `RateLimited` failure: the rate limit that the CA answered with, if known
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// A rate limit that the CA answered an attempt to issue a certificate with
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimit {
+    /// Whether it limits the orders of the whole ACME account, rather than those for the names
+    /// of the task
+    pub account_wide: bool,
+    /// When the CA said to retry, if it did
+    pub retry_at: Option<UtcTimestamp>,
+}
+
+impl From<RateLimit> for ApiRateLimit {
+    fn from(limit: RateLimit) -> Self {
+        Self {
+            account_wide: limit.account_wide,
+            retry_at: limit.retry_at,
+        }
+    }
 }
 
 impl TaskResult {
@@ -108,6 +136,8 @@ impl TaskResult {
             task_id,
             task_kind,
             duration: Duration::ZERO,
+            order_created: None,
+            rate_limit: None,
         }
     }
 
@@ -124,6 +154,8 @@ impl TaskResult {
             task_id,
             task_kind,
             duration: Duration::ZERO,
+            order_created: None,
+            rate_limit: None,
         }
     }
 }
@@ -132,6 +164,18 @@ impl TaskResult {
     /// Sets the duration for this task result.
     pub const fn with_duration(mut self, duration: Duration) -> Self {
         self.duration = duration;
+        self
+    }
+
+    /// Sets whether the attempt created an order at the CA
+    pub const fn with_order_created(mut self, order_created: Option<bool>) -> Self {
+        self.order_created = order_created;
+        self
+    }
+
+    /// Sets the rate limit that the CA answered with
+    pub const fn with_rate_limit(mut self, rate_limit: Option<RateLimit>) -> Self {
+        self.rate_limit = rate_limit;
         self
     }
 
@@ -261,6 +305,8 @@ impl From<TaskResult> for ApiTaskResult {
             task_id: task_result.task_id,
             task_kind: ApiTaskKind::from(task_result.task_kind),
             duration_secs: task_result.duration.as_secs(),
+            order_created: task_result.order_created,
+            rate_limit: task_result.rate_limit.map(Into::into),
         }
     }
 }
@@ -659,6 +705,33 @@ mod test {
             ),
             other => panic!("expected Failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn task_result_into_api_keeps_the_order_and_rate_limit() {
+        let result = TaskResult::failure(
+            fqdn!("example.com"),
+            TaskFailReason::RateLimited,
+            11,
+            TaskKind::Issue,
+        );
+        let api = ApiTaskResult::from(result.clone());
+        assert_eq!((api.order_created, api.rate_limit), (None, None));
+
+        let api = ApiTaskResult::from(result.with_order_created(Some(false)).with_rate_limit(
+            Some(RateLimit {
+                account_wide: true,
+                retry_at: Some(1_700_000_000),
+            }),
+        ));
+        assert_eq!(api.order_created, Some(false));
+        assert_eq!(
+            api.rate_limit,
+            Some(ApiRateLimit {
+                account_wide: true,
+                retry_at: Some(1_700_000_000),
+            })
+        );
     }
 
     #[test]

@@ -96,6 +96,36 @@ pub struct InitArg {
     ///   `Some`: nothing is stored yet, so without it the upgrade fails and the old module keeps
     ///   running with its old behavior, which authorized every caller if no principal was set.
     pub authorized_principal: Option<Principal>,
+    /// The limits of the orders of certificates that the canister paces the tasks with. They're
+    /// kept in stable memory: `Some` replaces the stored ones, and `None` keeps them (the
+    /// defaults, if none are stored).
+    pub order_limits: Option<OrderLimits>,
+}
+
+/// The pace of some orders of certificates: at most `burst` at once, and one more every
+/// `interval_secs` seconds. Both must be positive: an init argument with a zero one fails the
+/// install or upgrade.
+#[derive(CandidType, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderRate {
+    pub burst: u32,
+    pub interval_secs: u64,
+}
+
+/// The limits of the orders of certificates that the canister paces the tasks with. Renewals of
+/// certificates (for the same names, which Let's Encrypt exempts from its limit of new orders
+/// per account) are not paced by them.
+#[derive(CandidType, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderLimits {
+    /// Orders of new certificates of the whole ACME account, which should stay below the CA's
+    /// limit (default: 100 at once and one every 48s, as Let's Encrypt allows 300 at once and one
+    /// every 36s)
+    pub account: OrderRate,
+    /// Orders of new certificates for the names under one registrable domain (default: 10 at
+    /// once and one every 20 minutes). Each one that fails at the CA halves it for a while.
+    pub registrable_domain: OrderRate,
+    /// Orders of new certificates for the names of one canister (default: 100 at once and one
+    /// every 90s). Each one that fails at the CA halves it for a while.
+    pub canister: OrderRate,
 }
 
 #[derive(
@@ -151,6 +181,26 @@ pub struct TaskResult {
     pub task_id: TaskId,
     pub task_kind: TaskKind,
     pub duration_secs: u64,
+    /// For an `Issue`/`Renew` task: whether the attempt created an order at the CA, which
+    /// spends from the order limits of the CA. `Some(true)` if it did, and for a failure only if
+    /// the CA failed the order: it then counts against the registrant. `None` if unknown (older
+    /// workers don't tell), if a step on the worker's side failed after it created one (e.g. at
+    /// the DNS provider), or if the outcome is uncertain (e.g. the CA's answer didn't come, or
+    /// was an error of the CA): spent, but not counted as failed.
+    pub order_created: Option<bool>,
+    /// For a `RateLimited` failure: the rate limit that the CA answered with, if known (older
+    /// workers don't tell)
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// A rate limit that the CA answered an attempt to issue a certificate with
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RateLimit {
+    /// Whether it applies to the orders of the whole ACME account, which all tasks share (e.g.
+    /// the new orders per account of Let's Encrypt), rather than to the names of the task
+    pub account_wide: bool,
+    /// When the CA said to retry, if it did
+    pub retry_at: Option<UtcTimestamp>,
 }
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
@@ -615,7 +665,7 @@ mod test {
     fn test_candid_type_of_task_types() {
         assert_eq!(
             candid_ty::<InitArg>(),
-            "record { authorized_principal : opt principal }"
+            "record { order_limits : opt record { registrable_domain : record { interval_secs : nat64; burst : nat32 }; canister : record { interval_secs : nat64; burst : nat32 }; account : record { interval_secs : nat64; burst : nat32 } }; authorized_principal : opt principal }"
         );
         assert_eq!(candid_ty::<TaskKind>(), TASK_KIND_TY);
         assert_eq!(candid_ty::<TaskFailReason>(), TASK_FAIL_REASON_TY);
@@ -650,9 +700,14 @@ mod test {
             )
         );
         assert_eq!(
+            candid_ty::<RateLimit>(),
+            "record { retry_at : opt nat64; account_wide : bool }"
+        );
+        assert_eq!(
             candid_ty::<TaskResult>(),
             format!(
-                "record {{ task_id : nat64; domain : text; duration_secs : nat64; task_kind : {TASK_KIND_TY}; outcome : {} }}",
+                "record {{ task_id : nat64; domain : text; rate_limit : opt {}; duration_secs : nat64; task_kind : {TASK_KIND_TY}; outcome : {}; order_created : opt bool }}",
+                candid_ty::<RateLimit>(),
                 candid_ty::<TaskOutcome>()
             )
         );
@@ -1001,10 +1056,38 @@ mod test {
     fn test_round_trip_task_types() {
         round_trip(&InitArg {
             authorized_principal: Some(principal()),
+            order_limits: None,
         });
         round_trip(&InitArg {
             authorized_principal: None,
+            order_limits: Some(OrderLimits {
+                account: OrderRate {
+                    burst: 1,
+                    interval_secs: 2,
+                },
+                registrable_domain: OrderRate {
+                    burst: 3,
+                    interval_secs: 4,
+                },
+                canister: OrderRate {
+                    burst: u32::MAX,
+                    interval_secs: u64::MAX,
+                },
+            }),
         });
+
+        // As the deploy scripts that don't know the order limits encode it
+        #[derive(CandidType)]
+        struct LegacyInitArg {
+            authorized_principal: Option<Principal>,
+        }
+        let bytes = Encode!(&LegacyInitArg {
+            authorized_principal: Some(principal()),
+        })
+        .unwrap();
+        let arg = Decode!(&bytes, InitArg).unwrap();
+        assert_eq!(arg.authorized_principal, Some(principal()));
+        assert_eq!(arg.order_limits, None);
 
         for kind in ALL_TASK_KINDS {
             round_trip(&InputTask {
@@ -1056,6 +1139,36 @@ mod test {
                 task_id: 42,
                 task_kind: TaskKind::Issue,
                 duration_secs: 9,
+                order_created: None,
+                rate_limit: None,
+            });
+        }
+
+        for (order_created, rate_limit) in [
+            (Some(true), None),
+            (
+                Some(false),
+                Some(RateLimit {
+                    account_wide: true,
+                    retry_at: Some(u64::MAX),
+                }),
+            ),
+            (
+                None,
+                Some(RateLimit {
+                    account_wide: false,
+                    retry_at: None,
+                }),
+            ),
+        ] {
+            round_trip(&TaskResult {
+                domain: "a.example.com".into(),
+                outcome: TaskOutcome::Failure(TaskFailReason::RateLimited),
+                task_id: 42,
+                task_kind: TaskKind::Renew,
+                duration_secs: 9,
+                order_created,
+                rate_limit,
             });
         }
     }
@@ -1579,69 +1692,149 @@ mod test {
     /// containing a variant containing a variant containing a record. The shared prefix below is
     /// the candid type table (i.e. every field-name and variant-name hash), so a rename anywhere
     /// in that tree moves these bytes even when the Rust code still compiles.
-    const TASK_RESULT_PREFIX: &str = "4449444c086c05d597bbf30178c4e282ec0271cdffddc30978ce87bf8f0b0192f1bede0d026b04b997eea4057feddcc7cf077fcbe8b4fb097fa9f4e7dc0b7f6b02a39bfdac0803aab0aea20e066b03b997eea40504cbe8b4fb097fa9f4e7dc0b686c05ebcac45178b3c4b1f20468b0adf88e0678d4b9e6d70a05a9918cca0f056d7b6b04f6a5ce6071ba8a96b00a7f8185a1b20a0793f680a00c716c01cdffddc30978010007000000000000000d672e6578616d706c652e636f6d";
+    const TASK_RESULT_PREFIX: &str = "4449444c0c6c07d597bbf30178c4e282ec0271dcc2f8920501cdffddc30978ce87bf8f0b0492f1bede0d05f7fbf0a40f0b6e026c02aac997ae0303a5e8edc50f7e6e786b04b997eea4057feddcc7cf077fcbe8b4fb097fa9f4e7dc0b7f6b02a39bfdac0806aab0aea20e096b03b997eea40507cbe8b4fb097fa9f4e7dc0b686c05ebcac45178b3c4b1f20468b0adf88e0678d4b9e6d70a08a9918cca0f086d7b6b04f6a5ce6071ba8a96b00a7f8185a1b20a0a93f680a00c716c01cdffddc309786e7e010007000000000000000d672e6578616d706c652e636f6d";
+
+    /// `TASK_RESULT_PREFIX` of the workers deployed before `order_created` and `rate_limit`
+    /// were added
+    const LEGACY_TASK_RESULT_PREFIX: &str = "4449444c086c05d597bbf30178c4e282ec0271cdffddc30978ce87bf8f0b0192f1bede0d026b04b997eea4057feddcc7cf077fcbe8b4fb097fa9f4e7dc0b7f6b02a39bfdac0803aab0aea20e066b03b997eea40504cbe8b4fb097fa9f4e7dc0b686c05ebcac45178b3c4b1f20468b0adf88e0678d4b9e6d70a05a9918cca0f056d7b6b04f6a5ce6071ba8a96b00a7f8185a1b20a0793f680a00c716c01cdffddc30978010007000000000000000d672e6578616d706c652e636f6d";
+
+    /// `TaskResult` as the canisters deployed before `order_created` and `rate_limit` were
+    /// added decode it
+    #[derive(CandidType, Deserialize, Debug)]
+    struct LegacyTaskResult {
+        domain: String,
+        outcome: TaskOutcome,
+        task_id: TaskId,
+        task_kind: TaskKind,
+        duration_secs: u64,
+    }
 
     #[test]
     fn test_task_result_wire_bytes_are_frozen() {
-        let cases = [
+        let issue = TaskResult {
+            domain: "g.example.com".into(),
+            outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                canister_id: principal(),
+                enc_cert: vec![0x01, 0x02],
+                enc_priv_key: vec![0x03],
+                not_before: 1_700_000_000,
+                not_after: 1_700_086_400,
+            })),
+            task_id: 7,
+            task_kind: TaskKind::Issue,
+            duration_secs: 12,
+            order_created: None,
+            rate_limit: None,
+        };
+        let delete = TaskResult {
+            domain: "g.example.com".into(),
+            outcome: TaskOutcome::Success(TaskOutput::Delete),
+            task_id: 7,
+            task_kind: TaskKind::Delete,
+            duration_secs: 0,
+            order_created: None,
+            rate_limit: None,
+        };
+        let update = TaskResult {
+            domain: "g.example.com".into(),
+            outcome: TaskOutcome::Success(TaskOutput::Update(principal())),
+            task_id: 7,
+            task_kind: TaskKind::Update,
+            duration_secs: 1,
+            order_created: None,
+            rate_limit: None,
+        };
+        let rate_limited = TaskResult {
+            domain: "g.example.com".into(),
+            outcome: TaskOutcome::Failure(TaskFailReason::RateLimited),
+            task_id: 7,
+            task_kind: TaskKind::Renew,
+            duration_secs: 3,
+            order_created: None,
+            rate_limit: None,
+        };
+        // As the current workers send them
+        let account_rate_limited = TaskResult {
+            order_created: Some(false),
+            rate_limit: Some(RateLimit {
+                account_wide: true,
+                retry_at: Some(1_700_000_036),
+            }),
+            ..rate_limited.clone()
+        };
+        let issued = TaskResult {
+            order_created: Some(true),
+            ..issue.clone()
+        };
+
+        // Bytes from an already-deployed worker still decode into the same value
+        for (result, suffix) in [
             (
-                TaskResult {
-                    domain: "g.example.com".into(),
-                    outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
-                        canister_id: principal(),
-                        enc_cert: vec![0x01, 0x02],
-                        enc_priv_key: vec![0x03],
-                        not_before: 1_700_000_000,
-                        not_after: 1_700_086_400,
-                    })),
-                    task_id: 7,
-                    task_kind: TaskKind::Issue,
-                    duration_secs: 12,
-                },
+                &issue,
                 "0c0000000000000000000000f1536500000000010a0000000000000007010180425565000000000103020102",
             ),
-            (
-                TaskResult {
-                    domain: "g.example.com".into(),
-                    outcome: TaskOutcome::Success(TaskOutput::Delete),
-                    task_id: 7,
-                    task_kind: TaskKind::Delete,
-                    duration_secs: 0,
-                },
-                "0000000000000000020001",
-            ),
-            (
-                TaskResult {
-                    domain: "g.example.com".into(),
-                    outcome: TaskOutcome::Success(TaskOutput::Update(principal())),
-                    task_id: 7,
-                    task_kind: TaskKind::Update,
-                    duration_secs: 1,
-                },
-                "0100000000000000030002010a00000000000000070101",
-            ),
-            (
-                TaskResult {
-                    domain: "g.example.com".into(),
-                    outcome: TaskOutcome::Failure(TaskFailReason::RateLimited),
-                    task_id: 7,
-                    task_kind: TaskKind::Renew,
-                    duration_secs: 3,
-                },
-                "0300000000000000010101",
-            ),
-        ];
+            (&delete, "0000000000000000020001"),
+            (&update, "0100000000000000030002010a00000000000000070101"),
+            (&rate_limited, "0300000000000000010101"),
+        ] {
+            let golden = format!("{LEGACY_TASK_RESULT_PREFIX}{suffix}");
+            let decoded = Decode!(&unhex(&golden), TaskResult).unwrap();
+            assert_eq!(format!("{decoded:?}"), format!("{result:?}"));
+        }
 
-        for (result, suffix) in cases {
+        for (result, suffix) in [
+            (
+                &issue,
+                "000c0000000000000000000000f1536500000000010a000000000000000701018042556500000000010302010200",
+            ),
+            (&delete, "00000000000000000002000100"),
+            (
+                &update,
+                "000100000000000000030002010a0000000000000007010100",
+            ),
+            (&rate_limited, "00030000000000000001010100"),
+            (
+                &account_rate_limited,
+                "010124f15365000000000103000000000000000101010100",
+            ),
+            (
+                &issued,
+                "000c0000000000000000000000f1536500000000010a00000000000000070101804255650000000001030201020101",
+            ),
+        ] {
             let golden = format!("{TASK_RESULT_PREFIX}{suffix}");
             assert_eq!(
-                hex(&Encode!(&result).unwrap()),
+                hex(&Encode!(result).unwrap()),
                 golden,
                 "encoding {result:?}"
             );
-            // Bytes from an already-deployed worker still decode into the same value.
             let decoded = Decode!(&unhex(&golden), TaskResult).unwrap();
             assert_eq!(format!("{decoded:?}"), format!("{result:?}"));
+
+            // The canisters deployed before the new fields ignore them
+            let legacy = Decode!(&unhex(&golden), LegacyTaskResult).unwrap();
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    (
+                        &legacy.domain,
+                        &legacy.outcome,
+                        legacy.task_id,
+                        legacy.task_kind,
+                        legacy.duration_secs
+                    )
+                ),
+                format!(
+                    "{:?}",
+                    (
+                        &result.domain,
+                        &result.outcome,
+                        result.task_id,
+                        result.task_kind,
+                        result.duration_secs
+                    )
+                )
+            );
         }
     }
 

@@ -95,17 +95,6 @@ pub async fn setup(
         agent
     };
 
-    let validator = {
-        Arc::new(
-            Validator::new(
-                cli.custom_domains_delegation_domain.clone(),
-                cli.custom_domains_validation_domains.clone(),
-                dns_opts.clone(),
-            )
-            .context("unable to create validator")?,
-        )
-    };
-
     let repository = Arc::new(CanisterClient::new(
         agent,
         cli.custom_domains_canister_id,
@@ -128,9 +117,22 @@ pub async fn setup(
             .with_credentials(creds)
             .with_cloudflare_url(cli.custom_domains_cloudflare_url.clone())
             .with_delegation_domain(cli.custom_domains_delegation_domain.to_string())
-            .with_dns_options(dns_opts);
+            .with_dns_options(dns_opts.clone());
 
         Arc::new(cfg.build().await.context("unable to build ACME client")?)
+    };
+
+    let validator = {
+        Arc::new(
+            Validator::new(
+                cli.custom_domains_delegation_domain.clone(),
+                cli.custom_domains_validation_domains.clone(),
+                dns_opts,
+            )
+            .context("unable to create validator")?
+            .with_caa_issuers(cli.acme_caa_issuers(acme_client.account_id()))
+            .with_caa_account_uri(Some(acme_client.account_id().to_string())),
+        )
     };
 
     let metrics = Arc::new(WorkerMetrics::new(&metrics_registry));
@@ -236,6 +238,7 @@ mod test {
             custom_domains_delegation_domain: FQDN::from_str("icp2.io").unwrap(),
             custom_domains_acme_url: AcmeUrl::LetsEncryptStaging,
             custom_domains_acme_account: PathBuf::from("/nonexistent/ic-bn-lib-test/acme.json"),
+            custom_domains_acme_caa_issuers: None,
             custom_domains_workers_count: 1,
             custom_domains_rate_limit_get: 5,
             custom_domains_rate_limit_create: 1,
