@@ -40,6 +40,8 @@ pub fn new<R: Resolve + 'static>(
     opts: ClientOptions,
     resolver: Option<R>,
 ) -> Result<reqwest::Client, Error> {
+    let (stream_window, connection_window) = opts.http2_windows();
+
     let mut client = reqwest::Client::builder()
         .connect_timeout(opts.timeout_connect)
         .read_timeout(opts.timeout_read)
@@ -51,7 +53,8 @@ pub fn new<R: Resolve + 'static>(
         .tcp_keepalive_retries(opts.tcp_keepalive_retries)
         .http2_keep_alive_interval(opts.http2_keepalive)
         .http2_keep_alive_while_idle(opts.http2_keepalive_idle)
-        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(stream_window)
+        .http2_initial_connection_window_size(connection_window)
         .user_agent(opts.user_agent)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
@@ -262,7 +265,22 @@ impl ClientWithStats for ReqwestClientLeastLoaded {
 
 #[cfg(test)]
 mod test {
+    use std::net::SocketAddr;
+
+    use axum::{
+        Router,
+        body::Body as AxumBody,
+        extract::{ConnectInfo, State},
+        response::IntoResponse,
+        routing::get,
+    };
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use http::Version;
+
+    use super::super::test::spawn_close_tracking_server;
     use super::*;
+    use crate::dns::resolvers::SingleResolver;
 
     #[test]
     fn test_extract_host() {
@@ -295,5 +313,170 @@ mod test {
             extract_host(&Url::parse("https://top:secret@foo:123/bar/beef").unwrap()),
             "foo:123"
         );
+    }
+
+    /// Size of the chunks that the big test body is sent in
+    const CHUNK: usize = 16 * 1024;
+
+    fn client(opts: ClientOptions) -> reqwest::Client {
+        new(opts, None::<SingleResolver>).unwrap()
+    }
+
+    /// Serves `/big` (2MiB) and `/small` over HTTP/1.1 and cleartext HTTP/2. Every response
+    /// tells which connection it came over in `x-peer`. Returns the number of bytes of `/big`
+    /// bodies taken by the server's HTTP stack, which only takes more while the client's
+    /// receive windows have room.
+    async fn spawn_flow_server() -> (SocketAddr, Arc<AtomicUsize>) {
+        async fn big(
+            State(pulled): State<Arc<AtomicUsize>>,
+            ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        ) -> axum::response::Response {
+            let stream = futures::stream::iter(0..(2 * 1024 * 1024 / CHUNK)).map(move |_| {
+                pulled.fetch_add(CHUNK, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; CHUNK]))
+            });
+            (
+                [("x-peer", peer.to_string())],
+                AxumBody::from_stream(stream),
+            )
+                .into_response()
+        }
+
+        async fn small(ConnectInfo(peer): ConnectInfo<SocketAddr>) -> axum::response::Response {
+            ([("x-peer", peer.to_string())], "small-body").into_response()
+        }
+
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/big", get(big))
+            .route("/small", get(small))
+            .with_state(pulled.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        (addr, pulled)
+    }
+
+    /// Leaves `count` responses bigger than a stream window unread until the server has filled
+    /// the client's windows, then returns the body of a response on the same connection
+    /// if it gets through, and how much of the big ones the server has sent.
+    async fn small_with_unread_big(opts: ClientOptions, count: usize) -> (Option<String>, usize) {
+        let (addr, pulled) = spawn_flow_server().await;
+        let cli = client(ClientOptions {
+            http_version: HttpVersion::Http2,
+            ..opts
+        });
+
+        let mut unread = vec![];
+        for _ in 0..count {
+            let resp = cli.get(format!("http://{addr}/big")).send().await.unwrap();
+            assert_eq!(resp.version(), Version::HTTP_2);
+            unread.push(resp);
+        }
+
+        // Wait until the server has sent some data and stopped
+        let mut last = 0;
+        for i in 0.. {
+            assert!(i < 50, "the server never stopped sending");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = pulled.load(Ordering::SeqCst);
+            if now >= CHUNK && now == last {
+                break;
+            }
+            last = now;
+        }
+
+        // The headers aren't flow-controlled, the body is
+        let resp = cli
+            .get(format!("http://{addr}/small"))
+            .send()
+            .await
+            .unwrap();
+        for x in &unread {
+            assert_eq!(x.headers()["x-peer"], resp.headers()["x-peer"]);
+        }
+
+        let body = tokio::time::timeout(Duration::from_secs(1), resp.text())
+            .await
+            .ok()
+            .map(|x| x.unwrap());
+
+        (body, pulled.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn unread_responses_do_not_stall_others_on_the_connection() {
+        let opts = ClientOptions::default();
+        let stream_window = opts.http2_stream_window as usize;
+
+        let (body, sent) = small_with_unread_big(opts, 4).await;
+        assert_eq!(
+            body.as_deref(),
+            Some("small-body"),
+            "the response should not have stalled"
+        );
+        // Although each unread response holds a full stream window
+        assert!(sent >= 4 * (stream_window - CHUNK));
+    }
+
+    /// The scenario does stall a connection whose window fits only one stream's,
+    /// as with the adaptive flow control that was used before
+    #[tokio::test]
+    async fn unread_response_stalls_others_when_the_connection_window_fits_one_stream() {
+        let opts = ClientOptions {
+            http2_stream_window: 65_535,
+            http2_connection_window: 65_535,
+            ..Default::default()
+        };
+        assert_eq!(small_with_unread_big(opts, 1).await.0, None);
+    }
+
+    /// The pool closes idle connections on its own, so it holds nothing for the hosts
+    /// that aren't contacted again.
+    #[tokio::test]
+    async fn idle_connections_are_closed_without_further_requests() {
+        let (addr, mut closed) = spawn_close_tracking_server().await;
+        let cli = client(ClientOptions {
+            pool_idle_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        });
+
+        let body = cli.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(body.text().await.unwrap(), "ok");
+
+        tokio::time::timeout(Duration::from_secs(5), closed.recv())
+            .await
+            .expect("the idle connection should have been closed")
+            .unwrap();
+    }
+
+    /// Without pooling each connection is closed right after its response
+    #[tokio::test]
+    async fn without_pooling_connections_are_closed_after_the_response() {
+        let (addr, mut closed) = spawn_close_tracking_server().await;
+        let cli = client(ClientOptions {
+            pool_idle_max: Some(0),
+            pool_idle_timeout: None,
+            ..Default::default()
+        });
+
+        for _ in 0..2 {
+            let body = cli.get(format!("http://{addr}/")).send().await.unwrap();
+            assert_eq!(body.text().await.unwrap(), "ok");
+
+            tokio::time::timeout(Duration::from_secs(2), closed.recv())
+                .await
+                .expect("the connection should have been closed")
+                .unwrap();
+        }
     }
 }
