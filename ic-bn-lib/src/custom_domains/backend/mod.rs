@@ -62,7 +62,7 @@ pub async fn setup(
 
         let key = <&Key>::try_from(key.as_slice())
             .map_err(|_| anyhow!("encryption key must be exactly 32 bytes long"))?;
-        let cipher = CertificateCipher::new(key, cli.custom_domains_encryption_mode);
+        let cipher = CertificateCipher::new(key);
         Arc::new(cipher)
     };
 
@@ -210,12 +210,9 @@ mod test {
 
     use super::*;
     use crate::{
-        custom_domains::base::{
-            traits::{
-                repository::MockRepository,
-                validation::{MockValidatesDomains, ValidationError},
-            },
-            types::cipher::EncryptionMode,
+        custom_domains::base::traits::{
+            repository::MockRepository,
+            validation::{MockValidatesDomains, ValidationError},
         },
         http::middleware::RemoteAddr,
         principal,
@@ -238,7 +235,6 @@ mod test {
             custom_domains_cloudflare_url: Url::parse("http://127.0.0.1:1/").unwrap(),
             custom_domains_cloudflare_token: "token".to_string(),
             custom_domains_encryption_key: encryption_key.to_string(),
-            custom_domains_encryption_mode: EncryptionMode::Legacy,
             custom_domains_delegation_domain: FQDN::from_str("icp2.io").unwrap(),
             custom_domains_acme_url: AcmeUrl::LetsEncryptStaging,
             custom_domains_acme_account: PathBuf::from("/nonexistent/ic-bn-lib-test/acme.json"),

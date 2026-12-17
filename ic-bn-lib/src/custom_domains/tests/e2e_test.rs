@@ -27,7 +27,7 @@ use crate::{
                 validation::{ValidatesDomains, ValidationError},
             },
             types::{
-                cipher::{CertificateCipher, EncryptionMode},
+                cipher::CertificateCipher,
                 domain::RegistrationStatus,
                 worker::{Worker, WorkerConfig, WorkerMetrics},
             },
@@ -220,7 +220,7 @@ async fn setup_test_environment() -> anyhow::Result<(TestContext, Arc<WorkerMetr
 
     let cipher = {
         let key = Key::generate();
-        let cipher = CertificateCipher::new(&key, EncryptionMode::Strict);
+        let cipher = CertificateCipher::new(&key);
         Arc::new(cipher)
     };
 
