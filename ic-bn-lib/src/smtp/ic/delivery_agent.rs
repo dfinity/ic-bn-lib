@@ -3,6 +3,7 @@
 use std::{
     fmt::Display,
     net::IpAddr,
+    pin::pin,
     str::FromStr,
     sync::{
         Arc, Mutex, PoisonError,
@@ -14,9 +15,15 @@ use std::{
 use ahash::{AHashMap, RandomState};
 use async_trait::async_trait;
 use candid::Principal;
-use futures::{StreamExt, TryStreamExt, future::join_all, stream};
+use fqdn::FQDN;
+use futures::{
+    StreamExt, TryStreamExt,
+    future::{Either, join_all, select},
+    stream,
+};
 use http::Method;
 use ic_agent::{Agent, AgentError};
+use ic_transport_types::RejectCode;
 use moka::{ops::compute::Op, sync::Cache};
 use show_option::ShowOption as _;
 use strum::IntoStaticStr;
@@ -51,6 +58,7 @@ use crate::{
                 plan_chunks, single_shot_encoded_len,
             },
         },
+        inbound::DEFAULT_RECIPIENT_LOOKUP_TIMEOUT,
         sanitize_text,
     },
     truncate,
@@ -68,6 +76,124 @@ const CANISTER_TEXT_MAX_LEN: usize = 128;
 const LOG_TEXT_MAX_LEN: usize = 512;
 /// How many stalled canisters are remembered when the agent's caches are disabled
 const STALLED_CANISTERS_CAPACITY: u64 = 10_000;
+/// For how long a canister whose recipient validation call or capability lookup
+/// failed isn't sent the call again, see `IcSmtpDeliveryAgent::resolve_recipient()`
+/// and `IcSmtpDeliveryAgent::capabilities()`
+const FAILED_LOOKUP_TTL: Duration = Duration::from_secs(60);
+/// How long a capability lookup may take. It's made ahead of a delivery with the
+/// recipient validation call, within the deadline of the recipient lookup
+/// (`SessionConfig::recipient_lookup_timeout`, that leaves 5s for the queries by
+/// default), and when a message that doesn't fit a single call is delivered, if
+/// they aren't known then.
+const CAPABILITY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long after its own start a recipient lookup waits for the capability lookup
+/// made with its validation call. A little longer than the capability lookup may
+/// take, which starts a bit later: one that doesn't answer runs into its own
+/// timeout first and is kept as a failed one, unless the lookup of the SMTP
+/// canister id took more than the difference.
+///
+/// It ends before the recipient lookup gets slow, with the default deadline: then
+/// it may be given up, see `SessionConfig::set_recipient_lookup_limits()`, and the
+/// recipient refused although its canister accepted it.
+const CAPABILITY_PREFETCH_BUDGET: Duration =
+    CAPABILITY_LOOKUP_TIMEOUT.saturating_add(Duration::from_millis(250));
+const _: () = assert!(
+    CAPABILITY_PREFETCH_BUDGET.as_millis() < DEFAULT_RECIPIENT_LOOKUP_TIMEOUT.as_millis() / 4
+);
+
+/// Domains that mail for canisters is accepted for by default.
+///
+/// Mail addressed to a canister id right below one of them (`<canister id>.icp0.io`)
+/// goes to that canister. These are the IC's, which the SMTP gateway is the mail
+/// exchanger of. The base domain is always one of them, see
+/// `IcSmtpDeliveryAgent::with_recipient_domains()`.
+pub const DEFAULT_RECIPIENT_DOMAINS: &[&str] =
+    &["icp0.io", "ic0.app", "raw.icp0.io", "raw.ic0.app"];
+
+/// Whether the principal can be a canister id.
+///
+/// Canister ids are opaque principals (IC interface specification, "Principals":
+/// class byte `0x01`) that the IC allocates from 64-bit canister indices: the
+/// index in 8 bytes, `0x01` and the class byte. User (self-authenticating,
+/// anonymous) and derived principals are of other classes, and the management
+/// canister's id is empty: mail is never delivered to those.
+const fn is_canister_id(principal: &Principal) -> bool {
+    matches!(principal.as_slice(), [_, _, _, _, _, _, _, _, 0x01, 0x01])
+}
+
+/// How a recipient validation call to a canister failed. Kept for a while, see
+/// `FAILED_LOOKUP_TTL`, so that the recipients of that canister get the same
+/// error right away and the call isn't made again for each of them.
+#[derive(Clone, Copy, Debug)]
+enum FailedValidation {
+    /// The canister doesn't implement the SMTP protocol
+    Unsupported,
+    /// The call failed, see `describe_call_error()`
+    Failed(&'static str),
+}
+
+/// Error codes of the IC that reject every call to a canister, whatever its
+/// arguments, before any of its code runs, although their reject code is
+/// `CanisterError` (as for the canister's own traps): it's stopped (IC0508) or
+/// stopping (IC0509), doesn't implement the method (IC0536) or has no code (IC0537)
+const CANISTER_WIDE_ERROR_CODES: &[&str] = &["IC0508", "IC0509", "IC0536", "IC0537"];
+
+/// Whether a recipient validation call failed in a way that every call to the
+/// canister would, whatever the recipient: the canister doesn't exist, has no code,
+/// is stopped or doesn't implement the method, the system or the transport failed.
+/// Not if the canister's code ran and trapped or rejected the call, nor if its
+/// reply couldn't be decoded: the sender picks the envelope, so that can be its
+/// doing, and the canister's other recipients must not get refused for it.
+fn fails_every_validation(e: &IcSmtpDeliveryAgentError) -> bool {
+    match e {
+        IcSmtpDeliveryAgentError::Agent(
+            AgentError::CertifiedReject { reject, .. }
+            | AgentError::UncertifiedReject { reject, .. },
+        ) => {
+            reject
+                .error_code
+                .as_deref()
+                .is_some_and(|x| CANISTER_WIDE_ERROR_CODES.contains(&x))
+                || !matches!(
+                    reject.reject_code,
+                    RejectCode::CanisterReject | RejectCode::CanisterError
+                )
+        }
+
+        // Encoding or decoding the request or the reply
+        IcSmtpDeliveryAgentError::Agent(AgentError::CandidError(_))
+        | IcSmtpDeliveryAgentError::Parser(_)
+        | IcSmtpDeliveryAgentError::Other(_) => false,
+
+        _ => true,
+    }
+}
+
+impl FailedValidation {
+    fn error(self, canister_id: Principal) -> RecipientResolveError {
+        match self {
+            Self::Unsupported => RecipientResolveError::Permanent(format!(
+                "Canister {canister_id} does not support SMTP protocol"
+            )),
+            Self::Failed(v) => RecipientResolveError::Temporary(v.into()),
+        }
+    }
+}
+
+/// Cache of the canisters whose lookups failed recently, see `FAILED_LOOKUP_TTL`.
+/// Bounded in size like the other caches, but kept when they're disabled.
+fn failed_lookups_cache<V: Clone + Send + Sync + 'static>(
+    capacity: u64,
+) -> Cache<Principal, V, RandomState> {
+    Cache::builder()
+        .time_to_live(FAILED_LOOKUP_TTL)
+        .max_capacity(if capacity == 0 {
+            STALLED_CANISTERS_CAPACITY
+        } else {
+            capacity
+        })
+        .build_with_hasher(RandomState::default())
+}
 
 /// Unit of the single-shot request budget, in bytes
 const BUDGET_UNIT: usize = 1024;
@@ -402,9 +528,15 @@ pub struct IcSmtpDeliveryAgent {
     custom_domains: Arc<dyn LooksUpCustomDomain>,
     http_client: Arc<dyn Client>,
     ic_base_domain: String,
+    /// Mail addressed to `<canister id>.<one of these>` goes to that canister
+    recipient_domains: Vec<FQDN>,
     smtp_canister_id_cache: Cache<Principal, Principal, RandomState>,
     smtp_canister_id_inflight: InflightLookups,
     caps_cache: Cache<Principal, Arc<SmtpCapabilities>, RandomState>,
+    /// SMTP canisters whose recipient validation call or capability lookup
+    /// failed recently, see `FAILED_LOOKUP_TTL`
+    failed_validations: Cache<Principal, FailedValidation, RandomState>,
+    failed_capabilities: Cache<Principal, (), RandomState>,
     upload_cfg: IcSmtpUploadConfig,
     client_upload_permits: ClientPermits,
     stalled_canisters: StalledCanisters,
@@ -445,14 +577,17 @@ impl IcSmtpDeliveryAgent {
 
         let upload_cfg = IcSmtpUploadConfig::default();
 
-        Self {
+        let mut agent = Self {
             request_executor,
             custom_domains,
             http_client,
             ic_base_domain: ic_base_domain.into(),
+            recipient_domains: vec![],
             smtp_canister_id_cache,
             smtp_canister_id_inflight: Mutex::default(),
             caps_cache: Self::build_caps_cache(&upload_cfg, cache_capacity),
+            failed_validations: failed_lookups_cache(cache_capacity),
+            failed_capabilities: failed_lookups_cache(cache_capacity),
             client_upload_permits: ClientPermits::new(upload_cfg.client_concurrency),
             stalled_canisters: StalledCanisters::new(&upload_cfg, cache_capacity),
             upload_permits: Arc::new(Semaphore::new(upload_cfg.global_concurrency)),
@@ -472,7 +607,33 @@ impl IcSmtpDeliveryAgent {
             upload_cfg,
             metrics,
             notification_handler,
-        }
+        };
+
+        agent.set_recipient_domains(
+            DEFAULT_RECIPIENT_DOMAINS
+                .iter()
+                .filter_map(|x| FQDN::from_str(x).ok()),
+        );
+        agent
+    }
+
+    /// Sets the domains that mail is accepted for when it's addressed to a canister
+    /// id right below one of them, e.g. `<canister id>.icp0.io`. By default
+    /// [`DEFAULT_RECIPIENT_DOMAINS`]. The base domain, that the SMTP canister ids
+    /// are looked up with, is always one of them. Mail for other domains is only
+    /// accepted for the known custom domains.
+    #[must_use]
+    pub fn with_recipient_domains(mut self, domains: impl IntoIterator<Item = FQDN>) -> Self {
+        self.set_recipient_domains(domains);
+        self
+    }
+
+    fn set_recipient_domains(&mut self, domains: impl IntoIterator<Item = FQDN>) {
+        let mut domains = domains.into_iter().collect::<Vec<_>>();
+        domains.extend(FQDN::from_str(&self.ic_base_domain).ok());
+        domains.sort_unstable();
+        domains.dedup();
+        self.recipient_domains = domains;
     }
 
     fn build_caps_cache(
@@ -509,53 +670,86 @@ impl IcSmtpDeliveryAgent {
         self
     }
 
-    /// Fetches capabilities of the given canister, from cache where possible
-    async fn capabilities(&self, canister_id: Principal) -> Arc<SmtpCapabilities> {
+    /// Fetches capabilities of the given canister, from cache where possible.
+    ///
+    /// `None` if they couldn't be looked up: the lookup failed or took longer than
+    /// `CAPABILITY_LOOKUP_TIMEOUT`. It isn't made again for `FAILED_LOOKUP_TTL`
+    /// then, they're unknown meanwhile.
+    async fn capabilities(&self, canister_id: Principal) -> Option<Arc<SmtpCapabilities>> {
         if let Some(v) = self.caps_cache.get(&canister_id) {
             self.metrics
                 .capability_lookups
                 .with_label_values(&["yes", v.supports_chunked().yesno()])
                 .inc();
 
-            return v;
+            return Some(v);
+        }
+
+        if self.failed_capabilities.contains_key(&canister_id) {
+            return None;
         }
 
         let caps = match self
             .request_executor
             .canister_capabilities(canister_id)
+            .timeout(CAPABILITY_LOOKUP_TIMEOUT)
             .await
         {
-            Ok(v) => {
+            Ok(Ok(v)) => {
                 let v = Arc::new(v);
                 self.caps_cache.insert(canister_id, v.clone());
-                v
+                Some(v)
             }
 
-            Err(e) if is_missing_method(&e) => {
+            // The canister doesn't implement the method, or the executor doesn't
+            // (the trait's default, see `ExecutesIcSmtpRequest`)
+            Ok(Err(e))
+                if is_missing_method(&e)
+                    || matches!(e, IcSmtpDeliveryAgentError::Unsupported(_)) =>
+            {
                 debug!("{self}: {canister_id}: no smtp_capabilities, assuming legacy");
                 let v = Arc::new(SmtpCapabilities::default());
                 self.caps_cache.insert(canister_id, v.clone());
-                v
+                Some(v)
             }
 
-            Err(e) => {
+            Ok(Err(e)) => {
                 debug!(
                     "{self}: {canister_id}: capability lookup failed: {}",
                     log_text(&e)
                 );
-                Arc::new(SmtpCapabilities::default())
+                self.failed_capabilities.insert(canister_id, ());
+                None
+            }
+
+            Err(_) => {
+                debug!("{self}: {canister_id}: capability lookup timed out");
+                self.failed_capabilities.insert(canister_id, ());
+                None
             }
         };
 
         self.metrics
             .capability_lookups
-            .with_label_values(&["no", caps.supports_chunked().yesno()])
+            .with_label_values(&[
+                "no",
+                caps.as_ref().is_some_and(|x| x.supports_chunked()).yesno(),
+            ])
             .inc();
 
         caps
     }
 
-    /// Creates a new `IcSmtpDeliveryAgent` with an IC Agent
+    /// Creates a new `IcSmtpDeliveryAgent` with an IC Agent.
+    ///
+    /// All of its canister calls go through the Agent: the queries of the recipient
+    /// lookups (a validation and a capability query each, see
+    /// `SessionConfig::set_recipient_lookup_limits()`), the delivery calls (see
+    /// `IcSmtpUploadConfig`) and the commit & status calls. The Agent's own limit,
+    /// `max_concurrent_requests` (50 by default), is shared by all of them, and its
+    /// requests can be stalled by the canisters that the SMTP clients pick: build it
+    /// with a limit well above twice the recipient lookups plus the delivery calls,
+    /// or with none (a very large one), and let those limits bound the load.
     pub fn new_with_agent(
         agent: Agent,
         custom_domains: Arc<dyn LooksUpCustomDomain>,
@@ -739,34 +933,51 @@ impl IcSmtpDeliveryAgent {
         (smtp_canister_id, false)
     }
 
+    /// The canister that mail for the address goes to, as far as it can be told
+    /// without any lookup over the network: the canister id right below one of
+    /// the recipient domains (e.g. "foo@qoctq-giaaa-aaaaa-aaaea-cai.icp0.io"),
+    /// or the canister of a known custom domain. Also tells which one it was.
+    ///
+    /// The sender picks the addresses, so no others get as far as the lookups.
+    fn canister_of(&self, address: &EmailAddress) -> Option<(Principal, bool)> {
+        let domain = address.domain();
+
+        if let Some(parent) = domain.parent()
+            && self.recipient_domains.iter().any(|x| x == parent)
+            && let Some(canister_id) = domain
+                .labels()
+                .next()
+                .and_then(|x| Principal::from_str(x).ok())
+                .filter(is_canister_id)
+        {
+            return Some((canister_id, false));
+        }
+
+        self.custom_domains
+            .lookup_custom_domain(domain)
+            .map(|x| (x, true))
+    }
+
+    /// Whether deliveries to the (SMTP) canister are refused for now, see
+    /// `StalledCanisters`: its messages are refused before anything is sent, and
+    /// its recipients are deferred at RCPT TO without a query
+    fn refuses_deliveries(&self, canister_id: Principal) -> bool {
+        self.stalled_canisters.contains(canister_id)
+    }
+
     /// Resolves destination SMTP canister id for the given address.
     async fn resolve_canister_id(&self, address: &EmailAddress) -> Option<DestCanister> {
         debug!("{self}: {address}: resolving SMTP canister ID");
         let start = Instant::now();
 
-        let mut custom_domain = false;
-        // First check if the target domain has a canister as 1st label.
-        // This covers addresses like "foo@qoctq-giaaa-aaaaa-aaaea-cai.icp0.io"
-        let lbl = address.domain().labels().next()?;
-        let Some(canister_id) = Principal::from_str(lbl)
-            .ok()
-            .inspect(|x| {
-                debug!("{self}: {address}: found canister ID in domain: {x}");
-            })
-            .or_else(|| {
-                // Then check custom domains
-                self.custom_domains
-                    .lookup_custom_domain(address.domain())
-                    .inspect(|x| {
-                        debug!("{self}: {address}: found custom domain canister ID: {x}");
-                        custom_domain = true;
-                    })
-            })
-        else {
+        let Some((canister_id, custom_domain)) = self.canister_of(address) else {
             debug!("{self}: {address}: unable to resolve canister ID");
             self.observe_canister_lookup(false, false, false, false, start.elapsed());
             return None;
         };
+        debug!(
+            "{self}: {address}: found canister ID {canister_id} (custom domain: {custom_domain})"
+        );
 
         // Finally check if there's an SMTP canister ID defined
         let (smtp_canister_id, cached) = self.resolve_smtp_canister_id(canister_id).await;
@@ -1460,6 +1671,10 @@ fn stalled_error(canister_id: Principal) -> DeliveryError {
     ))
 }
 
+/// Why a message whose recipients don't go to the destination they were accepted
+/// for anymore is sent to none, see `IcSmtpDeliveryAgent::deliver_mail_inner()`
+const DESTINATION_CHANGED: &str = "the recipients' destination changed, try again later";
+
 /// Maps a transport-level error from a delivery call to an SMTP outcome
 fn map_delivery_error(canister_id: Principal, e: &IcSmtpDeliveryAgentError) -> DeliveryError {
     if is_missing_method(e) {
@@ -1546,11 +1761,34 @@ impl IcSmtpDeliveryAgent {
         // Before the mail is delivered it goes through an RCPT TO sequence which populates the cache.
         // So making it concurrent isn't worth it probably currently.
         for rcpt in &message.rcpt_to {
-            // Figure out which canister we should talk to
-            let dest = self
-                .resolve_canister_id(rcpt)
-                .await
-                .ok_or_else(|| DeliveryError::Permanent("Unknown domain".into()))?;
+            // Figure out which canister we should talk to. One that was accepted for
+            // the transaction's destination and has none now (its custom domain was
+            // removed since) is a routing change as below: the others aren't refused
+            // for good with it, the sender's next attempt refuses it at RCPT TO.
+            let dest = self.resolve_canister_id(rcpt).await.ok_or_else(|| {
+                if meta.destination.is_some() {
+                    DeliveryError::Temporary(DESTINATION_CHANGED.into())
+                } else {
+                    DeliveryError::Permanent("Unknown domain".into())
+                }
+            })?;
+
+            // And one that goes to another SMTP canister than the one that accepted
+            // (validated) it, see `resolve_recipient()`: its custom domain may have
+            // moved to another canister, or its canister's SMTP canister changed.
+            // All of them may have moved there together, which leaves them with one
+            // destination still, but not the one that validated them. So the
+            // message goes to that one only, or to none: the sender tries again,
+            // and the recipients are validated & split up as they go then.
+            if let Some(v) = &meta.destination
+                && dest.smtp.to_text() != *v
+            {
+                info!(
+                    "{self}: {rcpt}: accepted for {v}, goes to {} now",
+                    dest.smtp
+                );
+                return Err(DeliveryError::Temporary(DESTINATION_CHANGED.into()));
+            }
 
             let entry = mapping.entry(dest.smtp).or_insert_with(|| Destination {
                 smtp: dest.smtp,
@@ -1637,16 +1875,16 @@ impl IcSmtpDeliveryAgent {
         let refused = |envelopes: &[(Destination, Envelope)]| {
             envelopes
                 .iter()
-                .filter(|(dest, _)| self.stalled_canisters.contains(dest.smtp))
+                .filter(|(dest, _)| self.refuses_deliveries(dest.smtp))
                 .map(|(dest, envelope)| (dest.clone(), envelope.clone(), Route::Stalled))
                 .collect::<Vec<_>>()
         };
 
         // Checked before the first capability lookup, so that a known refusal
         // doesn't wait for (possibly slow) lookups of the others, and after each
-        // one: a penalty can start meanwhile, & a refused canister's capabilities
-        // then be taken for legacy ones. Before the plan is sized as well, so
-        // that refused envelopes don't decide the chunk size.
+        // one: a penalty can start meanwhile, & a refused canister's lookup then
+        // fail. Before the plan is sized as well, so that refused envelopes don't
+        // decide the chunk size.
         let mut caps = Vec::with_capacity(envelopes.len());
         loop {
             let refused = refused(&envelopes);
@@ -1654,10 +1892,17 @@ impl IcSmtpDeliveryAgent {
                 return refused;
             }
 
-            let Some((dest, _)) = envelopes.get(caps.len()) else {
+            let Some((dest, envelope)) = envelopes.get(caps.len()) else {
                 break;
             };
-            caps.push(self.capabilities(dest.smtp).await);
+
+            // Only a message that doesn't fit a single call needs them, see
+            // `route_for()`: the others aren't sent a query that may hang meanwhile
+            caps.push(if too_big(envelope) {
+                self.capabilities(dest.smtp).await
+            } else {
+                None
+            });
         }
 
         let prepared = envelopes
@@ -1694,19 +1939,26 @@ impl IcSmtpDeliveryAgent {
         prepared
             .into_iter()
             .map(|(dest, envelope, caps)| {
-                let route =
-                    self.route_for(dest.smtp, &envelope, &caps, plan.as_ref(), raw_size, &est);
+                let route = self.route_for(
+                    dest.smtp,
+                    &envelope,
+                    caps.as_deref(),
+                    plan.as_ref(),
+                    raw_size,
+                    &est,
+                );
                 (dest, envelope, route)
             })
             .collect()
     }
 
-    /// Picks the transfer mode for one destination.
+    /// Picks the transfer mode for one destination. Its capabilities are `None` if
+    /// they couldn't be looked up.
     fn route_for(
         &self,
         smtp: Principal,
         envelope: &Envelope,
-        caps: &SmtpCapabilities,
+        caps: Option<&SmtpCapabilities>,
         plan: Option<&Result<Arc<UploadPlan>, UploadPlanError>>,
         raw_size: u64,
         est: &impl Fn(&Envelope) -> Result<usize, UploadPlanError>,
@@ -1721,6 +1973,13 @@ impl IcSmtpDeliveryAgent {
         if encoded <= self.upload_cfg.max_ingress_size {
             return Route::SingleShot(encoded);
         }
+
+        // Whether it takes chunks is for a later attempt to tell
+        let Some(caps) = caps else {
+            return Route::Reject(DeliveryError::Temporary(format!(
+                "capabilities of canister {smtp} could not be looked up"
+            )));
+        };
 
         if caps.supports_chunked() {
             // Advertised limits are the canister's own promises, so exceeding
@@ -1756,22 +2015,29 @@ impl IcSmtpDeliveryAgent {
             self.upload_cfg.max_ingress_size
         )))
     }
-}
 
-#[async_trait]
-impl ResolvesRecipient for IcSmtpDeliveryAgent {
-    async fn resolve_recipient(
+    /// Asks the recipient's SMTP canister whether it takes the recipient, see
+    /// `resolve_recipient()`. Its capabilities are looked up meanwhile, and waited
+    /// for until `capabilities_deadline` if it does.
+    async fn validate_recipient(
         &self,
         from: &EmailAddress,
         rcpt: &EmailAddress,
-    ) -> Result<RecipientPolicy, RecipientResolveError> {
-        debug!("{self}: looking up recipient, from: '{from}', to: '{rcpt}'");
+        dest: DestCanister,
+        capabilities_deadline: tokio::time::Instant,
+    ) -> Result<(), RecipientResolveError> {
+        // A canister that is refused deliveries for now isn't asked either: its
+        // recipients are deferred right away, the others are unaffected
+        if self.refuses_deliveries(dest.smtp) {
+            return Err(RecipientResolveError::Temporary(
+                stalled_error(dest.smtp).to_string(),
+            ));
+        }
 
-        // Figure out which canister we should talk to
-        let dest = self
-            .resolve_canister_id(rcpt)
-            .await
-            .ok_or(RecipientResolveError::UnknownDomain)?;
+        // Nor one whose validation call failed just now
+        if let Some(v) = self.failed_validations.get(&dest.smtp) {
+            return Err(v.error(dest.smtp));
+        }
 
         let ic_smtp_request = SmtpRequest {
             envelope: Some(Envelope {
@@ -1785,28 +2051,45 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
 
         let start = Instant::now();
 
-        // Issue the canister request and capabilities query concurrently
-        let (res, _) = tokio::join!(
+        // A failed call is remembered as soon as it fails, if any other recipient's
+        // would fail the same way
+        let validation = async {
             self.request_executor
-                .canister_request(dest.smtp, ic_smtp_request, true),
-            self.capabilities(dest.smtp),
-        );
+                .canister_request(dest.smtp, ic_smtp_request, true)
+                .await
+                .map_err(|e| {
+                    let failed = if is_missing_method(&e) {
+                        FailedValidation::Unsupported
+                    } else {
+                        info!(
+                            "{self}: {}: recipient validation call failed: {}",
+                            dest.smtp,
+                            log_text(&e)
+                        );
+                        FailedValidation::Failed(describe_call_error(&e))
+                    };
 
-        let res = res.map_err(|e| {
-            if is_missing_method(&e) {
-                RecipientResolveError::Permanent(format!(
-                    "Canister {} does not support SMTP protocol",
-                    dest.smtp
-                ))
-            } else {
-                info!(
-                    "{self}: {}: recipient validation call failed: {}",
-                    dest.smtp,
-                    log_text(&e)
-                );
-                RecipientResolveError::Temporary(describe_call_error(&e).into())
+                    if fails_every_validation(&e) {
+                        self.failed_validations.insert(dest.smtp, failed);
+                    }
+                    failed.error(dest.smtp)
+                })
+        };
+
+        // The capabilities are looked up meanwhile, ahead of the delivery, if they
+        // aren't known. That has a deadline of its own, and is only waited for if
+        // the canister accepts the recipient, until `CAPABILITY_PREFETCH_BUDGET`
+        // after the start of this lookup (the SMTP canister's may have taken some
+        // of it): it's given up otherwise, the delivery looks them up then.
+        let res = match select(pin!(validation), pin!(self.capabilities(dest.smtp))).await {
+            Either::Left((res, capabilities)) => {
+                if matches!(res, Ok(SmtpResponse::Ok(_))) {
+                    let _ = tokio::time::timeout_at(capabilities_deadline, capabilities).await;
+                }
+                res
             }
-        });
+            Either::Right((_, validation)) => validation.await,
+        };
 
         let error_lbl: &'static str = if let Err(e) = &res { e.into() } else { "" };
         self.metrics
@@ -1837,22 +2120,100 @@ impl ResolvesRecipient for IcSmtpDeliveryAgent {
             return Err(RecipientResolveError::Temporary(message));
         }
 
-        Ok(RecipientPolicy::Accept)
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResolvesRecipient for IcSmtpDeliveryAgent {
+    async fn resolve_recipient(
+        &self,
+        from: &EmailAddress,
+        rcpt: &EmailAddress,
+    ) -> Result<RecipientPolicy, RecipientResolveError> {
+        debug!("{self}: looking up recipient, from: '{from}', to: '{rcpt}'");
+
+        // Until when the capabilities may be waited for, see `validate_recipient()`
+        let capabilities_deadline = tokio::time::Instant::now() + CAPABILITY_PREFETCH_BUDGET;
+
+        // Figure out which canister we should talk to
+        let dest = self
+            .resolve_canister_id(rcpt)
+            .await
+            .ok_or(RecipientResolveError::UnknownDomain)?;
+
+        let res = self
+            .validate_recipient(from, rcpt, dest, capabilities_deadline)
+            .await;
+
+        // It's accepted, or refused for good, only if it still goes to the canister
+        // that it was looked up for: its custom domain may have been removed or
+        // moved meanwhile (while its SMTP canister was looked up or validated it).
+        // Or its canister's SMTP canister changed: the cached one expired, and
+        // another lookup found a new one. What the SMTP canister answered, or a
+        // failure cached for it, then doesn't tell whether the one that the mail
+        // goes to now takes the recipient.
+        //
+        // One that isn't cached anymore (it expired or was evicted, and wasn't
+        // looked up since) doesn't count as a change: nothing newer is known, so
+        // its answer stands as it would have had the validation ended a moment
+        // sooner. An accepted recipient gets the message only if that one is
+        // still its SMTP canister then (`deliver_mail_inner()` looks it up again).
+        if !matches!(res, Err(RecipientResolveError::Temporary(_)))
+            && (self.canister_of(rcpt).map(|(x, _)| x) != Some(dest.orig)
+                || self
+                    .smtp_canister_id_cache
+                    .get(&dest.orig)
+                    .is_some_and(|x| x != dest.smtp))
+        {
+            info!("{self}: {rcpt}: destination changed during the lookup");
+            return Err(RecipientResolveError::Temporary(
+                "the recipient's destination changed, try again later".into(),
+            ));
+        }
+
+        // For the SMTP canister that accepted it: its message goes there, or nowhere
+        // (see `deliver_mail_inner()`), whatever the SMTP canister cache holds by then
+        res.map(|()| RecipientPolicy::AcceptFor(dest.smtp.to_text()))
     }
 
-    /// Largest message this recipient's canister will take
+    /// Largest message that the recipient's SMTP canister will take, if its
+    /// capabilities are cached: the cached SMTP canister's
     async fn recipient_max_message_size(&self, rcpt: &EmailAddress) -> Option<usize> {
-        let lbl = rcpt.domain().labels().next()?;
-        let canister_id = Principal::from_str(lbl)
-            .ok()
-            .or_else(|| self.custom_domains.lookup_custom_domain(rcpt.domain()))?;
+        self.recipient_max_message_size_for(rcpt, None).await
+    }
 
-        let smtp_canister_id = self.smtp_canister_id_cache.get(&canister_id)?;
+    /// The same for the SMTP canister that accepted the recipient, if named (its
+    /// message goes there or nowhere, see `resolve_recipient()`), else the cached one
+    async fn recipient_max_message_size_for(
+        &self,
+        rcpt: &EmailAddress,
+        destination: Option<&str>,
+    ) -> Option<usize> {
+        let smtp_canister_id = match destination {
+            Some(v) => Principal::from_text(v).ok()?,
+            None => {
+                let (canister_id, _) = self.canister_of(rcpt)?;
+                self.smtp_canister_id_cache.get(&canister_id)?
+            }
+        };
         let caps = self.caps_cache.get(&smtp_canister_id)?;
 
         // Advertised max size or default otherwise
         caps.max_message_size
             .map_or(Some(self.upload_cfg.max_ingress_size), |v| Some(v as usize))
+    }
+
+    /// The SMTP canister that the mail goes to, if it's known without a lookup
+    /// (cached): the canister that's called. Recipients of canisters that share
+    /// one get the message in one transaction and so in one call: a canister that
+    /// deduplicates messages by their `Message-ID` could drop a second one.
+    /// `resolve_recipient()` names the one that accepted the recipient.
+    fn recipient_destination(&self, rcpt: &EmailAddress) -> Option<String> {
+        let (canister_id, _) = self.canister_of(rcpt)?;
+        self.smtp_canister_id_cache
+            .get(&canister_id)
+            .map(|x| x.to_text())
     }
 }
 
@@ -1879,11 +2240,19 @@ mod tests {
     use ic_transport_types::{RejectCode, RejectResponse};
 
     use super::*;
+    use crate::smtp::inbound::{
+        Session, SessionConfig,
+        mail_from::test::{mail_from, session_with_ehlo_ip},
+    };
     use ahash::HashMap;
     use fqdn::{FQDN, fqdn};
     use indoc::indoc;
     use prometheus::Registry;
-    use tokio::sync::mpsc;
+    use smtp_proto::RcptTo;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+        sync::mpsc,
+    };
     use uuid::Uuid;
 
     #[derive(Debug)]
@@ -2404,6 +2773,7 @@ mod tests {
             last_error: None,
             mail_from: None,
             rcpt_to: vec![],
+            destination: None,
         };
         delivery_agent
             .deliver_mail(meta, Arc::new(message.clone()))
@@ -3013,6 +3383,7 @@ mod tests {
             last_error: None,
             mail_from: None,
             rcpt_to: vec![],
+            destination: None,
         }
     }
 
@@ -3186,6 +3557,29 @@ mod tests {
         assert_eq!(exec.chunk_calls.load(Ordering::SeqCst), 0);
     }
 
+    /// An executor without `canister_capabilities()` (the trait's default) makes
+    /// for legacy canisters, as one that doesn't implement the method: a message
+    /// too big for one call is refused for good, not as if the lookup failed
+    #[tokio::test]
+    async fn test_executor_without_capabilities_has_legacy_canisters() {
+        let (agent, _, exec, _) = create_agent();
+        let canister_id = principal!("qoctq-giaaa-aaaaa-aaaea-cai");
+
+        for _ in 0..2 {
+            let err = agent
+                .deliver_mail(test_meta(), Arc::new(big_message(3_000_000)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DeliveryError::Permanent(v) if v.contains("does not support chunked upload")),
+                "{err:?}"
+            );
+        }
+        assert!(exec.0.lock().unwrap().is_empty());
+        assert!(agent.caps_cache.contains_key(&canister_id));
+        assert!(!agent.failed_capabilities.contains_key(&canister_id));
+    }
+
     /// A legacy canister keeps the single call for everything that fits the
     /// ingress budget, right up to the boundary. The routing threshold is the
     /// budget itself - no reserve is subtracted - so nothing that delivers
@@ -3254,6 +3648,59 @@ mod tests {
         assert_eq!(
             agent.recipient_max_message_size(&rcpt).await,
             Some(50 * 1024 * 1024)
+        );
+    }
+
+    /// The limit is the one of the SMTP canister that accepted the recipient, which
+    /// its message goes to or none: not the one of another SMTP canister that the
+    /// cache names by then
+    #[tokio::test]
+    async fn test_recipient_max_message_size_of_the_accepting_smtp_canister() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let (accepting, other) = (canister(2), canister(3));
+        canisters.delegate(canister(1), Some(accepting));
+        let rcpt = email!(&format!("a@{}.icp0.io", canister(1)));
+
+        let res = agent
+            .resolve_recipient(&email!("jane@doe.com"), &rcpt)
+            .await;
+        let Ok(RecipientPolicy::AcceptFor(destination)) = res else {
+            panic!("{res:?}");
+        };
+        assert_eq!(destination, accepting.to_text());
+        let limit = agent.upload_cfg.max_ingress_size;
+        assert_eq!(
+            agent
+                .recipient_max_message_size_for(&rcpt, Some(&destination))
+                .await,
+            Some(limit)
+        );
+
+        // The canister moved to another SMTP canister, which takes less
+        agent.smtp_canister_id_cache.insert(canister(1), other);
+        agent.caps_cache.insert(
+            other,
+            Arc::new(SmtpCapabilities {
+                max_message_size: Some(100),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            agent
+                .recipient_max_message_size_for(&rcpt, Some(&destination))
+                .await,
+            Some(limit)
+        );
+        assert_eq!(agent.recipient_max_message_size(&rcpt).await, Some(100));
+
+        // Unknown capabilities of the accepting one: nothing is enforced
+        agent.caps_cache.invalidate(&accepting);
+        assert_eq!(
+            agent
+                .recipient_max_message_size_for(&rcpt, Some(&destination))
+                .await,
+            None
         );
     }
 
@@ -4600,8 +5047,8 @@ mod tests {
     }
 
     /// A message that needs chunking is refused for a canister that recently stalled
-    /// before its capabilities are asked for. Had that failed, the canister would be
-    /// taken for one without chunking & the message bounced. Messages that fit a
+    /// before its capabilities are asked for: that would be one more call to it,
+    /// and if it failed the message would get that error. Messages that fit a
     /// single call are refused too, so that it can't keep the single-shot budget
     /// busy instead. Other canisters get theirs as usual.
     #[tokio::test]
@@ -5214,5 +5661,1692 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(exec.single_shot_calls.load(Ordering::SeqCst), calls);
+    }
+
+    /// What a canister of `Canisters` does
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum Behaviour {
+        /// Accepts its recipients & stores each message once, by its id
+        #[default]
+        Accept,
+        /// The lookup of its SMTP canister id never answers
+        HangLookup,
+        /// The lookup of its SMTP canister id takes this long
+        SlowLookup(Duration),
+        /// The recipient validation query never answers
+        HangValidation,
+        /// The recipient validation query fails
+        FailValidation,
+        /// The recipient validation query is rejected with the code
+        RejectValidation(RejectCode),
+        /// The same, with the IC error code
+        RejectValidationWith(RejectCode, &'static str),
+        /// The recipient validation query is answered with an SMTP error of the code
+        RefuseValidation(u64),
+        /// The reply to the recipient validation query can't be decoded
+        UndecodableValidation,
+        /// It doesn't implement the SMTP protocol
+        NoSmtp,
+        /// The capability lookup fails
+        FailCapabilities,
+        /// Refuses deliveries temporarily (450) / permanently (550)
+        RefuseTemporarily,
+        RefusePermanently,
+        /// Delivery calls never answer
+        HangDelivery,
+    }
+
+    /// Canisters for the recipient lookups & deliveries, and the HTTP endpoint
+    /// that their SMTP canister ids are looked up with (none has another one,
+    /// unless it delegates). Counts what is sent to them.
+    #[derive(Debug, Default)]
+    struct Canisters {
+        behaviours: Mutex<HashMap<Principal, Behaviour>>,
+        /// The SMTP canisters that canisters delegate to
+        smtp_canisters: Mutex<HashMap<Principal, Principal>>,
+        http_requests: AtomicUsize,
+        validations: AtomicUsize,
+        capability_lookups: AtomicUsize,
+        /// Canisters whose capability lookups never answer, whatever they do else
+        hanging_capabilities: Mutex<Vec<Principal>>,
+        /// Canisters whose validation queries take `SLOW_VALIDATION` to answer
+        slow_validations: Mutex<Vec<Principal>>,
+        /// Every delivery call: the canister & the message id
+        deliveries: Mutex<Vec<(Principal, String)>>,
+        /// The messages stored, by their id as a canister does
+        stored: Mutex<Vec<(Principal, String)>>,
+    }
+
+    impl Canisters {
+        fn set(&self, canister_id: Principal, behaviour: Behaviour) {
+            self.behaviours
+                .lock()
+                .unwrap()
+                .insert(canister_id, behaviour);
+        }
+
+        fn behaviour(&self, canister_id: Principal) -> Behaviour {
+            self.behaviours
+                .lock()
+                .unwrap()
+                .get(&canister_id)
+                .copied()
+                .unwrap_or_default()
+        }
+
+        fn count(v: &AtomicUsize) -> usize {
+            v.load(Ordering::SeqCst)
+        }
+
+        /// Makes the canister delegate to an SMTP canister, or to none
+        fn delegate(&self, canister_id: Principal, smtp_canister_id: Option<Principal>) {
+            let mut smtp_canisters = self.smtp_canisters.lock().unwrap();
+            match smtp_canister_id {
+                Some(v) => smtp_canisters.insert(canister_id, v),
+                None => smtp_canisters.remove(&canister_id),
+            };
+        }
+
+        fn hang_capabilities(&self, canister_id: Principal) {
+            self.hanging_capabilities.lock().unwrap().push(canister_id);
+        }
+
+        /// Message ids of the delivery calls to the canister
+        fn deliveries(&self, canister_id: Principal) -> Vec<String> {
+            let deliveries = self.deliveries.lock().unwrap();
+            deliveries
+                .iter()
+                .filter(|(x, _)| *x == canister_id)
+                .map(|(_, id)| id.clone())
+                .collect()
+        }
+
+        /// How many messages the canister stored
+        fn stored(&self, canister_id: Principal) -> usize {
+            let stored = self.stored.lock().unwrap();
+            stored.iter().filter(|(x, _)| *x == canister_id).count()
+        }
+
+        /// Stores the message unless it has it already
+        fn store(&self, canister_id: Principal, message_id: &str) {
+            let mut stored = self.stored.lock().unwrap();
+            let key = (canister_id, message_id.to_string());
+            if !stored.contains(&key) {
+                stored.push(key);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Client for Canisters {
+        async fn execute(
+            &self,
+            req: reqwest::Request,
+        ) -> Result<reqwest::Response, reqwest::Error> {
+            self.http_requests.fetch_add(1, Ordering::SeqCst);
+            let canister_id = principal!(fqdn!(req.url().authority()).labels().next().unwrap());
+
+            match self.behaviour(canister_id) {
+                Behaviour::HangLookup => std::future::pending::<()>().await,
+                Behaviour::SlowLookup(v) => tokio::time::sleep(v).await,
+                _ => {}
+            }
+
+            let smtp_canister_id = self
+                .smtp_canisters
+                .lock()
+                .unwrap()
+                .get(&canister_id)
+                .copied();
+            let (status, body) =
+                smtp_canister_id.map_or((404, String::new()), |v| (200, v.to_string()));
+            Ok(reqwest::Response::from(
+                http::response::Builder::new()
+                    .status(status)
+                    .body(reqwest::Body::from(body))
+                    .unwrap(),
+            ))
+        }
+    }
+
+    #[async_trait]
+    impl ExecutesIcSmtpRequest for Canisters {
+        async fn canister_request(
+            &self,
+            canister_id: Principal,
+            request: SmtpRequest,
+            validate: bool,
+        ) -> Result<SmtpResponse, IcSmtpDeliveryAgentError> {
+            let behaviour = self.behaviour(canister_id);
+            let refuse = |code| {
+                Ok(SmtpResponse::Err(SmtpRequestError {
+                    code,
+                    message: "refused".into(),
+                }))
+            };
+
+            if validate {
+                self.validations.fetch_add(1, Ordering::SeqCst);
+                if self.slow_validations.lock().unwrap().contains(&canister_id) {
+                    tokio::time::sleep(SLOW_VALIDATION).await;
+                }
+
+                return match behaviour {
+                    Behaviour::HangValidation => std::future::pending().await,
+                    Behaviour::FailValidation => Err(IcSmtpDeliveryAgentError::Agent(
+                        AgentError::InvalidReplicaStatus,
+                    )),
+                    Behaviour::RejectValidation(reject_code) => Err(
+                        IcSmtpDeliveryAgentError::Agent(AgentError::UncertifiedReject {
+                            reject: RejectResponse {
+                                reject_code,
+                                reject_message: "rejected".into(),
+                                error_code: None,
+                            },
+                            operation: None,
+                        }),
+                    ),
+                    Behaviour::RejectValidationWith(reject_code, error_code) => Err(
+                        IcSmtpDeliveryAgentError::Agent(AgentError::UncertifiedReject {
+                            reject: RejectResponse {
+                                reject_code,
+                                reject_message: "rejected".into(),
+                                error_code: Some(error_code.into()),
+                            },
+                            operation: None,
+                        }),
+                    ),
+                    Behaviour::RefuseValidation(code) => refuse(code),
+                    Behaviour::UndecodableValidation => Err(IcSmtpDeliveryAgentError::Other(
+                        anyhow::anyhow!("unable to decode SMTP response"),
+                    )),
+                    Behaviour::NoSmtp => Err(IcSmtpDeliveryAgentError::Agent(
+                        AgentError::UncertifiedReject {
+                            reject: RejectResponse {
+                                // As the IC rejects it
+                                reject_code: RejectCode::CanisterError,
+                                reject_message: "method does not exist".into(),
+                                error_code: Some("IC0536".into()),
+                            },
+                            operation: None,
+                        },
+                    )),
+                    _ => Ok(SmtpResponse::Ok(SmtpOk {})),
+                };
+            }
+
+            let message_id = request.message_id.unwrap();
+            self.deliveries
+                .lock()
+                .unwrap()
+                .push((canister_id, message_id.clone()));
+
+            match behaviour {
+                Behaviour::RefuseTemporarily => refuse(450),
+                Behaviour::RefusePermanently => refuse(550),
+                Behaviour::HangDelivery => std::future::pending().await,
+                _ => {
+                    self.store(canister_id, &message_id);
+                    Ok(SmtpResponse::Ok(SmtpOk {}))
+                }
+            }
+        }
+
+        async fn canister_capabilities(
+            &self,
+            canister_id: Principal,
+        ) -> Result<SmtpCapabilities, IcSmtpDeliveryAgentError> {
+            self.capability_lookups.fetch_add(1, Ordering::SeqCst);
+
+            if self
+                .hanging_capabilities
+                .lock()
+                .unwrap()
+                .contains(&canister_id)
+            {
+                std::future::pending::<()>().await;
+            }
+
+            if self.behaviour(canister_id) == Behaviour::FailCapabilities {
+                return Err(IcSmtpDeliveryAgentError::Agent(
+                    AgentError::InvalidReplicaStatus,
+                ));
+            }
+
+            Ok(SmtpCapabilities::default())
+        }
+    }
+
+    /// The custom domain of `canisters_agent()`
+    const CUSTOM_DOMAIN: &str = "custom.example";
+
+    /// How long a slow validation query of `Canisters` takes
+    const SLOW_VALIDATION: Duration = Duration::from_millis(100);
+
+    /// How long a slow lookup of an SMTP canister id of `Canisters` takes
+    const SLOW_LOOKUP: Duration = Duration::from_secs(1);
+
+    /// Custom domains that can move to another canister
+    #[derive(Debug, Default)]
+    struct MovingDomains(Mutex<HashMap<FQDN, Principal>>);
+
+    impl MovingDomains {
+        fn set(&self, domain: &str, canister_id: Principal) {
+            self.0.lock().unwrap().insert(fqdn!(domain), canister_id);
+        }
+
+        fn remove(&self, domain: &str) {
+            self.0.lock().unwrap().remove(&fqdn!(domain));
+        }
+    }
+
+    impl LooksUpCustomDomain for MovingDomains {
+        fn lookup_custom_domain(&self, hostname: &fqdn::Fqdn) -> Option<Principal> {
+            self.0.lock().unwrap().get(hostname).copied()
+        }
+    }
+
+    fn canisters_agent(canisters: &Arc<Canisters>) -> IcSmtpDeliveryAgent {
+        canisters_agent_with(
+            canisters,
+            Arc::new(TestDomainResolver(HashMap::from_iter([(
+                fqdn!(CUSTOM_DOMAIN),
+                canister(7),
+            )]))),
+        )
+    }
+
+    fn canisters_agent_with(
+        canisters: &Arc<Canisters>,
+        custom_domains: Arc<dyn LooksUpCustomDomain>,
+    ) -> IcSmtpDeliveryAgent {
+        IcSmtpDeliveryAgent::new(
+            canisters.clone(),
+            custom_domains,
+            canisters.clone(),
+            "icp0.io",
+            Duration::from_secs(600),
+            1000,
+            Metrics::new(&Registry::new()),
+            None,
+        )
+        .with_upload_config(IcSmtpUploadConfig {
+            call_timeout: Duration::from_secs(1),
+            delivery_timeout: Duration::from_secs(5),
+            ..test_upload_cfg()
+        })
+    }
+
+    /// Recipients under domains that aren't served, or named by principals that
+    /// can't be canister ids, are refused before any HTTP request or canister query
+    #[tokio::test]
+    async fn test_recipient_domain_and_canister_id_are_checked_first() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let from = email!("jane@doe.com");
+
+        let user = Principal::from_slice(&[7; 29]);
+        let derived = Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, 1, 1, 3]);
+        let short = Principal::from_slice(&[0, 0, 0, 0, 0, 0, 1, 1, 1]);
+        for rcpt in [
+            // Unrelated domains
+            format!("a@{}.example.org", canister(1)),
+            format!("a@{}.icp0.io.example.org", canister(1)),
+            format!("a@{}.sub.icp0.io", canister(1)),
+            "a@icp0.io".into(),
+            // Principals that are no canister ids
+            format!("a@{user}.icp0.io"),
+            format!("a@{}.icp0.io", Principal::anonymous()),
+            format!("a@{}.icp0.io", Principal::management_canister()),
+            format!("a@{derived}.icp0.io"),
+            format!("a@{short}.ic0.app"),
+        ] {
+            assert!(
+                matches!(
+                    agent.resolve_recipient(&from, &email!(&rcpt)).await,
+                    Err(RecipientResolveError::UnknownDomain)
+                ),
+                "{rcpt}"
+            );
+            assert_eq!(agent.recipient_destination(&email!(&rcpt)), None, "{rcpt}");
+        }
+
+        assert_eq!(Canisters::count(&canisters.http_requests), 0);
+        assert_eq!(Canisters::count(&canisters.validations), 0);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 0);
+
+        // The IC's domains and the custom domains are served
+        for (i, rcpt) in [
+            format!("a@{}.icp0.io", canister(1)),
+            format!("a@{}.IC0.app", canister(2)),
+            format!("a@{}.raw.icp0.io", canister(3)),
+            format!("a@{}.raw.ic0.app", canister(4)),
+            format!("a@{CUSTOM_DOMAIN}"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                agent.resolve_recipient(&from, &email!(&rcpt)).await.is_ok(),
+                "{rcpt}"
+            );
+            assert_eq!(Canisters::count(&canisters.validations), i + 1);
+        }
+
+        // Others only when configured, the base domain always
+        let agent = canisters_agent(&canisters).with_recipient_domains([fqdn!("example.org")]);
+        for (rcpt, served) in [
+            (format!("a@{}.example.org", canister(1)), true),
+            (format!("a@{}.icp0.io", canister(1)), true),
+            (format!("a@{}.ic0.app", canister(1)), false),
+        ] {
+            assert_eq!(
+                agent.resolve_recipient(&from, &email!(&rcpt)).await.is_ok(),
+                served,
+                "{rcpt}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_canister_id() {
+        for (v, expect) in [
+            (principal!("qoctq-giaaa-aaaaa-aaaea-cai"), true),
+            (principal!("rdmx6-jaaaa-aaaaa-aaadq-cai"), true),
+            (canister(255), true),
+            (Principal::management_canister(), false),
+            (Principal::anonymous(), false),
+            (Principal::from_slice(&[7; 29]), false),
+            (
+                Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, 1, 1, 3]),
+                false,
+            ),
+            (
+                Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1]),
+                false,
+            ),
+        ] {
+            assert_eq!(is_canister_id(&v), expect, "{v}");
+        }
+    }
+
+    /// The destination is the SMTP canister of the canister that the domain names,
+    /// once it's known: several canisters can share one
+    #[tokio::test]
+    async fn test_recipient_destination() {
+        let canisters = Arc::new(Canisters::default());
+        canisters.delegate(canister(1), Some(canister(11)));
+        canisters.delegate(canister(2), Some(canister(11)));
+        let agent = canisters_agent(&canisters);
+        let destination = |x: &str| agent.recipient_destination(&email!(x));
+
+        for (rcpt, expect) in [
+            (format!("a@{}.icp0.io", canister(1)), Some(canister(11))),
+            (format!("b@{}.ic0.app", canister(2)), Some(canister(11))),
+            (format!("c@{}.icp0.io", canister(3)), Some(canister(3))),
+            (format!("a@{CUSTOM_DOMAIN}"), Some(canister(7))),
+            ("a@unknown.example".into(), None),
+        ] {
+            assert_eq!(destination(&rcpt), None, "{rcpt}");
+            agent.resolve_canister_id(&email!(&rcpt)).await;
+            assert_eq!(destination(&rcpt), expect.map(|x| x.to_text()), "{rcpt}");
+        }
+    }
+
+    /// A failed validation call is not made again for each recipient of the
+    /// canister for a while, nor a failed capability lookup ahead of a delivery
+    #[tokio::test]
+    async fn test_failed_lookups_are_not_repeated() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let from = email!("jane@doe.com");
+        canisters.set(canister(1), Behaviour::FailValidation);
+        canisters.set(canister(2), Behaviour::NoSmtp);
+        canisters.set(canister(3), Behaviour::FailCapabilities);
+
+        for i in 0..3 {
+            let res = agent
+                .resolve_recipient(&from, &email!(&format!("u{i}@{}.icp0.io", canister(1))))
+                .await;
+            assert!(
+                matches!(res, Err(RecipientResolveError::Temporary(ref v)) if v == "canister call failed"),
+                "{res:?}"
+            );
+
+            let res = agent
+                .resolve_recipient(&from, &email!(&format!("u{i}@{}.icp0.io", canister(2))))
+                .await;
+            assert!(
+                matches!(res, Err(RecipientResolveError::Permanent(ref v)) if v.contains("does not support SMTP")),
+                "{res:?}"
+            );
+        }
+        assert_eq!(Canisters::count(&canisters.validations), 2);
+        // Their SMTP canister ids are looked up only once as well
+        assert_eq!(Canisters::count(&canisters.http_requests), 2);
+
+        // The capabilities that couldn't be looked up aren't asked again ahead of
+        // deliveries, the recipients are still validated. They aren't looked up
+        // for recipients that aren't accepted in the first place.
+        for i in 0..3 {
+            assert!(
+                agent
+                    .resolve_recipient(&from, &email!(&format!("u{i}@{}.icp0.io", canister(3))))
+                    .await
+                    .is_ok()
+            );
+        }
+        assert_eq!(Canisters::count(&canisters.validations), 5);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
+
+        // Nor for a delivery: they're unknown for a while
+        assert!(agent.capabilities(canister(3)).await.is_none());
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
+
+        // Other canisters are unaffected
+        assert!(
+            agent
+                .resolve_recipient(&from, &email!(&format!("a@{}.icp0.io", canister(4))))
+                .await
+                .is_ok()
+        );
+        assert_eq!(Canisters::count(&canisters.validations), 6);
+    }
+
+    /// The recipients of a canister that is refused deliveries for now get a
+    /// temporary error at RCPT TO, without a query, the others are unaffected
+    #[tokio::test]
+    async fn test_refused_canister_is_deferred_at_rcpt_to() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let from = email!("jane@doe.com");
+        agent.stalled_canisters.insert(canister(1));
+
+        let res = agent
+            .resolve_recipient(&from, &email!(&format!("a@{}.icp0.io", canister(1))))
+            .await;
+        assert!(
+            matches!(res, Err(RecipientResolveError::Temporary(ref v)) if v.contains("recently did not answer")),
+            "{res:?}"
+        );
+        assert_eq!(Canisters::count(&canisters.validations), 0);
+
+        assert!(
+            agent
+                .resolve_recipient(&from, &email!(&format!("a@{}.icp0.io", canister(2))))
+                .await
+                .is_ok()
+        );
+        assert_eq!(Canisters::count(&canisters.validations), 1);
+    }
+
+    /// A session config that resolves recipients & delivers with the agent
+    fn agent_session_config(agent: IcSmtpDeliveryAgent) -> SessionConfig {
+        agent_session_config_arc(Arc::new(agent))
+    }
+
+    fn agent_session_config_arc(agent: Arc<IcSmtpDeliveryAgent>) -> SessionConfig {
+        let mut cfg = SessionConfig::new("test", 4096);
+        cfg.recipient_resolver = agent.clone();
+        cfg.delivery_agent = agent;
+        cfg
+    }
+
+    /// Opens a session from `remote_ip` & sends `RCPT TO:<rcpt>`: the reply
+    async fn rcpt_to(cfg: SessionConfig, remote_ip: IpAddr, rcpt: String) -> String {
+        let (mut session, out) = session_with_ehlo_ip(cfg, remote_ip);
+        session
+            .handle_mail_from(mail_from("jane@doe.com"))
+            .await
+            .unwrap();
+        out.take();
+
+        session
+            .handle_rcpt_to(RcptTo {
+                address: rcpt.as_str().into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        out.take()
+    }
+
+    /// Lets every task run until all of them wait
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    /// Recipient lookups are bounded per client, per network & globally: many
+    /// sessions of a client, then of its whole network, naming distinct unknown
+    /// canisters only get as many HTTP requests & canister queries out as their
+    /// slots, while a client of another network still gets its recipients resolved.
+    /// Past the deadline the others get a temporary error, nothing was sent for them.
+    #[tokio::test(start_paused = true)]
+    async fn test_recipient_lookups_are_bounded() {
+        for hang in [Behaviour::HangLookup, Behaviour::HangValidation] {
+            let canisters = Arc::new(Canisters::default());
+            for i in 10..40 {
+                canisters.set(canister(i), hang);
+            }
+
+            let mut cfg = agent_session_config(canisters_agent(&canisters));
+            cfg.set_recipient_lookup_limits(8, 3, 2);
+            // Below the SMTP canister id lookup's own timeout: its lookups don't
+            // give up before the deadline
+            cfg.recipient_lookup_timeout = SMTP_CANISTER_ID_LOOKUP_TIMEOUT - Duration::from_secs(1);
+
+            // What is sent out for the lookups that hang
+            let sent = || match hang {
+                Behaviour::HangLookup => Canisters::count(&canisters.http_requests),
+                _ => Canisters::count(&canisters.validations),
+            };
+
+            let rcpt = |i| format!("a@{}.icp0.io", canister(i));
+            let mut sessions = vec![];
+
+            // Sessions of one client
+            for i in 10..20 {
+                let ip = IpAddr::from([10, 0, 0, 1]);
+                sessions.push(tokio::spawn(rcpt_to(cfg.clone(), ip, rcpt(i))));
+            }
+            settle().await;
+            assert_eq!(sent(), 2, "{hang:?}");
+
+            // Sessions of other clients of its network
+            for i in 20..30 {
+                let ip = IpAddr::from([10, 0, 0, i]);
+                sessions.push(tokio::spawn(rcpt_to(cfg.clone(), ip, rcpt(i))));
+            }
+            settle().await;
+            assert_eq!(sent(), 3, "{hang:?}");
+            assert_eq!(Canisters::count(&canisters.http_requests), 3, "{hang:?}");
+
+            // A client of another network is served meanwhile
+            let ip = IpAddr::from([10, 0, 1, 1]);
+            assert_eq!(
+                rcpt_to(cfg.clone(), ip, rcpt(1)).await,
+                "250 2.1.5 OK\r\n",
+                "{hang:?}"
+            );
+            assert_eq!(sent(), 4, "{hang:?}");
+
+            // Past the deadline, every one of them gets a temporary error. Something
+            // was sent only for those that got the slots (some do as the others
+            // time out), just as much as for the one served
+            let mut replies = vec![];
+            for v in sessions {
+                replies.push(v.await.unwrap());
+            }
+            let count = |x: &str| replies.iter().filter(|v| v.contains(x)).count();
+            let timed_out = count("451 4.4.3 Temporary error: recipient lookup timed out");
+            let no_slot = count("451 4.4.3 Temporary error: too many recipient lookups");
+            assert_eq!(timed_out + no_slot, 20, "{hang:?}: {replies:?}");
+            assert!(timed_out >= 3, "{hang:?}: {replies:?}");
+            assert_eq!(sent(), 1 + timed_out, "{hang:?}");
+        }
+    }
+
+    /// An SMTP client talking to a session over an in-memory stream
+    struct Mta(BufReader<DuplexStream>);
+
+    impl Mta {
+        /// The last line of the next reply
+        async fn reply(&mut self) -> String {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                self.0.read_line(&mut line).await.unwrap();
+                if line.as_bytes().get(3) != Some(&b'-') {
+                    return line;
+                }
+            }
+        }
+
+        async fn cmd(&mut self, cmd: &str) -> String {
+            self.0
+                .get_mut()
+                .write_all(format!("{cmd}\r\n").as_bytes())
+                .await
+                .unwrap();
+            self.reply().await
+        }
+    }
+
+    /// Opens a session from `remote_ip` and says hello, as an MTA does
+    async fn connect(
+        cfg: &Arc<SessionConfig>,
+        remote_ip: &str,
+    ) -> (Mta, tokio::task::JoinHandle<()>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut session = Session::new(
+            remote_ip.parse().unwrap(),
+            server,
+            cfg.clone(),
+            crate::smtp::Metrics::new(&Registry::new()),
+        );
+        let session = tokio::spawn(async move {
+            let _ = session
+                .handle(tokio_util::sync::CancellationToken::new())
+                .await;
+        });
+
+        let mut mta = Mta(BufReader::new(client));
+        assert!(mta.reply().await.starts_with("220"));
+        assert!(mta.cmd("EHLO foo.bar").await.starts_with("250"));
+        (mta, session)
+    }
+
+    /// Sends the message in one session from `remote_ip`, as an MTA does: the
+    /// replies to each RCPT TO, and to the end of DATA if a recipient was accepted
+    async fn send(
+        cfg: &Arc<SessionConfig>,
+        remote_ip: &str,
+        rcpts: &[String],
+        body: &str,
+    ) -> (Vec<String>, Option<String>) {
+        let (mut mta, session) = connect(cfg, remote_ip).await;
+        assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+
+        let mut replies = vec![];
+        for rcpt in rcpts {
+            replies.push(mta.cmd(&format!("RCPT TO:<{rcpt}>")).await);
+        }
+
+        let data = if replies.iter().any(|x| x.starts_with("250")) {
+            assert!(mta.cmd("DATA").await.starts_with("354"));
+            Some(mta.cmd(&format!("{body}\r\n.")).await)
+        } else {
+            None
+        };
+
+        mta.cmd("QUIT").await;
+        let _ = session.await;
+        (replies, data)
+    }
+
+    const BODY: &str = "Subject: hello\r\n\r\nhi there";
+
+    /// A transaction can't make one destination's outcome another's: the
+    /// recipients of another destination are deferred to a transaction of their
+    /// own. Whatever a destination does (fails temporarily, permanently or stalls)
+    /// the other one gets the message exactly once across the sender's retries,
+    /// as an MTA makes them.
+    #[tokio::test(start_paused = true)]
+    async fn test_each_destination_decides_for_its_own_recipients() {
+        for behaviour in [
+            Behaviour::RefuseTemporarily,
+            Behaviour::RefusePermanently,
+            Behaviour::HangDelivery,
+        ] {
+            let canisters = Arc::new(Canisters::default());
+            let (healthy, other) = (canister(1), canister(2));
+            canisters.set(other, behaviour);
+            let cfg = Arc::new(agent_session_config(canisters_agent(&canisters)));
+
+            let (a, b) = (format!("a@{healthy}.icp0.io"), format!("b@{other}.icp0.io"));
+            let mut pending = vec![a.clone(), b.clone()];
+            let (mut delivered, mut bounced) = (vec![], vec![]);
+            let mut transcript = vec![];
+
+            // What an MTA does with the replies: a recipient accepted at RCPT TO
+            // gets the outcome of the message, the one deferred or refused with
+            // a 4xx is retried in a later transaction & one refused with a 5xx
+            // is bounced
+            for _ in 0..4 {
+                if pending.is_empty() {
+                    break;
+                }
+
+                let (replies, data) = send(&cfg, "1.1.1.1", &pending, BODY).await;
+                transcript.push((pending.clone(), replies.clone(), data.clone()));
+
+                let (mut accepted, mut retry) = (vec![], vec![]);
+                for (rcpt, reply) in std::mem::take(&mut pending).into_iter().zip(replies) {
+                    match reply.as_bytes()[0] {
+                        b'2' => accepted.push(rcpt),
+                        b'5' => bounced.push(rcpt),
+                        _ => retry.push(rcpt),
+                    }
+                }
+                pending = retry;
+
+                match data.map(|x| x.as_bytes()[0]) {
+                    Some(b'2') => delivered.extend(accepted),
+                    Some(b'5') => bounced.extend(accepted),
+                    _ => pending.extend(accepted),
+                }
+            }
+
+            // The healthy destination got the message once, in the first transaction,
+            // where the other destination's recipient was deferred
+            assert_eq!(
+                canisters.deliveries(healthy).len(),
+                1,
+                "{behaviour:?}: {transcript:?}"
+            );
+            assert_eq!(canisters.stored(healthy), 1, "{behaviour:?}");
+            assert_eq!(delivered, vec![a.clone()], "{behaviour:?}: {transcript:?}");
+            let (_, replies, _) = &transcript[0];
+            assert!(
+                replies[1].starts_with("452 4.5.3"),
+                "{behaviour:?}: {transcript:?}"
+            );
+
+            match behaviour {
+                Behaviour::RefusePermanently => {
+                    assert_eq!(bounced, vec![b.clone()], "{transcript:?}");
+                    assert_eq!(canisters.deliveries(other).len(), 1);
+                }
+                Behaviour::RefuseTemporarily => {
+                    assert_eq!(pending, vec![b.clone()], "{transcript:?}");
+                    assert_eq!(canisters.deliveries(other).len(), 3);
+                }
+                _ => {
+                    // Once it stalled, its recipient is deferred at RCPT TO
+                    assert_eq!(pending, vec![b.clone()], "{transcript:?}");
+                    assert_eq!(canisters.deliveries(other).len(), 1);
+                    let (_, replies, data) = &transcript[2];
+                    assert!(replies[0].starts_with("451 4.4.3"), "{transcript:?}");
+                    assert!(
+                        replies[0].contains("recently did not answer"),
+                        "{transcript:?}"
+                    );
+                    assert_eq!(*data, None);
+                }
+            }
+            assert_eq!(canisters.stored(other), 0, "{behaviour:?}");
+        }
+    }
+
+    /// A validation call that the canister's own code rejected (a trap, an explicit
+    /// reject) or whose reply couldn't be decoded can be the doing of the recipient
+    /// that the sender picked: the failure isn't kept, the canister's other
+    /// recipients are still validated. What fails any call to the canister is kept,
+    /// also when its reject code is that of the canister's own traps.
+    #[tokio::test]
+    async fn test_request_dependent_validation_failures_are_not_kept() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let from = email!("jane@doe.com");
+
+        for (i, behaviour, kept) in [
+            (
+                1,
+                Behaviour::RejectValidation(RejectCode::CanisterError),
+                false,
+            ),
+            (
+                2,
+                Behaviour::RejectValidation(RejectCode::CanisterReject),
+                false,
+            ),
+            (3, Behaviour::UndecodableValidation, false),
+            (
+                4,
+                Behaviour::RejectValidation(RejectCode::DestinationInvalid),
+                true,
+            ),
+            (
+                5,
+                Behaviour::RejectValidation(RejectCode::SysTransient),
+                true,
+            ),
+            (6, Behaviour::FailValidation, true),
+            // Trapped, rejected explicitly
+            (
+                7,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0503"),
+                false,
+            ),
+            (
+                8,
+                Behaviour::RejectValidationWith(RejectCode::CanisterReject, "IC0406"),
+                false,
+            ),
+            // No Wasm module, stopped, stopping
+            (
+                9,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0537"),
+                true,
+            ),
+            (
+                10,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0508"),
+                true,
+            ),
+            (
+                11,
+                Behaviour::RejectValidationWith(RejectCode::CanisterError, "IC0509"),
+                true,
+            ),
+        ] {
+            canisters.set(canister(i), behaviour);
+            let before = Canisters::count(&canisters.validations);
+
+            for j in 0..3 {
+                let rcpt = email!(&format!("u{j}@{}.icp0.io", canister(i)));
+                let res = agent.resolve_recipient(&from, &rcpt).await;
+                assert!(
+                    matches!(res, Err(RecipientResolveError::Temporary(_))),
+                    "{behaviour:?}: {res:?}"
+                );
+            }
+
+            let calls = Canisters::count(&canisters.validations) - before;
+            assert_eq!(calls, if kept { 1 } else { 3 }, "{behaviour:?}");
+        }
+    }
+
+    /// The capability lookup made along with the validation call has a deadline of
+    /// its own: a failed validation is answered (and kept) right away, a successful
+    /// one isn't held up past that deadline. A lookup that runs into it is kept as
+    /// a failed one.
+    #[tokio::test(start_paused = true)]
+    async fn test_validation_doesnt_wait_for_hanging_capabilities() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let from = email!("jane@doe.com");
+        let (failing, healthy) = (canister(1), canister(2));
+        canisters.set(failing, Behaviour::FailValidation);
+        for v in [failing, healthy] {
+            canisters.hang_capabilities(v);
+            canisters.slow_validations.lock().unwrap().push(v);
+        }
+        let resolve = |canister_id, i| {
+            let rcpt = email!(&format!("u{i}@{canister_id}.icp0.io"));
+            let agent = &agent;
+            let from = &from;
+            async move {
+                let start = tokio::time::Instant::now();
+                let res = agent
+                    .resolve_recipient(from, &rcpt)
+                    .timeout(Duration::from_secs(60))
+                    .await
+                    .expect("must not wait for the capabilities");
+                (res, start.elapsed())
+            }
+        };
+
+        for i in 0..2 {
+            let (res, elapsed) = resolve(failing, i).await;
+            assert!(
+                matches!(res, Err(RecipientResolveError::Temporary(_))),
+                "{res:?}"
+            );
+            assert!(elapsed <= SLOW_VALIDATION, "{elapsed:?}");
+        }
+        assert_eq!(Canisters::count(&canisters.validations), 1);
+
+        let (res, elapsed) = resolve(healthy, 0).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(elapsed, CAPABILITY_LOOKUP_TIMEOUT);
+
+        let lookups = Canisters::count(&canisters.capability_lookups);
+        let (res, elapsed) = resolve(healthy, 1).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(elapsed, SLOW_VALIDATION);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), lookups);
+    }
+
+    /// With the default lookup deadline, the capability lookup made along with the
+    /// validation call ends before the recipient's lookup gets slow: a recipient
+    /// that its canister accepts isn't refused for it, not even when slow lookups
+    /// hold all the slots they may (and the lookups that get slow are given up)
+    #[tokio::test(start_paused = true)]
+    async fn test_capability_lookup_ends_before_the_recipient_lookup_gets_slow() {
+        let canisters = Arc::new(Canisters::default());
+        let mut cfg = agent_session_config(canisters_agent(&canisters));
+        assert_eq!(
+            cfg.recipient_lookup_timeout,
+            DEFAULT_RECIPIENT_LOOKUP_TIMEOUT
+        );
+        // Slow lookups may hold 3 of the 4 slots
+        cfg.set_recipient_lookup_limits(4, 2, 1);
+        let rcpt = |i| format!("a@{}.icp0.io", canister(i));
+
+        // Slow lookups take all they may
+        let mut slow = vec![];
+        for i in 1..=3 {
+            canisters.set(canister(i), Behaviour::HangValidation);
+            let ip = IpAddr::from([10, 0, i, 1]);
+            slow.push(tokio::spawn(rcpt_to(cfg.clone(), ip, rcpt(i))));
+        }
+        tokio::time::sleep(DEFAULT_RECIPIENT_LOOKUP_TIMEOUT / 3).await;
+
+        // A recipient whose canister accepts it, and doesn't answer the capability
+        // lookup, is accepted once the lookup times out
+        canisters.hang_capabilities(canister(4));
+        let lookups = Canisters::count(&canisters.capability_lookups);
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 4, 1]), rcpt(4)).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), lookups + 1);
+
+        // So is the next one right away, the failed lookup is kept
+        let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 5, 1]), rcpt(4)).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), lookups + 1);
+
+        for v in slow {
+            let reply = v.await.unwrap();
+            assert!(reply.contains("recipient lookup timed out"), "{reply}");
+        }
+    }
+
+    /// A capability lookup that starts a little after the recipient lookup (here,
+    /// as the SMTP canister id takes a moment to look up) still runs into its own
+    /// timeout before the recipient lookup stops waiting for it: it's kept as a
+    /// failed one, and the next recipient lookup doesn't wait for it again
+    #[tokio::test(start_paused = true)]
+    async fn test_capability_lookup_that_starts_late_is_kept_as_failed() {
+        let canisters = Arc::new(Canisters::default());
+        let cfg = agent_session_config(canisters_agent(&canisters));
+        let rcpt = format!("a@{}.icp0.io", canister(1));
+        let delay = Duration::from_millis(100);
+        assert!(delay < CAPABILITY_PREFETCH_BUDGET - CAPABILITY_LOOKUP_TIMEOUT);
+        canisters.set(canister(1), Behaviour::SlowLookup(delay));
+        canisters.hang_capabilities(canister(1));
+
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 0, 1]), rcpt.clone()).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), delay + CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
+
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg, IpAddr::from([10, 0, 1, 1]), rcpt).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
+    }
+
+    /// The capability lookup made along with the validation call is waited for only
+    /// until `CAPABILITY_PREFETCH_BUDGET` after the start of the recipient lookup,
+    /// which a slow lookup of the SMTP canister id takes some of: the recipient
+    /// isn't refused for it, not even when slow lookups hold all the slots they may.
+    /// The capability lookup is given up then, the next one runs into its own
+    /// deadline and is kept as a failed one.
+    #[tokio::test(start_paused = true)]
+    async fn test_capability_lookup_counts_the_smtp_canister_lookup() {
+        let canisters = Arc::new(Canisters::default());
+        let mut cfg = agent_session_config(canisters_agent(&canisters));
+        // Slow lookups may hold 3 of the 4 slots
+        cfg.set_recipient_lookup_limits(4, 2, 1);
+        let rcpt = |i| format!("a@{}.icp0.io", canister(i));
+
+        // Slow lookups take all they may
+        let mut slow = vec![];
+        for i in 1..=3 {
+            canisters.set(canister(i), Behaviour::HangValidation);
+            let ip = IpAddr::from([10, 0, i, 1]);
+            slow.push(tokio::spawn(rcpt_to(cfg.clone(), ip, rcpt(i))));
+        }
+        tokio::time::sleep(DEFAULT_RECIPIENT_LOOKUP_TIMEOUT / 3).await;
+
+        canisters.set(canister(4), Behaviour::SlowLookup(SLOW_LOOKUP));
+        canisters.hang_capabilities(canister(4));
+        let lookups = Canisters::count(&canisters.capability_lookups);
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 4, 1]), rcpt(4)).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), CAPABILITY_PREFETCH_BUDGET);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), lookups + 1);
+
+        // The SMTP canister id is cached now
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 5, 1]), rcpt(4)).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), lookups + 2);
+
+        let start = tokio::time::Instant::now();
+        let reply = rcpt_to(cfg.clone(), IpAddr::from([10, 0, 6, 1]), rcpt(4)).await;
+        assert_eq!(reply, "250 2.1.5 OK\r\n");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), lookups + 2);
+
+        for v in slow {
+            let reply = v.await.unwrap();
+            assert!(reply.contains("recipient lookup timed out"), "{reply}");
+        }
+    }
+
+    /// A recipient that the canister refuses gets its reply right away, without
+    /// waiting for the capability lookup made along with the validation call: it's
+    /// given up, and so isn't kept as a failed one
+    #[tokio::test(start_paused = true)]
+    async fn test_refused_recipient_doesnt_wait_for_capabilities() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let from = email!("jane@doe.com");
+
+        for (i, code) in [(1, 550), (2, 554), (3, 450)] {
+            canisters.set(canister(i), Behaviour::RefuseValidation(code));
+            canisters.hang_capabilities(canister(i));
+            canisters.slow_validations.lock().unwrap().push(canister(i));
+
+            let start = tokio::time::Instant::now();
+            let rcpt = email!(&format!("a@{}.icp0.io", canister(i)));
+            let res = agent.resolve_recipient(&from, &rcpt).await;
+            assert_eq!(start.elapsed(), SLOW_VALIDATION, "{code}");
+            match code {
+                550 => assert!(
+                    matches!(res, Err(RecipientResolveError::UnknownRecipient)),
+                    "{res:?}"
+                ),
+                554 => assert!(
+                    matches!(res, Err(RecipientResolveError::Permanent(_))),
+                    "{res:?}"
+                ),
+                _ => assert!(
+                    matches!(res, Err(RecipientResolveError::Temporary(_))),
+                    "{res:?}"
+                ),
+            }
+            assert!(!agent.failed_capabilities.contains_key(&canister(i)));
+        }
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 3);
+    }
+
+    /// Capabilities that couldn't be looked up (the lookup failed, or took longer
+    /// than `CAPABILITY_LOOKUP_TIMEOUT`) aren't looked up again for a delivery for
+    /// a while. A message that needs them gets a temporary error, not a bounce,
+    /// and one that fits a single call is delivered. A delivery waits for them no
+    /// longer than a recipient lookup does.
+    #[tokio::test(start_paused = true)]
+    async fn test_capabilities_that_couldnt_be_looked_up() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        let (failing, hanging) = (canister(1), canister(2));
+        canisters.set(failing, Behaviour::FailCapabilities);
+        canisters.hang_capabilities(hanging);
+
+        for canister_id in [failing, hanging] {
+            for i in 0..2 {
+                let start = tokio::time::Instant::now();
+                let err = agent
+                    .deliver_mail(test_meta(), Arc::new(message_for(canister_id)))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, DeliveryError::Temporary(v) if v.contains("could not be looked up")),
+                    "{err:?}"
+                );
+                let waited = if canister_id == hanging && i == 0 {
+                    CAPABILITY_LOOKUP_TIMEOUT
+                } else {
+                    Duration::ZERO
+                };
+                assert_eq!(start.elapsed(), waited);
+            }
+
+            let small = EmailMessage {
+                rcpt_to: vec![email!(&format!("a@{canister_id}.icp0.io"))],
+                ..big_message(1000)
+            };
+            agent
+                .deliver_mail(test_meta(), Arc::new(small))
+                .await
+                .unwrap();
+            assert_eq!(canisters.deliveries(canister_id).len(), 1);
+        }
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 2);
+    }
+
+    /// Messages that fit a single call are delivered without their canisters'
+    /// capabilities, which only decide how a bigger one is sent: deliveries to
+    /// canisters whose capabilities aren't known (their lookup at RCPT TO was given
+    /// up) make no capability query, so ones that hang hold up none of them. One
+    /// that needs chunking looks them up.
+    #[tokio::test(start_paused = true)]
+    async fn test_message_that_fits_a_single_call_doesnt_look_up_capabilities() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = canisters_agent(&canisters);
+        for i in 1..=5 {
+            canisters.hang_capabilities(canister(i));
+        }
+
+        let start = tokio::time::Instant::now();
+        join_all((1..=5).map(|i| {
+            let small = EmailMessage {
+                rcpt_to: vec![email!(&format!("a@{}.icp0.io", canister(i)))],
+                ..big_message(1000)
+            };
+            agent.deliver_mail(test_meta(), Arc::new(small))
+        }))
+        .await
+        .into_iter()
+        .for_each(|res| res.unwrap());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        for i in 1..=5 {
+            assert_eq!(canisters.deliveries(canister(i)).len(), 1);
+        }
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 0);
+
+        let err = agent
+            .deliver_mail(test_meta(), Arc::new(message_for(canister(1))))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Temporary(v) if v.contains("could not be looked up")),
+            "{err:?}"
+        );
+        assert_eq!(start.elapsed(), CAPABILITY_LOOKUP_TIMEOUT);
+        assert_eq!(Canisters::count(&canisters.capability_lookups), 1);
+    }
+
+    /// Custom domains that are known for one lookup only, their second one: as one
+    /// that was added while its recipient waited for a lookup slot, and was removed
+    /// again while the recipient was resolved
+    #[derive(Debug)]
+    struct FlappingDomains(Mutex<HashMap<FQDN, (Principal, usize)>>);
+
+    impl LooksUpCustomDomain for FlappingDomains {
+        fn lookup_custom_domain(&self, hostname: &fqdn::Fqdn) -> Option<Principal> {
+            self.0
+                .lock()
+                .unwrap()
+                .get_mut(hostname)
+                .and_then(|(canister_id, lookups)| {
+                    *lookups += 1;
+                    (*lookups == 2).then_some(*canister_id)
+                })
+        }
+    }
+
+    /// A recipient whose destination changed while it was resolved (its custom
+    /// domain was removed meanwhile) gets a temporary error: one accepted has the
+    /// destination that it was validated for. So recipients whose custom domains
+    /// came and went can't share a transaction without one.
+    #[tokio::test]
+    async fn test_recipient_routed_elsewhere_during_its_lookup_gets_a_temporary_error() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(FlappingDomains(Mutex::new(HashMap::from_iter([
+            (fqdn!("one.example"), (canister(7), 0)),
+            (fqdn!("two.example"), (canister(8), 0)),
+        ]))));
+        let cfg = Arc::new(agent_session_config(canisters_agent_with(
+            &canisters, domains,
+        )));
+
+        let (mut mta, session) = connect(&cfg, "1.1.1.1").await;
+        assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+        for rcpt in ["a@one.example", "b@two.example"] {
+            let reply = mta.cmd(&format!("RCPT TO:<{rcpt}>")).await;
+            assert!(reply.starts_with("451 4.4.3"), "{reply}");
+            assert!(reply.contains("destination changed"), "{reply}");
+        }
+        assert_eq!(Canisters::count(&canisters.validations), 2);
+        mta.cmd("QUIT").await;
+        session.await.unwrap();
+    }
+
+    /// The same for one whose custom domain moves to another canister while it's
+    /// validated: it's accepted where it goes then
+    #[tokio::test(start_paused = true)]
+    async fn test_recipient_moved_during_its_validation_gets_a_temporary_error() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(MovingDomains::default());
+        domains.set(CUSTOM_DOMAIN, canister(7));
+        canisters.slow_validations.lock().unwrap().push(canister(7));
+        let agent = canisters_agent_with(&canisters, domains.clone());
+        let (from, rcpt) = (
+            email!("jane@doe.com"),
+            email!(&format!("a@{CUSTOM_DOMAIN}")),
+        );
+        let (res, ()) = tokio::join!(agent.resolve_recipient(&from, &rcpt), async {
+            tokio::time::sleep(SLOW_VALIDATION / 2).await;
+            domains.set(CUSTOM_DOMAIN, canister(8));
+        });
+        assert!(
+            matches!(&res, Err(RecipientResolveError::Temporary(v)) if v.contains("destination changed")),
+            "{res:?}"
+        );
+
+        assert_eq!(
+            agent.resolve_recipient(&from, &rcpt).await.unwrap(),
+            RecipientPolicy::AcceptFor(canister(8).to_text())
+        );
+    }
+
+    /// Nor is one refused for good whose canister refused it, or whose canister's
+    /// failure is cached, while its custom domain moved to another canister: it gets
+    /// a temporary error, and the canister that it goes to then decides. One whose
+    /// domain stays is refused.
+    #[tokio::test(start_paused = true)]
+    async fn test_recipient_moved_during_its_validation_is_not_refused() {
+        let (from, rcpt) = (
+            email!("jane@doe.com"),
+            email!(&format!("a@{CUSTOM_DOMAIN}")),
+        );
+
+        for (behaviour, cached) in [
+            (Behaviour::RefuseValidation(550), false),
+            (Behaviour::RefuseValidation(554), false),
+            (Behaviour::NoSmtp, false),
+            // Its failure is cached, the domain moves while its SMTP canister is
+            // looked up
+            (Behaviour::SlowLookup(SLOW_LOOKUP), true),
+        ] {
+            for moves in [false, true] {
+                let canisters = Arc::new(Canisters::default());
+                let domains = Arc::new(MovingDomains::default());
+                domains.set(CUSTOM_DOMAIN, canister(7));
+                canisters.set(canister(7), behaviour);
+                canisters.slow_validations.lock().unwrap().push(canister(7));
+                let agent = canisters_agent_with(&canisters, domains.clone());
+                if cached {
+                    agent
+                        .failed_validations
+                        .insert(canister(7), FailedValidation::Unsupported);
+                }
+
+                let (res, ()) = tokio::join!(agent.resolve_recipient(&from, &rcpt), async {
+                    if moves {
+                        tokio::time::sleep(SLOW_VALIDATION / 2).await;
+                        domains.set(CUSTOM_DOMAIN, canister(8));
+                    }
+                });
+
+                if !moves {
+                    assert!(
+                        matches!(
+                            &res,
+                            Err(RecipientResolveError::UnknownRecipient
+                                | RecipientResolveError::Permanent(_))
+                        ),
+                        "{behaviour:?}: {res:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    matches!(&res, Err(RecipientResolveError::Temporary(v)) if v.contains("destination changed")),
+                    "{behaviour:?}: {res:?}"
+                );
+                assert_eq!(
+                    agent.resolve_recipient(&from, &rcpt).await.unwrap(),
+                    RecipientPolicy::AcceptFor(canister(8).to_text())
+                );
+            }
+        }
+    }
+
+    /// The same for one whose canister's SMTP canister changes while it's validated
+    /// (the cached one expires, another lookup finds a new one): it gets a temporary
+    /// error, and the new one decides. What the old one answered stands if it's
+    /// still cached, or if nothing is (it expired, and wasn't looked up since).
+    #[tokio::test(start_paused = true)]
+    async fn test_recipient_whose_smtp_canister_changed_during_its_validation_is_not_refused() {
+        let (from, rcpt) = (
+            email!("jane@doe.com"),
+            email!(&format!("a@{}.icp0.io", canister(7))),
+        );
+        let (old, new) = (canister(9), canister(10));
+
+        for behaviour in [
+            Behaviour::Accept,
+            Behaviour::RefuseValidation(550),
+            Behaviour::RefuseValidation(554),
+            Behaviour::NoSmtp,
+        ] {
+            // Whether the cached SMTP canister expires, and whether a new one is
+            // looked up then
+            for (expires, changes) in [(false, false), (true, false), (true, true)] {
+                let canisters = Arc::new(Canisters::default());
+                canisters.delegate(canister(7), Some(old));
+                canisters.set(old, behaviour);
+                canisters.slow_validations.lock().unwrap().push(old);
+                let agent = canisters_agent(&canisters);
+
+                let (res, ()) = tokio::join!(agent.resolve_recipient(&from, &rcpt), async {
+                    tokio::time::sleep(SLOW_VALIDATION / 2).await;
+                    if expires {
+                        agent.smtp_canister_id_cache.invalidate(&canister(7));
+                    }
+                    if changes {
+                        canisters.delegate(canister(7), Some(new));
+                        assert_eq!(agent.resolve_smtp_canister_id(canister(7)).await.0, new);
+                    }
+                });
+
+                if !changes {
+                    match behaviour {
+                        Behaviour::Accept => assert_eq!(
+                            res.unwrap(),
+                            RecipientPolicy::AcceptFor(old.to_text()),
+                            "{behaviour:?}, expires: {expires}"
+                        ),
+                        _ => assert!(
+                            matches!(
+                                &res,
+                                Err(RecipientResolveError::UnknownRecipient
+                                    | RecipientResolveError::Permanent(_))
+                            ),
+                            "{behaviour:?}, expires: {expires}: {res:?}"
+                        ),
+                    }
+                    continue;
+                }
+                assert!(
+                    matches!(&res, Err(RecipientResolveError::Temporary(v)) if v.contains("destination changed")),
+                    "{behaviour:?}: {res:?}"
+                );
+                assert_eq!(
+                    agent.resolve_recipient(&from, &rcpt).await.unwrap(),
+                    RecipientPolicy::AcceptFor(new.to_text())
+                );
+            }
+        }
+    }
+
+    /// Recipients accepted for one canister one of which has no destination when
+    /// the message is delivered (its custom domain was removed meanwhile) get it
+    /// delivered to none of them, with a temporary error: the sender's next attempt
+    /// refuses that one at RCPT TO, and the others get it then. A caller of the
+    /// agent without a session still gets a permanent error for it.
+    #[tokio::test]
+    async fn test_recipients_whose_domain_is_gone_after_rcpt_to_get_a_temporary_error() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(MovingDomains::default());
+        domains.set(CUSTOM_DOMAIN, canister(7));
+        let cfg = Arc::new(agent_session_config(canisters_agent_with(
+            &canisters,
+            domains.clone(),
+        )));
+        let (a, b) = (
+            format!("a@{CUSTOM_DOMAIN}"),
+            format!("b@{}.icp0.io", canister(7)),
+        );
+
+        let (mut mta, session) = connect(&cfg, "1.1.1.1").await;
+        assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+        for rcpt in [&a, &b] {
+            let reply = mta.cmd(&format!("RCPT TO:<{rcpt}>")).await;
+            assert!(reply.starts_with("250"), "{reply}");
+        }
+
+        // The custom domain is removed before the message is sent
+        domains.remove(CUSTOM_DOMAIN);
+        assert!(mta.cmd("DATA").await.starts_with("354"));
+        let reply = mta.cmd(&format!("{BODY}\r\n.")).await;
+        assert!(reply.starts_with("450 4.5.0"), "{reply}");
+        assert!(reply.contains("destination changed"), "{reply}");
+        mta.cmd("QUIT").await;
+        session.await.unwrap();
+        assert!(canisters.deliveries(canister(7)).is_empty());
+
+        // The next attempt
+        let (replies, data) = send(&cfg, "1.1.1.1", &[a.clone(), b], BODY).await;
+        assert!(replies[0].starts_with("550 5.1.1"), "{replies:?}");
+        assert!(replies[1].starts_with("250"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(canister(7)).len(), 1);
+
+        // Without a session
+        let message = EmailMessage {
+            rcpt_to: vec![email!(&a)],
+            ..big_message(1000)
+        };
+        let err = canisters_agent_with(&canisters, domains)
+            .deliver_mail(test_meta(), Arc::new(message))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeliveryError::Permanent(v) if v == "Unknown domain"),
+            "{err:?}"
+        );
+    }
+
+    /// Recipients accepted for one canister that go to several when the message is
+    /// delivered (a custom domain moved to another canister meanwhile) get it
+    /// delivered to none of them, so that one canister's outcome can't be
+    /// another's. The sender's next attempt splits them up as they go then.
+    #[tokio::test]
+    async fn test_recipients_routed_elsewhere_after_rcpt_to_get_nothing() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(MovingDomains::default());
+        domains.set(CUSTOM_DOMAIN, canister(7));
+        let cfg = Arc::new(agent_session_config(canisters_agent_with(
+            &canisters,
+            domains.clone(),
+        )));
+        let (a, b) = (
+            format!("a@{CUSTOM_DOMAIN}"),
+            format!("b@{}.icp0.io", canister(7)),
+        );
+
+        let (mut mta, session) = connect(&cfg, "1.1.1.1").await;
+        assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+        for rcpt in [&a, &b] {
+            let reply = mta.cmd(&format!("RCPT TO:<{rcpt}>")).await;
+            assert!(reply.starts_with("250"), "{reply}");
+        }
+
+        // The custom domain moves to another canister before the message is sent
+        domains.set(CUSTOM_DOMAIN, canister(8));
+        assert!(mta.cmd("DATA").await.starts_with("354"));
+        let reply = mta.cmd(&format!("{BODY}\r\n.")).await;
+        assert!(reply.starts_with("450 4.5.0"), "{reply}");
+        assert!(reply.contains("destination changed"), "{reply}");
+        mta.cmd("QUIT").await;
+        session.await.unwrap();
+        assert!(canisters.deliveries(canister(7)).is_empty());
+        assert!(canisters.deliveries(canister(8)).is_empty());
+
+        // The next attempt
+        let (replies, data) = send(&cfg, "1.1.1.1", &[a, b], BODY).await;
+        assert!(replies[0].starts_with("250"), "{replies:?}");
+        assert!(replies[1].starts_with("452 4.5.3"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(canister(8)).len(), 1);
+        assert!(canisters.deliveries(canister(7)).is_empty());
+
+        // A caller of the agent without a session may still send a message to
+        // several canisters
+        let message = EmailMessage {
+            rcpt_to: vec![
+                email!(&format!("a@{}.icp0.io", canister(7))),
+                email!(&format!("a@{}.icp0.io", canister(9))),
+            ],
+            ..big_message(1000)
+        };
+        let agent = canisters_agent(&canisters);
+        agent
+            .deliver_mail(test_meta(), Arc::new(message))
+            .await
+            .unwrap();
+        assert_eq!(canisters.deliveries(canister(7)).len(), 1);
+        assert_eq!(canisters.deliveries(canister(9)).len(), 1);
+    }
+
+    /// The same when all of them move to another canister together (their custom
+    /// domain did): they still go to one, but not to the one that validated them.
+    /// The sender's next attempt has them validated by the new one.
+    #[tokio::test]
+    async fn test_recipients_moved_together_after_rcpt_to_get_nothing() {
+        let canisters = Arc::new(Canisters::default());
+        let domains = Arc::new(MovingDomains::default());
+        domains.set(CUSTOM_DOMAIN, canister(7));
+        let cfg = Arc::new(agent_session_config(canisters_agent_with(
+            &canisters,
+            domains.clone(),
+        )));
+        let rcpts = [format!("a@{CUSTOM_DOMAIN}"), format!("b@{CUSTOM_DOMAIN}")];
+
+        let (mut mta, session) = connect(&cfg, "1.1.1.1").await;
+        assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+        for rcpt in &rcpts {
+            let reply = mta.cmd(&format!("RCPT TO:<{rcpt}>")).await;
+            assert!(reply.starts_with("250"), "{reply}");
+        }
+        assert_eq!(Canisters::count(&canisters.validations), 2);
+
+        // The custom domain moves to another canister before the message is sent
+        domains.set(CUSTOM_DOMAIN, canister(8));
+        assert!(mta.cmd("DATA").await.starts_with("354"));
+        let reply = mta.cmd(&format!("{BODY}\r\n.")).await;
+        assert!(reply.starts_with("450 4.5.0"), "{reply}");
+        assert!(reply.contains("destination changed"), "{reply}");
+        mta.cmd("QUIT").await;
+        session.await.unwrap();
+        assert!(canisters.deliveries(canister(7)).is_empty());
+        assert!(canisters.deliveries(canister(8)).is_empty());
+
+        // The next attempt
+        let (replies, data) = send(&cfg, "1.1.1.1", &rcpts, BODY).await;
+        assert!(replies.iter().all(|x| x.starts_with("250")), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(Canisters::count(&canisters.validations), 4);
+        assert_eq!(canisters.deliveries(canister(8)).len(), 1);
+        assert!(canisters.deliveries(canister(7)).is_empty());
+    }
+
+    /// Recipients accepted for the SMTP canister that their canister delegates to
+    /// get nothing if it delegates to another one when the message is delivered (or
+    /// to none, e.g. the lookup failed): its SMTP canister id expired from the cache
+    /// and was looked up again. The sender's next attempt has them validated and
+    /// delivered by the new one.
+    #[tokio::test]
+    async fn test_recipients_whose_smtp_canister_changed_after_rcpt_to_get_nothing() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = Arc::new(canisters_agent(&canisters));
+        let cfg = Arc::new(agent_session_config_arc(agent.clone()));
+        let old = canister(11);
+
+        for (app, new) in [(canister(1), Some(canister(12))), (canister(2), None)] {
+            canisters.delegate(app, Some(old));
+            let rcpts = [format!("a@{app}.icp0.io"), format!("b@{app}.icp0.io")];
+
+            let (mut mta, session) = connect(&cfg, "1.1.1.1").await;
+            assert!(mta.cmd("MAIL FROM:<jane@doe.com>").await.starts_with("250"));
+            for rcpt in &rcpts {
+                let reply = mta.cmd(&format!("RCPT TO:<{rcpt}>")).await;
+                assert!(reply.starts_with("250"), "{reply}");
+            }
+
+            // Its SMTP canister changes, and the cached one expires before the
+            // message is sent
+            canisters.delegate(app, new);
+            agent.smtp_canister_id_cache.invalidate(&app);
+            assert!(mta.cmd("DATA").await.starts_with("354"));
+            let reply = mta.cmd(&format!("{BODY}\r\n.")).await;
+            assert!(reply.starts_with("450 4.5.0"), "{reply}");
+            assert!(reply.contains("destination changed"), "{reply}");
+            mta.cmd("QUIT").await;
+            session.await.unwrap();
+            let new = new.unwrap_or(app);
+            assert!(canisters.deliveries(old).is_empty());
+            assert!(canisters.deliveries(new).is_empty());
+
+            // The next attempt
+            let validations = Canisters::count(&canisters.validations);
+            let (replies, data) = send(&cfg, "1.1.1.1", &rcpts, BODY).await;
+            assert!(replies.iter().all(|x| x.starts_with("250")), "{replies:?}");
+            assert!(data.unwrap().starts_with("250"));
+            assert_eq!(Canisters::count(&canisters.validations), validations + 2);
+            assert_eq!(canisters.deliveries(new).len(), 1);
+            assert!(canisters.deliveries(old).is_empty());
+        }
+    }
+
+    /// Recipients of canisters that delegate to one SMTP canister share a
+    /// transaction: they're delivered to it in one call, of which a canister that
+    /// deduplicates messages by their `Message-ID` would otherwise drop the second.
+    /// Those of another SMTP canister are deferred, once their own is known (cached)
+    /// without a lookup.
+    #[tokio::test]
+    async fn test_canisters_sharing_an_smtp_canister_share_a_transaction() {
+        let canisters = Arc::new(Canisters::default());
+        let (one, two, other, smtp) = (canister(1), canister(2), canister(3), canister(11));
+        canisters.delegate(one, Some(smtp));
+        canisters.delegate(two, Some(smtp));
+        let cfg = Arc::new(agent_session_config(canisters_agent(&canisters)));
+        let (a, b, c) = (
+            format!("a@{one}.icp0.io"),
+            format!("b@{two}.icp0.io"),
+            format!("c@{other}.icp0.io"),
+        );
+
+        let (replies, data) = send(&cfg, "1.1.1.1", &[a.clone(), b.clone(), c.clone()], BODY).await;
+        assert!(replies[0].starts_with("250"), "{replies:?}");
+        assert!(replies[1].starts_with("250"), "{replies:?}");
+        assert!(replies[2].starts_with("452 4.5.3"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(smtp).len(), 1);
+        assert_eq!(canisters.stored(smtp), 1);
+        assert_eq!(Canisters::count(&canisters.validations), 3);
+
+        let (replies, data) = send(&cfg, "1.1.1.1", &[c, b, a], BODY).await;
+        assert!(replies[0].starts_with("250"), "{replies:?}");
+        assert!(replies[1].starts_with("452 4.5.3"), "{replies:?}");
+        assert!(replies[2].starts_with("452 4.5.3"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(other).len(), 1);
+        assert_eq!(Canisters::count(&canisters.validations), 4);
+    }
+
+    /// Has the agent resolve every recipient, and expands `list@...` with `extra`
+    /// afterwards, an address whose SMTP canister isn't cached then: a resolver
+    /// that names no destination for an address of an expansion
+    #[derive(Debug)]
+    struct ExpandingResolver {
+        agent: Arc<IcSmtpDeliveryAgent>,
+        extra: EmailAddress,
+    }
+
+    #[async_trait]
+    impl ResolvesRecipient for ExpandingResolver {
+        async fn resolve_recipient(
+            &self,
+            from: &EmailAddress,
+            rcpt: &EmailAddress,
+        ) -> Result<RecipientPolicy, RecipientResolveError> {
+            let res = self.agent.resolve_recipient(from, rcpt).await?;
+            Ok(if rcpt.local() == "list" {
+                RecipientPolicy::Expand(vec![self.extra.clone()])
+            } else {
+                res
+            })
+        }
+
+        fn recipient_destination(&self, rcpt: &EmailAddress) -> Option<String> {
+            self.agent.recipient_destination(rcpt)
+        }
+    }
+
+    /// An address of an expansion whose destination isn't known at RCPT TO is
+    /// taken to go to the transaction's. If it goes to another SMTP canister, the
+    /// message is delivered to none, with a temporary error. The sender's next
+    /// attempt has the expansion refused, as its destinations are known then.
+    #[tokio::test]
+    async fn test_expansion_to_another_smtp_canister_is_delivered_to_none() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = Arc::new(canisters_agent(&canisters));
+        let (one, two) = (canister(1), canister(2));
+        let mut cfg = agent_session_config_arc(agent.clone());
+        cfg.recipient_resolver = Arc::new(ExpandingResolver {
+            agent,
+            extra: email!(&format!("b@{two}.icp0.io")),
+        });
+        let cfg = Arc::new(cfg);
+        let rcpts = [format!("a@{one}.icp0.io"), format!("list@{one}.icp0.io")];
+
+        let (replies, data) = send(&cfg, "1.1.1.1", &rcpts, BODY).await;
+        assert!(replies.iter().all(|x| x.starts_with("250")), "{replies:?}");
+        let data = data.unwrap();
+        assert!(data.starts_with("450 4.5.0"), "{data}");
+        assert!(data.contains("destination changed"), "{data}");
+        assert!(canisters.deliveries(one).is_empty());
+        assert!(canisters.deliveries(two).is_empty());
+
+        // The next attempt
+        let (replies, data) = send(&cfg, "1.1.1.1", &rcpts, BODY).await;
+        assert!(replies[0].starts_with("250"), "{replies:?}");
+        assert!(replies[1].starts_with("550 5.5.3"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(one).len(), 1);
+        assert!(canisters.deliveries(two).is_empty());
     }
 }

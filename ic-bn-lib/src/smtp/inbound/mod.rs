@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use anyhow::Context;
 use bytes::Bytes;
 use fqdn::FQDN;
@@ -42,6 +43,7 @@ use crate::{
     },
 };
 use dkim::LookupSlots;
+pub(crate) use dkim::{network_key, prefix_key};
 
 pub(crate) const MAX_REPLY_LEN: usize = 256;
 
@@ -79,6 +81,35 @@ pub(crate) fn default_prefix_lookups(max: usize, max_per_network: usize) -> usiz
 pub(crate) const fn default_slow_lookups(max: usize) -> usize {
     if max > 1 { max - max.div_ceil(4) } else { max }
 }
+
+/// How much of something (sessions, recipient lookups in flight) the clients
+/// of a network may have by default, out of `max`: an eighth, or as much as a
+/// client if that's more
+pub(crate) fn network_share(max: usize, max_per_client: usize) -> usize {
+    (max / 8).max(max_per_client)
+}
+
+/// How much of something (sessions, recipient lookups in flight) the clients
+/// of an IPv6 /32 may have by default, out of `max`: a quarter, or as much as a
+/// network if that's more
+pub(crate) fn prefix_share(max: usize, max_per_network: usize) -> usize {
+    (max / 4).max(max_per_network)
+}
+
+/// How many sessions may be open at once by default: by all clients, see
+/// `SessionConfig::max_sessions`, and by each client
+pub const DEFAULT_MAX_SESSIONS: usize = 500;
+pub const DEFAULT_MAX_CLIENT_SESSIONS: usize = 20;
+
+/// How long resolving a recipient may take by default, see
+/// `SessionConfig::recipient_lookup_timeout`. Leaves room for the lookup of the
+/// destination's SMTP canister (5s at most) and the queries to it.
+pub const DEFAULT_RECIPIENT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many recipient lookups may be in flight at once by default: by all
+/// sessions, see `SessionConfig::set_recipient_lookup_limits()`, and by each client
+pub const DEFAULT_MAX_RECIPIENT_LOOKUPS: usize = 64;
+pub const DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS: usize = 4;
 
 /// Error that leads to session termination.
 /// The only "expected" error is `Quit` that is caused by the client QUIT
@@ -168,6 +199,30 @@ pub struct SessionConfig {
     /// made of very many tiny header fields.
     pub max_headers: usize,
 
+    /// How many sessions may be open at once: by all clients, by those of each
+    /// IPv6 /32, by those of each network (IPv4 /24 or IPv6 /48) and by each
+    /// client (IPv4 address or IPv6 /64). The server refuses the connections past
+    /// that with a `421` reply, before setting anything up for them. Each should
+    /// be lower than the one before (the one of a /32 at least that of a network),
+    /// so that a client, a network or the holder of a /32 can't take all of them.
+    pub max_sessions: usize,
+    pub max_prefix_sessions: usize,
+    pub max_network_sessions: usize,
+    pub max_client_sessions: usize,
+
+    /// How long resolving a recipient (RCPT TO) may take, waiting for a lookup
+    /// slot included. It is cut short by the session TTL too.
+    pub recipient_lookup_timeout: Duration,
+    /// Limits on how many recipient lookups are in flight at once: by all sessions
+    /// sharing this config (and how many of those slow ones and those of each
+    /// IPv6 /32 may hold), by those of each network (IPv4 /24 or IPv6 /48) and by
+    /// those of each client (IPv4 address or IPv6 /64). The sender picks the
+    /// recipients, and so the lookups that resolving them makes (an HTTP request,
+    /// canister queries) and how long they take.
+    pub(crate) recipient_lookups: Arc<LookupSlots>,
+    pub(crate) recipient_network_lookups: Arc<KeyedPermits<IpAddr>>,
+    pub(crate) recipient_client_lookups: Arc<KeyedPermits<IpAddr>>,
+
     pub verify_ehlo_hostname: bool,
     pub verify_sender_domain: bool,
     pub verify_reverse_ip: bool,
@@ -240,6 +295,12 @@ impl SessionConfig {
         let helo = Bytes::from(format!("250 {hostname} you had me at HELO\r\n"));
         let (ehlo, ehlo_tls) = Self::generate_ehlo(hostname, max_message_size);
         let verify_dkim_concurrency = std::thread::available_parallelism().map_or(4, |x| x.get());
+        let default_network_sessions =
+            network_share(DEFAULT_MAX_SESSIONS, DEFAULT_MAX_CLIENT_SESSIONS);
+        let default_network_recipient_lookups = network_share(
+            DEFAULT_MAX_RECIPIENT_LOOKUPS,
+            DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS,
+        );
 
         Self {
             hostname: hostname.into(),
@@ -257,6 +318,25 @@ impl SessionConfig {
             max_failed_messages: 3,
             max_received_headers: 50,
             max_headers: 1000,
+
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            max_prefix_sessions: prefix_share(DEFAULT_MAX_SESSIONS, default_network_sessions),
+            max_network_sessions: default_network_sessions,
+            max_client_sessions: DEFAULT_MAX_CLIENT_SESSIONS,
+
+            recipient_lookup_timeout: DEFAULT_RECIPIENT_LOOKUP_TIMEOUT,
+            recipient_lookups: Arc::new(
+                LookupSlots::new(DEFAULT_MAX_RECIPIENT_LOOKUPS).with_max_per_prefix(prefix_share(
+                    DEFAULT_MAX_RECIPIENT_LOOKUPS,
+                    default_network_recipient_lookups,
+                )),
+            ),
+            recipient_network_lookups: Arc::new(KeyedPermits::new(
+                default_network_recipient_lookups,
+            )),
+            recipient_client_lookups: Arc::new(KeyedPermits::new(
+                DEFAULT_MAX_CLIENT_RECIPIENT_LOOKUPS,
+            )),
 
             verify_ehlo_hostname: false,
             verify_reverse_ip: false,
@@ -297,6 +377,60 @@ impl SessionConfig {
             #[cfg(test)]
             skip_verification: true,
         }
+    }
+
+    /// The hostname that the server presents itself with
+    pub(crate) fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Sets how many recipient lookups may be in flight at once: by all sessions
+    /// sharing this config, by those of each network (IPv4 /24 or IPv6 /48) and by
+    /// those of each client (IPv4 address or IPv6 /64). Each should be lower than
+    /// the one before, so that a client or a network can't take all of them.
+    ///
+    /// When all of them are taken, the next free one goes to a lookup of the
+    /// network holding the fewest, those of networks with slow lookups last. Slow
+    /// lookups (those that take more than a quarter of `recipient_lookup_timeout`,
+    /// and all of those of a network that had one in the last 12 of them) hold at
+    /// most three quarters of them, the others are kept for quick ones. A lookup
+    /// that gets slow when slow ones hold that many is given up.
+    ///
+    /// The limit of each IPv6 /32 is set to its default, see
+    /// [`Self::set_recipient_prefix_lookups`] for changing it afterwards.
+    ///
+    /// A lookup of the IC delivery agent can have two queries in flight through
+    /// its IC Agent, whose own limit must leave room for them, see
+    /// `IcSmtpDeliveryAgent::new_with_agent()`.
+    pub fn set_recipient_lookup_limits(
+        &mut self,
+        max: usize,
+        max_per_network: usize,
+        max_per_client: usize,
+    ) {
+        self.recipient_lookups =
+            Arc::new(LookupSlots::new(max).with_max_per_prefix(prefix_share(max, max_per_network)));
+        self.recipient_network_lookups = Arc::new(KeyedPermits::new(max_per_network));
+        self.recipient_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
+    }
+
+    /// Sets how many recipient lookups the clients of an IPv6 /32 may have in flight
+    /// at once, across all of their networks (by default a quarter of all of them,
+    /// or as many as a network if that's more). Its holder has tens of thousands of
+    /// /48s, so this keeps it from taking all of them. IPv4 networks aren't grouped
+    /// further. It should be at least the limit of a network and lower than the
+    /// global one.
+    ///
+    /// It's a share of the global slots: the lookups that wait for one hold none
+    /// of it, and when one of the /32's frees up, its networks get their turns the
+    /// same way as for the global ones.
+    pub fn set_recipient_prefix_lookups(&mut self, max_per_prefix: usize) {
+        let slots = &self.recipient_lookups;
+        self.recipient_lookups = Arc::new(
+            LookupSlots::new(slots.slots())
+                .with_max_slow(slots.max_slow())
+                .with_max_per_prefix(max_per_prefix),
+        );
     }
 
     /// Sets how many messages may have their DKIM verification work run at once by
@@ -443,11 +577,17 @@ pub struct SessionData {
     ehlo_hostname: Option<FQDN>,
     mail_from: Option<EmailAddress>,
     rcpt_to: Vec<EmailAddress>,
+    /// The addresses in `rcpt_to`, to tell whether one is there without a scan of
+    /// the envelope, which an expansion can make big. Changed along with it.
+    rcpt_to_set: AHashSet<EmailAddress>,
     message: Vec<u8>,
     /// Message size the sender declared with `MAIL FROM ... SIZE=` command, if any.
     /// Needed so that RCPT TO can refuse the transfer for a recipient that cannot
     /// take a message this large, before any of the body is even sent.
     declared_size: Option<usize>,
+    /// Destination of the recipients of the transaction, if the resolver tells
+    /// them apart: see `ResolvesRecipient::recipient_destination()`
+    destination: Option<String>,
 }
 
 impl Default for SessionData {
@@ -462,8 +602,10 @@ impl Default for SessionData {
             ehlo_hostname: None,
             mail_from: None,
             rcpt_to: vec![],
+            rcpt_to_set: AHashSet::new(),
             message: vec![],
             declared_size: None,
+            destination: None,
         }
     }
 }
@@ -476,6 +618,8 @@ pub struct Session<S: AsyncReadWrite> {
     state: SessionState,
     data: SessionData,
     counters: SessionCounters,
+    /// Errors of the session that aren't the client's, see `report_temporary_error()`
+    temporary_errors: usize,
     cfg: Arc<SessionConfig>,
     tls_info: Option<TlsInfo>,
     labels: [&'static str; 2],
@@ -513,6 +657,7 @@ impl<S: AsyncReadWrite> Session<S> {
             state: SessionState::Greeting,
             data: SessionData::default(),
             counters: SessionCounters::new(),
+            temporary_errors: 0,
             cfg,
             tls_info: None,
             labels: [ip_family, ""],
@@ -548,7 +693,26 @@ impl<S: AsyncReadWrite> Session<S> {
         Ok(())
     }
 
+    /// Reports an error of the client, which counts towards `SessionConfig::max_errors`
     fn set_error(&mut self, error: ProtocolError) {
+        self.counters.errors += 1;
+        self.report_error(error, true);
+    }
+
+    /// Reports an error that isn't the client's, e.g. a temporary failure of a
+    /// lookup, without counting it towards `SessionConfig::max_errors`: a session
+    /// may have any number of them. Each is counted in the metrics, but only the
+    /// first `max_errors` (at least one) of a session are notified, as many as the
+    /// client's errors that end one: so a session can't queue up any number of
+    /// notifications.
+    fn report_temporary_error(&mut self, error: ProtocolError) {
+        self.temporary_errors += 1;
+        let notify = self.temporary_errors <= self.cfg.max_errors.max(1);
+        self.report_error(error, notify);
+    }
+
+    /// Reports an error in the metrics, and to the notifications handler if `notify`
+    fn report_error(&mut self, error: ProtocolError, notify: bool) {
         let error_lbl: &'static str = (&error).into();
         self.metrics
             .protocol_errors
@@ -556,9 +720,8 @@ impl<S: AsyncReadWrite> Session<S> {
             .inc();
 
         self.data.last_error = Some(error.clone());
-        self.counters.errors += 1;
 
-        if let Some(v) = self.cfg.notifications_handler.clone() {
+        if notify && let Some(v) = self.cfg.notifications_handler.clone() {
             let meta = self.meta();
             tokio::spawn(async move { v.notify_protocol_error(meta, error).await });
         }
@@ -600,6 +763,7 @@ impl<S: AsyncReadWrite> Session<S> {
             ehlo_hostname: self.data.ehlo_hostname.clone(),
             mail_from: self.data.mail_from.clone(),
             rcpt_to: self.data.rcpt_to.clone(),
+            destination: self.data.destination.clone(),
         }
     }
 }

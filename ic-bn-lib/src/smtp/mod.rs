@@ -39,6 +39,11 @@ pub mod server;
 pub enum RecipientPolicy {
     #[strum(to_string = "Accept")]
     Accept,
+    /// Accepted for the given destination, see
+    /// `ResolvesRecipient::recipient_destination()`: the one that the lookup
+    /// found and that accepted the recipient, which its mail is delivered to then
+    #[strum(to_string = "AcceptFor({0})")]
+    AcceptFor(String),
     #[strum(to_string = "Rewrite({0})")]
     Rewrite(EmailAddress),
     #[strum(to_string = "Expand({0:?})")]
@@ -142,7 +147,50 @@ pub trait ResolvesRecipient: Send + Sync + Debug {
 
     /// Largest message this particular recipient can accept, if known.
     /// Lets the server answer `552` during RCPT TO - when the sender declared a size.
+    ///
+    /// The server asks `recipient_max_message_size_for()`, which asks this one
+    /// unless it's overridden.
     async fn recipient_max_message_size(&self, _rcpt: &EmailAddress) -> Option<usize> {
+        None
+    }
+
+    /// Largest message this particular recipient can accept at `destination`, the
+    /// one that the lookup accepted it for (`RecipientPolicy::AcceptFor`), if it
+    /// named one: the message goes there or nowhere, so the limit must be that
+    /// destination's. By default it's `recipient_max_message_size()`'s.
+    ///
+    /// It's asked right after `resolve_recipient()` accepted the recipient, if the
+    /// sender declared the message's size, and within the same deadline and lookup
+    /// slots.
+    async fn recipient_max_message_size_for(
+        &self,
+        rcpt: &EmailAddress,
+        _destination: Option<&str>,
+    ) -> Option<usize> {
+        self.recipient_max_message_size(rcpt).await
+    }
+
+    /// The destination that the recipient's mail is delivered to, if the resolver
+    /// tells them apart (`None` otherwise).
+    ///
+    /// A mail transaction carries the recipients of a single destination: those
+    /// of another one are deferred with `452 4.5.3`, and the sending MTA sends
+    /// them in a transaction of their own. So the reply to a message only depends
+    /// on what its own destination did with it.
+    ///
+    /// It's asked before `resolve_recipient()` and must be cheap: no lookups over
+    /// the network, a recipient that it defers costs nothing. It names where mail for
+    /// the address ends up (for an alias, where its target's does), or `None` if
+    /// that isn't known without the lookup: the recipient is checked after it then.
+    /// It's asked again for the addresses that go into the envelope (those of a
+    /// `RecipientPolicy::Rewrite` or `Expand`): their destination is the
+    /// recipient's, and a recipient whose addresses have several (the sender can't
+    /// split those up) is refused. Those it names none for are taken to have the
+    /// others': the delivery agent sends the message to the transaction's
+    /// destination or to none (see `SessionMeta::destination`). A lookup that finds
+    /// the destination itself names it with `RecipientPolicy::AcceptFor`, which
+    /// then is the recipient's.
+    fn recipient_destination(&self, _rcpt: &EmailAddress) -> Option<String> {
         None
     }
 }
@@ -213,6 +261,12 @@ pub struct SessionMeta {
     pub ehlo_hostname: Option<FQDN>,
     pub mail_from: Option<EmailAddress>,
     pub rcpt_to: Vec<EmailAddress>,
+    /// The destination of the recipients of the transaction, if the recipient
+    /// resolver tells them apart (see `ResolvesRecipient::recipient_destination()`):
+    /// a transaction carries the recipients of one destination, the one they were
+    /// accepted for. The message must then be delivered to that destination only,
+    /// or not at all.
+    pub destination: Option<String>,
 }
 
 #[derive(Clone)]
@@ -225,6 +279,7 @@ pub struct Metrics {
     protocol_errors: IntCounterVec,
     sessions_open: IntGaugeVec,
     sessions_processed: IntCounterVec,
+    sessions_refused: IntCounterVec,
     session_duration: HistogramVec,
     message_size: HistogramVec,
 }
@@ -309,6 +364,14 @@ impl Metrics {
             )
             .unwrap(),
 
+            sessions_refused: register_int_counter_vec_with_registry!(
+                "smtp_sessions_refused",
+                "Number of SMTP connections refused because too many sessions were open",
+                &[LABELS[0], "limit"],
+                registry
+            )
+            .unwrap(),
+
             session_duration: register_histogram_vec_with_registry!(
                 "smtp_session_duration",
                 "Time in seconds that the session was open",
@@ -353,7 +416,7 @@ impl DeliversMail for DummyDeliveryAgent {
 
 /// Limits how much of something shared each key (a destination canister, an
 /// SMTP client) can have in flight: uploads, bytes of single-shot requests,
-/// DKIM lookups.
+/// DKIM & recipient lookups, sessions.
 ///
 /// A semaphore lives as long as somebody holds or waits for one of its permits
 /// (they keep a strong reference), the map only keeps weak ones. So a key
@@ -399,6 +462,11 @@ impl<K: Copy + Eq + Hash> KeyedPermits<K> {
 
     async fn acquire_many(&self, key: K, n: u32) -> Option<OwnedSemaphorePermit> {
         self.semaphore(key).acquire_many_owned(n).await.ok()
+    }
+
+    /// Takes a permit of the key if one is free right away
+    fn try_acquire(&self, key: K) -> Option<OwnedSemaphorePermit> {
+        self.semaphore(key).try_acquire_owned().ok()
     }
 }
 
@@ -448,6 +516,10 @@ mod test {
     #[test]
     fn test_recipient_policy_display() {
         assert_eq!(RecipientPolicy::Accept.to_string(), "Accept");
+        assert_eq!(
+            RecipientPolicy::AcceptFor("one".into()).to_string(),
+            "AcceptFor(one)"
+        );
         assert_eq!(
             RecipientPolicy::Rewrite(email!("foo@bar.com")).to_string(),
             "Rewrite(foo@bar.com)"
@@ -766,6 +838,9 @@ mod test {
         m.sessions_processed
             .with_label_values(&["v6", "", "quit"])
             .inc();
+        m.sessions_refused
+            .with_label_values(&["v4", "client"])
+            .inc();
         m.session_duration
             .with_label_values(&["v4", ""])
             .observe(1.0);
@@ -787,6 +862,7 @@ mod test {
                 "smtp_session_duration",
                 "smtp_sessions_open",
                 "smtp_sessions_processed",
+                "smtp_sessions_refused",
             ]
         );
 
@@ -933,6 +1009,7 @@ mod test {
             ehlo_hostname: None,
             mail_from: None,
             rcpt_to: vec![],
+            destination: None,
         };
 
         assert!(

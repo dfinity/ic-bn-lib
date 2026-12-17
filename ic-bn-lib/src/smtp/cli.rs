@@ -2,6 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::anyhow;
 use clap::Args;
+use fqdn::FQDN;
 use url::Url;
 
 use crate::{
@@ -10,7 +11,8 @@ use crate::{
         ic::upload::IcSmtpUploadConfig,
         inbound::{
             MAX_DKIM_SIGNATURE_SIZE, MAX_VERIFIED_DKIM_SIGNATURES, SessionConfig,
-            default_network_lookups, default_prefix_lookups, default_slow_lookups,
+            default_network_lookups, default_prefix_lookups, default_slow_lookups, network_share,
+            prefix_share,
         },
     },
 };
@@ -32,6 +34,17 @@ pub struct SmtpServerCli {
     /// Used when resolving SMTP canisters mapping.
     #[clap(env, long, default_value = "icp0.io")]
     pub smtp_server_ic_base_domain: String,
+
+    /// Domains that mail is accepted for when it's addressed to a canister id
+    /// right below them, e.g. `<canister id>.icp0.io`. The base domain is always
+    /// one of them. Mail for other domains is accepted for known custom domains only.
+    #[clap(
+        env,
+        long,
+        value_delimiter = ',',
+        default_value = "icp0.io,ic0.app,raw.icp0.io,raw.ic0.app"
+    )]
+    pub smtp_server_ic_recipient_domains: Vec<FQDN>,
 
     /// How long to wait before sending greeting banner.
     /// This helps identify spammy clients that don't follow the protocol -
@@ -73,6 +86,76 @@ pub struct SmtpServerCli {
     /// reply writes (how long to wait for a slow-reading client), STARTTLS handshake and shutdown
     #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
     pub smtp_server_timeout: Duration,
+
+    /// How many SMTP sessions may be open at once. Connections past that are
+    /// refused with a `421` reply, before anything is set up for them.
+    #[clap(env, long, default_value = "500")]
+    pub smtp_server_max_sessions: usize,
+
+    /// How many SMTP sessions the clients of one IPv6 /32 may have open at once,
+    /// across all of their networks. A sender can have hundreds of the /48s of one,
+    /// this keeps it from taking all of the sessions. IPv4 networks aren't grouped
+    /// further. At least the per-network limit and lower than the global one. By
+    /// default a quarter of the global one, or the per-network one if that's more.
+    #[clap(env, long)]
+    pub smtp_server_max_prefix_sessions: Option<usize>,
+
+    /// How many SMTP sessions the clients of one network (an IPv4 /24 or an IPv6 /48)
+    /// may have open at once. A sender with many addresses often has a whole network,
+    /// this keeps it from taking all of the sessions. At least the per-client limit
+    /// and lower than the global one. By default an eighth of the global one, or the
+    /// per-client one if that's more.
+    #[clap(env, long)]
+    pub smtp_server_max_network_sessions: Option<usize>,
+
+    /// How many SMTP sessions a single client (an IPv4 address or an IPv6 /64) may
+    /// have open at once. Must be lower than the global one, so that a client can't
+    /// take all of them.
+    #[clap(env, long, default_value = "20")]
+    pub smtp_server_max_client_sessions: usize,
+
+    /// How long resolving a recipient (`RCPT TO`) may take, waiting for a lookup
+    /// slot (see below) included: at most the session TTL left. Past it the recipient
+    /// gets a temporary error. Should leave room for the lookup of the canister's
+    /// SMTP canister (5s at most) and the queries to it, and a quarter of it for
+    /// the queries alone (the capability query takes 2s at most), see below.
+    #[clap(env, long, default_value = "10s", value_parser = parse_duration)]
+    pub smtp_server_recipient_lookup_timeout: Duration,
+
+    /// How many recipient lookups (`RCPT TO`: an HTTP request, canister queries) may
+    /// be in flight at once, across all SMTP sessions. The sender picks the recipients:
+    /// this keeps their lookups from taking over the outbound capacity. When they're
+    /// all taken, the next free one goes to a lookup of the network (see below) that
+    /// has the fewest. Slow lookups (that take more than a quarter of the timeout
+    /// above, and those of a network that had one in the last 12 timeouts) hold at
+    /// most three quarters of them: one that gets slow past that is given up.
+    /// Each can have two canister queries in flight through the IC Agent: if it has
+    /// a concurrency limit of its own, it should be well above twice this plus the
+    /// delivery calls, or the lookups and the deliveries are queued behind each other.
+    #[clap(env, long, default_value = "64")]
+    pub smtp_server_max_recipient_lookups: usize,
+
+    /// How many recipient lookups the SMTP clients of one IPv6 /32 may have in flight
+    /// at once, across all of their sessions and networks. A sender can have hundreds
+    /// of the /48s of one, this keeps it from taking all of the lookups. IPv4 networks
+    /// aren't grouped further. At least the per-network limit and lower than the
+    /// global one. By default a quarter of the global one, or the per-network one if
+    /// that's more.
+    #[clap(env, long)]
+    pub smtp_server_max_prefix_recipient_lookups: Option<usize>,
+
+    /// How many recipient lookups the SMTP clients of one network (an IPv4 /24 or an
+    /// IPv6 /48) may have in flight at once, across all of their sessions. At least
+    /// the per-client limit and lower than the global one. By default an eighth of the
+    /// global one, or the per-client one if that's more.
+    #[clap(env, long)]
+    pub smtp_server_max_network_recipient_lookups: Option<usize>,
+
+    /// How many recipient lookups a single SMTP client (an IPv4 address or an IPv6 /64)
+    /// may have in flight at once, across all of its sessions. Must be lower than
+    /// the global one, so that a client can't take all of them.
+    #[clap(env, long, default_value = "4")]
+    pub smtp_server_max_client_recipient_lookups: usize,
 
     /// For how long to cache Canister SMTP mappings
     #[clap(env, long, default_value = "10m", value_parser = parse_duration)]
@@ -295,6 +378,38 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
             ));
         }
 
+        let [
+            max_sessions,
+            max_prefix_sessions,
+            max_network_sessions,
+            max_client_sessions,
+        ] = limits(
+            "sessions",
+            v.smtp_server_max_sessions,
+            v.smtp_server_max_prefix_sessions,
+            v.smtp_server_max_network_sessions,
+            v.smtp_server_max_client_sessions,
+        )?;
+
+        let [
+            max_rcpt_lookups,
+            max_prefix_rcpt_lookups,
+            max_network_rcpt_lookups,
+            max_client_rcpt_lookups,
+        ] = limits(
+            "recipient_lookups",
+            v.smtp_server_max_recipient_lookups,
+            v.smtp_server_max_prefix_recipient_lookups,
+            v.smtp_server_max_network_recipient_lookups,
+            v.smtp_server_max_client_recipient_lookups,
+        )?;
+
+        if v.smtp_server_recipient_lookup_timeout.is_zero() {
+            return Err(anyhow!(
+                "`smtp_server_recipient_lookup_timeout` must be above zero"
+            ));
+        }
+
         let max_lookups = v.smtp_server_verify_dkim_max_lookups;
         let max_client_lookups = v.smtp_server_verify_dkim_max_client_lookups;
         if max_lookups == 0 || max_client_lookups == 0 {
@@ -387,6 +502,18 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
 
         cfg.timeout = v.smtp_server_timeout;
 
+        cfg.max_sessions = max_sessions;
+        cfg.max_prefix_sessions = max_prefix_sessions;
+        cfg.max_network_sessions = max_network_sessions;
+        cfg.max_client_sessions = max_client_sessions;
+        cfg.recipient_lookup_timeout = v.smtp_server_recipient_lookup_timeout;
+        cfg.set_recipient_lookup_limits(
+            max_rcpt_lookups,
+            max_network_rcpt_lookups,
+            max_client_rcpt_lookups,
+        );
+        cfg.set_recipient_prefix_lookups(max_prefix_rcpt_lookups);
+
         cfg.verify_ehlo_hostname = v.smtp_server_verify_ehlo_hostname;
         cfg.verify_reverse_ip = v.smtp_server_verify_reverse_ip;
         cfg.verify_reverse_ip_strict = v.smtp_server_verify_reverse_ip_strict;
@@ -404,6 +531,55 @@ impl TryFrom<&SmtpServerCli> for SessionConfig {
 
         Ok(cfg)
     }
+}
+
+/// Checks a global, per-IPv6 /32, per-network & per-client limit of something
+/// (`smtp_server_max_{what}` & co): each must be lower than the one before (the
+/// per-/32 one at least the per-network one), so that a client, a network or the
+/// holder of a /32 can't take all of it. The per-/32 one defaults to `prefix_share()`,
+/// the per-network one to `network_share()`.
+fn limits(
+    what: &str,
+    max: usize,
+    max_per_prefix: Option<usize>,
+    max_per_network: Option<usize>,
+    max_per_client: usize,
+) -> Result<[usize; 4], anyhow::Error> {
+    let (global, prefix, network, client) = (
+        format!("smtp_server_max_{what}"),
+        format!("smtp_server_max_prefix_{what}"),
+        format!("smtp_server_max_network_{what}"),
+        format!("smtp_server_max_client_{what}"),
+    );
+
+    if max == 0 || max_per_client == 0 {
+        return Err(anyhow!("`{global}` and `{client}` must be at least 1"));
+    }
+
+    if max_per_client >= max {
+        return Err(anyhow!(
+            "`{client}` ({max_per_client}) must be lower than `{global}` ({max}), so that \
+             a client can't take all of them"
+        ));
+    }
+
+    let max_per_network = max_per_network.unwrap_or_else(|| network_share(max, max_per_client));
+    if max_per_network < max_per_client || max_per_network >= max {
+        return Err(anyhow!(
+            "`{network}` ({max_per_network}) must be at least `{client}` ({max_per_client}) \
+             and lower than `{global}` ({max}), so that a network can't take all of them"
+        ));
+    }
+
+    let max_per_prefix = max_per_prefix.unwrap_or_else(|| prefix_share(max, max_per_network));
+    if max_per_prefix < max_per_network || max_per_prefix >= max {
+        return Err(anyhow!(
+            "`{prefix}` ({max_per_prefix}) must be at least `{network}` ({max_per_network}) \
+             and lower than `{global}` ({max}), so that an IPv6 /32 can't take all of them"
+        ));
+    }
+
+    Ok([max, max_per_prefix, max_per_network, max_per_client])
 }
 
 impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
@@ -467,6 +643,8 @@ impl TryFrom<&SmtpServerCli> for IcSmtpUploadConfig {
 
 #[cfg(test)]
 mod test {
+    use std::str::FromStr;
+
     use clap::{CommandFactory, Parser};
 
     use super::*;
@@ -1341,5 +1519,162 @@ mod test {
 
         token.cancel();
         handle.await.unwrap().unwrap();
+    }
+
+    const HOSTNAME: [&str; 4] = [
+        "--smtp-server-listen",
+        "127.0.0.1:2525",
+        "--smtp-server-hostname",
+        "mx.example.com",
+    ];
+
+    fn session_config(args: &[&str]) -> Result<SessionConfig, anyhow::Error> {
+        let mut v = HOSTNAME.to_vec();
+        v.extend_from_slice(args);
+        SessionConfig::try_from(&parse(&v))
+    }
+
+    #[test]
+    fn test_session_and_recipient_lookup_limits() {
+        let c = parse(&[]);
+        assert_eq!(c.smtp_server_max_sessions, 500);
+        assert_eq!(c.smtp_server_max_prefix_sessions, None);
+        assert_eq!(c.smtp_server_max_network_sessions, None);
+        assert_eq!(c.smtp_server_max_client_sessions, 20);
+        assert_eq!(
+            c.smtp_server_recipient_lookup_timeout,
+            Duration::from_secs(10)
+        );
+        assert_eq!(c.smtp_server_max_recipient_lookups, 64);
+        assert_eq!(c.smtp_server_max_prefix_recipient_lookups, None);
+        assert_eq!(c.smtp_server_max_network_recipient_lookups, None);
+        assert_eq!(c.smtp_server_max_client_recipient_lookups, 4);
+
+        // The defaults are the config's own
+        let cfg = session_config(&[]).unwrap();
+        let default = SessionConfig::new("mx.example.com", 1024);
+        assert_eq!(cfg.max_sessions, default.max_sessions);
+        assert_eq!(cfg.max_prefix_sessions, 125);
+        assert_eq!(cfg.max_prefix_sessions, default.max_prefix_sessions);
+        assert_eq!(cfg.max_network_sessions, 62);
+        assert_eq!(cfg.max_network_sessions, default.max_network_sessions);
+        assert_eq!(cfg.max_client_sessions, default.max_client_sessions);
+        assert_eq!(
+            cfg.recipient_lookup_timeout,
+            default.recipient_lookup_timeout
+        );
+        assert_eq!(cfg.recipient_lookups.available_permits(), 64);
+        assert_eq!(cfg.recipient_lookups.max_slow(), 48);
+        assert_eq!(cfg.recipient_lookups.max_per_prefix(), 16);
+        assert_eq!(
+            default.recipient_lookups.max_per_prefix(),
+            cfg.recipient_lookups.max_per_prefix()
+        );
+        assert_eq!(cfg.recipient_network_lookups.permits, 8);
+        assert_eq!(
+            default.recipient_network_lookups.permits,
+            cfg.recipient_network_lookups.permits
+        );
+        assert_eq!(cfg.recipient_client_lookups.permits, 4);
+        assert_eq!(
+            default.recipient_client_lookups.permits,
+            cfg.recipient_client_lookups.permits
+        );
+
+        let cfg = session_config(&[
+            "--smtp-server-max-sessions",
+            "100",
+            "--smtp-server-max-prefix-sessions",
+            "40",
+            "--smtp-server-max-network-sessions",
+            "30",
+            "--smtp-server-max-client-sessions",
+            "5",
+            "--smtp-server-recipient-lookup-timeout",
+            "3s",
+            "--smtp-server-max-recipient-lookups",
+            "16",
+            "--smtp-server-max-prefix-recipient-lookups",
+            "10",
+            "--smtp-server-max-network-recipient-lookups",
+            "6",
+            "--smtp-server-max-client-recipient-lookups",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(cfg.max_sessions, 100);
+        assert_eq!(cfg.max_prefix_sessions, 40);
+        assert_eq!(cfg.max_network_sessions, 30);
+        assert_eq!(cfg.max_client_sessions, 5);
+        assert_eq!(cfg.recipient_lookup_timeout, Duration::from_secs(3));
+        assert_eq!(cfg.recipient_lookups.available_permits(), 16);
+        assert_eq!(cfg.recipient_lookups.max_slow(), 12);
+        assert_eq!(cfg.recipient_lookups.max_per_prefix(), 10);
+        assert_eq!(cfg.recipient_network_lookups.permits, 6);
+        assert_eq!(cfg.recipient_client_lookups.permits, 2);
+
+        // The network ones default to an eighth of the global ones, at least the
+        // client's, the /32 ones to a quarter, at least the network's
+        let cfg = session_config(&[
+            "--smtp-server-max-sessions",
+            "100",
+            "--smtp-server-max-client-sessions",
+            "20",
+        ])
+        .unwrap();
+        assert_eq!(cfg.max_network_sessions, 20);
+        assert_eq!(cfg.max_prefix_sessions, 25);
+        let cfg = session_config(&["--smtp-server-max-network-sessions", "200"]).unwrap();
+        assert_eq!(cfg.max_prefix_sessions, 200);
+
+        // A client, a network or a /32 can't take all of them, none can be zero
+        for args in [
+            &["--smtp-server-max-sessions", "0"][..],
+            &["--smtp-server-max-client-sessions", "0"],
+            &["--smtp-server-max-client-sessions", "500"],
+            &["--smtp-server-max-network-sessions", "500"],
+            &["--smtp-server-max-network-sessions", "19"],
+            &["--smtp-server-max-prefix-sessions", "500"],
+            &["--smtp-server-max-prefix-sessions", "61"],
+            &["--smtp-server-max-recipient-lookups", "0"],
+            &["--smtp-server-max-client-recipient-lookups", "64"],
+            &["--smtp-server-max-network-recipient-lookups", "64"],
+            &["--smtp-server-max-network-recipient-lookups", "3"],
+            &["--smtp-server-max-prefix-recipient-lookups", "64"],
+            &["--smtp-server-max-prefix-recipient-lookups", "7"],
+            &["--smtp-server-recipient-lookup-timeout", "0s"],
+        ] {
+            let Err(e) = session_config(args) else {
+                panic!("{args:?} must be refused");
+            };
+            let err = e.to_string();
+            let option = args[0].trim_start_matches("--").replace('-', "_");
+            assert!(err.contains(&option), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_recipient_domains() {
+        let c = parse(&[]);
+        assert_eq!(
+            c.smtp_server_ic_recipient_domains,
+            crate::smtp::ic::delivery_agent::DEFAULT_RECIPIENT_DOMAINS
+                .iter()
+                .map(|x| FQDN::from_str(x).unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        let c = parse(&[
+            "--smtp-server-ic-recipient-domains",
+            "foo.example,Bar.example",
+        ]);
+        assert_eq!(
+            c.smtp_server_ic_recipient_domains,
+            vec![
+                FQDN::from_str("foo.example").unwrap(),
+                FQDN::from_str("bar.example").unwrap()
+            ]
+        );
+        assert!(try_parse(&["--smtp-server-ic-recipient-domains", "not a domain"]).is_err());
     }
 }

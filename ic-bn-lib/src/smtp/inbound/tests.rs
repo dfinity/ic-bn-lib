@@ -54,6 +54,7 @@ pub struct TestNotificationsReceiver {
     msg: Mutex<Option<(SessionMeta, Arc<EmailMessage>, Option<MessageError>)>>,
     sess: Mutex<Option<(SessionMeta, Option<SessionError>)>>,
     proto_error: Mutex<Option<(SessionMeta, ProtocolError)>>,
+    proto_errors: AtomicUsize,
 }
 
 #[async_trait]
@@ -69,6 +70,7 @@ impl ReceivesSmtpNotifications for TestNotificationsReceiver {
     }
 
     async fn notify_protocol_error(&self, meta: SessionMeta, error: ProtocolError) {
+        self.proto_errors.fetch_add(1, Ordering::SeqCst);
         *self.proto_error.lock().unwrap() = Some((meta, error));
     }
 
@@ -606,6 +608,114 @@ async fn test_expand() {
     )
 }
 
+/// Expands `list@x` into 1000 addresses, accepts any other recipient
+#[derive(Debug, Default)]
+struct ListResolver(AtomicUsize);
+
+#[async_trait]
+impl ResolvesRecipient for ListResolver {
+    async fn resolve_recipient(
+        &self,
+        _from: &EmailAddress,
+        rcpt: &EmailAddress,
+    ) -> Result<RecipientPolicy, RecipientResolveError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if rcpt.local() != "list" {
+            return Ok(RecipientPolicy::Accept);
+        }
+
+        Ok(RecipientPolicy::Expand(
+            (0..1000).map(|i| email!(&format!("m{i}@x"))).collect(),
+        ))
+    }
+}
+
+/// Keeps the recipients of every message
+#[derive(Debug, Default)]
+struct RecordingDeliveryAgent(Mutex<Vec<Vec<EmailAddress>>>);
+
+#[async_trait]
+impl DeliversMail for RecordingDeliveryAgent {
+    async fn deliver_mail(
+        &self,
+        _meta: SessionMeta,
+        message: Arc<EmailMessage>,
+    ) -> Result<(), DeliveryError> {
+        self.0.lock().unwrap().push(message.rcpt_to.clone());
+        Ok(())
+    }
+}
+
+/// The addresses of an expansion are duplicates for the rest of their transaction
+/// only, past a full envelope too: once the message is queued or RSET, they're
+/// looked up & accepted in the next one as any other recipient
+#[tokio::test]
+async fn test_expanded_recipients_are_duplicates_in_their_transaction_only() {
+    let mut builder = create_basic_stream();
+    builder
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<list@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"RCPT TO:<m5@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"RCPT TO:<new@x>\r\n")
+        .write(b"455 4.5.3 Too many recipients.\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(&queued(15))
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<m5@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(&queued(15))
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<list@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"RSET\r\n")
+        .write(b"250 2.0.0 OK\r\n")
+        .read(b"MAIL FROM:<foo@bar>\r\n")
+        .write(b"250 2.1.0 OK\r\n")
+        .read(b"RCPT TO:<m7@x>\r\n")
+        .write(b"250 2.1.5 OK\r\n")
+        .read(b"DATA\r\n")
+        .write(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(&queued(15));
+    let stream = builder
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let agent = Arc::new(RecordingDeliveryAgent::default());
+    let resolver = Arc::new(ListResolver::default());
+    let mut session = create_session(stream, None);
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.delivery_agent = agent.clone();
+    cfg.recipient_resolver = resolver.clone();
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+
+    let messages = agent.0.lock().unwrap().clone();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].len(), 1001);
+    assert_eq!(messages[0][0], email!("list@x"));
+    assert_eq!(messages[1], vec![email!("m5@x")]);
+    assert_eq!(messages[2], vec![email!("m7@x")]);
+    // The list twice, m5 in the second transaction & m7: no lookup for the
+    // duplicate, nor for the recipient past the full envelope
+    assert_eq!(resolver.0.load(Ordering::SeqCst), 4);
+    assert_eq!(session.counters.errors, 0);
+}
+
 #[tokio::test]
 async fn test_max_recipients() {
     let stream = create_basic_stream()
@@ -631,6 +741,122 @@ async fn test_max_recipients() {
         session.handle(CancellationToken::new()).await.unwrap_err(),
         SessionError::Quit
     ));
+}
+
+/// A sender that pipelines sends all of its recipients before it sees any reply.
+/// More of them past the limit than `max_errors` don't end the session: the
+/// accepted ones get the message.
+#[tokio::test]
+async fn test_max_recipients_pipelined() {
+    let mut rcpts = b"MAIL FROM:<foo@bar>\r\n".to_vec();
+    let mut replies = b"250 2.1.0 OK\r\n".to_vec();
+    for (i, rcpt) in ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+        .iter()
+        .enumerate()
+    {
+        rcpts.extend_from_slice(format!("RCPT TO:<{rcpt}@b>\r\n").as_bytes());
+        replies.extend_from_slice(if i < 3 {
+            b"250 2.1.5 OK\r\n".as_slice()
+        } else {
+            b"455 4.5.3 Too many recipients.\r\n".as_slice()
+        });
+    }
+    rcpts.extend_from_slice(b"DATA\r\n");
+    replies.extend_from_slice(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n");
+
+    let mut builder = create_basic_stream();
+    let stream = builder
+        .read(&rcpts)
+        .write(&replies)
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(
+            b"250 2.0.0 Message (15 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let mut session = create_session(stream, None);
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+    assert_eq!(session.counters.errors, 0);
+}
+
+/// Accepts the recipients named `ok`, the lookups of the others fail temporarily
+#[derive(Debug)]
+struct BusyResolver;
+
+#[async_trait]
+impl ResolvesRecipient for BusyResolver {
+    async fn resolve_recipient(
+        &self,
+        _from: &EmailAddress,
+        rcpt: &EmailAddress,
+    ) -> Result<RecipientPolicy, RecipientResolveError> {
+        if rcpt.local() == "ok" {
+            Ok(RecipientPolicy::Accept)
+        } else {
+            Err(RecipientResolveError::Temporary("busy".into()))
+        }
+    }
+}
+
+/// Recipients whose lookups fail temporarily aren't errors of the client either:
+/// more of them than `max_errors` from a sender that pipelines don't end the
+/// session, the accepted ones get the message. Each is counted in the metrics,
+/// the first `max_errors` are notified.
+#[tokio::test]
+async fn test_temporary_lookup_failures_pipelined() {
+    let mut rcpts = b"MAIL FROM:<foo@bar>\r\nRCPT TO:<ok@b>\r\n".to_vec();
+    let mut replies = b"250 2.1.0 OK\r\n250 2.1.5 OK\r\n".to_vec();
+    for i in 0..8 {
+        rcpts.extend_from_slice(format!("RCPT TO:<r{i}@b>\r\n").as_bytes());
+        replies.extend_from_slice(b"451 4.4.3 Temporary error: busy\r\n");
+    }
+    rcpts.extend_from_slice(b"DATA\r\n");
+    replies.extend_from_slice(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n");
+
+    let stream = create_basic_stream()
+        .read(&rcpts)
+        .write(&replies)
+        .read(b"foobarmessage\r\n.\r\n")
+        .write(
+            b"250 2.0.0 Message (15 bytes) queued with id 00000000-0000-0000-0000-000000000000\r\n",
+        )
+        .read(b"QUIT\r\n")
+        .write(b"221 2.0.0 Bye.\r\n")
+        .build();
+
+    let (mut session, agent) = create_delivering_session(stream);
+    let notifications = Arc::new(TestNotificationsReceiver::default());
+    let cfg = Arc::get_mut(&mut session.cfg).unwrap();
+    cfg.recipient_resolver = Arc::new(BusyResolver);
+    cfg.notifications_handler = Some(notifications.clone());
+
+    assert!(matches!(
+        session.handle(CancellationToken::new()).await.unwrap_err(),
+        SessionError::Quit
+    ));
+    assert_eq!(session.counters.errors, 0);
+    let message = agent.0.lock().unwrap().clone().unwrap();
+    assert_eq!(message.rcpt_to, vec![email!("ok@b")]);
+
+    // The notifications are sent by tasks of their own
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(notifications.proto_errors.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        session
+            .metrics
+            .protocol_errors
+            .with_label_values(&["v4", "", "recipient_validation_failed"])
+            .get(),
+        8
+    );
 }
 
 #[tokio::test]
