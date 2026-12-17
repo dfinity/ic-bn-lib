@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     fmt::{self, Write as _},
     io::Write as _,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,7 @@ use smtp_proto::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     select,
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, time::FutureExt};
@@ -28,8 +28,9 @@ use crate::{
     smtp::{
         DeliveryError, EmailMessage, MessageError, ProtocolError, client_key,
         inbound::{
-            MAX_REPLY_LEN, MAX_VERIFIED_DKIM_SIGNATURES, Session, SessionError, SessionResult,
-            SessionState, SessionUpgrade, dkim, headers::HeaderStats, request_str,
+            MAX_DKIM_SIGNATURE_SIZE, MAX_REPLY_LEN, MAX_VERIFIED_DKIM_SIGNATURES, Session,
+            SessionError, SessionResult, SessionState, SessionUpgrade, dkim, headers::HeaderStats,
+            request_str,
         },
     },
     truncate,
@@ -637,6 +638,29 @@ impl<S: AsyncReadWrite> Session<S> {
             return Ok(Some(MessageError::DkimValidationFailed(error)));
         }
 
+        // The work for a signature also grows with its size (the names in its
+        // `h=` tag, each compared with every header field) - refuse to start on
+        // a message with an unusually large one, real ones are well under 2KB.
+        let max_signature_size = self
+            .cfg
+            .verify_dkim_max_signature_size
+            .min(MAX_DKIM_SIGNATURE_SIZE);
+
+        if headers.max_dkim_signature > max_signature_size {
+            let error = format!(
+                "signature too large to verify ({} bytes, max {max_signature_size})",
+                headers.max_dkim_signature
+            );
+
+            info!(
+                "{self}: {} -> {:?}: DKIM verification refused: {error}",
+                msg.mail_from, msg.rcpt_to
+            );
+            self.reply("550", "5.7.20", "Signature too large to verify.")
+                .await?;
+            return Ok(Some(MessageError::DkimValidationFailed(error)));
+        }
+
         let results = match self.run_dkim_verification(msg.body.clone()).await {
             Ok(v) => v,
             Err(error) => {
@@ -728,6 +752,7 @@ impl<S: AsyncReadWrite> Session<S> {
     /// respects the session TTL.
     async fn run_dkim_verification(&self, body: Bytes) -> Result<Vec<DkimResult>, &'static str> {
         let permits = self.cfg.verify_dkim_permits.clone();
+        let queue = self.cfg.verify_dkim_queue.clone();
         let authenticator = self.cfg.authenticator.clone();
         let network = dkim::network_key(self.remote_ip);
         let limits = dkim::LookupLimits {
@@ -751,7 +776,7 @@ impl<S: AsyncReadWrite> Session<S> {
             .unwrap_or_else(|| now + Duration::from_secs(86400));
 
         timeout_at(deadline, async move {
-            let lookups = run_with_permit(&permits, {
+            let lookups = run_with_permit(&permits, &queue, {
                 let body = body.clone();
                 move || dkim::lookups(&body)
             })
@@ -766,7 +791,7 @@ impl<S: AsyncReadWrite> Session<S> {
 
             let records = dkim::prefetch(&authenticator, lookups, &limits, lookups_deadline).await;
 
-            run_with_permit(&permits, move || {
+            run_with_permit(&permits, &queue, move || {
                 dkim::verify(&authenticator, &body, &records)
             })
             .await?
@@ -901,29 +926,75 @@ impl<S: AsyncReadWrite> Session<S> {
 
 /// Runs CPU-bound verification work on a blocking thread once a permit is free.
 ///
-/// The permit is held until the work is really over, even if nobody waits for
-/// its result anymore: the work never waits on anything, so that's soon.
-async fn run_with_permit<T: Send + 'static>(
+/// Once the work started, the permit is held until it's really over, even if
+/// nobody waits for its result anymore: the work never waits on anything, so
+/// that's soon. The limits on the messages that are verified bound it (see
+/// `verify_dkim()`): at the default ones, a fraction of a second for the worst
+/// message. Before it started, it may wait for a blocking thread, which other
+/// work can hold up: if nobody waits for it anymore (e.g. its deadline passed),
+/// its permit is released right away, and so is `f` with what it holds (e.g.
+/// the message), and the work is skipped. So the permits also bound the
+/// messages that wait for a blocking thread.
+///
+/// What's left of such work, an empty task, stays queued until a blocking thread
+/// takes it. Each piece of work handed to the blocking threads holds a slot of
+/// `queue` until a thread takes it, so that those slots bound the tasks queued
+/// while the threads are all busy: without one, work waits for it (within the
+/// caller's deadline) instead of being queued.
+async fn run_with_permit<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
     permits: &Arc<Semaphore>,
-    f: impl FnOnce() -> T + Send + 'static,
+    queue: &Arc<Semaphore>,
+    f: F,
 ) -> Result<T, &'static str> {
-    let permit = permits
+    // The work takes the permit & itself when it starts, the guard when nobody waits anymore
+    let unstarted = Unstarted(Arc::new(Mutex::new(Some((
+        permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "verifier is shut down")?,
+        f,
+    )))));
+    let slot = unstarted.0.clone();
+    let queued = queue
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| "verifier is shut down")?;
-
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        f()
+    let res = tokio::task::spawn_blocking(move || {
+        // Taken by a thread: released whether the work runs or not
+        drop(queued);
+        let (_permit, f) = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        Some(f())
     })
-    .await
-    .map_err(|_| "verifier failed")
+    .await;
+
+    match res {
+        Ok(Some(v)) => Ok(v),
+        // Not possible: the guard is only dropped below
+        Ok(None) => Err("verification cancelled"),
+        Err(_) => Err("verifier failed"),
+    }
+}
+
+/// The permit of work on a blocking thread and the work itself, until the work
+/// takes them when it starts. Releases both if it's dropped first: then the work
+/// won't run.
+struct Unstarted<F>(Arc<Mutex<Option<(OwnedSemaphorePermit, F)>>>);
+
+impl<F> Drop for Unstarted<F> {
+    fn drop(&mut self) {
+        let unstarted = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(unstarted);
+    }
 }
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        time::Duration,
+    };
 
     use base64::Engine;
     use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::TXT};
@@ -938,13 +1009,13 @@ mod test {
         signer::Ready,
     };
     use sha2::{Digest, Sha256};
-    use tokio::sync::OwnedSemaphorePermit;
+    use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
 
     use super::*;
     use crate::{
         email,
         smtp::inbound::{
-            SessionConfig,
+            SessionConfig, default_slow_lookups,
             dkim::base32,
             mail_from::test::{Capture, dns, new_session, new_session_ip, test_config},
         },
@@ -1135,6 +1206,161 @@ mod test {
             Capture::take(&out),
             "451 4.7.20 DKIM validation temporary failure.\r\n"
         );
+    }
+
+    /// A message with a `DKIM-Signature` field larger than the limit isn't handed
+    /// to the verifier, however the field is folded or its name spelled
+    #[tokio::test]
+    async fn test_verify_dkim_signature_size_limit() {
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.verify_dkim_max_signature_size = 300;
+        // Any verification that gets started times out
+        cfg.verify_dkim_timeout = Duration::from_millis(50);
+        let _permit = block_verification(&mut cfg).await;
+        let (mut session, out) = new_session(cfg);
+
+        // A field of `len` bytes, line endings included, listing many names
+        let field = |name: &str, len: usize| {
+            let head =
+                format!("{name}: v=1; a=rsa-sha256; d=b.c; s=s; bh=AAAA; b=AAAA;\r\n\th=from");
+            let names = ":x".chars().cycle().take(len - head.len() - 2);
+            head + &names.collect::<String>() + "\r\n"
+        };
+        let message = |fields: &[String]| fields.concat() + "From: a@b.c\r\n\r\nbody";
+        assert_eq!(field("DKIM-Signature", 301).len(), 301);
+
+        for msg in [
+            message(&[field("DKIM-Signature", 301)]),
+            message(&[field("dkim-signature ", 301)]),
+            message(&[field("DKIM-Signature\n ", 301)]),
+            message(&[field("DKIM-Signature", 300), field("DKIM-Signature", 1000)]),
+        ] {
+            let res = verify(&mut session, msg.clone()).await;
+            assert!(
+                matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v.starts_with("signature too large to verify (")),
+                "{res:?} {msg:?}"
+            );
+            assert_eq!(
+                Capture::take(&out),
+                "550 5.7.20 Signature too large to verify.\r\n"
+            );
+        }
+
+        // Under the limit the verification is started (and times out), whatever
+        // the size of other signatures
+        let other = "x".repeat(1000);
+        for msg in [
+            message(&[field("DKIM-Signature", 300), field("DKIM-Signature", 300)]),
+            message(&[
+                field("DKIM-Signature", 300),
+                format!("ARC-Message-Signature: h={other}\r\nDKIM2-Signature: {other}\r\n"),
+            ]),
+        ] {
+            let res = verify(&mut session, msg).await;
+            assert!(
+                matches!(&res, Some(MessageError::DkimValidationFailed(v)) if v == "verification timed out"),
+                "{res:?}"
+            );
+            assert_eq!(
+                Capture::take(&out),
+                "451 4.7.20 DKIM validation temporary failure.\r\n"
+            );
+        }
+    }
+
+    /// Verifying the worst message that is still verified at the default limits
+    /// takes way less than the verification timeout: the permit, held until the
+    /// work is over, is never held much past the deadline. (A few seconds at most
+    /// in a debug build, well under 0.1s in a release one. It's checked against
+    /// half of the timeout, as it's wall-clock time that a loaded machine stretches.)
+    ///
+    /// The message is as large as may be sent by default, with as many header
+    /// fields and signatures as may be verified. Each signature is as large as
+    /// may be and lists as many names as `mail-auth` takes (256). For each one
+    /// not in the message `mail-auth` goes through all the header fields, whose
+    /// names are as long & differ from it only at their end. All the signatures
+    /// cover a field with the rest of the message in it, hashed for each one.
+    #[tokio::test]
+    async fn test_verify_dkim_worst_case() {
+        // The default of `smtp_server_max_message_size`
+        const MAX_MESSAGE_SIZE: usize = 1950 * 1024;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        let fields = cfg.verify_dkim_max_headers.min(cfg.max_headers);
+        let signatures = cfg.verify_dkim_max_signatures;
+        let max_size = cfg.verify_dkim_max_signature_size;
+
+        let pkcs8 = Ed25519Key::generate_pkcs8().unwrap();
+        let key = Ed25519Key::from_pkcs8_der(&pkcs8).unwrap();
+        let record = format!(
+            "v=DKIM1; k=ed25519; p={}",
+            base64::engine::general_purpose::STANDARD.encode(key.public_key())
+        );
+        let dns = dns::FakeDns::new()
+            .txt("s._domainkey.example.com", &record)
+            .spawn()
+            .await;
+        cfg.authenticator = dns.authenticator.clone();
+
+        // `n` names of `len` characters, all alike up to the end
+        let names = |len: usize, end: char, n: usize| {
+            (0..n)
+                .map(|i| format!("{}{end}{i:05}", "x".repeat(len - 6)))
+                .collect::<Vec<_>>()
+        };
+        let signer = |len: usize| {
+            DkimSigner::from_key(Ed25519Key::from_pkcs8_der(&pkcs8).unwrap())
+                .domain("example.com")
+                .selector("s")
+                .headers(
+                    ["From".to_string(), "Subject".to_string()]
+                        .into_iter()
+                        .chain(names(len, 'h', 254)),
+                )
+        };
+        let sign = |len: usize, msg: &str| signer(len).sign(msg.as_bytes()).unwrap().to_header();
+
+        // The longest names that the signatures may have
+        let len = (8..64)
+            .take_while(|&len| sign(len, MSG).len() <= max_size)
+            .last()
+            .unwrap();
+        let signature_len = sign(len, MSG).len();
+        assert!(signature_len > max_size - 300, "{signature_len}");
+
+        let mut msg = String::with_capacity(MAX_MESSAGE_SIZE);
+        msg.push_str("From: a@example.com\r\n");
+        for name in names(len, 'f', fields - signatures - 2) {
+            msg.push_str(&name);
+            msg.push_str(": x\r\n");
+        }
+        msg.push_str("Subject:");
+        let line = " some words\tof a\t subject  that goes on   and on and on and on\r\n";
+        let body = "\r\nbody\r\n";
+        while msg.len() + line.len() + body.len() + signatures * signature_len <= MAX_MESSAGE_SIZE {
+            msg.push_str(line);
+        }
+        msg.push_str(body);
+        let msg = sign(len, &msg).repeat(signatures) + &msg;
+
+        assert!(msg.len() <= MAX_MESSAGE_SIZE);
+        assert!(msg.len() > MAX_MESSAGE_SIZE - 1024);
+        let stats = HeaderStats::scan(msg.as_bytes());
+        assert_eq!((stats.fields, stats.signatures), (fields, signatures));
+        assert!(stats.max_dkim_signature <= max_size);
+
+        let (mut session, out) = new_session(cfg.clone());
+        let start = Instant::now();
+        let res = session.run_dkim_verification(msg.clone().into()).await;
+        let elapsed = start.elapsed();
+        assert_eq!(res, Ok(vec![DkimResult::Pass; signatures]));
+        assert!(elapsed < cfg.verify_dkim_timeout / 2, "{elapsed:?}");
+
+        // And so it is accepted
+        assert!(verify(&mut session, msg).await.is_none());
+        assert_eq!(Capture::take(&out), "");
     }
 
     /// `mail-auth` ignores the signatures past the first `MAX_VERIFIED_DKIM_SIGNATURES`,
@@ -1648,12 +1874,12 @@ mod test {
     }
 
     /// A sender with many /64s of one /48 and several dozen unrelated clients (each
-    /// an IPv4 address of a /24 of its own) keep all the lookup slots taken with
-    /// stalled lookups, with many more of them waiting, for as long as they like.
-    /// The /48 has no more than its network's share of them, and a validly signed
-    /// message from yet another client still gets its key looked up & is accepted
-    /// in time: its network holds no slot, so it gets the next one that frees up,
-    /// and that's soon since none is held for longer than the lookup time limit.
+    /// an IPv4 address of a /24 of its own) keep all the lookup slots that slow
+    /// lookups may hold taken with stalled lookups, with many more of them waiting,
+    /// for as long as they like. The /48 has no more than its network's share of
+    /// them, and a validly signed message from yet another client still gets its
+    /// key looked up & is accepted in time: its network isn't a slow one, so it
+    /// gets one of the slots kept for the others.
     #[tokio::test]
     async fn test_many_clients_cant_starve_others_of_lookup_slots() {
         let (good, good_key) = dkim_key("example.com", "good");
@@ -1681,6 +1907,7 @@ mod test {
         let (max, max_per_network, max_per_client) = (32, 16, 8);
         cfg.set_verify_dkim_lookup_limits(max, max_per_network, max_per_client);
         let slots = cfg.verify_dkim_lookups.clone();
+        let max_slow = default_slow_lookups(max);
 
         // The same slots: the stalling messages are still waiting for theirs when
         // the good one's deadline (2s for the lookups) is long past
@@ -1712,14 +1939,17 @@ mod test {
             .await
         );
 
-        // Unrelated clients take all of the others & queue up for more. First come,
-        // first served, a lookup would wait behind them for more than the 2s it has:
-        // each of the stalled ones holds its slot for 400ms.
+        // Unrelated clients take all of the others that slow lookups may hold &
+        // queue up for more. First come, first served, a lookup would wait behind
+        // them for more than the 2s it has: each of the stalled ones holds its
+        // slot for 400ms.
         attackers.extend((0..32).map(|i| attack(format!("10.0.{i}.1"))));
         assert!(
             eventually(|| {
                 let waiting = u32::try_from(slots.waiting() / max).unwrap();
-                waiting * lookup_timeout > Duration::from_secs(2) && slots.available_permits() == 0
+                waiting * lookup_timeout > Duration::from_secs(2)
+                    && slots.slow() == max_slow
+                    && slots.available_permits() == max - max_slow
             })
             .await
         );
@@ -1737,8 +1967,303 @@ mod test {
         );
 
         // They're still at it
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(slots.slow(), max_slow);
         assert!(slots.held(network) <= max_per_network);
+
+        for v in attackers {
+            v.abort();
+        }
+    }
+
+    /// A message whose two key lookups never get an answer
+    fn stalling_message(dns: dns::FakeDns) -> (String, dns::FakeDns) {
+        let mut dns = dns;
+        let mut msg = MSG.to_string();
+        for i in 0..2 {
+            let (signer, _) = dkim_key("example.net", &format!("s{i}"));
+            dns = dns.answer(
+                &format!("s{i}._domainkey.example.net"),
+                RecordType::TXT,
+                dns::Answer::Drop,
+            );
+            msg = sign(&signer, &msg);
+        }
+        (msg, dns)
+    }
+
+    /// Clients that keep sending the message, each over & over in a session
+    /// of its own: their lookups are made with the slots of `cfg`
+    fn attack(cfg: &SessionConfig, msg: &str, ips: Vec<IpAddr>) -> Vec<JoinHandle<()>> {
+        ips.into_iter()
+            .map(|ip| {
+                let (mut session, _) = new_session_ip(cfg.clone(), ip);
+                let msg = msg.to_string();
+                tokio::spawn(async move {
+                    loop {
+                        verify(&mut session, msg.clone()).await;
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// As many networks as there are lookup slots, and four times as many, each
+    /// keeping one stalled lookup in flight & another one waiting for as long as
+    /// they like. Their networks are slow ones, so they hold no more than the slots
+    /// slow lookups may: a validly signed message from another network gets its
+    /// key looked up & is accepted right away, and so is a burst of them from one
+    /// network. Round robin between networks, it would wait for each of them to get
+    /// a slot first, up to the lookup time limit for each `max` of them.
+    #[tokio::test]
+    async fn test_slow_networks_cant_starve_others_of_lookup_slots() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+        let (stalling, dns) = stalling_message(dns);
+        let dns = dns.spawn().await;
+
+        let max = 16;
+        let max_slow = default_slow_lookups(max);
+        let lookup_timeout = Duration::from_millis(400);
+
+        for networks in [max, max * 4] {
+            let mut cfg = verify_config();
+            cfg.verify_dkim = true;
+            // Only the lookup time limit ends the stalled lookups
+            cfg.authenticator = slow_authenticator(&dns);
+            cfg.verify_dkim_lookup_timeout = Some(lookup_timeout);
+            cfg.set_verify_dkim_lookup_limits(max, 4, 2);
+            let slots = cfg.verify_dkim_lookups.clone();
+
+            // The same slots: the stalling messages don't give up
+            let mut stalling_cfg = cfg.clone();
+            stalling_cfg.verify_dkim_timeout = Duration::from_secs(60);
+            cfg.verify_dkim_timeout = Duration::from_secs(3);
+
+            let ips = (0..networks)
+                .map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, u8::try_from(i).unwrap(), 1)))
+                .collect::<Vec<_>>();
+            let attackers = attack(&stalling_cfg, &stalling, ips.clone());
+
+            assert!(
+                eventually(|| {
+                    slots.slow() == max_slow
+                        && slots.available_permits() == max - max_slow
+                        && slots.waiting() >= networks
+                        && ips.iter().all(|x| slots.is_slow(dkim::network_key(*x)))
+                })
+                .await,
+                "{networks}: {} slow, {} free, {} waiting",
+                slots.slow(),
+                slots.available_permits(),
+                slots.waiting()
+            );
+
+            let start = Instant::now();
+            let (mut session, out) = new_session_ip(cfg.clone(), "192.0.2.1".parse().unwrap());
+            let res = verify(&mut session, sign(&good, MSG)).await;
+            assert!(
+                res.is_none(),
+                "{networks}: {res:?} after {:?}",
+                start.elapsed()
+            );
+            assert_eq!(Capture::take(&out), "");
+            assert!(
+                start.elapsed() < lookup_timeout,
+                "{networks}: {:?}",
+                start.elapsed()
+            );
+
+            // A burst from the sessions of four clients of one network
+            let start = Instant::now();
+            let burst = (1..=4)
+                .map(|i| {
+                    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, i));
+                    let (mut session, out) = new_session_ip(cfg.clone(), ip);
+                    let msg = sign(&good, MSG);
+                    tokio::spawn(async move { (verify(&mut session, msg).await, out) })
+                })
+                .collect::<Vec<_>>();
+            for v in burst {
+                let (res, out) = v.await.unwrap();
+                assert!(
+                    res.is_none(),
+                    "{networks}: {res:?} after {:?}",
+                    start.elapsed()
+                );
+                assert_eq!(Capture::take(&out), "");
+            }
+            assert!(
+                start.elapsed() < lookup_timeout,
+                "{networks}: {:?}",
+                start.elapsed()
+            );
+
+            // They're still at it (their lookups that end are replaced, eventually)
+            assert!(
+                eventually(|| slots.slow() == max_slow && slots.waiting() >= networks).await,
+                "{networks}: {} slow, {} waiting",
+                slots.slow(),
+                slots.waiting()
+            );
+
+            for v in attackers {
+                v.abort();
+            }
+        }
+    }
+
+    /// Clients in 256 /48s of one IPv6 /32 keep stalled lookups in flight & more
+    /// waiting, for as long as they like: together they hold no more than the
+    /// prefix's share of the slots, so a lookup of another network gets one
+    /// right away, even with no slots kept for quick lookups
+    #[tokio::test]
+    async fn test_prefix_cant_take_all_lookup_slots() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+        let (stalling, dns) = stalling_message(dns);
+        let dns = dns.spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = slow_authenticator(&dns);
+        let lookup_timeout = Duration::from_millis(400);
+        cfg.verify_dkim_lookup_timeout = Some(lookup_timeout);
+        let max = 32;
+        cfg.set_verify_dkim_lookup_limits(max, 2, 2);
+        cfg.set_verify_dkim_slow_lookups(max);
+        let max_per_prefix = max / 4;
+        let slots = cfg.verify_dkim_lookups.clone();
+
+        let mut stalling_cfg = cfg.clone();
+        stalling_cfg.verify_dkim_timeout = Duration::from_secs(60);
+        cfg.verify_dkim_timeout = Duration::from_secs(3);
+
+        let networks = (0..256)
+            .map(|i| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 1)))
+            .collect::<Vec<_>>();
+        let attackers = attack(&stalling_cfg, &stalling, networks.clone());
+        let held = || {
+            networks
+                .iter()
+                .map(|x| slots.held(dkim::network_key(*x)))
+                .sum::<usize>()
+        };
+
+        assert!(
+            eventually(
+                || held() == max_per_prefix && slots.available_permits() == max - max_per_prefix
+            )
+            .await,
+            "{} held, {} free",
+            held(),
+            slots.available_permits()
+        );
+
+        // Their stalled lookups end & others take their place, no more of them
+        tokio::time::sleep(lookup_timeout * 2).await;
+        assert!(
+            eventually(
+                || held() == max_per_prefix && slots.available_permits() == max - max_per_prefix
+            )
+            .await,
+            "{} held, {} free",
+            held(),
+            slots.available_permits()
+        );
+
+        let start = Instant::now();
+        let (mut session, out) = new_session_ip(cfg.clone(), "2001:db9::1".parse().unwrap());
+        let res = verify(&mut session, sign(&good, MSG)).await;
+        assert!(res.is_none(), "{res:?} after {:?}", start.elapsed());
+        assert_eq!(Capture::take(&out), "");
+        assert!(start.elapsed() < lookup_timeout, "{:?}", start.elapsed());
+
+        // They're still at it (their lookups that end are replaced, eventually)
+        assert!(
+            eventually(|| held() == max_per_prefix).await,
+            "{} held",
+            held()
+        );
+
+        for v in attackers {
+            v.abort();
+        }
+    }
+
+    /// Clients in 64 /48s of one IPv6 /32, and in as many IPv4 networks as there
+    /// are lookup slots, keep stalled lookups in flight & more waiting, for as long
+    /// as they like: the slow lookups hold all the slots they may, and the /32's
+    /// lookups that wait for one of those hold none of the /32's share. So a
+    /// validly signed message from another /48 of the /32 still gets its key looked
+    /// up & is accepted: its network isn't a slow one, so it gets one of the slots
+    /// kept for the others, or the next one of the /32's that frees up. If the
+    /// /32's share were taken first come, first served, it would wait behind all
+    /// of the stalled lookups for it.
+    #[tokio::test]
+    async fn test_prefix_cant_block_its_other_networks() {
+        let (good, good_key) = dkim_key("example.com", "good");
+        let dns = dns::FakeDns::new().txt("good._domainkey.example.com", &good_key);
+        let (stalling, dns) = stalling_message(dns);
+        let dns = dns.spawn().await;
+
+        let mut cfg = verify_config();
+        cfg.verify_dkim = true;
+        cfg.authenticator = slow_authenticator(&dns);
+        let lookup_timeout = Duration::from_millis(400);
+        cfg.verify_dkim_lookup_timeout = Some(lookup_timeout);
+        let max = 32;
+        cfg.set_verify_dkim_lookup_limits(max, 2, 2);
+        let (max_slow, max_per_prefix) = (default_slow_lookups(max), max / 4);
+        let slots = cfg.verify_dkim_lookups.clone();
+        assert_eq!(slots.max_per_prefix(), max_per_prefix);
+
+        let mut stalling_cfg = cfg.clone();
+        stalling_cfg.verify_dkim_timeout = Duration::from_secs(60);
+        cfg.verify_dkim_timeout = Duration::from_secs(3);
+
+        let prefix = (0..64)
+            .map(|i| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 1)))
+            .collect::<Vec<_>>();
+        let others = (0..max)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, u8::try_from(i).unwrap(), 1)))
+            .collect::<Vec<_>>();
+        let ips = prefix.iter().chain(&others).copied().collect::<Vec<_>>();
+        let attackers = attack(&stalling_cfg, &stalling, ips.clone());
+        let held = || {
+            prefix
+                .iter()
+                .map(|x| slots.held(dkim::network_key(*x)))
+                .sum::<usize>()
+        };
+
+        assert!(
+            eventually(|| {
+                slots.slow() == max_slow
+                    && held() <= max_per_prefix
+                    && slots.waiting() >= others.len()
+                    && ips.iter().all(|x| slots.is_slow(dkim::network_key(*x)))
+            })
+            .await,
+            "{} slow, {} held by the /32, {} waiting",
+            slots.slow(),
+            held(),
+            slots.waiting()
+        );
+
+        let start = Instant::now();
+        let ip = "2001:db8:ffff::1".parse().unwrap();
+        let (mut session, out) = new_session_ip(cfg.clone(), ip);
+        let res = verify(&mut session, sign(&good, MSG)).await;
+        assert!(res.is_none(), "{res:?} after {:?}", start.elapsed());
+        assert_eq!(Capture::take(&out), "");
+
+        // They're still at it (their lookups that end are replaced, eventually)
+        assert!(
+            eventually(|| slots.slow() == max_slow && held() <= max_per_prefix).await,
+            "{} slow, {} held by the /32",
+            slots.slow(),
+            held()
+        );
 
         for v in attackers {
             v.abort();
@@ -1925,5 +2450,64 @@ mod test {
         let (res, out) = verification.await.unwrap();
         assert!(res.is_none(), "{res:?}");
         assert_eq!(Capture::take(&out), "");
+    }
+
+    /// Work that waits for a blocking thread, which other work holds, gives its
+    /// permit back, and drops what it holds, as soon as nobody waits for it
+    /// anymore, and doesn't run then. What's left of it keeps its queue slot until
+    /// a thread takes it, so the slots bound the tasks queued meanwhile.
+    #[test]
+    fn run_with_permit_releases_the_permit_of_work_not_started() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Holds the only blocking thread
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+
+            let (permits, queue) = (Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(2)));
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let message = Arc::new(Bytes::from_static(b"message"));
+            let work = || {
+                let (ran, message) = (ran.clone(), message.clone());
+                move || {
+                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(message);
+                }
+            };
+
+            for queued in 1..=3 {
+                let res = run_with_permit(&permits, &queue, work())
+                    .timeout(Duration::from_millis(50))
+                    .await;
+                assert!(res.is_err(), "{res:?}");
+
+                // The permit is free while the blocking thread is still held, and
+                // so is what the work held
+                assert_eq!(permits.available_permits(), 1);
+                assert_eq!(Arc::strong_count(&message), 1);
+
+                // The task left keeps its queue slot: the third one isn't queued
+                assert_eq!(queue.available_permits(), 2 - queued.min(2));
+            }
+
+            // And the work doesn't run once the thread is free, which frees the slots
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(permits.available_permits(), 1);
+            assert_eq!(queue.available_permits(), 2);
+
+            // Work that runs gives its result, and its permit and slot back
+            let res = run_with_permit(&permits, &queue, || 42).await;
+            assert_eq!(res, Ok(42));
+            assert_eq!(permits.available_permits(), 1);
+            assert_eq!(queue.available_permits(), 2);
+        });
     }
 }

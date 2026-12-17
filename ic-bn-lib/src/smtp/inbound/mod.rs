@@ -52,6 +52,11 @@ pub(crate) const MAX_REPLY_LEN: usize = 256;
 /// signatures goes unchecked.
 pub const MAX_VERIFIED_DKIM_SIGNATURES: usize = 16;
 
+/// The largest `DKIM-Signature` field that may be verified, whatever
+/// `verify_dkim_max_signature_size` is set to: the work of verifying a signature
+/// grows with its size times the number of header fields.
+pub const MAX_DKIM_SIGNATURE_SIZE: usize = 64 * 1024;
+
 /// The most a single DKIM lookup takes by default, see
 /// `SessionConfig::verify_dkim_lookup_timeout`. A resolver attempt's timeout.
 pub const DEFAULT_DKIM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,6 +65,19 @@ pub const DEFAULT_DKIM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// out of `max`: an eighth, or as many as a client if that's more
 pub(crate) fn default_network_lookups(max: usize, max_per_client: usize) -> usize {
     (max / 8).max(max_per_client)
+}
+
+/// How many DKIM lookups the clients of an IPv6 /32 may have in flight by default,
+/// out of `max`: a quarter, or as many as a network if that's more
+pub(crate) fn default_prefix_lookups(max: usize, max_per_network: usize) -> usize {
+    (max / 4).max(max_per_network)
+}
+
+/// How many of the `max` DKIM lookup slots slow lookups may hold by default:
+/// three quarters, the rest (a quarter, rounded up) is kept for the quick ones.
+/// All of them only if there's just one.
+pub(crate) const fn default_slow_lookups(max: usize) -> usize {
+    if max > 1 { max - max.div_ceil(4) } else { max }
 }
 
 /// Error that leads to session termination.
@@ -165,6 +183,11 @@ pub struct SessionConfig {
     /// than this is refused instead of being verified.
     /// Values above [`MAX_VERIFIED_DKIM_SIGNATURES`] act as that.
     pub verify_dkim_max_signatures: usize,
+    /// A message with a `DKIM-Signature` field larger than this (in bytes, name
+    /// and line endings included) is refused instead of being verified: the work
+    /// grows with the size of a signature (the names in its `h=` tag) times the
+    /// number of header fields. Values above [`MAX_DKIM_SIGNATURE_SIZE`] act as that.
+    pub verify_dkim_max_signature_size: usize,
     /// How long verifying the DKIM signatures of one message may take.
     /// It is cut short by the session TTL too.
     pub verify_dkim_timeout: Duration,
@@ -177,8 +200,15 @@ pub struct SessionConfig {
     /// hashing, public-key operations) run at once by all sessions sharing this
     /// config. The DNS lookups are made without a permit.
     verify_dkim_permits: Arc<Semaphore>,
+    /// Limits how many of the steps of that work are handed to blocking threads
+    /// and not yet taken by one: twice as many as `verify_dkim_permits`. A step
+    /// that nobody waits for anymore gives its permit back right away, but stays
+    /// queued until a thread takes it (and skips it), so these bound the queue
+    /// while the blocking threads are all busy.
+    verify_dkim_queue: Arc<Semaphore>,
     /// Limits on how many DKIM lookups are in flight at once: by all sessions sharing
-    /// this config, by those of each network (IPv4 /24 or IPv6 /48) and by those of
+    /// this config (and how many of those slow ones and those of each IPv6 /32 may
+    /// hold), by those of each network (IPv4 /24 or IPv6 /48) and by those of
     /// each client (IPv4 address or IPv6 /64).
     /// The sender picks the names, so it decides how long they take.
     pub(crate) verify_dkim_lookups: Arc<LookupSlots>,
@@ -209,6 +239,7 @@ impl SessionConfig {
         let greeting = Bytes::from(format!("220 {hostname} ESMTP IC SMTP Gateway\r\n"));
         let helo = Bytes::from(format!("250 {hostname} you had me at HELO\r\n"));
         let (ehlo, ehlo_tls) = Self::generate_ehlo(hostname, max_message_size);
+        let verify_dkim_concurrency = std::thread::available_parallelism().map_or(4, |x| x.get());
 
         Self {
             hostname: hostname.into(),
@@ -236,12 +267,17 @@ impl SessionConfig {
             verify_dkim_strict: false,
             verify_dkim_max_headers: 1000,
             verify_dkim_max_signatures: MAX_VERIFIED_DKIM_SIGNATURES,
+            verify_dkim_max_signature_size: 8 * 1024,
             verify_dkim_timeout: Duration::from_secs(30),
             verify_dkim_lookup_timeout: None,
-            verify_dkim_permits: Arc::new(Semaphore::new(
-                std::thread::available_parallelism().map_or(4, |x| x.get()),
-            )),
-            verify_dkim_lookups: Arc::new(LookupSlots::new(256)),
+            verify_dkim_permits: Arc::new(Semaphore::new(verify_dkim_concurrency)),
+            verify_dkim_queue: Arc::new(Semaphore::new(2 * verify_dkim_concurrency)),
+            verify_dkim_lookups: Arc::new(
+                LookupSlots::new(256).with_max_per_prefix(default_prefix_lookups(
+                    256,
+                    default_network_lookups(256, 8),
+                )),
+            ),
             verify_dkim_network_lookups: Arc::new(KeyedPermits::new(default_network_lookups(
                 256, 8,
             ))),
@@ -267,7 +303,9 @@ impl SessionConfig {
     /// all sessions sharing this config. It runs on blocking threads, by default as
     /// many as there are CPUs.
     pub fn set_verify_dkim_concurrency(&mut self, n: usize) {
-        self.verify_dkim_permits = Arc::new(Semaphore::new(n.max(1)));
+        let n = n.max(1);
+        self.verify_dkim_permits = Arc::new(Semaphore::new(n));
+        self.verify_dkim_queue = Arc::new(Semaphore::new(2 * n));
     }
 
     /// Sets how many DKIM lookups may be in flight at once: by all sessions sharing
@@ -290,16 +328,55 @@ impl SessionConfig {
     /// client or a network can't take all of them.
     ///
     /// When all of them are taken, the next free one goes to a lookup of the
-    /// network holding the fewest.
+    /// network holding the fewest, those of networks with slow lookups last.
+    ///
+    /// The limits of each IPv6 /32 and of the slow lookups are set to their
+    /// defaults, see [`Self::set_verify_dkim_prefix_lookups`] and
+    /// [`Self::set_verify_dkim_slow_lookups`] for changing them afterwards.
     pub fn set_verify_dkim_lookup_limits(
         &mut self,
         max: usize,
         max_per_network: usize,
         max_per_client: usize,
     ) {
-        self.verify_dkim_lookups = Arc::new(LookupSlots::new(max));
+        self.verify_dkim_lookups = Arc::new(
+            LookupSlots::new(max).with_max_per_prefix(default_prefix_lookups(max, max_per_network)),
+        );
         self.verify_dkim_network_lookups = Arc::new(KeyedPermits::new(max_per_network));
         self.verify_dkim_client_lookups = Arc::new(KeyedPermits::new(max_per_client));
+    }
+
+    /// Sets how many DKIM lookups the clients of an IPv6 /32 may have in flight at
+    /// once, across all of their networks (by default a quarter of all of them, or
+    /// as many as a network if that's more). Its holder has tens of thousands of /48s,
+    /// so this keeps it from taking all of them. IPv4 networks aren't grouped further.
+    /// It should be at least the limit of a network and lower than the global one.
+    ///
+    /// It's a share of the global slots: the lookups that wait for one hold none
+    /// of it, and when one of the /32's frees up, its networks get their turns the
+    /// same way as for the global ones.
+    pub fn set_verify_dkim_prefix_lookups(&mut self, max_per_prefix: usize) {
+        let slots = &self.verify_dkim_lookups;
+        self.verify_dkim_lookups = Arc::new(
+            LookupSlots::new(slots.slots())
+                .with_max_slow(slots.max_slow())
+                .with_max_per_prefix(max_per_prefix),
+        );
+    }
+
+    /// Sets how many of the global DKIM lookup slots may be held by slow lookups
+    /// (by default three quarters of them, rounded down): the ones that take longer
+    /// than a quarter of the lookup time limit, and all of those of a network that
+    /// had such a lookup in the last 12 lookup time limits. The others are kept for
+    /// quick lookups, however many networks the slow ones come from. A lookup that
+    /// gets slow when that many slots are held by slow ones already is given up.
+    pub fn set_verify_dkim_slow_lookups(&mut self, max_slow: usize) {
+        let slots = &self.verify_dkim_lookups;
+        self.verify_dkim_lookups = Arc::new(
+            LookupSlots::new(slots.slots())
+                .with_max_slow(max_slow)
+                .with_max_per_prefix(slots.max_per_prefix()),
+        );
     }
 
     /// How long a single DKIM lookup may take, see `verify_dkim_lookup_timeout`
