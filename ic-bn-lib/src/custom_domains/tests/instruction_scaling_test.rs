@@ -47,6 +47,17 @@ const MAX_FAILURE_REASON_LEN: u64 = 512;
 /// runs out and for building the reply.
 const QUERY_BUDGET: u64 = 3_000_000_000;
 
+/// Ceiling on the instructions of `http_request` for `/metrics` or `/expired_domains`, with the
+/// decoding of its argument and the encoding of its reply, at any size of the registry: anyone
+/// may query them, so they don't scan it
+const HTTP_REQUEST_BUDGET: u64 = 20_000_000;
+
+/// Mirrors `ic_custom_domains_canister::state::MAX_EXPIRING_DOMAINS_LISTED`
+const MAX_EXPIRING_DOMAINS_LISTED: usize = 1_000;
+
+/// Mirrors `ic_custom_domains_canister::state::MAX_EXPIRING_DOMAINS_BYTES`
+const MAX_EXPIRING_DOMAINS_BYTES: usize = 256 * 1024;
+
 /// Domain counts to sample. Kept well below `MAX_STORED_DOMAINS` (1_000_000) so the run stays
 /// fast; the linear scaling law measured over these points is then extrapolated further.
 const SAMPLE_POINTS: [u64; 5] = [0, 5_000, 20_000, 50_000, 100_000];
@@ -483,6 +494,125 @@ async fn test_queries_within_instruction_limit_with_legacy_failure_reasons() -> 
         .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
     env.ticks(10).await;
     assert_eq!(http_get(&env, "/expired_domains").await?, expiring);
+
+    Ok(())
+}
+
+/// Anyone may query `/metrics` and `/expired_domains`, so `http_request` serves what the timers
+/// stored rather than scanning the registry. Grows a registry of entries that are costly to read
+/// and checks, at each size, that what `http_request` runs takes a small number of instructions
+/// that doesn't grow with it, and that anonymous queries get what the timers stored.
+#[ignore]
+#[tokio::test]
+async fn test_http_request_cost_does_not_grow_with_the_registry() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    let expiring = ["a-expiring.test".to_string(), "z-expiring.test".to_string()];
+    seed_certified(&env, &expiring, true).await?;
+
+    let failed = |count| format!("domains_total{{registration_status=\"failed\"}} {count}\n");
+    let mut baseline = None;
+    let mut seeded = 0;
+    for size in [
+        0,
+        10_000,
+        MAX_QUERY_SCANNED_ENTRIES,
+        4 * MAX_QUERY_SCANNED_ENTRIES,
+    ] {
+        seed_unissued(&env, seeded, size, MAX_FAILURE_REASON_LEN, SEED_CHUNK).await?;
+        seeded = size;
+
+        // Until the timers run, the anonymous queries get what they stored before
+        let metrics = http_get(&env, "/metrics").await?;
+        if size > 0 {
+            assert!(!metrics.contains(&failed(size)), "{metrics}");
+        }
+
+        env.pic.advance_time(Duration::from_secs(11 * 60)).await;
+        env.ticks(100).await;
+
+        let metrics = http_get(&env, "/metrics").await?;
+        assert!(metrics.contains(&failed(size)), "{metrics}");
+        assert_eq!(
+            http_get(&env, "/expired_domains").await?,
+            expiring.join("\n")
+        );
+
+        let used = [
+            measure(&env, BenchMethod::MetricsHttpRequest).await?,
+            measure(&env, BenchMethod::ExpiredDomainsHttpRequest).await?,
+        ];
+        info!("domains={size} /metrics and /expired_domains instructions={used:?}");
+        let baseline = *baseline.get_or_insert(used);
+        for (used, baseline) in used.into_iter().zip(baseline) {
+            assert!(
+                used < HTTP_REQUEST_BUDGET,
+                "{used} instructions at {size} domains"
+            );
+            // Reading an entry takes thousands of instructions, so a scan of even the smallest
+            // of these registries would take millions more
+            assert!(
+                used < baseline + 50_000,
+                "{used} instructions at {size} domains, {baseline} at none"
+            );
+        }
+    }
+
+    // What a scan of this registry takes
+    let scan = measure(&env, BenchMethod::ComputeStats).await?;
+    info!("domains={seeded} full scan instructions={scan}");
+    assert!(scan > 100 * HTTP_REQUEST_BUDGET);
+
+    Ok(())
+}
+
+/// `http_request` joins and Candid encodes the stored `/expired_domains` list on every query.
+/// Checks that this stays within `HTTP_REQUEST_BUDGET` for the longest list the timers store:
+/// `MAX_EXPIRING_DOMAINS_LISTED` names, as long as they can be to fit into
+/// `MAX_EXPIRING_DOMAINS_BYTES` together.
+#[ignore]
+#[tokio::test]
+async fn test_expired_domains_cost_at_capacity() -> anyhow::Result<()> {
+    // One per line, `MAX_EXPIRING_DOMAINS_LISTED` names of this length are the longest list
+    const NAME_LEN: usize = (MAX_EXPIRING_DOMAINS_BYTES + 1) / MAX_EXPIRING_DOMAINS_LISTED - 1;
+
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    // More names than are listed
+    let names = (0..MAX_EXPIRING_DOMAINS_LISTED + 10)
+        .map(|i| {
+            let suffix = format!("-{i:04}.expiring.test");
+            format!("{}{suffix}", "a".repeat(NAME_LEN - suffix.len()))
+        })
+        .collect::<Vec<_>>();
+    seed_certified(&env, &names, true).await?;
+
+    env.pic.advance_time(Duration::from_secs(11 * 60)).await;
+    env.ticks(100).await;
+
+    let body = http_get(&env, "/expired_domains").await?;
+    assert_eq!(
+        body.lines().collect::<Vec<_>>(),
+        names[..MAX_EXPIRING_DOMAINS_LISTED]
+    );
+    assert_eq!(body.len(), MAX_EXPIRING_DOMAINS_LISTED * (NAME_LEN + 1) - 1);
+    // Names a byte longer wouldn't fit
+    assert!(body.len() <= MAX_EXPIRING_DOMAINS_BYTES);
+    assert!(body.len() + MAX_EXPIRING_DOMAINS_LISTED > MAX_EXPIRING_DOMAINS_BYTES);
+
+    let used = measure(&env, BenchMethod::ExpiredDomainsHttpRequest).await?;
+    info!(
+        "/expired_domains with {MAX_EXPIRING_DOMAINS_LISTED} names in {} bytes: \
+         instructions={used}",
+        body.len()
+    );
+    assert!(used < HTTP_REQUEST_BUDGET, "{used} instructions");
 
     Ok(())
 }

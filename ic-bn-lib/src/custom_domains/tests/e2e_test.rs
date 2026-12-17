@@ -3,9 +3,10 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
-use candid::Principal;
+use candid::{Encode, Principal};
 use chacha20poly1305::{Key, aead::Generate};
 use fqdn::FQDN;
+use ic_custom_domains_canister_api::InitArg;
 use pem::parse_many;
 use prometheus::{Registry, core::Collector};
 use tokio::{spawn, time::sleep};
@@ -588,29 +589,51 @@ async fn verify_domains_deletion(
 }
 
 async fn verify_canister_metrics(ctx: &TestContext) -> anyhow::Result<()> {
+    // The canister serves the stats of the registry that its timers stored, periodically and
+    // right after an upgrade: upgrade it to have them stored now
+    let env = &ctx.pocket_ic_env;
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: None,
+                // Keeps the limits it was installed with
+                order_limits: None,
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|err| anyhow!("Upgrade failed: {err:?}"))?;
+
     let client = reqwest::Client::new();
+    let url = format!(
+        "http://{}.raw.{}:{}/metrics",
+        ctx.pocket_ic_env.canister_id,
+        ctx.http_gateway_url.domain().unwrap(),
+        ctx.http_gateway_url.port().unwrap(),
+    );
 
-    let metrics_text = client
-        .get(format!(
-            "http://{}.raw.{}:{}/metrics",
-            ctx.pocket_ic_env.canister_id,
-            ctx.http_gateway_url.domain().unwrap(),
-            ctx.http_gateway_url.port().unwrap(),
-        ))
-        .send()
-        .await?
-        .text()
-        .await?;
+    let mut sleep_interval = INIT_CANISTER_CALL_RETRY_DELAY;
+    for _ in 0..10 {
+        let metrics_text = client.get(&url).send().await?.text().await?;
+        if metrics_text.contains("domains_total") {
+            assert!(metrics_text.contains(&format!(
+                "domains_total{{registration_status=\"registered\"}} {}",
+                DOMAINS_COUNT / 2
+            )));
+            assert!(metrics_text.contains("domains_total{registration_status=\"expired\"} 0"));
+            assert!(metrics_text.contains("domains_total{registration_status=\"failed\"} 0"));
+            assert!(metrics_text.contains("domains_total{registration_status=\"registering\"} 0"));
 
-    assert!(metrics_text.contains(&format!(
-        "domains_total{{registration_status=\"registered\"}} {}",
-        DOMAINS_COUNT / 2
-    )));
-    assert!(metrics_text.contains("domains_total{registration_status=\"expired\"} 0"));
-    assert!(metrics_text.contains("domains_total{registration_status=\"failed\"} 0"));
-    assert!(metrics_text.contains("domains_total{registration_status=\"registering\"} 0"));
+            return Ok(());
+        }
+        info!("Canister metrics are not refreshed yet, sleeping {sleep_interval:?} ...");
+        sleep(sleep_interval).await;
+        sleep_interval = (2 * sleep_interval).min(MAX_CANISTER_CALL_RETRY_DELAY);
+    }
 
-    Ok(())
+    bail!("Canister metrics were not refreshed after the upgrade")
 }
 
 /// Sums the successfully submitted tasks of `task_kind`, across every `attempts` and

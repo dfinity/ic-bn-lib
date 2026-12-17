@@ -1,9 +1,5 @@
-use std::{borrow::BorrowMut, cell::RefCell};
+use std::cell::RefCell;
 
-use ic_cdk::{
-    api::canister_cycle_balance,
-    stable::{WASM_PAGE_SIZE_IN_BYTES, stable_size},
-};
 use ic_http_types::{HttpResponse, HttpResponseBuilder};
 use prometheus::{
     CounterVec, Encoder, Gauge, GaugeVec, IntGauge, Registry, Result as PrometheusResult,
@@ -11,7 +7,7 @@ use prometheus::{
     register_gauge_with_registry, register_int_gauge_with_registry,
 };
 
-use crate::state::{MAX_QUERY_SCANNED_ENTRIES, UtcTimestamp, with_state};
+use crate::state::{UtcTimestamp, with_state};
 
 pub const TRY_ADD_TASK_FUNC: &str = "try_add_task";
 pub const FETCH_NEXT_TASK_FUNC: &str = "fetch_next_task";
@@ -34,6 +30,8 @@ pub struct CanisterMetrics {
     pub domains_total: GaugeVec,
     pub last_upgrade_time: IntGauge,
     pub last_stale_domains_cleanup_time: IntGauge,
+    pub last_domain_stats_refresh_time: IntGauge,
+    pub last_expiring_domains_refresh_time: IntGauge,
     pub orders_paused_until: GaugeVec,
     pub order_budget_registrants: GaugeVec,
     pub task_failures: CounterVec,
@@ -115,6 +113,18 @@ impl CanisterMetrics {
             &registry,
         )?;
 
+        let last_domain_stats_refresh_time = register_int_gauge_with_registry!(
+            "last_domain_stats_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the counts of domains and tasks, which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &registry,
+        )?;
+
+        let last_expiring_domains_refresh_time = register_int_gauge_with_registry!(
+            "last_expiring_domains_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the list of domains nearing expiration (/expired_domains), which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &registry,
+        )?;
+
         let orders_paused_until = register_gauge_vec_with_registry!(
             "orders_paused_until",
             "The Unix timestamp (seconds) until which no tasks are dispatched that would order new certificates (orders=\"new\") or any certificates (orders=\"all\") after a rate limit of the whole ACME account, 0 if they aren't paused.",
@@ -139,6 +149,8 @@ impl CanisterMetrics {
             domains_total,
             last_upgrade_time,
             last_stale_domains_cleanup_time,
+            last_domain_stats_refresh_time,
+            last_expiring_domains_refresh_time,
             orders_paused_until,
             order_budget_registrants,
             task_failures,
@@ -148,6 +160,11 @@ impl CanisterMetrics {
     }
 }
 
+/// Exports the metrics. Anyone may query them, so this doesn't scan the registry: the stats of
+/// the registry (`domains_total`, `tasks_total` and `domains_nearing_expiration`) are those
+/// stored by the last `refresh_domain_stats`, at most `DOMAIN_STATS_REFRESH_INTERVAL` old
+/// while the timers run. When that refresh last ran is exported too
+/// (`last_domain_stats_refresh_time`), as timers can stop (see `rearm_global_timer`).
 pub fn export_metrics_as_http_response(now: UtcTimestamp) -> HttpResponse {
     // Certain metrics need to be recomputed
     recompute_metrics(now);
@@ -169,13 +186,15 @@ pub fn export_metrics_as_http_response(now: UtcTimestamp) -> HttpResponse {
     }
 }
 
+/// Recomputes the metrics whose values are read in constant time (not the stats of the
+/// registry, see `refresh_domain_stats`)
 pub fn recompute_metrics(now: UtcTimestamp) {
     METRICS.with(|cell| {
-        let memory = (stable_size() * WASM_PAGE_SIZE_IN_BYTES) as f64;
+        let cell = cell.borrow();
 
-        let mut cell = cell.borrow_mut();
-        cell.stable_memory_size.borrow_mut().set(memory);
-        cell.cycle_balance.set(canister_cycle_balance() as f64);
+        let (memory, cycles) = memory_and_cycle_balance();
+        cell.stable_memory_size.set(memory);
+        cell.cycle_balance.set(cycles);
 
         let (entries, ready) =
             with_state(|state| (state.listing.len(), state.listing_build.is_none()));
@@ -198,23 +217,34 @@ pub fn recompute_metrics(now: UtcTimestamp) {
                 .with_label_values(&[registrant])
                 .set(count as f64);
         }
-
-        // If the registry is too large for a query to scan (see `query_scan_exhausted`), the
-        // stats last stored by `refresh_domain_stats` are exported instead
-        if with_state(|state| state.domains.len()) <= MAX_QUERY_SCANNED_ENTRIES {
-            set_domain_stats(&cell, now, true);
-        }
     });
 }
 
-/// Recomputes and stores the registry-wide stats. Run periodically in replicated mode, whose
-/// instruction limit a full scan fits into. Returns the number of domains nearing expiration.
-pub fn refresh_domain_stats(now: UtcTimestamp) -> Option<u32> {
-    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now, false))
+/// Size of the stable memory in bytes, and cycle balance
+#[cfg(target_family = "wasm")]
+fn memory_and_cycle_balance() -> (f64, f64) {
+    use ic_cdk::stable::{WASM_PAGE_SIZE_IN_BYTES, stable_size};
+
+    let memory = (stable_size() * WASM_PAGE_SIZE_IN_BYTES) as f64;
+    (memory, ic_cdk::api::canister_cycle_balance() as f64)
 }
 
-fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp, in_query: bool) -> Option<u32> {
-    let stats = with_state(|state| state.compute_stats(now, in_query))?;
+/// Outside a canister (unit tests), there are none to read
+#[cfg(not(target_family = "wasm"))]
+fn memory_and_cycle_balance() -> (f64, f64) {
+    (0.0, 0.0)
+}
+
+/// Recomputes and stores the stats of the registry, which `/metrics` exports along with the
+/// time of this refresh. Run in replicated mode, whose instruction limit a full scan fits into,
+/// after `init`/`post_upgrade` and every `DOMAIN_STATS_REFRESH_INTERVAL`. Returns the number of
+/// domains nearing expiration.
+pub fn refresh_domain_stats(now: UtcTimestamp) -> u32 {
+    METRICS.with(|cell| set_domain_stats(&cell.borrow(), now))
+}
+
+fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp) -> u32 {
+    let stats = with_state(|state| state.compute_stats(now));
 
     metrics
         .domains_nearing_expiration
@@ -237,14 +267,16 @@ fn set_domain_stats(metrics: &CanisterMetrics, now: UtcTimestamp, in_query: bool
             .with_label_values(&[task_kind, status])
             .set(*count as f64);
     }
+    metrics.last_domain_stats_refresh_time.set(now as i64);
 
-    Some(stats.domains_nearing_expiration)
+    stats.domains_nearing_expiration
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
+    use ic_cdk::stable::WASM_PAGE_SIZE_IN_BYTES;
     use ic_custom_domains_canister_api::TaskKind;
     use prometheus::core::Collector;
     use strum::IntoEnumIterator;
@@ -288,6 +320,16 @@ mod test {
             &["registration_status"],
         ),
         (
+            "last_domain_stats_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the counts of domains and tasks, which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &[],
+        ),
+        (
+            "last_expiring_domains_refresh_time",
+            "The Unix timestamp (seconds) of the last refresh of the list of domains nearing expiration (/expired_domains), which runs every 10 minutes (0 until the first one after an install or upgrade)",
+            &[],
+        ),
+        (
             "last_stale_domains_cleanup_time",
             "The Unix timestamp (seconds) of the last stale domains cleanup",
             &[],
@@ -321,6 +363,8 @@ mod test {
         "certified_listing_ready",
         "cycle_balance",
         "domains_nearing_expiration",
+        "last_domain_stats_refresh_time",
+        "last_expiring_domains_refresh_time",
         "last_stale_domains_cleanup_time",
         "last_upgrade_time",
         "stable_memory_bytes",
@@ -334,6 +378,8 @@ mod test {
             &m.cycle_balance,
             &m.domains_nearing_expiration,
             &m.domains_total,
+            &m.last_domain_stats_refresh_time,
+            &m.last_expiring_domains_refresh_time,
             &m.last_stale_domains_cleanup_time,
             &m.last_upgrade_time,
             &m.stable_memory_size,
@@ -360,6 +406,8 @@ mod test {
         m.cycle_balance.set(1234.0);
         m.domains_nearing_expiration.set(3);
         m.domains_total.with_label_values(&["registered"]).set(7.0);
+        m.last_domain_stats_refresh_time.set(1_700_000_600);
+        m.last_expiring_domains_refresh_time.set(1_700_000_601);
         m.last_stale_domains_cleanup_time.set(0);
         m.last_upgrade_time.set(1_700_000_000);
         m.stable_memory_size.set(65536.0);
@@ -473,6 +521,12 @@ domains_nearing_expiration 3
 # HELP domains_total Total number of domains by status.
 # TYPE domains_total gauge
 domains_total{registration_status=\"registered\"} 7
+# HELP last_domain_stats_refresh_time The Unix timestamp (seconds) of the last refresh of the counts of domains and tasks, which runs every 10 minutes (0 until the first one after an install or upgrade)
+# TYPE last_domain_stats_refresh_time gauge
+last_domain_stats_refresh_time 1700000600
+# HELP last_expiring_domains_refresh_time The Unix timestamp (seconds) of the last refresh of the list of domains nearing expiration (/expired_domains), which runs every 10 minutes (0 until the first one after an install or upgrade)
+# TYPE last_expiring_domains_refresh_time gauge
+last_expiring_domains_refresh_time 1700000601
 # HELP last_stale_domains_cleanup_time The Unix timestamp (seconds) of the last stale domains cleanup
 # TYPE last_stale_domains_cleanup_time gauge
 last_stale_domains_cleanup_time 0
@@ -646,16 +700,14 @@ tasks_total{status=\"pending\",task_kind=\"issue\"} 2
         });
     }
 
-    /// `recompute_metrics` feeds `TaskStatus::as_str_pair()` into `tasks_total` as
+    /// `set_domain_stats` feeds `TaskStatus::as_str_pair()` into `tasks_total` as
     /// `[task_kind, status]`. That only lines up because `as_str_pair` returns the *status*
     /// first and the *kind* second, which is the opposite of the metric's label order — so both
     /// halves of that contract are pinned here.
     ///
     /// NOTE: this pins the two *ends* of the contract (what `as_str_pair` returns, and what
-    /// `tasks_total` declares), not the call site that joins them. `recompute_metrics` itself
-    /// cannot run natively — `stable_size()`/`canister_cycle_balance()` trap off-wasm — so the
-    /// argument order at metrics.rs:159 is reproduced below rather than exercised, and a swap
-    /// made *there* would not turn this test red. Closing that requires PocketIC.
+    /// `tasks_total` declares). The call site that joins them is exercised by
+    /// `test_domain_stats_are_served_from_the_last_refresh`.
     #[test]
     fn test_task_status_label_pairs_match_the_declared_label_order() {
         let m = CanisterMetrics::new().unwrap();
@@ -698,8 +750,7 @@ tasks_total{status=\"pending\",task_kind=\"issue\"} 2
                 (want_status, want_kind),
                 "as_str_pair() must be (status, kind) for {task_status:?}"
             );
-            // Mirrors the call in `recompute_metrics` (see the NOTE above: mirrored, not
-            // executed — keep the two in sync by hand).
+            // Mirrors the call in `set_domain_stats`
             m.tasks_total
                 .with_label_values(&[task_kind, status])
                 .set(i as f64 + 1.0);
@@ -770,38 +821,99 @@ tasks_total{status=\"pending\",task_kind=\"issue\"} 2
         assert_eq!(FAILURE_STATUS, "failure");
     }
 
-    /// Stats a query can't compute keep the stored ones, and a refresh drops the series of task
-    /// statuses that no longer occur.
+    /// `/metrics` exports the stats of the registry stored by the last refresh: anyone may query
+    /// it, so it doesn't scan the registry. A refresh replaces them, and drops the series of task
+    /// statuses that no longer occur. The other metrics are read on every request.
     #[test]
-    fn test_domain_stats_are_kept_by_exhausted_query_scans_and_replaced_by_refreshes() {
+    fn test_domain_stats_are_served_from_the_last_refresh() {
         use crate::state::{DomainEntry, with_state_mut};
 
-        let m = CanisterMetrics::new().unwrap();
+        let body = || String::from_utf8(export_metrics_as_http_response(0).body.to_vec()).unwrap();
+        let issue_series = "tasks_total{status=\"pending\",task_kind=\"issue\"} 1\n";
         let now = 10_000;
+
+        // `init` refreshes them right away: until then, only the scalar ones are exported, as 0
         with_state_mut(|state| {
-            for i in 0..=MAX_QUERY_SCANNED_ENTRIES {
-                state
-                    .domains
-                    .insert(format!("{i:06}.com"), DomainEntry::new(None, now));
-            }
             let issue = DomainEntry::new(Some(TaskKind::Issue), now);
             state.domains.insert("issue.com".to_string(), issue);
         });
-        let issue_series = "task_kind=\"issue\"} 1\n";
+        let text = body();
+        assert!(!text.contains("domains_total"), "{text}");
+        assert!(!text.contains("tasks_total"), "{text}");
+        assert!(text.contains("domains_nearing_expiration 0\n"), "{text}");
 
-        set_domain_stats(&m, now, false);
-        assert!(encode(&m).contains(issue_series));
+        assert_eq!(refresh_domain_stats(now), 0);
+        let text = body();
+        assert!(text.contains(issue_series), "{text}");
+        assert!(
+            text.contains("domains_total{registration_status=\"registering\"} 1\n"),
+            "{text}"
+        );
 
+        // Changes to the registry are exported after the next refresh only
         with_state_mut(|state| {
             let delete = DomainEntry::new(Some(TaskKind::Delete), now);
-            state.domains.insert("issue.com".to_string(), delete)
+            state.domains.insert("issue.com".to_string(), delete);
+            let mut expiring = DomainEntry::new(None, now);
+            expiring.not_before = Some(now - 9_000);
+            expiring.not_after = Some(now + 1_000);
+            state.domains.insert("expiring.com".to_string(), expiring);
         });
-        set_domain_stats(&m, now, true);
-        assert!(encode(&m).contains(issue_series));
+        assert_eq!(body(), text);
 
-        set_domain_stats(&m, now, false);
-        let text = encode(&m);
+        // unlike the metrics read on every request
+        assert!(text.contains("certified_listing_ready 0\n"), "{text}");
+        with_state_mut(|state| state.listing_build = None);
+        assert!(body().contains("certified_listing_ready 1\n"));
+
+        assert_eq!(refresh_domain_stats(now), 1);
+        let text = body();
         assert!(!text.contains("task_kind=\"issue\""), "{text}");
         assert!(text.contains("task_kind=\"delete\"} 1\n"), "{text}");
+        assert!(text.contains("domains_nearing_expiration 1\n"), "{text}");
+        assert!(
+            text.contains("domains_total{registration_status=\"registered\"} 1\n"),
+            "{text}"
+        );
+    }
+
+    /// `/metrics` exports when the stats and the list of domains nearing expiration were last
+    /// refreshed: if the timers stop (e.g. once a snapshot is loaded into an uninstalled
+    /// canister), both stay at the time of the last refresh, which monitoring can alert on
+    #[test]
+    fn test_refresh_times_are_exported() {
+        use crate::state::{clear_expiring_domains, refresh_expiring_domains};
+
+        let times = |now| {
+            let response = export_metrics_as_http_response(now);
+            let text = String::from_utf8(response.body.to_vec()).unwrap();
+            let time = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                    .unwrap_or_else(|| panic!("no {name} in {text}"))
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (
+                time("last_domain_stats_refresh_time"),
+                time("last_expiring_domains_refresh_time"),
+            )
+        };
+
+        // None until the first refresh after an install or upgrade
+        assert_eq!(times(2_000), (0, 0));
+
+        refresh_domain_stats(1_000);
+        assert_eq!(times(2_000), (1_000, 0));
+        clear_expiring_domains(1_000);
+        assert_eq!(times(2_000), (1_000, 1_000));
+
+        // Requests don't move them
+        assert_eq!(times(100_000), (1_000, 1_000));
+
+        refresh_domain_stats(1_600);
+        assert_eq!(times(2_000), (1_600, 1_000));
+        refresh_expiring_domains(1_601);
+        assert_eq!(times(2_000), (1_600, 1_601));
     }
 }

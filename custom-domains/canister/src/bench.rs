@@ -23,10 +23,9 @@ use serde::Deserialize;
 
 use crate::{
     get_time_secs,
-    metrics::export_metrics_as_http_response,
     state::{
-        CanisterState, CertificateEntry, DomainEntry, TASK_INDEX_REFRESH_INSTRUCTIONS,
-        export_expiring_domains_as_http_response, with_state, with_state_mut,
+        CanisterState, CertificateEntry, DomainEntry, TASK_INDEX_REFRESH_INSTRUCTIONS, with_state,
+        with_state_mut,
     },
 };
 
@@ -38,9 +37,10 @@ pub enum BenchMethod {
     DomainsNearingExpiration,
     /// `list_certificates_page` from the given start key, with the default limit
     ListCertificatesPage(Option<String>),
-    /// What `http_request` runs for `/metrics`
+    /// `http_request` for `/metrics`, with the decoding of its argument and the encoding of its
+    /// reply (see `measure_http_request`)
     MetricsHttpRequest,
-    /// What `http_request` runs for `/expired_domains`
+    /// `http_request` for `/expired_domains`, as above
     ExpiredDomainsHttpRequest,
     /// `list_certificates_page_certified` from the given start key, with the given limit
     /// (the default if none), and the encoding of its reply, with a stand-in for the data
@@ -404,10 +404,10 @@ fn bench_measure(method: BenchMethod) -> u64 {
             let _ = with_state_mut(|state| state.fetch_next_task(now));
         }
         BenchMethod::ComputeStats => {
-            let _ = with_state(|state| state.compute_stats(now, false));
+            let _ = with_state(|state| state.compute_stats(now));
         }
         BenchMethod::DomainsNearingExpiration => {
-            let _ = with_state(|state| state.domains_nearing_expiration(now, false));
+            let _ = with_state(|state| state.domains_nearing_expiration(now));
         }
         BenchMethod::ListCertificatesPage(start_key) => {
             let input = ListCertificatesPageInput {
@@ -416,12 +416,8 @@ fn bench_measure(method: BenchMethod) -> u64 {
             };
             let _ = with_state(|state| state.list_certificates_page(input));
         }
-        BenchMethod::MetricsHttpRequest => {
-            let _ = export_metrics_as_http_response(now);
-        }
-        BenchMethod::ExpiredDomainsHttpRequest => {
-            let _ = export_expiring_domains_as_http_response(now);
-        }
+        BenchMethod::MetricsHttpRequest => return measure_http_request("/metrics"),
+        BenchMethod::ExpiredDomainsHttpRequest => return measure_http_request("/expired_domains"),
         BenchMethod::ListCertificatesPageCertified(start_key, limit) => {
             let input = ListCertificatesPageInput { start_key, limit };
             let certificate = vec![0; BENCH_DATA_CERTIFICATE_LEN];
@@ -436,6 +432,29 @@ fn bench_measure(method: BenchMethod) -> u64 {
         }
     }
 
+    instruction_counter() - start
+}
+
+/// Runs `http_request` for `path` as its entry point does (see `ic_cdk::query`): decodes the
+/// argument, handles the request and encodes the reply. Returns the number of instructions that
+/// took, without those of making the argument. As this runs in replicated mode, `http_request`
+/// traps unless the caller is the authorized principal.
+fn measure_http_request(path: &str) -> u64 {
+    let request = HttpRequest {
+        method: "GET".to_string(),
+        url: path.to_string(),
+        headers: vec![],
+        body: Default::default(),
+    };
+    let arg = candid::encode_one(request).expect("failed to encode the request");
+
+    let start = instruction_counter();
+    let mut config = candid::DecoderConfig::new();
+    config.set_skipping_quota(10_000);
+    let (request,) = candid::utils::decode_args_with_config::<(HttpRequest,)>(&arg, &config)
+        .expect("failed to decode the request");
+    let response = crate::http_request(request);
+    std::hint::black_box(candid::encode_one(response).expect("failed to encode the reply"));
     instruction_counter() - start
 }
 

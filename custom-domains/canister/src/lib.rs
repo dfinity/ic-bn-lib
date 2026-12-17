@@ -133,8 +133,8 @@ fn init(init_arg: InitArg) {
         cleanup_stale_domains(None);
     });
 
-    // Refresh what `http_request` returns for a registry too large for a query to scan, right
-    // away and then periodically
+    // Refresh what `http_request` returns (it doesn't scan the registry), right away and then
+    // periodically
     set_timer(Duration::ZERO, async { refresh_domain_snapshots() });
     set_timer_interval(DOMAIN_STATS_REFRESH_INTERVAL, || async {
         refresh_domain_snapshots()
@@ -175,8 +175,9 @@ fn build_listing(max_instructions: u64) {
 }
 
 /// Refreshes the domain stats and, unless they show that no domain is nearing expiration, the
-/// list of those domains. Listing them takes another full scan, which runs in a new message, as
-/// a full scan may take a large part of the instruction limit of one.
+/// list of those domains, which `http_request` serves. Listing them takes another full scan,
+/// which runs in a new message, as a full scan may take a large part of the instruction limit
+/// of one.
 fn refresh_domain_snapshots() {
     let now = get_time_secs();
 
@@ -189,8 +190,8 @@ fn refresh_domain_snapshots() {
     }
 
     with_state_mut(|state| state.record_timers_ran(now));
-    if refresh_domain_stats(get_time_secs()) == Some(0) {
-        clear_expiring_domains();
+    if refresh_domain_stats(now) == 0 {
+        clear_expiring_domains(now);
     } else {
         set_timer(Duration::ZERO, async {
             refresh_expiring_domains(get_time_secs())
@@ -341,18 +342,22 @@ async fn list_domains_page(input: ListDomainsPageInput) -> ListDomainsPageResult
     with_state(|state| state.list_domains_page(input))
 }
 
+/// Serves the metrics and the domains nearing expiration. Anyone may query it, so it doesn't
+/// scan the registry: it serves the stats and the list that the timers last stored (see
+/// `refresh_domain_snapshots`), at most `DOMAIN_STATS_REFRESH_INTERVAL` old while the timers
+/// run. The metrics tell when they were stored, as the timers can stop (see
+/// `rearm_global_timer`).
 #[query]
 fn http_request(request: HttpRequest) -> HttpResponse {
     // In replicated mode (inter-canister call or ingress update) this canister pays for the
-    // registry-wide scans below, so only the authorized principal may run them that way.
+    // call, so only the authorized principal may make it that way.
     if in_replicated_execution() && !is_authorized_caller() {
         trap("unauthorized replicated http_request call");
     }
 
-    let now = get_time_secs();
     match request.path() {
-        "/metrics" => export_metrics_as_http_response(now),
-        "/expired_domains" => export_expiring_domains_as_http_response(now),
+        "/metrics" => export_metrics_as_http_response(get_time_secs()),
+        "/expired_domains" => export_expiring_domains_as_http_response(),
         _ => HttpResponseBuilder::not_found().build(),
     }
 }

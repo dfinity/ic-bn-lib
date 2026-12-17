@@ -81,9 +81,10 @@ const NO_TASK_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// upgrade, which indexes them anew): the next calls continue.
 pub const TASK_INDEX_REFRESH_INSTRUCTIONS: u64 = 8_000_000_000;
 
-/// Interval of the refresh of the stats served by `http_request` for a registry too large for
-/// a query to scan. The most frequent of the periodic timers, which are always pending: it
-/// also shows that timers run (see `CanisterState::timers_stalled`).
+/// Interval of the refresh of the stats and of the list of domains nearing expiration that
+/// `http_request` serves (it doesn't scan the registry, as anyone may query it). The most
+/// frequent of the periodic timers, which are always pending: it also shows that timers run
+/// (see `CanisterState::timers_stalled`).
 pub const DOMAIN_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
 
 /// Time after the last run of a timer when timers are taken to have stopped (see
@@ -1325,9 +1326,10 @@ impl CanisterState {
         self.dispatching = Some(DispatchPeriod { since, last: now });
     }
 
-    /// Compute statistics about the domains and tasks. In a query (`in_query`), it gives up
-    /// (returns `None`) rather than read more entries than one may (see `query_scan_exhausted`).
-    pub fn compute_stats(&self, now: UtcTimestamp, in_query: bool) -> Option<Stats> {
+    /// Compute statistics about the domains and tasks, scanning the whole registry: only in
+    /// replicated mode, whose instruction limit a full scan fits into (see
+    /// `refresh_domain_stats`)
+    pub fn compute_stats(&self, now: UtcTimestamp) -> Stats {
         let mut domains_nearing_expiration = 0;
         let mut registration_statuses: HashMap<_, _> = HashMap::new();
         let mut task_statuses: HashMap<_, _> = HashMap::new();
@@ -1337,10 +1339,7 @@ impl CanisterState {
             registration_statuses.insert(key, 0);
         }
 
-        for (scanned, entry) in (0..).zip(self.domains.iter()) {
-            if in_query && query_scan_exhausted(scanned) {
-                return None;
-            }
+        for entry in self.domains.iter() {
             let entry = entry.value();
 
             let reg_status: RegistrationStatusLabel = entry.registration_status(now).into();
@@ -1362,34 +1361,26 @@ impl CanisterState {
             }
         }
 
-        Some(Stats {
+        Stats {
             registrations: registration_statuses,
             tasks: task_statuses,
             domains_nearing_expiration,
-        })
+        }
     }
 
     /// Returns the names of all domains whose certificate is close to expire
     /// (remaining validity < CERT_EXPIRATION_ALERT_THRESHOLD of total validity),
     /// capped at `MAX_EXPIRING_DOMAINS_LISTED` names and `MAX_EXPIRING_DOMAINS_BYTES` bytes
-    /// (when joined with newlines) to keep the response size bounded. In a query (`in_query`),
-    /// it gives up (returns `None`) rather than read more entries than one may (see
-    /// `query_scan_exhausted`).
-    pub fn domains_nearing_expiration(
-        &self,
-        now: UtcTimestamp,
-        in_query: bool,
-    ) -> Option<Vec<String>> {
+    /// (when joined with newlines) to keep the response size bounded. It scans the whole
+    /// registry: only in replicated mode, whose instruction limit a full scan fits into (see
+    /// `refresh_expiring_domains`).
+    pub fn domains_nearing_expiration(&self, now: UtcTimestamp) -> Vec<String> {
         let mut bytes = 0;
-        let mut exhausted = false;
-        let mut result: Vec<String> = (0..)
-            .zip(self.domains.iter())
-            .take_while(|(scanned, _)| {
-                exhausted = in_query && query_scan_exhausted(*scanned);
-                !exhausted
-            })
-            .filter(|(_, entry)| entry.value().is_nearing_expiration(now))
-            .map(|(_, entry)| entry.key().clone())
+        let mut result: Vec<String> = self
+            .domains
+            .iter()
+            .filter(|entry| entry.value().is_nearing_expiration(now))
+            .map(|entry| entry.key().clone())
             // A name that cannot fit even alone would otherwise stop the listing below.
             .filter(|name| name.len() <= MAX_EXPIRING_DOMAINS_BYTES)
             .take(MAX_EXPIRING_DOMAINS_LISTED)
@@ -1401,12 +1392,8 @@ impl CanisterState {
             })
             .collect();
 
-        if exhausted {
-            return None;
-        }
-
         result.sort();
-        Some(result)
+        result
     }
 
     pub fn get_domain_status(&self, domain: String, now: UtcTimestamp) -> GetDomainStatusResult {
@@ -3222,31 +3209,37 @@ thread_local! {
 }
 
 /// Lists the domains nearing expiration for `export_expiring_domains_as_http_response` to
-/// return when the registry is too large for a query to scan. Run periodically in replicated
-/// mode, whose instruction limit a full scan fits into.
+/// return. Run in replicated mode, whose instruction limit a full scan fits into, after
+/// `init`/`post_upgrade` and every `DOMAIN_STATS_REFRESH_INTERVAL`.
 pub fn refresh_expiring_domains(now: UtcTimestamp) {
-    if let Some(domains) = with_state(|state| state.domains_nearing_expiration(now, false)) {
-        EXPIRING_DOMAINS.set(domains);
-    }
+    set_expiring_domains(
+        with_state(|state| state.domains_nearing_expiration(now)),
+        now,
+    );
 }
 
 /// Stores an empty list for `export_expiring_domains_as_http_response`, when the stats just
 /// computed show that no domain is nearing expiration
-pub fn clear_expiring_domains() {
-    EXPIRING_DOMAINS.set(Vec::new());
+pub fn clear_expiring_domains(now: UtcTimestamp) {
+    set_expiring_domains(Vec::new(), now);
 }
 
-/// Returns an HTTP response listing all domain names whose certificate is close to expire,
-/// one domain per line (text/plain). If the registry is too large for a query to scan (see
-/// `query_scan_exhausted`), the list last made by `refresh_expiring_domains` is returned.
-pub fn export_expiring_domains_as_http_response(now: UtcTimestamp) -> HttpResponse {
-    let body = with_state(|state| {
-        (state.domains.len() <= MAX_QUERY_SCANNED_ENTRIES)
-            .then(|| state.domains_nearing_expiration(now, true))
-            .flatten()
-    })
-    .unwrap_or_else(|| EXPIRING_DOMAINS.with_borrow(Clone::clone))
-    .join("\n"); // This returns a String
+/// Stores the list for `export_expiring_domains_as_http_response`, and exports the time of the
+/// refresh, as the list isn't refreshed anymore if the timers stop (see `rearm_global_timer`)
+fn set_expiring_domains(domains: Vec<String>, now: UtcTimestamp) {
+    EXPIRING_DOMAINS.set(domains);
+    METRICS.with(|cell| {
+        let metrics = cell.borrow();
+        metrics.last_expiring_domains_refresh_time.set(now as i64);
+    });
+}
+
+/// Returns an HTTP response listing the domain names whose certificate is close to expire,
+/// one domain per line (text/plain), as last listed by `refresh_expiring_domains` (at most
+/// `DOMAIN_STATS_REFRESH_INTERVAL` ago while the timers run; `/metrics` exports when, as
+/// `last_expiring_domains_refresh_time`). Anyone may query it, so it doesn't scan the registry.
+pub fn export_expiring_domains_as_http_response() -> HttpResponse {
+    let body = EXPIRING_DOMAINS.with_borrow(|domains| domains.join("\n"));
 
     HttpResponseBuilder::ok()
         .header("Content-Type", "text/plain; charset=utf-8")
@@ -4103,17 +4096,14 @@ mod tests {
 
         // Test populated state
         for (now, expected, desc) in cases {
-            let result = state.domains_nearing_expiration(now, false).unwrap();
+            let result = state.domains_nearing_expiration(now);
             assert_eq!(result, expected, "Failed populated state: {desc}");
         }
 
         // Test empty state edge case
         let empty_state = create_test_empty_state();
         assert!(
-            empty_state
-                .domains_nearing_expiration(2000, false)
-                .unwrap()
-                .is_empty(),
+            empty_state.domains_nearing_expiration(2000).is_empty(),
             "Empty state should return empty vec"
         );
     }
@@ -4128,7 +4118,7 @@ mod tests {
             state.domains.insert(format!("d{i:05}.com"), entry);
         }
 
-        let result = state.domains_nearing_expiration(2400, false).unwrap();
+        let result = state.domains_nearing_expiration(2400);
         assert_eq!(result.len(), MAX_EXPIRING_DOMAINS_LISTED);
         assert_eq!(result.first().map(String::as_str), Some("d00000.com"));
         assert_eq!(result.last().map(String::as_str), Some("d00999.com"));
@@ -4147,7 +4137,7 @@ mod tests {
                 .insert(format!("d{i:03}.{}", "a".repeat(4096 - 5)), entry);
         }
 
-        let result = state.domains_nearing_expiration(2400, false).unwrap();
+        let result = state.domains_nearing_expiration(2400);
         let body_len = result.join("\n").len();
         assert!(
             body_len <= MAX_EXPIRING_DOMAINS_BYTES,
@@ -4170,7 +4160,7 @@ mod tests {
         }
 
         // The oversized name sorts first, but must not hide the names after it.
-        let result = state.domains_nearing_expiration(2400, false).unwrap();
+        let result = state.domains_nearing_expiration(2400);
         assert_eq!(result, vec!["b.com", "c.com"]);
     }
 
@@ -4187,14 +4177,14 @@ mod tests {
         // A name of exactly the budget fits on its own.
         let mut state = create_test_empty_state();
         insert(&mut state, full.clone());
-        let result = state.domains_nearing_expiration(2400, false).unwrap();
+        let result = state.domains_nearing_expiration(2400);
         assert_eq!(result.join("\n").len(), MAX_EXPIRING_DOMAINS_BYTES);
 
         // After an empty name, the separator would push it one byte over the budget.
         let mut state = create_test_empty_state();
         insert(&mut state, String::new());
         insert(&mut state, full);
-        let result = state.domains_nearing_expiration(2400, false).unwrap();
+        let result = state.domains_nearing_expiration(2400);
         assert_eq!(result, vec![String::new()]);
         assert!(result.join("\n").len() <= MAX_EXPIRING_DOMAINS_BYTES);
     }
@@ -4497,22 +4487,34 @@ mod tests {
         assert_eq!(state.has_next_task(stalled_at + 1), Ok(false));
     }
 
+    /// `/expired_domains` serves the list made by the last refresh, whatever the size of the
+    /// registry: anyone may query it, so it doesn't scan the registry
     #[test]
-    fn test_expiring_domains_of_registry_too_large_to_scan_are_refreshed() {
-        let body = |now| {
-            String::from_utf8(export_expiring_domains_as_http_response(now).body.to_vec()).unwrap()
-        };
+    fn test_expiring_domains_are_served_from_the_last_refresh() {
+        let body =
+            || String::from_utf8(export_expiring_domains_as_http_response().body.to_vec()).unwrap();
 
         // Nearing expiration from 11400
         let now = 12_000;
         with_state_mut(|state| insert_registered(state, "expiring.com", 10_000));
-        assert_eq!(body(now), "expiring.com");
-
-        with_state_mut(|state| insert_unissued(state, "a", MAX_QUERY_SCANNED_ENTRIES, now));
-        assert_eq!(body(now), "");
+        assert_eq!(body(), "");
 
         refresh_expiring_domains(now);
-        assert_eq!(body(now), "expiring.com");
+        assert_eq!(body(), "expiring.com");
+
+        // Changes to the registry are served after the next refresh only, also when the
+        // registry is too large for a query to scan
+        with_state_mut(|state| {
+            insert_registered(state, "expiring.org", 10_000);
+            insert_unissued(state, "a", MAX_QUERY_SCANNED_ENTRIES, now);
+        });
+        assert_eq!(body(), "expiring.com");
+
+        refresh_expiring_domains(now);
+        assert_eq!(body(), "expiring.com\nexpiring.org");
+
+        clear_expiring_domains(now);
+        assert_eq!(body(), "");
     }
 
     #[test]
