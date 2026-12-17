@@ -50,6 +50,17 @@ pub struct CustomDomainsCli {
     #[clap(env, long, value_parser = parse_duration, default_value = "5m")]
     pub custom_domains_canister_refresh_interval: Duration,
 
+    /// Minimum time between two downloads of the registrations (domains with their certificates
+    /// and canisters) that changes to them trigger. Each download reads and decrypts all of
+    /// them (tens of MB for ten thousand domains), and they can change every few seconds. A
+    /// change found sooner after the last download is downloaded once this time has passed
+    /// since it, so any change may take up to this much longer to take effect: a new
+    /// certificate to show up, and a domain pointed to another canister, or deleted, to stop
+    /// being routed to its old canister. The default caps those downloads at 120 an hour, and
+    /// that delay at half a minute. `0s` downloads every change at the next poll.
+    #[clap(env, long, value_parser = parse_duration, default_value = "30s")]
+    pub custom_domains_canister_min_download_interval: Duration,
+
     /// Cloudflare API URL
     #[clap(env, long, default_value = DEFAULT_CLOUDFLARE_URL)]
     pub custom_domains_cloudflare_url: Url,
@@ -229,6 +240,10 @@ mod test {
             Duration::from_secs(300)
         );
         assert_eq!(
+            c.custom_domains_canister_min_download_interval,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
             c.custom_domains_cloudflare_url.as_str(),
             "https://api.cloudflare.com/"
         );
@@ -316,6 +331,7 @@ mod test {
             "--custom-domains-canister-id=aaaaa-aa",
             "--custom-domains-canister-poll-interval=250ms",
             "--custom-domains-canister-refresh-interval=1h 30m",
+            "--custom-domains-canister-min-download-interval=45s",
             "--custom-domains-cloudflare-url=http://127.0.0.1:8080/api/",
             "--custom-domains-cloudflare-token=tok",
             "--custom-domains-encryption-key=a2V5",
@@ -343,6 +359,10 @@ mod test {
         assert_eq!(
             c.custom_domains_canister_refresh_interval,
             Duration::from_secs(5400)
+        );
+        assert_eq!(
+            c.custom_domains_canister_min_download_interval,
+            Duration::from_secs(45)
         );
         assert_eq!(
             c.custom_domains_cloudflare_url.as_str(),
@@ -548,6 +568,11 @@ mod test {
                 .custom_domains_canister_refresh_interval,
             Duration::from_secs(150)
         );
+        assert_eq!(
+            parse(&["--custom-domains-canister-min-download-interval=0s"])
+                .custom_domains_canister_min_download_interval,
+            Duration::ZERO
+        );
 
         for v in ["", "5", "abc", "-1s", "1h30"] {
             assert!(
@@ -556,6 +581,13 @@ mod test {
             );
             assert!(
                 try_parse(&[&format!("--custom-domains-canister-refresh-interval={v}")]).is_err(),
+                "{v:?} should not parse as a duration"
+            );
+            assert!(
+                try_parse(&[&format!(
+                    "--custom-domains-canister-min-download-interval={v}"
+                )])
+                .is_err(),
                 "{v:?} should not parse as a duration"
             );
         }
@@ -625,6 +657,7 @@ mod test {
             "custom_domains_canister_id",
             "custom_domains_canister_poll_interval",
             "custom_domains_canister_refresh_interval",
+            "custom_domains_canister_min_download_interval",
             "custom_domains_cloudflare_url",
             "custom_domains_cloudflare_token",
             "custom_domains_encryption_key",
