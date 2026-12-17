@@ -17,8 +17,11 @@ on:
 env:
   CARGO_TERM_COLOR: never
   CARGO_NET_RETRY: 10 # retries fetching Rust crates on network failures
-  DFX_IDENTITY_NAME: deployer
-  DFX_WARNING: -mainnet_plaintext_identity
+  DEPLOYER_IDENTITY: deployer
+  DO_NOT_TRACK: 1 # opts icp-cli out of telemetry
+  ICP_CLI_VERSION: 1.11.0
+  # sha256 of icp-cli-x86_64-unknown-linux-gnu.tar.xz of the version above (from the release's .sha256 file)
+  ICP_CLI_SHA256: ff5cbb5c082dec57941d1d4d5765c7c67cc6ed5241ed843980d1ee167e866000
   WASM: target/wasm32-unknown-unknown/release/ic_custom_domains_canister.wasm
 
 concurrency:
@@ -110,9 +113,28 @@ jobs:
           echo "raw: $(sha256sum "${WASM}")"
           echo "gz:  $(sha256sum "${WASM}.gz")"
 
-      - uses: dfinity/setup-dfx@e50c04f104ee4285ec010f10609483cf41e4d365 # main, the repo has no tags
-        with:
-          dfx-version: "0.32.0"
+      - name: Install icp-cli
+        run: |
+          set -eEuo pipefail
+
+          asset="icp-cli-x86_64-unknown-linux-gnu"
+          dir="${RUNNER_TEMP}/icp-cli"
+          mkdir -p "${dir}"
+
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "${dir}/${asset}.tar.xz" \
+            "https://github.com/dfinity/icp-cli/releases/download/v${ICP_CLI_VERSION}/${asset}.tar.xz"
+          echo "${ICP_CLI_SHA256}  ${dir}/${asset}.tar.xz" | sha256sum --check --strict
+
+          tar -xJf "${dir}/${asset}.tar.xz" -C "${dir}" --strip-components=1 "${asset}/icp"
+          echo "${dir}" >> "${GITHUB_PATH}"
+
+          # Keep identities and settings under the runner's temp dir, so cleanup can remove them all
+          echo "ICP_HOME=${RUNNER_TEMP}/icp-home" >> "${GITHUB_ENV}"
+          export ICP_HOME="${RUNNER_TEMP}/icp-home"
+
+          "${dir}/icp" --version
+          "${dir}/icp" settings update-check disabled
 
       - name: Import controller identity
         env:
@@ -134,10 +156,11 @@ jobs:
             exit 1
           fi
 
-          dfx identity import --storage-mode plaintext "${DFX_IDENTITY_NAME}" "${RUNNER_TEMP}/controller.pem"
+          # The runner has no keyring: plaintext keeps a 0600 copy of the key under ICP_HOME
+          icp identity import "${DEPLOYER_IDENTITY}" --storage plaintext --from-pem "${RUNNER_TEMP}/controller.pem"
           rm -f "${RUNNER_TEMP}/controller.pem"
 
-          echo "Deploying as $(dfx identity get-principal --identity "${DFX_IDENTITY_NAME}")"
+          echo "Deploying as $(icp identity principal --identity "${DEPLOYER_IDENTITY}")"
 
       - name: Upgrade canister
         env:
@@ -147,18 +170,17 @@ jobs:
           set -eEuo pipefail
 
           # Take a snapshot of the current canister state before upgrading
-          dfx canister stop "${CANISTER_ID}" --identity "${DFX_IDENTITY_NAME}" --network ic
-          dfx canister snapshot create "${CANISTER_ID}" --identity "${DFX_IDENTITY_NAME}" --network ic
-          dfx canister start "${CANISTER_ID}" --identity "${DFX_IDENTITY_NAME}" --network ic
+          icp canister stop "${CANISTER_ID}" --identity "${DEPLOYER_IDENTITY}" --network ic
+          icp canister snapshot create "${CANISTER_ID}" --identity "${DEPLOYER_IDENTITY}" --network ic
+          icp canister start "${CANISTER_ID}" --identity "${DEPLOYER_IDENTITY}" --network ic
 
-          # --upgrade-unchanged: without it dfx skips an identical WASM, so post_upgrade() would not
-          # run and a changed authorized principal would not be applied.
-          dfx canister install "${CANISTER_ID}" \
+          # --mode upgrade: the default mode (auto) skips an identical WASM, so post_upgrade() would
+          # not run and a changed authorized principal would not be applied.
+          icp canister install "${CANISTER_ID}" \
             --wasm "${WASM}.gz" \
             --mode upgrade \
-            --argument "${INIT_ARG}" \
-            --upgrade-unchanged \
-            --identity "${DFX_IDENTITY_NAME}" \
+            --args "${INIT_ARG}" \
+            --identity "${DEPLOYER_IDENTITY}" \
             --network ic \
             --yes </dev/null
 
@@ -175,7 +197,7 @@ jobs:
             exit 0
           fi
 
-          if ! status=$(dfx canister status "${CANISTER_ID}" --identity "${DFX_IDENTITY_NAME}" --network ic 2>&1 </dev/null); then
+          if ! status=$(icp canister status "${CANISTER_ID}" --identity "${DEPLOYER_IDENTITY}" --network ic 2>&1 </dev/null); then
             echo "Could not query canister status"
             exit 1
           fi
@@ -194,7 +216,9 @@ jobs:
         if: always()
         run: |
           rm -f "${RUNNER_TEMP}/controller.pem"
-          rm -rf "${HOME}/.config/dfx/identity/${DFX_IDENTITY_NAME}"
+          if [ -n "${ICP_HOME:-}" ]; then
+            rm -rf "${ICP_HOME}"
+          fi
 
       - name: Send Slack message
         if: always()
