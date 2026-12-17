@@ -32,6 +32,7 @@ pub mod candid;
 pub mod delivery_agent;
 #[cfg(test)]
 mod e2e;
+mod slots;
 pub mod upload;
 
 /// Destination canisters of the mail.

@@ -7,7 +7,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -29,7 +29,7 @@ use show_option::ShowOption as _;
 use strum::IntoStaticStr;
 use tokio::{
     runtime::Handle,
-    sync::{OnceCell, Semaphore},
+    sync::{OnceCell, OwnedSemaphorePermit},
 };
 use tokio_util::time::FutureExt;
 use tracing::{debug, info, warn};
@@ -45,20 +45,21 @@ use crate::{
         address::EmailAddress,
         client_key,
         ic::{
-            DestCanister, ExecutesIcSmtpRequest, IcSmtpRequestExecutor, MAX_PARSED_HEADERS,
-            Metrics, ParsedEmail, ReceivesIcSmtpNotifications,
+            DestCanister, ExecutesIcSmtpRequest, IcSmtpRequestExecutor, Metrics, ParsedEmail,
+            ReceivesIcSmtpNotifications,
             candid::{
-                Envelope, Header, SmtpCapabilities, SmtpRequest, SmtpRequestError, SmtpResponse,
+                Envelope, SmtpCapabilities, SmtpRequest, SmtpRequestError, SmtpResponse,
                 SmtpUploadChunk, SmtpUploadChunkResponse, SmtpUploadId, SmtpUploadStatusResponse,
             },
             is_ambiguous, is_missing_method, is_payload_too_large, is_rate_limited,
             parse_email_bytes,
+            slots::{CallSlot, CallSlots},
             upload::{
                 IcSmtpUploadConfig, UploadPlan, UploadPlanError, build_chunk, build_commit,
                 plan_chunks, single_shot_encoded_len,
             },
         },
-        inbound::DEFAULT_RECIPIENT_LOOKUP_TIMEOUT,
+        inbound::{DEFAULT_RECIPIENT_LOOKUP_TIMEOUT, network_key},
         sanitize_text,
     },
     truncate,
@@ -195,39 +196,6 @@ fn failed_lookups_cache<V: Clone + Send + Sync + 'static>(
         .build_with_hasher(RandomState::default())
 }
 
-/// Unit of the single-shot request budget, in bytes
-const BUDGET_UNIT: usize = 1024;
-
-/// How many units of the single-shot request budget `bytes` take
-const fn budget_units(bytes: usize) -> usize {
-    let units = bytes.div_ceil(BUDGET_UNIT);
-    if units == 0 { 1 } else { units }
-}
-
-/// Memory allowance for one header record beyond its text: the struct and the
-/// two small allocations of its strings
-const HEADER_RECORD_SIZE: usize = size_of::<Header>() + 2 * 32;
-
-/// Memory a single-shot request takes while in flight: the owned request
-/// (header records, a copy of the body) and its encoded argument
-const fn single_shot_cost(encoded_len: usize, headers: usize) -> usize {
-    encoded_len
-        .saturating_mul(2)
-        .saturating_add(headers.saturating_mul(HEADER_RECORD_SIZE))
-}
-
-/// Budget units a single-shot request of the largest size takes
-const fn max_single_shot_units(cfg: &IcSmtpUploadConfig) -> usize {
-    budget_units(single_shot_cost(cfg.max_ingress_size, MAX_PARSED_HEADERS))
-}
-
-/// Single-shot request budget for `n` requests of the largest size
-fn single_shot_budget(cfg: &IcSmtpUploadConfig, n: usize) -> usize {
-    max_single_shot_units(cfg)
-        .saturating_mul(n.max(1))
-        .min(Semaphore::MAX_PERMITS)
-}
-
 /// Makes the text a canister replied with safe to put into an SMTP reply, a notification
 /// or a log. The destination canister is picked by the SMTP client, so it's untrusted.
 fn canister_text(s: &str) -> String {
@@ -287,39 +255,202 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Permits of each destination canister
-type CanisterPermits = KeyedPermits<Principal>;
-
-/// Permits of each SMTP client, see `client_key()`
+/// Permits of each SMTP client (see `client_key()`)
 type ClientPermits = KeyedPermits<IpAddr>;
+
+/// The limits that one kind of delivery calls (single-shot requests, or chunk
+/// uploads & aborts) is made with, whatever the size of the message. A call
+/// takes a permit of the client's own (see `client_key()`), then a shared slot,
+/// at most `canister_concurrency` of which are held by the calls to one canister,
+/// `network_concurrency` by the calls of the clients of one network (see
+/// `network_key()`) and `prefix_concurrency` by those of the networks of one
+/// IPv6 /32 (see `prefix_key()` & `CallSlots`). Waiting for the slot, a call
+/// holds only the client's permit.
+///
+/// The client picks the canisters, so its own permits bound how many of the
+/// others it can hold or wait for, and its network's & its prefix's shares how
+/// many all of their clients can hold. A canister, a network or a prefix at its
+/// limit doesn't sit on the shared slots, and these are handed out fairly
+/// between networks.
+#[derive(Debug)]
+struct CallLimits {
+    client: ClientPermits,
+    slots: Arc<CallSlots>,
+}
+
+impl CallLimits {
+    fn new(cfg: &IcSmtpUploadConfig) -> Self {
+        Self {
+            client: ClientPermits::new(cfg.client_concurrency),
+            slots: Arc::new(
+                CallSlots::new(
+                    cfg.global_concurrency,
+                    cfg.canister_concurrency,
+                    cfg.network_concurrency,
+                )
+                .with_prefix_slots(cfg.prefix_concurrency),
+            ),
+        }
+    }
+
+    /// Waits for the permit of the client (see `client_key()`) & a slot for a
+    /// call to the canister. `None` if the permits are closed.
+    fn acquire(
+        &self,
+        client: IpAddr,
+        canister_id: Principal,
+    ) -> impl Future<Output = Option<CallPermit>> + Send + 'static {
+        let network = network_key(client);
+        let client = self.client.semaphore(client);
+        let slots = self.slots.clone();
+
+        async move {
+            let client = client.acquire_owned().await.ok()?;
+            let slot = slots.acquire(network, canister_id).await?;
+
+            Some(CallPermit {
+                _slot: slot,
+                _client: client,
+            })
+        }
+    }
+}
+
+/// What a delivery call holds, see `CallLimits`. Given back in this order.
+struct CallPermit {
+    _slot: CallSlot,
+    _client: OwnedSemaphorePermit,
+}
 
 /// How much of the call timeout a piece of work (a single-shot request, a chunk
 /// with all of its attempts, an abort) may take before it wastes the shared
-/// capacity, see `StalledCanisters`
+/// capacity, see `StalledCanisters`. A quarter of it: well above what a call to
+/// a canister that keeps up takes, so that a canister whose calls take a large
+/// part of the timeout is charged for it, however long it makes them take.
 fn free_call_time(cfg: &IcSmtpUploadConfig) -> Duration {
+    cfg.call_timeout / 4
+}
+
+/// How much of the call timeout the attempts of a chunk may take before it's
+/// not retried anymore
+fn retry_call_time(cfg: &IcSmtpUploadConfig) -> Duration {
     cfg.call_timeout / 2
 }
 
-/// Time wasted by a canister's recent calls, see `StalledCanisters::charge()`
+/// Time wasted by recent calls, see `StalledCanisters::charge()`
 #[derive(Clone, Copy, Debug)]
 struct Wasted {
     secs: f64,
     at: Instant,
 }
 
-/// Canisters that recently let delivery calls run into the call timeout,
-/// or wasted as much time with their calls.
+/// Delivery calls in flight to each canister
+type DeliveryLoad = Mutex<AHashMap<Principal, CanisterLoad>>;
+
+/// The delivery calls in flight to a canister, see `InFlight::blame()`
+#[derive(Debug, Default)]
+struct CanisterLoad {
+    /// How many each delivery (see `Delivery`) has, by the network of its client
+    /// (see `network_key()`)
+    networks: AHashMap<IpAddr, AHashMap<u64, usize>>,
+    /// The network that made the most load while each call has been in flight,
+    /// if one did, and how many deliveries it had then
+    calls: AHashMap<u64, Option<(IpAddr, usize)>>,
+}
+
+impl CanisterLoad {
+    /// The network whose clients make the load now, if one does: of the
+    /// deliveries with calls in flight (however many each has), it has more
+    /// than one, and more than half of them. With how many it has.
+    fn blame(&self) -> Option<(IpAddr, usize)> {
+        let (&network, n) = self
+            .networks
+            .iter()
+            .map(|(network, deliveries)| (network, deliveries.len()))
+            .max_by_key(|(_, n)| *n)?;
+        let total = self.networks.values().map(|x| x.len()).sum::<usize>();
+
+        (n > 1 && n * 2 > total).then_some((network, n))
+    }
+
+    /// Remembers for each call in flight the network that makes the load now,
+    /// if it has more deliveries than any that made it before while the call
+    /// has been in flight. Whenever the load changes: so whatever order the
+    /// calls end in, each one sees all of the load made while it's in flight.
+    fn observe(&mut self) {
+        let Some((network, n)) = self.blame() else {
+            return;
+        };
+
+        for v in self.calls.values_mut() {
+            if v.is_none_or(|(_, most)| n > most) {
+                *v = Some((network, n));
+            }
+        }
+    }
+}
+
+/// A delivery to a canister, for an SMTP client (see `client_key()`). The calls
+/// made for it, the abort of its upload included, are its network's load on the
+/// canister while they're made, see `InFlight::blame()`.
+#[derive(Clone, Copy, Debug)]
+struct Delivery {
+    canister_id: Principal,
+    client: IpAddr,
+    id: u64,
+}
+
+/// A cache of `StalledCanisters`, whose entries live for the penalty, or for as
+/// long as they're not changed for the penalty if `idle`
+fn stalled_cache<K, V>(capacity: u64, penalty: Duration, idle: bool) -> Cache<K, V, RandomState>
+where
+    K: Eq + std::hash::Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    let builder = Cache::builder().max_capacity(capacity);
+    if idle {
+        builder.time_to_idle(penalty)
+    } else {
+        builder.time_to_live(penalty)
+    }
+    .build_with_hasher(RandomState::default())
+}
+
+/// Canisters whose delivery calls recently ran into the call timeout, or wasted
+/// as much time with their calls: they're refused deliveries & sent no aborts
+/// for a while.
 ///
-/// They're refused deliveries & sent no aborts for a while, so that canisters
-/// that stall can't keep the shared capacity (upload permits, single-shot
-/// budget) busy, one full-length call after another. Nor by answering just
-/// before the timeout, with a reply or a reject, or by failing the calls to
-/// have them retried: whatever a piece of work takes beyond `free_call_time()`
-/// is wasted, however it ends. Bounded in size like the other caches.
+/// So that canisters that stall can't keep the shared capacity (see `CallLimits`)
+/// busy, one full-length call after another. Nor by answering just before the
+/// timeout, with a reply or a reject, or by failing the calls to have them
+/// retried: whatever a piece of work takes beyond `free_call_time()` is wasted,
+/// however it ends, and what a canister's calls waste adds up.
+///
+/// But a canister can also be slow because of the load that the gateway forwards
+/// to it, and the senders pick the canisters. So the waste is charged to whoever
+/// made the load, see `InFlight::blame()`: a single network (see `network_key()`)
+/// that had most of the deliveries making calls to the canister, and more than
+/// one, at any time while the call was in flight (if several did, the one that
+/// had the most), whatever order the calls end in. Only the calls in flight are
+/// the load: deliveries waiting for the capacity send the canister nothing. Then
+/// only that network's deliveries to the canister are refused once its charges
+/// add up: other senders are not held back by it, and its own deliveries wait
+/// for no one but its own share. Otherwise, with the load of several senders or
+/// of a single delivery, the canister is slow for everyone: it's charged, and
+/// refused deliveries from everyone once its charges add up.
+///
+/// Bounded in size like the other caches.
 #[derive(Clone, Debug)]
 struct StalledCanisters {
+    /// Canisters refused deliveries from everyone
     cache: Cache<Principal, (), RandomState>,
+    /// Canisters refused deliveries from the clients of a network
+    networks: Cache<(Principal, IpAddr), (), RandomState>,
     wasted: Cache<Principal, Wasted, RandomState>,
+    networks_wasted: Cache<(Principal, IpAddr), Wasted, RandomState>,
+    load: Arc<DeliveryLoad>,
+    /// The id of the next `Delivery` or call in flight
+    ids: Arc<AtomicU64>,
     /// Wasted time that gets a canister refused: as much as a call that runs
     /// into the timeout takes
     budget: Duration,
@@ -339,29 +470,56 @@ impl StalledCanisters {
         let penalty = cfg.stall_penalty.max(Duration::from_millis(1));
 
         Self {
-            cache: Cache::builder()
-                .time_to_live(penalty)
-                .max_capacity(capacity)
-                .build_with_hasher(RandomState::default()),
-            // A canister whose calls wasted nothing for that long has drained
-            wasted: Cache::builder()
-                .time_to_idle(penalty)
-                .max_capacity(capacity)
-                .build_with_hasher(RandomState::default()),
+            cache: stalled_cache(capacity, penalty, false),
+            networks: stalled_cache(capacity, penalty, false),
+            // A canister (for a network) whose calls wasted nothing for that long
+            // has drained
+            wasted: stalled_cache(capacity, penalty, true),
+            networks_wasted: stalled_cache(capacity, penalty, true),
+            load: Arc::default(),
+            ids: Arc::default(),
             budget: cfg.call_timeout,
             drain: cfg.call_timeout.as_secs_f64() / penalty.as_secs_f64(),
             enabled: !cfg.stall_penalty.is_zero(),
         }
     }
 
-    fn contains(&self, canister_id: Principal) -> bool {
-        self.enabled && self.cache.contains_key(&canister_id)
+    /// Whether the canister is refused deliveries: from everyone, or from the
+    /// clients of the network (see `network_key()`), if given
+    fn refuses(&self, canister_id: Principal, network: Option<IpAddr>) -> bool {
+        self.enabled
+            && (self.cache.contains_key(&canister_id)
+                || network.is_some_and(|x| self.networks.contains_key(&(canister_id, x))))
     }
 
-    /// Penalizes the canister: a call to it ran into the call timeout,
-    /// or its calls wasted as much time
+    /// Whether the canister is refused deliveries from everyone
+    #[cfg(test)]
+    fn contains(&self, canister_id: Principal) -> bool {
+        self.refuses(canister_id, None)
+    }
+
+    /// Penalizes the canister for everyone
+    #[cfg(test)]
     fn insert(&self, canister_id: Principal) {
+        self.penalize(canister_id, None);
+    }
+
+    /// Penalizes the canister: a call to it ran into the call timeout, or its
+    /// calls wasted as much time. For everyone, or for the clients of the
+    /// network that made the load.
+    fn penalize(&self, canister_id: Principal, network: Option<IpAddr>) {
         if !self.enabled {
+            return;
+        }
+
+        if let Some(network) = network {
+            if !self.networks.contains_key(&(canister_id, network)) {
+                warn!(
+                    "IcSmtpDeliveryAgent: {canister_id}: delivery calls stalled with the load of \
+                     network {network}, refusing its deliveries for a while"
+                );
+            }
+            self.networks.insert((canister_id, network), ());
             return;
         }
 
@@ -373,15 +531,14 @@ impl StalledCanisters {
         self.cache.insert(canister_id, ());
     }
 
-    /// Charges the canister for time its calls wasted. It's penalized once
-    /// the charges add up to the budget.
-    fn charge(&self, canister_id: Principal, wasted: Duration) {
-        if !self.enabled || wasted.is_zero() {
-            return;
-        }
-
+    /// Adds the time wasted to what's left of the key's earlier charges.
+    /// Whether they add up to the budget, then they're forgotten.
+    fn add_wasted<K>(&self, cache: &Cache<K, Wasted, RandomState>, key: K, wasted: Duration) -> bool
+    where
+        K: Eq + std::hash::Hash + Send + Sync + 'static,
+    {
         let mut over = false;
-        self.wasted.entry(canister_id).and_compute_with(|entry| {
+        cache.entry(key).and_compute_with(|entry| {
             let now = Instant::now();
             let left = entry.map_or(0.0, |x| {
                 let x = x.into_value();
@@ -398,38 +555,159 @@ impl StalledCanisters {
             }
         });
 
-        if over {
-            self.insert(canister_id);
+        over
+    }
+
+    /// Charges the canister for time its calls wasted, for everyone or for the
+    /// clients of the network that made the load. It's penalized once the
+    /// charges add up to the budget.
+    fn charge(&self, canister_id: Principal, network: Option<IpAddr>, wasted: Duration) {
+        if !self.enabled || wasted.is_zero() {
+            return;
         }
+
+        let over = network.map_or_else(
+            || self.add_wasted(&self.wasted, canister_id, wasted),
+            |v| self.add_wasted(&self.networks_wasted, (canister_id, v), wasted),
+        );
+
+        if over {
+            self.penalize(canister_id, network);
+        }
+    }
+
+    /// A new delivery of the client to the canister
+    fn delivery(&self, canister_id: Principal, client: IpAddr) -> Delivery {
+        Delivery {
+            canister_id,
+            client,
+            id: self.ids.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Counts a call of the delivery as in flight until the guard is dropped,
+    /// see `InFlight::blame()`
+    fn in_flight(&self, delivery: Delivery) -> InFlight {
+        let network = network_key(delivery.client);
+        let call = self.ids.fetch_add(1, Ordering::Relaxed);
+
+        let mut load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
+        let canister = load.entry(delivery.canister_id).or_default();
+        *canister
+            .networks
+            .entry(network)
+            .or_default()
+            .entry(delivery.id)
+            .or_default() += 1;
+        canister.calls.insert(call, None);
+        canister.observe();
+        drop(load);
+
+        InFlight {
+            load: self.load.clone(),
+            canister_id: delivery.canister_id,
+            network,
+            delivery: delivery.id,
+            call,
+        }
+    }
+}
+
+/// A delivery call in flight, see `StalledCanisters::in_flight()`
+struct InFlight {
+    load: Arc<DeliveryLoad>,
+    canister_id: Principal,
+    network: IpAddr,
+    /// The id of its `Delivery`
+    delivery: u64,
+    /// Its own id
+    call: u64,
+}
+
+impl InFlight {
+    /// The network whose clients made the load of the canister while the call
+    /// has been in flight, if one did at any time (when it started, ended or in
+    /// between): of the deliveries with calls to the canister in flight (however
+    /// many each had), it had more than one, and more than half of them. If
+    /// several did, the one that had the most deliveries (the first of those).
+    fn blame(&self) -> Option<IpAddr> {
+        self.load
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.canister_id)
+            .and_then(|x| x.calls.get(&self.call).copied().flatten())
+            .map(|(network, _)| network)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(canister) = load.get_mut(&self.canister_id) else {
+            return;
+        };
+
+        canister.calls.remove(&self.call);
+        if let Some(deliveries) = canister.networks.get_mut(&self.network) {
+            match deliveries.get_mut(&self.delivery) {
+                Some(n) if *n > 1 => *n -= 1,
+                _ => {
+                    deliveries.remove(&self.delivery);
+                }
+            }
+
+            if deliveries.is_empty() {
+                canister.networks.remove(&self.network);
+            }
+        }
+
+        if canister.calls.is_empty() {
+            load.remove(&self.canister_id);
+        } else {
+            // A network can have more than half of the load that's left
+            canister.observe();
+        }
+        drop(load);
     }
 }
 
 /// Charges a canister for a call that holds shared capacity, see
 /// `StalledCanisters`: with what it takes beyond `free`, also when it's
 /// dropped unfinished (the delivery was cancelled). One that runs into
-/// the timeout gets the canister penalized right away.
+/// the timeout gets the canister penalized right away. For everyone, or
+/// for the clients of the network that made the load while the call was
+/// in flight, see `InFlight::blame()`. Until then the call is its
+/// delivery's load.
 struct ChargedCall<'a> {
     stalled: &'a StalledCanisters,
     canister_id: Principal,
     start: Instant,
     free: Duration,
     finished: bool,
+    /// Dropped after the call is charged
+    in_flight: InFlight,
 }
 
 impl<'a> ChargedCall<'a> {
-    const fn new(
+    fn new(
         stalled: &'a StalledCanisters,
-        canister_id: Principal,
+        delivery: Delivery,
         start: Instant,
         free: Duration,
     ) -> Self {
         Self {
             stalled,
-            canister_id,
+            canister_id: delivery.canister_id,
             start,
             free,
             finished: false,
+            in_flight: stalled.in_flight(delivery),
         }
+    }
+
+    /// Who made the load while the call has been in flight
+    fn blame(&self) -> Option<IpAddr> {
+        self.in_flight.blame()
     }
 
     /// Charges the finished call, returns how long it took
@@ -438,10 +716,13 @@ impl<'a> ChargedCall<'a> {
         let elapsed = self.start.elapsed();
 
         if matches!(res, Err(IcSmtpDeliveryAgentError::Timeout)) {
-            self.stalled.insert(self.canister_id);
+            self.stalled.penalize(self.canister_id, self.blame());
         } else {
-            self.stalled
-                .charge(self.canister_id, elapsed.saturating_sub(self.free));
+            self.stalled.charge(
+                self.canister_id,
+                self.blame(),
+                elapsed.saturating_sub(self.free),
+            );
         }
 
         elapsed
@@ -453,6 +734,7 @@ impl Drop for ChargedCall<'_> {
         if !self.finished {
             self.stalled.charge(
                 self.canister_id,
+                self.blame(),
                 self.start.elapsed().saturating_sub(self.free),
             );
         }
@@ -464,23 +746,16 @@ impl Drop for ChargedCall<'_> {
 /// timeout, or the delivery future being dropped.
 struct AbortOnDrop<'a> {
     agent: &'a IcSmtpDeliveryAgent,
-    canister_id: Principal,
-    client: IpAddr,
+    delivery: Delivery,
     message_id: &'a str,
     armed: AtomicBool,
 }
 
 impl<'a> AbortOnDrop<'a> {
-    const fn new(
-        agent: &'a IcSmtpDeliveryAgent,
-        canister_id: Principal,
-        client: IpAddr,
-        message_id: &'a str,
-    ) -> Self {
+    const fn new(agent: &'a IcSmtpDeliveryAgent, delivery: Delivery, message_id: &'a str) -> Self {
         Self {
             agent,
-            canister_id,
-            client,
+            delivery,
             message_id,
             armed: AtomicBool::new(false),
         }
@@ -499,8 +774,7 @@ impl<'a> AbortOnDrop<'a> {
 impl Drop for AbortOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed.load(Ordering::Relaxed) {
-            self.agent
-                .spawn_abort(self.canister_id, self.client, self.message_id);
+            self.agent.spawn_abort(self.delivery, self.message_id);
         }
     }
 }
@@ -538,16 +812,14 @@ pub struct IcSmtpDeliveryAgent {
     failed_validations: Cache<Principal, FailedValidation, RandomState>,
     failed_capabilities: Cache<Principal, (), RandomState>,
     upload_cfg: IcSmtpUploadConfig,
-    client_upload_permits: ClientPermits,
     stalled_canisters: StalledCanisters,
-    upload_permits: Arc<Semaphore>,
-    canister_upload_permits: CanisterPermits,
-    /// Bytes of single-shot requests in flight (in `BUDGET_UNIT`s), across
-    /// every destination, to each one and for each client. The same bound for
-    /// the copies of the message they make as the upload permits are for the chunks.
-    single_shot_budget: Semaphore,
-    canister_single_shot_budget: CanisterPermits,
-    client_single_shot_budget: ClientPermits,
+    /// Limits for the chunk uploads & aborts
+    uploads: CallLimits,
+    /// Limits for the single-shot requests. They're counted, whatever their size:
+    /// the calls to a canister are its load. Each one is at most as large as the
+    /// largest single-shot request, so this bounds the copies of the message they
+    /// make as well, as the upload limits bound the chunks.
+    single_shot: CallLimits,
     metrics: Metrics,
     notification_handler: Option<Arc<dyn ReceivesIcSmtpNotifications>>,
 }
@@ -588,22 +860,9 @@ impl IcSmtpDeliveryAgent {
             caps_cache: Self::build_caps_cache(&upload_cfg, cache_capacity),
             failed_validations: failed_lookups_cache(cache_capacity),
             failed_capabilities: failed_lookups_cache(cache_capacity),
-            client_upload_permits: ClientPermits::new(upload_cfg.client_concurrency),
             stalled_canisters: StalledCanisters::new(&upload_cfg, cache_capacity),
-            upload_permits: Arc::new(Semaphore::new(upload_cfg.global_concurrency)),
-            canister_upload_permits: CanisterPermits::new(upload_cfg.canister_concurrency),
-            single_shot_budget: Semaphore::new(single_shot_budget(
-                &upload_cfg,
-                upload_cfg.global_concurrency,
-            )),
-            canister_single_shot_budget: CanisterPermits::new(single_shot_budget(
-                &upload_cfg,
-                upload_cfg.canister_concurrency,
-            )),
-            client_single_shot_budget: ClientPermits::new(single_shot_budget(
-                &upload_cfg,
-                upload_cfg.client_concurrency,
-            )),
+            uploads: CallLimits::new(&upload_cfg),
+            single_shot: CallLimits::new(&upload_cfg),
             upload_cfg,
             metrics,
             notification_handler,
@@ -646,9 +905,16 @@ impl IcSmtpDeliveryAgent {
             .build_with_hasher(RandomState::default())
     }
 
-    /// Enables & configures the chunked upload protocol
+    /// Enables & configures the chunked upload protocol.
+    ///
+    /// The limits of a network and of an IPv6 /32 are raised to their least if
+    /// they're lower: the one of a client, and the one of a network. They aren't
+    /// derived from the others otherwise, see `IcSmtpUploadConfig::network_concurrency`.
     #[must_use]
-    pub fn with_upload_config(mut self, cfg: IcSmtpUploadConfig) -> Self {
+    pub fn with_upload_config(mut self, mut cfg: IcSmtpUploadConfig) -> Self {
+        cfg.network_concurrency = cfg.network_concurrency.max(cfg.client_concurrency);
+        cfg.prefix_concurrency = cfg.prefix_concurrency.max(cfg.network_concurrency);
+
         let capacity = self
             .smtp_canister_id_cache
             .policy()
@@ -656,15 +922,9 @@ impl IcSmtpDeliveryAgent {
             .unwrap_or(10_000);
 
         self.caps_cache = Self::build_caps_cache(&cfg, capacity);
-        self.client_upload_permits = ClientPermits::new(cfg.client_concurrency);
         self.stalled_canisters = StalledCanisters::new(&cfg, capacity);
-        self.upload_permits = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
-        self.canister_upload_permits = CanisterPermits::new(cfg.canister_concurrency);
-        self.single_shot_budget = Semaphore::new(single_shot_budget(&cfg, cfg.global_concurrency));
-        self.canister_single_shot_budget =
-            CanisterPermits::new(single_shot_budget(&cfg, cfg.canister_concurrency));
-        self.client_single_shot_budget =
-            ClientPermits::new(single_shot_budget(&cfg, cfg.client_concurrency));
+        self.uploads = CallLimits::new(&cfg);
+        self.single_shot = CallLimits::new(&cfg);
         self.upload_cfg = cfg;
 
         self
@@ -959,10 +1219,14 @@ impl IcSmtpDeliveryAgent {
     }
 
     /// Whether deliveries to the (SMTP) canister are refused for now, see
-    /// `StalledCanisters`: its messages are refused before anything is sent, and
-    /// its recipients are deferred at RCPT TO without a query
-    fn refuses_deliveries(&self, canister_id: Principal) -> bool {
-        self.stalled_canisters.contains(canister_id)
+    /// `StalledCanisters`: from everyone, or from the clients of the network of
+    /// `client` (any of its addresses or `client_key()`), if given. Its messages
+    /// are refused before anything is sent, and its recipients are deferred at
+    /// RCPT TO without a query. The client isn't known there: only a refusal for
+    /// everyone counts, one for its network is found at the end of DATA.
+    fn refuses_deliveries(&self, canister_id: Principal, client: Option<IpAddr>) -> bool {
+        self.stalled_canisters
+            .refuses(canister_id, client.map(network_key))
     }
 
     /// Resolves destination SMTP canister id for the given address.
@@ -996,17 +1260,19 @@ impl IcSmtpDeliveryAgent {
         })
     }
 
-    /// Sends the given SMTP request to the canister
+    /// Sends the given SMTP request of the delivery to its canister
     async fn send_smtp_request(
         &self,
-        canister_id: Principal,
+        delivery: Delivery,
         ic_smtp_request: SmtpRequest,
     ) -> Result<(), DeliveryError> {
-        // The canister decides when (if ever) it answers, and the call holds the
-        // single-shot budget meanwhile, so bound & charge it as the upload calls are
+        let canister_id = delivery.canister_id;
+
+        // The canister decides when (if ever) it answers, and the call holds a
+        // single-shot slot meanwhile, so bound & charge it as the upload calls are
         let call = ChargedCall::new(
             &self.stalled_canisters,
-            canister_id,
+            delivery,
             Instant::now(),
             free_call_time(&self.upload_cfg),
         );
@@ -1040,47 +1306,27 @@ impl IcSmtpDeliveryAgent {
 
     /// Sends the message in a single call.
     ///
-    /// The request (a copy of the whole message) is built only once its share of
-    /// the single-shot budget is held & is dropped along with it, so the copies in
-    /// memory are bounded by the budget rather than by the deliveries, their
-    /// destinations and how long those take to answer.
+    /// The request (a copy of the whole message) is built only once the call's
+    /// permits are held (see `CallLimits`) & is dropped along with them, so the
+    /// copies in memory are bounded by the limits rather than by the deliveries,
+    /// their destinations and how long those take to answer.
     async fn send_single_shot(
         &self,
-        canister_id: Principal,
-        client: IpAddr,
+        delivery: Delivery,
         envelope: Envelope,
         parsed: &ParsedEmail,
         message_id: String,
-        encoded_len: usize,
     ) -> Result<(), DeliveryError> {
-        // Never more than the budget for one canister or client holds
-        let units = budget_units(single_shot_cost(encoded_len, parsed.headers.len()))
-            .min(max_single_shot_units(&self.upload_cfg));
-        let units = u32::try_from(units).unwrap_or(u32::MAX);
-        let closed = || DeliveryError::Temporary("single-shot budget closed".into());
-
-        // The client's own share first, then the canister's, then the shared one,
-        // as with the upload permits: the client picks the canisters, so its share
-        // is what bounds how much of the others it can hold or wait for
-        let _client_permit = self
-            .client_single_shot_budget
-            .acquire_many(client, units)
-            .await
-            .ok_or_else(closed)?;
-        let _canister_permit = self
-            .canister_single_shot_budget
-            .acquire_many(canister_id, units)
-            .await
-            .ok_or_else(closed)?;
+        let (canister_id, client) = (delivery.canister_id, delivery.client);
         let _permit = self
-            .single_shot_budget
-            .acquire_many(units)
+            .single_shot
+            .acquire(client, canister_id)
             .await
-            .map_err(|_| closed())?;
+            .ok_or_else(|| DeliveryError::Temporary("single-shot limits closed".into()))?;
 
         // A canister that stalls is not given another full-length call.
         // It could have stalled another delivery while this one waited.
-        if self.stalled_canisters.contains(canister_id) {
+        if self.refuses_deliveries(canister_id, Some(client)) {
             return Err(stalled_error(canister_id));
         }
 
@@ -1091,7 +1337,7 @@ impl IcSmtpDeliveryAgent {
             message_id: Some(message_id),
         };
 
-        self.send_smtp_request(canister_id, ic_smtp_request).await
+        self.send_smtp_request(delivery, ic_smtp_request).await
     }
 
     /// Uploads the body as chunks and finalizes it with a commit.
@@ -1100,20 +1346,22 @@ impl IcSmtpDeliveryAgent {
     /// concurrently (even if the canister processes them sequentially in the end)
     async fn upload_and_commit(
         &self,
-        canister_id: Principal,
-        client: IpAddr,
+        delivery: Delivery,
         envelope: &Envelope,
         parsed: &ParsedEmail,
         message_id: &str,
         plan: &UploadPlan,
     ) -> Result<(), DeliveryError> {
+        let canister_id = delivery.canister_id;
         let start = Instant::now();
         let concurrency = self
             .upload_cfg
             .concurrency(plan.chunk_size)
             .min(self.upload_cfg.global_concurrency.max(1))
             .min(self.upload_cfg.canister_concurrency.max(1))
-            .min(self.upload_cfg.client_concurrency.max(1));
+            .min(self.upload_cfg.client_concurrency.max(1))
+            .min(self.upload_cfg.network_concurrency.max(1))
+            .min(self.upload_cfg.prefix_concurrency.max(1));
 
         debug!(
             "{self}: {canister_id}: uploading {} bytes in {} chunks of {} ({concurrency} in flight)",
@@ -1123,7 +1371,7 @@ impl IcSmtpDeliveryAgent {
         // Once a chunk is sent and until the commit is, an upload that ends early for
         // whatever reason (including the delivery timeout) leaves the chunks on the
         // canister - release them. Nothing was sent if it ends while waiting for a permit.
-        let abort = AbortOnDrop::new(self, canister_id, client, message_id);
+        let abort = AbortOnDrop::new(self, delivery, message_id);
         let abort_ref = &abort;
 
         // Create & upload chunks
@@ -1140,7 +1388,7 @@ impl IcSmtpDeliveryAgent {
                     )
                 };
 
-                self.upload_one_chunk(canister_id, client, index, build, abort_ref)
+                self.upload_one_chunk(delivery, index, build, abort_ref)
                     .await
             })
             .buffer_unordered(concurrency)
@@ -1165,9 +1413,7 @@ impl IcSmtpDeliveryAgent {
         self.metrics.upload_bytes.inc_by(plan.body_size as u64);
 
         // Commit the uploaded chunks to finalize the message
-        let res = self
-            .commit_upload(canister_id, client, message_id, plan)
-            .await;
+        let res = self.commit_upload(delivery, message_id, plan).await;
         self.observe_upload(start, res.as_ref().err());
         res
     }
@@ -1179,12 +1425,12 @@ impl IcSmtpDeliveryAgent {
     /// bounded by the permits rather than by the deliveries waiting for them.
     async fn upload_one_chunk(
         &self,
-        canister_id: Principal,
-        client: IpAddr,
+        delivery: Delivery,
         index: u32,
         build: impl Fn() -> SmtpUploadChunk,
         abort: &AbortOnDrop<'_>,
     ) -> Result<(), ChunkFailure> {
+        let (canister_id, client) = (delivery.canister_id, delivery.client);
         let mut attempt = 0usize;
         // How long the attempts took together, see the retries below
         let mut spent = Duration::ZERO;
@@ -1193,33 +1439,22 @@ impl IcSmtpDeliveryAgent {
         let stalled = || ChunkFailure::give_up(stalled_error(canister_id));
 
         loop {
-            if self.stalled_canisters.contains(canister_id) {
+            if self.refuses_deliveries(canister_id, Some(client)) {
                 return Err(stalled());
             }
 
-            // The permits are held for this attempt only, never across the backoff.
-            // The client's own share first, then the canister's, then the shared ones:
-            // waiting for one, an upload holds none of the ones after it. The client
-            // picks the canisters, so its share is what bounds how many of the others
-            // it can hold or wait for, and a canister at its limit doesn't sit on the
-            // shared permits.
-            let closed = || {
-                ChunkFailure::give_up(DeliveryError::Temporary("upload semaphore closed".into()))
-            };
-            let client_permit = self
-                .client_upload_permits
-                .acquire(client)
+            // The permits are held for this attempt only, never across the backoff,
+            // see `CallLimits`
+            let permit = self
+                .uploads
+                .acquire(client, canister_id)
                 .await
-                .ok_or_else(closed)?;
-            let canister_permit = self
-                .canister_upload_permits
-                .acquire(canister_id)
-                .await
-                .ok_or_else(closed)?;
-            let permit = self.upload_permits.acquire().await.map_err(|_| closed())?;
+                .ok_or_else(|| {
+                    ChunkFailure::give_up(DeliveryError::Temporary("upload limits closed".into()))
+                })?;
 
             // It could have stalled another upload meanwhile
-            if self.stalled_canisters.contains(canister_id) {
+            if self.refuses_deliveries(canister_id, Some(client)) {
                 return Err(stalled());
             }
 
@@ -1231,7 +1466,7 @@ impl IcSmtpDeliveryAgent {
             let start = Instant::now();
             let call = ChargedCall::new(
                 &self.stalled_canisters,
-                canister_id,
+                delivery,
                 start,
                 free_call_time(&self.upload_cfg).saturating_sub(spent),
             );
@@ -1248,8 +1483,6 @@ impl IcSmtpDeliveryAgent {
 
             drop(chunk);
             drop(permit);
-            drop(canister_permit);
-            drop(client_permit);
 
             let err_lbl: &'static str = match &res {
                 Ok(SmtpUploadChunkResponse::Ok(_)) => "",
@@ -1295,11 +1528,13 @@ impl IcSmtpDeliveryAgent {
                 ))));
             }
 
-            // A retry is made only while some of the free call time is left (so at
-            // least half of the call timeout is): retries can't give a canister that's
-            // slow to fail the permits for longer than a single call could take them.
+            // A retry is made only while the attempts took less than half of the call
+            // timeout (so at least half of it is left): retries can't give a canister
+            // that's slow to fail the permits for longer than a single call could take
+            // them. What they take beyond the free call time is charged all the same.
             let rate_limited = is_rate_limited(&e);
-            if attempt >= self.upload_cfg.chunk_retries || spent >= free_call_time(&self.upload_cfg)
+            if attempt >= self.upload_cfg.chunk_retries
+                || spent >= retry_call_time(&self.upload_cfg)
             {
                 info!(
                     "{self}: {canister_id}: chunk {} upload failed: {}",
@@ -1343,11 +1578,11 @@ impl IcSmtpDeliveryAgent {
     /// Finalizes an upload
     async fn commit_upload(
         &self,
-        canister_id: Principal,
-        client: IpAddr,
+        delivery: Delivery,
         message_id: &str,
         plan: &UploadPlan,
     ) -> Result<(), DeliveryError> {
+        let canister_id = delivery.canister_id;
         let commit = build_commit(plan, message_id);
 
         let start = Instant::now();
@@ -1387,7 +1622,7 @@ impl IcSmtpDeliveryAgent {
             // If the failure is final - abort the upload and report the error
             Err(e) => {
                 info!("{self}: {canister_id}: commit failed: {}", log_text(&e));
-                self.spawn_abort(canister_id, client, message_id);
+                self.spawn_abort(delivery, message_id);
                 Err(map_delivery_error(canister_id, &e))
             }
         }
@@ -1439,30 +1674,31 @@ impl IcSmtpDeliveryAgent {
         }
     }
 
-    /// Best-effort release of an upload we are giving up on.
+    /// Best-effort release of the upload of a delivery we are giving up on.
     ///
-    /// It's an upload call to the same canister, so it takes the same permits
-    /// (the client's & the canister's own first): neither a client nor a canister
-    /// that stalls its calls can get more of them in flight through aborts.
-    /// Waiting for them is bounded by the call timeout, and so is the call, which
-    /// is charged to the canister like the others (see `StalledCanisters`) - the
-    /// canister expires the upload anyway if the abort never makes it. So a
-    /// canister that recently stalled isn't sent one at all.
-    fn spawn_abort(&self, canister_id: Principal, client: IpAddr, message_id: &str) {
+    /// It's an upload call to the same canister, so it takes the same permits &
+    /// slot (see `CallLimits`): neither a client nor a canister that stalls its
+    /// calls can get more of them in flight through aborts. Waiting for them is
+    /// bounded by the call timeout, and so is the call, which is charged like the
+    /// others (see `StalledCanisters`) - the canister expires the upload anyway if
+    /// the abort never makes it. So a canister that recently stalled (for everyone
+    /// or for the client's network) isn't sent one at all. While it's made, the
+    /// call is the delivery's load, also when the delivery is over.
+    fn spawn_abort(&self, delivery: Delivery, message_id: &str) {
         // Can be called from a drop, possibly outside of the runtime
         let Ok(handle) = Handle::try_current() else {
             return;
         };
 
+        let (canister_id, client) = (delivery.canister_id, delivery.client);
         let stalled = self.stalled_canisters.clone();
-        if stalled.contains(canister_id) {
+        let network = Some(network_key(client));
+        if stalled.refuses(canister_id, network) {
             return;
         }
 
         let executor = self.request_executor.clone();
-        let client_permits = self.client_upload_permits.semaphore(client);
-        let canister_permits = self.canister_upload_permits.semaphore(canister_id);
-        let permits = self.upload_permits.clone();
+        let permit = self.uploads.acquire(client, canister_id);
         let timeout = self.upload_cfg.call_timeout;
         let free = free_call_time(&self.upload_cfg);
         let upload = SmtpUploadId {
@@ -1470,24 +1706,14 @@ impl IcSmtpDeliveryAgent {
         };
 
         handle.spawn(async move {
-            let _permits = async {
-                Some((
-                    client_permits.acquire_owned().await.ok()?,
-                    canister_permits.acquire_owned().await.ok()?,
-                    permits.acquire_owned().await.ok()?,
-                ))
-            }
-            .timeout(timeout)
-            .await
-            .ok()
-            .flatten()?;
+            let _permit = permit.timeout(timeout).await.ok().flatten()?;
 
             // It could have stalled another upload meanwhile
-            if stalled.contains(canister_id) {
+            if stalled.refuses(canister_id, network) {
                 return None;
             }
 
-            let call = ChargedCall::new(&stalled, canister_id, Instant::now(), free);
+            let call = ChargedCall::new(&stalled, delivery, Instant::now(), free);
             let res = executor
                 .canister_upload_abort(canister_id, upload)
                 .timeout(timeout)
@@ -1534,25 +1760,21 @@ impl IcSmtpDeliveryAgent {
         let mode = route.label();
         let client = client_key(meta.remote_ip);
 
+        // Its calls are its load on the canister, for whoever's calls to it waste time
+        let delivery = self.stalled_canisters.delivery(dest.smtp, client);
+
         // Check which method should we use to send the message
         let res = match route {
             Route::Reject(e) => Err(e),
             Route::Stalled => Err(stalled_error(dest.smtp)),
 
-            Route::SingleShot(encoded_len) => {
-                self.send_single_shot(
-                    dest.smtp,
-                    client,
-                    envelope,
-                    &parsed,
-                    message_id,
-                    encoded_len,
-                )
-                .await
+            Route::SingleShot => {
+                self.send_single_shot(delivery, envelope, &parsed, message_id)
+                    .await
             }
 
             Route::Chunked(plan) => {
-                self.upload_and_commit(dest.smtp, client, &envelope, &parsed, &message_id, &plan)
+                self.upload_and_commit(delivery, &envelope, &parsed, &message_id, &plan)
                     .await
             }
         };
@@ -1642,8 +1864,8 @@ struct Destination {
 /// How one destination canister will receive this message
 #[derive(Clone, Debug)]
 enum Route {
-    /// Fits into a single ingress message of the given encoded length
-    SingleShot(usize),
+    /// Fits into a single ingress message
+    SingleShot,
     /// Too large for one call, and the canister supports chunked upload
     Chunked(Arc<UploadPlan>),
     /// Cannot be delivered - no canister call will be made at all
@@ -1657,7 +1879,7 @@ enum Route {
 impl Route {
     const fn label(&self) -> &'static str {
         match self {
-            Self::SingleShot(_) => "single_shot",
+            Self::SingleShot => "single_shot",
             Self::Chunked(_) => "chunked",
             Self::Reject(_) | Self::Stalled => "rejected",
         }
@@ -1812,6 +2034,7 @@ impl IcSmtpDeliveryAgent {
                 &message_id,
                 &message.mail_from,
                 message.body.len() as u64,
+                meta.remote_ip,
             )
             .await;
 
@@ -1839,7 +2062,8 @@ impl IcSmtpDeliveryAgent {
     }
 
     /// Decides how each destination canister will receive this message (single-call, chunked etc).
-    /// If any is refused for stalled calls, only those are returned.
+    /// If any is refused for stalled calls (for everyone or the client's network),
+    /// only those are returned.
     async fn plan_destinations(
         &self,
         mapping: &AHashMap<Principal, Destination>,
@@ -1848,6 +2072,8 @@ impl IcSmtpDeliveryAgent {
         mail_from: &EmailAddress,
         // Size of the raw message: headers + body
         raw_size: u64,
+        // Address of the SMTP client
+        client: IpAddr,
     ) -> Vec<(Destination, Envelope, Route)> {
         let est = |envelope: &Envelope| {
             single_shot_encoded_len(&parsed.headers, envelope, message_id, parsed.body.len())
@@ -1875,7 +2101,7 @@ impl IcSmtpDeliveryAgent {
         let refused = |envelopes: &[(Destination, Envelope)]| {
             envelopes
                 .iter()
-                .filter(|(dest, _)| self.refuses_deliveries(dest.smtp))
+                .filter(|(dest, _)| self.refuses_deliveries(dest.smtp, Some(client)))
                 .map(|(dest, envelope)| (dest.clone(), envelope.clone(), Route::Stalled))
                 .collect::<Vec<_>>()
         };
@@ -1971,7 +2197,7 @@ impl IcSmtpDeliveryAgent {
 
         // Fits one ingress message
         if encoded <= self.upload_cfg.max_ingress_size {
-            return Route::SingleShot(encoded);
+            return Route::SingleShot;
         }
 
         // Whether it takes chunks is for a later attempt to tell
@@ -2028,7 +2254,7 @@ impl IcSmtpDeliveryAgent {
     ) -> Result<(), RecipientResolveError> {
         // A canister that is refused deliveries for now isn't asked either: its
         // recipients are deferred right away, the others are unaffected
-        if self.refuses_deliveries(dest.smtp) {
+        if self.refuses_deliveries(dest.smtp, None) {
             return Err(RecipientResolveError::Temporary(
                 stalled_error(dest.smtp).to_string(),
             ));
@@ -2917,7 +3143,8 @@ mod tests {
         /// Single-shot calls to these canisters never get an answer
         /// (and are counted as in flight)
         stall_single_shot: Vec<Principal>,
-        /// Chunk upload calls in flight per canister: (now, max seen)
+        /// Chunk upload calls in flight per canister: (now, max seen). And the
+        /// single-shot calls to the canisters that never answer them or answer late.
         in_flight: Mutex<HashMap<Principal, (usize, usize)>>,
         /// Abort calls seen
         aborts: AtomicUsize,
@@ -2947,6 +3174,9 @@ mod tests {
         /// ...and to these rejected after it
         slow_reject: Vec<Principal>,
         slow_delay: Duration,
+        /// Single-shot, chunk & abort calls to these canisters are answered as
+        /// usual after the given time
+        delays: HashMap<Principal, Duration>,
         /// Single-shot calls seen, including the ones that never get an answer
         single_shot_calls: AtomicUsize,
     }
@@ -3014,6 +3244,9 @@ mod tests {
             if reject || self.slow_ok.contains(&canister_id) {
                 tokio::time::sleep(self.slow_delay).await;
             }
+            if let Some(&v) = self.delays.get(&canister_id) {
+                tokio::time::sleep(v).await;
+            }
 
             if reject {
                 return Err(IcSmtpDeliveryAgentError::Agent(
@@ -3052,6 +3285,10 @@ mod tests {
                 let _in_flight = InFlightCall::new(self, canister_id);
                 std::future::pending::<()>().await;
             }
+            let _in_flight = (self.slow_ok.contains(&canister_id)
+                || self.slow_reject.contains(&canister_id)
+                || self.delays.contains_key(&canister_id))
+            .then(|| InFlightCall::new(self, canister_id));
             self.slow_answer(canister_id).await?;
 
             self.single_shot
@@ -3321,6 +3558,10 @@ mod tests {
             global_concurrency: 4,
             canister_concurrency: 4,
             client_concurrency: 4,
+            // Don't limit the clients of a network or a prefix more than the
+            // others: their own tests set them
+            network_concurrency: 16,
+            prefix_concurrency: 16,
             stall_penalty: Duration::from_secs(600),
             chunk_retries: 2,
             call_timeout: Duration::from_secs(10),
@@ -4225,13 +4466,14 @@ mod tests {
             }
         };
         let other = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
-        let abort = AbortOnDrop::new(&agent, other, CLIENT, "mid");
+        let delivery = agent.stalled_canisters.delivery(other, CLIENT);
+        let abort = AbortOnDrop::new(&agent, delivery, "mid");
 
         // Waits for the permit without building the chunk
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                agent.upload_one_chunk(other, CLIENT, 0, build, &abort)
+                agent.upload_one_chunk(delivery, 0, build, &abort)
             )
             .await
             .is_err()
@@ -4243,9 +4485,7 @@ mod tests {
         // Built once the permit is free
         stuck.abort();
         let _ = stuck.await;
-        let res = agent
-            .upload_one_chunk(other, CLIENT, 0, build, &abort)
-            .await;
+        let res = agent.upload_one_chunk(delivery, 0, build, &abort).await;
         assert!(res.is_err());
         assert_eq!(builds.load(Ordering::SeqCst), 1);
         assert!(abort.armed.load(Ordering::SeqCst));
@@ -4267,11 +4507,7 @@ mod tests {
         let agent = create_chunking_agent(exec.clone(), cfg.clone());
 
         // All the upload permits are taken
-        let permits = agent
-            .upload_permits
-            .acquire_many(cfg.global_concurrency as u32)
-            .await
-            .unwrap();
+        let permits = hold_slots(&agent.uploads, cfg.global_concurrency).await;
 
         let err = agent
             .deliver_mail(test_meta(), Arc::new(big_message(300_000)))
@@ -4294,6 +4530,8 @@ mod tests {
     async fn test_abort_takes_the_upload_permits() {
         let cfg = IcSmtpUploadConfig {
             call_timeout: Duration::from_secs(10),
+            // The canister's own slots are some of the shared ones: leave others
+            global_concurrency: 8,
             ..test_upload_cfg()
         };
 
@@ -4309,19 +4547,20 @@ mod tests {
         for _ in 0..cfg.canister_concurrency {
             held.push(
                 agent
-                    .canister_upload_permits
-                    .acquire(canister_id)
+                    .uploads
+                    .slots
+                    .acquire(OTHER_NETWORK, canister_id)
                     .await
                     .unwrap(),
             );
         }
 
-        agent.spawn_abort(canister_id, CLIENT, "mid");
+        spawn_abort(&agent, canister_id, CLIENT);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
 
         // Another canister's abort isn't held up
-        agent.spawn_abort(other, CLIENT, "mid");
+        spawn_abort(&agent, other, CLIENT);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
 
@@ -4331,13 +4570,9 @@ mod tests {
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
 
         // Same with the shared ones
-        let permits = agent
-            .upload_permits
-            .acquire_many(cfg.global_concurrency as u32)
-            .await
-            .unwrap();
+        let permits = hold_slots(&agent.uploads, cfg.global_concurrency).await;
 
-        agent.spawn_abort(canister_id, CLIENT, "mid");
+        spawn_abort(&agent, canister_id, CLIENT);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
 
@@ -4359,13 +4594,9 @@ mod tests {
         ));
         let agent = create_chunking_agent(exec.clone(), cfg.clone());
 
-        let permits = agent
-            .upload_permits
-            .acquire_many(cfg.global_concurrency as u32)
-            .await
-            .unwrap();
+        let permits = hold_slots(&agent.uploads, cfg.global_concurrency).await;
 
-        agent.spawn_abort(principal!(STALLING), CLIENT, "mid");
+        spawn_abort(&agent, principal!(STALLING), CLIENT);
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(permits);
 
@@ -4521,6 +4752,8 @@ mod tests {
         assert_eq!(exec.delivered.lock().unwrap().len(), 1);
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
     }
+
+    type CanisterPermits = KeyedPermits<Principal>;
 
     /// The per-canister semaphores live only while they are in use
     #[tokio::test]
@@ -4697,6 +4930,30 @@ mod tests {
     /// The SMTP client of `test_meta()`
     const CLIENT: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
 
+    /// A network that no test delivers from
+    const OTHER_NETWORK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 0));
+
+    /// Spawns the abort of the upload of a new delivery of the client to the canister
+    fn spawn_abort(agent: &IcSmtpDeliveryAgent, canister_id: Principal, client: IpAddr) {
+        agent.spawn_abort(agent.stalled_canisters.delivery(canister_id, client), "mid");
+    }
+
+    /// Takes `n` of the shared slots, for calls of `OTHER_NETWORK` to as many canisters
+    async fn hold_slots(limits: &CallLimits, n: usize) -> Vec<CallSlot> {
+        let mut held = vec![];
+        for i in 0..n {
+            let canister_id = Principal::from_slice(&[9, 9, 0, 0, 0, 0, 0, i as u8, 1, 1]);
+            held.push(
+                limits
+                    .slots
+                    .acquire(OTHER_NETWORK, canister_id)
+                    .await
+                    .unwrap(),
+            );
+        }
+        held
+    }
+
     fn meta_from(remote_ip: &str) -> SessionMeta {
         SessionMeta {
             remote_ip: IpAddr::from_str(remote_ip).unwrap(),
@@ -4840,10 +5097,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
         assert_eq!(exec.in_flight(principal!(STALLING)).0, 0);
-        assert_eq!(
-            agent.upload_permits.available_permits(),
-            cfg.global_concurrency
-        );
+        assert_eq!(agent.uploads.slots.available(), cfg.global_concurrency);
 
         // Other canisters still get their uploads
         agent
@@ -4877,16 +5131,13 @@ mod tests {
         let agent = create_chunking_agent(exec.clone(), cfg.clone());
         let canister_id = principal!(STALLING);
 
-        agent.spawn_abort(canister_id, CLIENT, "mid");
+        spawn_abort(&agent, canister_id, CLIENT);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            agent.upload_permits.available_permits(),
-            cfg.global_concurrency
-        );
+        assert_eq!(agent.uploads.slots.available(), cfg.global_concurrency);
 
         // No more aborts...
-        agent.spawn_abort(canister_id, CLIENT, "mid");
+        spawn_abort(&agent, canister_id, CLIENT);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
 
@@ -4952,10 +5203,7 @@ mod tests {
             (1..=cfg.canister_concurrency * stalling.len()).contains(&calls),
             "{calls}"
         );
-        assert_eq!(
-            agent.upload_permits.available_permits(),
-            cfg.global_concurrency
-        );
+        assert_eq!(agent.uploads.slots.available(), cfg.global_concurrency);
 
         // Other deliveries are done right away
         tokio::time::timeout(
@@ -4986,15 +5234,15 @@ mod tests {
 
         let mut held = vec![];
         for _ in 0..cfg.client_concurrency {
-            held.push(agent.client_upload_permits.acquire(CLIENT).await.unwrap());
+            held.push(agent.uploads.client.acquire(CLIENT).await.unwrap());
         }
 
-        agent.spawn_abort(canister_id, CLIENT, "mid");
+        spawn_abort(&agent, canister_id, CLIENT);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 0);
 
         // Another client's abort isn't held up
-        agent.spawn_abort(canister_id, client_key("2.2.2.2".parse().unwrap()), "mid");
+        spawn_abort(&agent, canister_id, client_key("2.2.2.2".parse().unwrap()));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(exec.aborts.load(Ordering::SeqCst), 1);
 
@@ -5228,7 +5476,7 @@ mod tests {
             exec.caps_release.notify_one();
         };
         let (routes, ()) = tokio::join!(
-            agent.plan_destinations(&mapping, &parsed, "mid", &from, raw.len() as u64),
+            agent.plan_destinations(&mapping, &parsed, "mid", &from, raw.len() as u64, CLIENT),
             penalize
         );
 
@@ -5261,7 +5509,7 @@ mod tests {
         let call = |stalled, ago, free| {
             ChargedCall::new(
                 stalled,
-                canister_id,
+                StalledCanisters::delivery(stalled, canister_id, CLIENT),
                 Instant::now().checked_sub(ago).unwrap(),
                 free,
             )
@@ -5303,9 +5551,9 @@ mod tests {
             ..Default::default()
         };
         let stalled = StalledCanisters::new(&cfg, 10);
-        stalled.charge(canister_id, secs(0.9));
+        stalled.charge(canister_id, None, secs(0.9));
         std::thread::sleep(secs(0.5));
-        stalled.charge(canister_id, secs(0.5));
+        stalled.charge(canister_id, None, secs(0.5));
         assert!(!stalled.contains(canister_id));
 
         // Nothing is charged with the penalty disabled
@@ -5316,7 +5564,7 @@ mod tests {
             },
             10,
         );
-        stalled.charge(canister_id, secs(100.0));
+        stalled.charge(canister_id, None, secs(100.0));
         assert!(!stalled.contains(canister_id));
     }
 
@@ -5368,7 +5616,7 @@ mod tests {
             })
         };
 
-        // A few calls are all they get: each wastes 240ms, so the third one to end
+        // A few calls are all they get: each wastes 390ms, so the second one to end
         // gets the canister refused, with at most the others in flight meanwhile
         tokio::time::sleep(Duration::from_secs(3)).await;
         let calls = exec.chunk_calls.load(Ordering::SeqCst);
@@ -5379,10 +5627,7 @@ mod tests {
         );
         assert!(slow.iter().all(|&x| exec.in_flight(x).0 == 0));
         assert!(slow.iter().all(|&x| agent.stalled_canisters.contains(x)));
-        assert_eq!(
-            agent.upload_permits.available_permits(),
-            cfg.global_concurrency
-        );
+        assert_eq!(agent.uploads.slots.available(), cfg.global_concurrency);
 
         // Another client's upload doesn't wait for them: not even for one of their calls
         let start = Instant::now();
@@ -5411,7 +5656,7 @@ mod tests {
         };
         let canister_id = principal!(STALLING);
 
-        // Each wastes the part beyond half of the call timeout
+        // Each wastes the part beyond a quarter of the call timeout
         for reject in [false, true] {
             let exec = Arc::new(ChunkingExecutor {
                 caps: ChunkingExecutor::chunking_caps(),
@@ -5423,7 +5668,7 @@ mod tests {
             let agent = create_chunking_agent(exec.clone(), cfg.clone());
 
             for _ in 0..5 {
-                agent.spawn_abort(canister_id, CLIENT, "mid");
+                spawn_abort(&agent, canister_id, CLIENT);
                 tokio::time::sleep(Duration::from_millis(600)).await;
                 if agent.stalled_canisters.contains(canister_id) {
                     break;
@@ -5435,7 +5680,7 @@ mod tests {
             assert!((1..=3).contains(&aborts), "{reject}: {aborts}");
 
             // No more aborts
-            agent.spawn_abort(canister_id, CLIENT, "mid");
+            spawn_abort(&agent, canister_id, CLIENT);
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(exec.aborts.load(Ordering::SeqCst), aborts);
         }
@@ -5549,8 +5794,9 @@ mod tests {
 
     /// A canister that let single-shot calls run into the call timeout is refused
     /// deliveries for a while: repeated deliveries to it, from however many clients,
-    /// stop taking the single-shot budget after its first calls. Other canisters
-    /// aren't affected.
+    /// stop taking the single-shot budget after its first calls. Each comes from a
+    /// network of its own, so the load is no network's: the canister is refused for
+    /// everyone. Other canisters aren't affected.
     #[tokio::test]
     async fn test_stalling_canister_stops_taking_the_single_shot_budget() {
         let cfg = IcSmtpUploadConfig {
@@ -5569,7 +5815,7 @@ mod tests {
             async move {
                 agent
                     .deliver_mail(
-                        meta_from(&format!("10.0.0.{i}")),
+                        meta_from(&format!("10.0.{i}.1")),
                         Arc::new(big_message(1000)),
                     )
                     .await
@@ -5585,6 +5831,7 @@ mod tests {
             );
         }
         assert_eq!(exec.single_shot_calls.load(Ordering::SeqCst), 3);
+        assert!(agent.stalled_canisters.contains(principal!(STALLING)));
 
         // The next ones are refused right away, without a call or any of the budget
         for round in 1..4 {
@@ -5600,10 +5847,7 @@ mod tests {
         }
         assert_eq!(exec.single_shot_calls.load(Ordering::SeqCst), 3);
         assert_eq!(exec.in_flight(principal!(STALLING)).0, 0);
-        assert_eq!(
-            agent.single_shot_budget.available_permits(),
-            single_shot_budget(&cfg, cfg.global_concurrency)
-        );
+        assert_eq!(agent.single_shot.slots.available(), cfg.global_concurrency);
 
         // Other canisters get their mail
         let message = EmailMessage {
@@ -5634,8 +5878,8 @@ mod tests {
         });
         let agent = create_chunking_agent(exec.clone(), cfg.clone());
 
-        // Each wastes the part beyond half of the call timeout,
-        // the third one gets it refused
+        // Each wastes the part beyond a quarter of the call timeout,
+        // the second one gets it refused
         for i in 0..5 {
             let res = agent
                 .deliver_mail(
@@ -7348,5 +7592,680 @@ mod tests {
         assert!(data.unwrap().starts_with("250"));
         assert_eq!(canisters.deliveries(one).len(), 1);
         assert!(canisters.deliveries(two).is_empty());
+    }
+
+    fn net(v: &str) -> IpAddr {
+        network_key(v.parse().unwrap())
+    }
+
+    /// Limits the ingress size so that `small_message(.., true)` needs chunking,
+    /// with as little work for it as can be: these tests depend on the time calls take
+    fn small_ingress(cfg: IcSmtpUploadConfig) -> IcSmtpUploadConfig {
+        IcSmtpUploadConfig {
+            max_ingress_size: 64 * 1024,
+            chunk_size: 16 * 1024,
+            max_inflight_bytes: 64 * 1024,
+            ..cfg
+        }
+    }
+
+    /// A message for the canister with a distinct id: chunked or single-shot
+    /// with `small_ingress()`
+    fn small_message(canister_id: Principal, chunked: bool, id: usize) -> EmailMessage {
+        EmailMessage {
+            id: Uuid::from_u128(id as u128 + 1),
+            rcpt_to: vec![email!(&format!("a@{canister_id}.icp0.io"))],
+            ..big_message(if chunked { 70_000 } else { 1000 })
+        }
+    }
+
+    /// A call that wastes time is charged to the network that made the canister's
+    /// load at any time while it was in flight: more than one delivery making
+    /// calls to it, and more than half of them (if several networks did, the one
+    /// that had the most). Then only that network is refused, also for the slow
+    /// calls of the others. Otherwise, with the load of a single delivery, however
+    /// many calls it makes, or of several networks, the canister is refused for
+    /// everyone.
+    #[test]
+    fn test_wasted_call_time_is_charged_to_who_made_the_load() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_secs(20),
+            stall_penalty: Duration::from_secs(300),
+            ..Default::default()
+        };
+        let stalled = StalledCanisters::new(&cfg, 10);
+        let (a, b) = (net("10.0.0.1"), net("2001:db8::1"));
+        let timeout = || Err::<(), _>(IcSmtpDeliveryAgentError::Timeout);
+        let call_of =
+            |delivery| ChargedCall::new(&stalled, delivery, Instant::now(), cfg.call_timeout / 4);
+        // A call of a new delivery from the network
+        let call = |canister_id, network| call_of(stalled.delivery(canister_id, network));
+        // Another delivery from the network makes a call meanwhile
+        let load = |canister_id, network| stalled.in_flight(stalled.delivery(canister_id, network));
+        let refused = |canister_id| {
+            [None, Some(a), Some(b)].map(|x| {
+                stalled.cache.run_pending_tasks();
+                stalled.networks.run_pending_tasks();
+                stalled.refuses(canister_id, x)
+            })
+        };
+        // Refused for everyone: the networks are refused, too
+        let everyone = [true, true, true];
+
+        // A single delivery
+        call(canister(1), a).finish(&timeout());
+        assert_eq!(refused(canister(1)), everyone);
+
+        // A single delivery, however many of its calls are in flight: its chunks,
+        // its abort
+        let d = stalled.delivery(canister(2), a);
+        let l = [stalled.in_flight(d), stalled.in_flight(d)];
+        call_of(d).finish(&timeout());
+        assert_eq!(refused(canister(2)), everyone);
+        drop(l);
+
+        // More than half, from one network: also the other's call is charged to it
+        let l = [load(canister(3), a), load(canister(3), a)];
+        call(canister(3), b).finish(&timeout());
+        assert_eq!(refused(canister(3)), [false, true, false]);
+        drop(l);
+
+        // Half of them isn't more than half
+        let l = [
+            load(canister(4), a),
+            load(canister(4), a),
+            load(canister(4), b),
+        ];
+        call(canister(4), b).finish(&timeout());
+        assert_eq!(refused(canister(4)), everyone);
+        drop(l);
+
+        // The load when the call started, if it's over when it ends
+        let l = [load(canister(5), b), load(canister(5), b)];
+        let c = call(canister(5), a);
+        drop(l);
+        c.finish(&timeout());
+        assert_eq!(refused(canister(5)), [false, false, true]);
+
+        // The load when it ends, if it started without
+        let c = call(canister(6), a);
+        let l = [load(canister(6), a), load(canister(6), a)];
+        c.finish(&timeout());
+        assert_eq!(refused(canister(6)), [false, true, false]);
+        drop(l);
+
+        // The time wasted adds up for the network & the canister apart
+        let l = load(canister(7), a);
+        let wasted = Duration::from_secs(12);
+        let c = ChargedCall::new(
+            &stalled,
+            stalled.delivery(canister(7), a),
+            Instant::now()
+                .checked_sub(wasted + cfg.call_timeout / 4)
+                .unwrap(),
+            cfg.call_timeout / 4,
+        );
+        c.finish(&Ok(()));
+        stalled.charge(canister(7), None, wasted);
+        assert_eq!(refused(canister(7)), [false, false, false]);
+        stalled.charge(canister(7), Some(a), wasted);
+        assert_eq!(refused(canister(7)), [false, true, false]);
+        drop(l);
+
+        // The load made while it was in flight, whatever order the calls end in:
+        // the first of two calls of one network ends last
+        let c1 = call(canister(8), a);
+        let c2 = call(canister(8), a);
+        c2.finish(&Ok(()));
+        c1.finish(&timeout());
+        assert_eq!(refused(canister(8)), [false, true, false]);
+
+        // Also the load made only between its start and its end. If several
+        // networks had more than half of the deliveries meanwhile, the one that
+        // had the most: `a` with all three, before `b` with two of three
+        let c = call(canister(9), a);
+        drop([load(canister(9), a), load(canister(9), a)]);
+        let l = [load(canister(9), b), load(canister(9), b)];
+        drop(l);
+        let l = load(canister(9), b);
+        c.finish(&timeout());
+        assert_eq!(refused(canister(9)), [false, true, false]);
+        drop(l);
+
+        // Nothing is left of the load once the calls are over
+        assert!(stalled.load.lock().unwrap().is_empty());
+    }
+
+    /// Canisters that answer every call just inside half of the call timeout (free
+    /// of charge before) stop holding the shared slots after a few calls, on both
+    /// paths, whether many clients of one network deliver to them, or clients of
+    /// many networks: their deliveries are refused. With one call to a canister in
+    /// flight at a time, that's for everyone. One answering in an ordinary time,
+    /// which the same clients deliver to as much, is not refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_canisters_answering_within_half_the_call_timeout_stop_holding_the_slots() {
+        const ROUNDS: usize = 12;
+        let cfg = small_ingress(IcSmtpUploadConfig {
+            global_concurrency: 8,
+            // A single delivery making calls to a canister at a time: it's slow
+            // for everyone, whoever delivers to it, see the tests of `InFlight::blame()`
+            canister_concurrency: 1,
+            client_concurrency: 2,
+            network_concurrency: 4,
+            call_timeout: Duration::from_secs(1),
+            delivery_timeout: Duration::from_secs(60),
+            ..test_upload_cfg()
+        });
+        let slow = (1..=4).map(canister).collect::<Vec<_>>();
+        let ordinary = canister(5);
+        let one_network = net("2001:db8:1::1");
+
+        let scenario = |chunked: bool, from_one_network: bool| {
+            let (cfg, slow) = (cfg.clone(), slow.clone());
+
+            async move {
+                let exec = Arc::new(ChunkingExecutor {
+                    caps: ChunkingExecutor::chunking_caps(),
+                    // Just inside half of the call timeout, and well inside a quarter
+                    delays: slow
+                        .iter()
+                        .map(|&x| (x, Duration::from_millis(480)))
+                        .chain([(ordinary, Duration::from_millis(50))])
+                        .collect(),
+                    ..Default::default()
+                });
+                let agent = Arc::new(create_chunking_agent(exec.clone(), cfg.clone()));
+
+                // A new client for each delivery: of the network, or with a network of its own
+                let mut deliveries = vec![];
+                for round in 0..ROUNDS {
+                    for (i, &canister_id) in slow.iter().chain([&ordinary]).enumerate() {
+                        let ip = if from_one_network {
+                            format!("2001:db8:1:{}::1", round * 8 + i)
+                        } else {
+                            format!("10.{round}.{i}.1")
+                        };
+                        let message = small_message(canister_id, chunked, round * 8 + i);
+
+                        let agent = agent.clone();
+                        deliveries.push((
+                            canister_id,
+                            tokio::spawn(async move {
+                                agent.deliver_mail(meta_from(&ip), Arc::new(message)).await
+                            }),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+
+                let mut done = HashMap::<Principal, usize>::default();
+                for (canister_id, v) in deliveries {
+                    match v.await.unwrap() {
+                        Ok(()) => *done.entry(canister_id).or_default() += 1,
+                        Err(e) => assert!(
+                            matches!(&e, DeliveryError::Temporary(v) if v.contains("did not answer delivery calls in time")),
+                            "{e:?}"
+                        ),
+                    }
+                }
+
+                let label = format!("chunked: {chunked}, one network: {from_one_network}");
+                assert_eq!(done.get(&ordinary), Some(&ROUNDS), "{label}");
+                assert!(!agent.stalled_canisters.refuses(ordinary, Some(one_network)));
+
+                for &x in &slow {
+                    // A few deliveries, as many calls as wasting the call timeout takes
+                    let done = done.get(&x).copied().unwrap_or(0);
+                    assert!(done <= if chunked { 1 } else { 8 }, "{label}: {done}");
+                    assert!(agent.stalled_canisters.refuses(x, None), "{label}");
+                }
+
+                assert_eq!(agent.single_shot.slots.available(), cfg.global_concurrency);
+                assert_eq!(agent.uploads.slots.available(), cfg.global_concurrency);
+            }
+        };
+
+        let scenarios = [(false, true), (false, false), (true, true), (true, false)]
+            .map(|(chunked, from_one_network)| tokio::spawn(scenario(chunked, from_one_network)));
+        for v in scenarios {
+            v.await.unwrap();
+        }
+    }
+
+    /// The clients of a network, however many, only get the network's share of the
+    /// slots, and the networks of an IPv6 /32 the /32's. Many IPv6 /64s of one /48
+    /// (and the addresses of an IPv4 /24, and many /48s of one /32 besides) deliver
+    /// to many canisters that answer slowly, but not so slowly as to be refused, and
+    /// have many more deliveries waiting: another client's delivery gets one of the
+    /// next slots that free up and is done well inside the delivery timeout, on both
+    /// paths. Without the network's share, with the slots handed out first come,
+    /// first served, it would wait for most of the others' calls. Without the
+    /// /32's, for a call of each of its /48s. The same when many /48s of /32s that
+    /// hold all of the slots between them make the load: without the /32s' turns,
+    /// as their slots free up, it would wait for a call of each of their /48s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_networks_with_many_clients_dont_hold_up_other_deliveries() {
+        let cfg = small_ingress(IcSmtpUploadConfig {
+            global_concurrency: 4,
+            canister_concurrency: 2,
+            client_concurrency: 2,
+            network_concurrency: 2,
+            prefix_concurrency: 2,
+            call_timeout: Duration::from_secs(2),
+            delivery_timeout: Duration::from_secs(10),
+            ..test_upload_cfg()
+        });
+        let delay = Duration::from_millis(400);
+        let slow = (1..=40).map(canister).collect::<Vec<_>>();
+        let healthy = principal!("gjxif-ryaaa-aaaad-ae4ka-cai");
+
+        let scenario = |chunked: bool, only_prefixes: bool| {
+            let (cfg, slow) = (cfg.clone(), slow.clone());
+
+            async move {
+                let exec = Arc::new(ChunkingExecutor {
+                    caps: ChunkingExecutor::chunking_caps(),
+                    delays: slow.iter().map(|&x| (x, delay)).collect(),
+                    ..Default::default()
+                });
+                let agent = Arc::new(create_chunking_agent(exec.clone(), cfg.clone()));
+
+                let slots = if chunked {
+                    &agent.uploads.slots
+                } else {
+                    &agent.single_shot.slots
+                };
+
+                let busy = slow
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &canister_id)| {
+                        let ips = if only_prefixes {
+                            vec![format!("3fff:0:{i}::1"), format!("3ffe:0:{i}::1")]
+                        } else {
+                            vec![
+                                format!("2001:db8:1:{i}::1"),
+                                format!("10.1.1.{i}"),
+                                format!("3fff:0:{i}::1"),
+                            ]
+                        };
+                        ips.into_iter().map(move |ip| (ip, canister_id))
+                    })
+                    .enumerate()
+                    .map(|(n, (ip, canister_id))| {
+                        let agent = agent.clone();
+                        let message = small_message(canister_id, chunked, n);
+                        tokio::spawn(async move {
+                            agent.deliver_mail(meta_from(&ip), Arc::new(message)).await
+                        })
+                    })
+                    .collect::<Vec<_>>();
+
+                // They take all of the slots, the others wait
+                async {
+                    while slots.available() > 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                .timeout(Duration::from_secs(5))
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                let start = Instant::now();
+                agent
+                    .deliver_mail(
+                        meta_from("192.0.2.1"),
+                        Arc::new(small_message(healthy, chunked, 1000)),
+                    )
+                    .await
+                    .unwrap();
+                let elapsed = start.elapsed();
+
+                // The networks never hold more than their share, nor the /32
+                assert!(slots.held(net("2001:db8:1::1")) <= cfg.network_concurrency);
+                assert!(slots.held(net("10.1.1.1")) <= cfg.network_concurrency);
+                assert!(slots.held_in_prefix(net("3fff::1")) <= cfg.prefix_concurrency);
+                assert!(slots.held_in_prefix(net("3ffe::1")) <= cfg.prefix_concurrency);
+                assert!(busy.iter().any(|v| !v.is_finished()));
+                for v in busy {
+                    v.abort();
+                }
+
+                elapsed
+            }
+        };
+
+        let scenarios = [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(chunked, only_prefixes)| tokio::spawn(scenario(chunked, only_prefixes)));
+        let mut elapsed = vec![];
+        for v in scenarios {
+            elapsed.push(v.await.unwrap());
+        }
+        // A slot frees up within a call's time, the chunked one needs 3 turns of
+        // two chunks, all in a few of the calls' time rather than 80 of them
+        for v in elapsed.chunks(2) {
+            assert!(v[0] < 3 * delay, "{elapsed:?}");
+            assert!(v[1] < 6 * delay, "{elapsed:?}");
+        }
+    }
+
+    /// However small the messages, the single-shot calls in flight are bounded per
+    /// client and per canister: many sessions of one client delivering to one
+    /// canister at once make only the client's share of calls to it, those of many
+    /// clients the canister's share. The others wait, and those that don't get a
+    /// call by the delivery timeout are deferred.
+    #[tokio::test]
+    async fn test_single_shot_calls_are_bounded_per_client_and_canister() {
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 8,
+            canister_concurrency: 3,
+            client_concurrency: 2,
+            delivery_timeout: Duration::from_millis(700),
+            ..test_upload_cfg()
+        };
+        let target = canister(1);
+        let message = Arc::new(EmailMessage {
+            rcpt_to: vec![email!(&format!("a@{target}.icp0.io"))],
+            ..big_message(10)
+        });
+
+        for (clients, limit) in [(1, cfg.client_concurrency), (30, cfg.canister_concurrency)] {
+            let exec = Arc::new(ChunkingExecutor {
+                delays: HashMap::from_iter([(target, Duration::from_millis(100))]),
+                ..Default::default()
+            });
+            let agent = Arc::new(create_chunking_agent(exec.clone(), cfg.clone()));
+
+            let res = join_all((0..30).map(|i| {
+                let (agent, message) = (agent.clone(), message.clone());
+                async move {
+                    agent
+                        .deliver_mail(meta_from(&format!("10.{}.0.1", i % clients)), message)
+                        .await
+                }
+            }))
+            .await;
+
+            assert_eq!(exec.in_flight(target).1, limit, "{clients}");
+            let delivered = res.iter().filter(|x| x.is_ok()).count();
+            assert!((limit..30).contains(&delivered), "{clients}: {delivered}");
+            for r in res.iter().filter(|x| x.is_err()) {
+                assert!(
+                    matches!(r, Err(DeliveryError::Temporary(v)) if v.starts_with("delivery timed out")),
+                    "{r:?}"
+                );
+            }
+
+            assert_eq!(exec.single_shot.lock().unwrap().len(), delivered);
+        }
+    }
+
+    /// A burst of deliveries from one network that makes the canister's calls time
+    /// out gets only that network refused for it: once the burst is over, a
+    /// delivery from another network is made as usual, without waiting for the
+    /// penalty, while the burst's network is refused at the end of DATA. A canister
+    /// that lets a call time out without such a load is slow for everyone: it's
+    /// refused all deliveries, its recipients are deferred at RCPT TO.
+    #[tokio::test(start_paused = true)]
+    async fn test_burst_from_one_network_gets_only_that_network_refused() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = Arc::new(canisters_agent(&canisters));
+        let mut cfg = SessionConfig::new("test", 4096);
+        cfg.recipient_resolver = agent.clone();
+        cfg.delivery_agent = agent.clone();
+        let cfg = Arc::new(cfg);
+
+        let victim = canister(1);
+        let rcpt = vec![format!("a@{victim}.icp0.io")];
+
+        // Its calls don't get answered while the burst lasts
+        canisters.set(victim, Behaviour::HangDelivery);
+        let burst = join_all((0..6).map(|_| send(&cfg, "10.0.0.1", &rcpt, BODY))).await;
+        for (replies, data) in &burst {
+            assert!(replies[0].starts_with("250"), "{burst:?}");
+            assert!(data.as_ref().unwrap().starts_with("450"), "{burst:?}");
+        }
+        // The canister's share of the calls was made, the others were refused
+        assert_eq!(canisters.deliveries(victim).len(), 4);
+        assert!(
+            agent
+                .stalled_canisters
+                .refuses(victim, Some(net("10.0.0.1")))
+        );
+        assert!(!agent.stalled_canisters.refuses(victim, None));
+
+        // Another network's delivery is made right after
+        canisters.set(victim, Behaviour::Accept);
+        let (replies, data) = send(&cfg, "10.0.1.1", &rcpt, BODY).await;
+        assert!(replies[0].starts_with("250"), "{replies:?}");
+        assert!(data.unwrap().starts_with("250"));
+        assert_eq!(canisters.deliveries(victim).len(), 5);
+        assert_eq!(canisters.stored(victim), 1);
+
+        // The burst's network is refused, before any call
+        let (replies, data) = send(&cfg, "10.0.0.2", &rcpt, BODY).await;
+        assert!(replies[0].starts_with("250"), "{replies:?}");
+        let data = data.unwrap();
+        assert!(
+            data.starts_with("450") && data.contains("recently did not answer"),
+            "{data}"
+        );
+        assert_eq!(canisters.deliveries(victim).len(), 5);
+
+        // A canister slow with a single delivery is slow for everyone
+        let other = canister(2);
+        let rcpt = vec![format!("a@{other}.icp0.io")];
+        canisters.set(other, Behaviour::HangDelivery);
+        let (_, data) = send(&cfg, "10.0.2.1", &rcpt, BODY).await;
+        assert!(data.unwrap().starts_with("450"));
+        let (replies, data) = send(&cfg, "10.0.3.1", &rcpt, BODY).await;
+        assert!(
+            replies[0].starts_with("451") && replies[0].contains("recently did not answer"),
+            "{replies:?}"
+        );
+        assert_eq!(data, None);
+        assert_eq!(canisters.deliveries(other).len(), 1);
+    }
+
+    /// A message from `big_message()` to the canister, with a distinct id
+    fn message_to(canister_id: Principal, id: u128) -> Arc<EmailMessage> {
+        Arc::new(EmailMessage {
+            id: Uuid::from_u128(id),
+            rcpt_to: vec![email!(&format!("a@{canister_id}.icp0.io"))],
+            ..big_message(10)
+        })
+    }
+
+    /// Only the deliveries making calls to a canister are its load. More deliveries
+    /// of a network than another's calls wait for the slots that these hold: when
+    /// the calls time out, only the network that made them is refused, and the
+    /// waiting deliveries are made.
+    #[tokio::test(start_paused = true)]
+    async fn test_deliveries_waiting_for_the_slots_are_no_load() {
+        let canisters = Arc::new(Canisters::default());
+        let agent = Arc::new(canisters_agent(&canisters));
+        let target = canister(1);
+        let (calling, waiting) = ("10.0.0.1", "10.0.1.1");
+        let deliver = |ip: &'static str, id: u128| {
+            let agent = agent.clone();
+            tokio::spawn(async move {
+                agent
+                    .deliver_mail(meta_from(ip), message_to(target, id))
+                    .await
+            })
+        };
+
+        // A network's calls take all of the canister's slots, and get no answer
+        canisters.set(target, Behaviour::HangDelivery);
+        let calls = (0..4).map(|i| deliver(calling, i)).collect::<Vec<_>>();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(canisters.deliveries(target).len(), 4);
+        assert_eq!(agent.single_shot.slots.held_by(target), 4);
+
+        // More of another network's deliveries wait for them
+        canisters.set(target, Behaviour::Accept);
+        let queued = (4..9).map(|i| deliver(waiting, i)).collect::<Vec<_>>();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(canisters.deliveries(target).len(), 4);
+
+        for v in calls {
+            assert!(v.await.unwrap().is_err());
+        }
+        for v in queued {
+            v.await.unwrap().unwrap();
+        }
+        assert_eq!(canisters.stored(target), 5);
+
+        let stalled = &agent.stalled_canisters;
+        assert!(stalled.refuses(target, Some(net(calling))));
+        assert!(!stalled.refuses(target, Some(net(waiting))));
+        assert!(stalled.load.lock().unwrap().is_empty());
+    }
+
+    /// An abort is the load of its delivery while it's made, even once the
+    /// delivery is over: aborts of a network's deliveries that run into the call
+    /// timeout get only that network refused. Its aborts aren't sent anymore,
+    /// another's still are.
+    #[tokio::test(start_paused = true)]
+    async fn test_aborts_are_the_load_of_their_deliveries() {
+        let cfg = IcSmtpUploadConfig {
+            call_timeout: Duration::from_secs(1),
+            ..test_upload_cfg()
+        };
+        let exec = Arc::new(ChunkingExecutor {
+            caps: ChunkingExecutor::chunking_caps(),
+            stall_abort: true,
+            ..Default::default()
+        });
+        let agent = create_chunking_agent(exec.clone(), cfg);
+        let canister_id = principal!(STALLING);
+
+        spawn_abort(&agent, canister_id, CLIENT);
+        spawn_abort(&agent, canister_id, CLIENT);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
+
+        let stalled = &agent.stalled_canisters;
+        assert!(stalled.refuses(canister_id, Some(network_key(CLIENT))));
+        assert!(!stalled.refuses(canister_id, None));
+
+        // The network's aborts aren't sent anymore, whichever of its clients made
+        // the delivery
+        spawn_abort(&agent, canister_id, CLIENT);
+        spawn_abort(&agent, canister_id, client_key("1.1.1.2".parse().unwrap()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 2);
+
+        spawn_abort(&agent, canister_id, client_key("2.2.2.2".parse().unwrap()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exec.aborts.load(Ordering::SeqCst), 3);
+    }
+
+    /// A config whose client limit was raised (as with `..Default::default()`) has
+    /// the limits of a network and an IPv6 /32 raised along, to their least: a
+    /// network's client gets as many calls as its own limit
+    #[tokio::test(start_paused = true)]
+    async fn test_upload_config_raises_the_network_and_prefix_limits() {
+        let canisters = Arc::new(Canisters::default());
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 64,
+            canister_concurrency: 2,
+            client_concurrency: 8,
+            ..Default::default()
+        };
+        assert_eq!((cfg.network_concurrency, cfg.prefix_concurrency), (4, 4));
+        let agent = canisters_agent(&canisters).with_upload_config(cfg);
+        assert_eq!(
+            (
+                agent.upload_cfg.network_concurrency,
+                agent.upload_cfg.prefix_concurrency
+            ),
+            (8, 8)
+        );
+
+        for limits in [&agent.single_shot, &agent.uploads] {
+            let client = IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
+            let mut held = vec![];
+            for i in 1..=10 {
+                let call = limits.acquire(client, canister(i));
+                if let Ok(v) = tokio::time::timeout(Duration::from_secs(1), call).await {
+                    held.push(v.unwrap());
+                }
+            }
+            assert_eq!(held.len(), 8);
+        }
+
+        // Limits that are consistent already are kept
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 64,
+            client_concurrency: 8,
+            network_concurrency: 12,
+            prefix_concurrency: 16,
+            ..Default::default()
+        };
+        let agent = canisters_agent(&canisters).with_upload_config(cfg.clone());
+        assert_eq!(agent.upload_cfg, cfg);
+    }
+
+    /// The calls of a network's clients that wait for a canister holding all of
+    /// its slots don't take any of the network's: another client of the network
+    /// delivers to another canister right away. They're made once the canister
+    /// has slots again.
+    #[tokio::test(start_paused = true)]
+    async fn test_calls_waiting_for_a_canister_dont_hold_up_their_network() {
+        let cfg = IcSmtpUploadConfig {
+            global_concurrency: 8,
+            canister_concurrency: 2,
+            client_concurrency: 2,
+            network_concurrency: 2,
+            call_timeout: Duration::from_secs(1),
+            delivery_timeout: Duration::from_secs(5),
+            ..test_upload_cfg()
+        };
+        let canisters = Arc::new(Canisters::default());
+        let agent = Arc::new(canisters_agent(&canisters).with_upload_config(cfg.clone()));
+        let (busy, other) = (canister(1), canister(2));
+
+        // Others hold all of the canister's slots
+        let mut held = vec![];
+        for _ in 0..cfg.canister_concurrency {
+            held.push(
+                agent
+                    .single_shot
+                    .slots
+                    .acquire(OTHER_NETWORK, busy)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        // As many calls as the network may make wait for them
+        let waiting = (0..cfg.network_concurrency)
+            .map(|i| {
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    agent
+                        .deliver_mail(meta_from("10.0.0.1"), message_to(busy, i as u128))
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(agent.single_shot.slots.waiting(), cfg.network_concurrency);
+
+        let start = tokio::time::Instant::now();
+        agent
+            .deliver_mail(meta_from("10.0.0.2"), message_to(other, 100))
+            .await
+            .unwrap();
+        assert!(start.elapsed() < cfg.call_timeout);
+        assert_eq!(canisters.stored(other), 1);
+
+        drop(held);
+        for v in waiting {
+            v.await.unwrap().unwrap();
+        }
+        assert_eq!(canisters.stored(busy), cfg.network_concurrency);
     }
 }
