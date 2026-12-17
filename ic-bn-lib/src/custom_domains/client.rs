@@ -138,18 +138,9 @@ const MAX_REGISTRATIONS: usize = 1_000;
 /// only genuine changes add up to it.
 const MAX_MIXED_STATE_REGISTRATIONS: usize = 2 * MAX_REGISTRATIONS;
 
-/// Associated data names binding an encrypted blob to its role in a record
+/// Names of the encrypted fields of a record, for error messages
 const FIELD_CERT: &str = "cert";
 const FIELD_PRIV_KEY: &str = "priv_key";
-
-/// Associated data that binds an encrypted blob to the field & the domain it belongs to
-fn aad(field: &str, domain: &str) -> Vec<u8> {
-    format!(
-        "{field}\0{}",
-        domain.trim_end_matches('.').to_ascii_lowercase()
-    )
-    .into_bytes()
-}
 
 /// Checks that a page of the plain (uncertified) listing moves forward through the canister's
 /// ordered keys, as its `list_certificates_page` does: the items are in key order, at or after
@@ -1093,7 +1084,6 @@ impl CanisterClient {
             let mut start_key = None;
             let mut state = None;
             let mut consistent = true;
-            let mut legacy = 0;
 
             // Each verified page holds exactly the certified registrations from its start key up
             // to its next key, which is after the start key: so the download moves forward
@@ -1123,18 +1113,11 @@ impl CanisterClient {
                 }
 
                 for reg in page.items {
-                    registrations.push(self.decrypt_registration(reg, &mut legacy)?);
+                    registrations.push(self.decrypt_registration(reg)?);
                 }
 
                 start_key = page.next_key;
                 if start_key.is_none() {
-                    if legacy > 0 {
-                        warn!(
-                            "{legacy} of {} registrations are stored in the legacy encryption format",
-                            registrations.len()
-                        );
-                    }
-
                     let (last_change, root) = page_state;
                     return Ok(CertifiedDownload {
                         registrations,
@@ -1261,19 +1244,11 @@ impl CanisterClient {
         (certificates, custom_domains)
     }
 
-    /// Decrypts and converts a registration from the canister, counting those still stored in
-    /// the legacy encryption format into `legacy`
+    /// Decrypts and converts a registration from the canister
     fn decrypt_registration(
         &self,
         mut reg: RegisteredDomainApi,
-        legacy: &mut usize,
     ) -> Result<RegisteredDomain, RepositoryError> {
-        if self.certificate_cipher.is_legacy(&reg.enc_cert)
-            || self.certificate_cipher.is_legacy(&reg.enc_priv_key)
-        {
-            *legacy += 1;
-        }
-
         reg.enc_cert = self.decrypt_field(FIELD_CERT, &reg.domain, &reg.enc_cert)?;
         reg.enc_priv_key = self.decrypt_field(FIELD_PRIV_KEY, &reg.domain, &reg.enc_priv_key)?;
 
@@ -1283,17 +1258,10 @@ impl CanisterClient {
     }
 
     /// Encrypts sensitive data before sending it to canister
-    fn encrypt_field(
-        &self,
-        field: &str,
-        domain: &str,
-        data: &[u8],
-    ) -> Result<Vec<u8>, RepositoryError> {
-        self.certificate_cipher
-            .encrypt(data, &aad(field, domain))
-            .map_err(|err| {
-                RepositoryError::InternalError(anyhow!("Failed to encrypt {field}: {err}"))
-            })
+    fn encrypt_field(&self, field: &str, data: &[u8]) -> Result<Vec<u8>, RepositoryError> {
+        self.certificate_cipher.encrypt(data).map_err(|err| {
+            RepositoryError::InternalError(anyhow!("Failed to encrypt {field}: {err}"))
+        })
     }
 
     /// Decrypts sensitive data received from canister
@@ -1303,13 +1271,11 @@ impl CanisterClient {
         domain: &str,
         data: &[u8],
     ) -> Result<Vec<u8>, RepositoryError> {
-        self.certificate_cipher
-            .decrypt(data, &aad(field, domain))
-            .map_err(|err| {
-                RepositoryError::InternalError(anyhow!(
-                    "Failed to decrypt data ({field} of {domain}): {err}"
-                ))
-            })
+        self.certificate_cipher.decrypt(data).map_err(|err| {
+            RepositoryError::InternalError(anyhow!(
+                "Failed to decrypt data ({field} of {domain}): {err}"
+            ))
+        })
     }
 
     /// Makes a query call to the canister, decodes the response, and handles canister API errors
@@ -1500,13 +1466,10 @@ impl Repository for CanisterClient {
         if let TaskOutcome::Success(TaskOutput::Issue(issued_certificate)) =
             &mut task_result.outcome
         {
-            let domain = task_result.domain.to_string();
-
-            issued_certificate.cert =
-                self.encrypt_field(FIELD_CERT, &domain, &issued_certificate.cert)?;
+            issued_certificate.cert = self.encrypt_field(FIELD_CERT, &issued_certificate.cert)?;
 
             issued_certificate.priv_key =
-                self.encrypt_field(FIELD_PRIV_KEY, &domain, &issued_certificate.priv_key)?;
+                self.encrypt_field(FIELD_PRIV_KEY, &issued_certificate.priv_key)?;
         }
 
         self.update::<TaskResultApi, (), SubmitTaskError>(
@@ -1551,7 +1514,6 @@ impl Repository for CanisterClient {
     ) -> Result<Vec<RegisteredDomain>, RepositoryError> {
         let mut registered_domains = vec![];
         let mut start_key = None;
-        let mut legacy = 0;
 
         // Taken before the first query, see `read_mode_changes`
         let since = self.read_mode_changes();
@@ -1606,7 +1568,7 @@ impl Repository for CanisterClient {
             let registrations = response
                 .items
                 .into_iter()
-                .map(|reg| self.decrypt_registration(reg, &mut legacy))
+                .map(|reg| self.decrypt_registration(reg))
                 .collect::<Result<Vec<_>, _>>()?;
 
             // A long download outlives the proof that allowed plain queries, and another caller
@@ -1630,13 +1592,6 @@ impl Repository for CanisterClient {
             start_key = response.next_key;
 
             if start_key.is_none() {
-                if legacy > 0 {
-                    warn!(
-                        "{legacy} of {} registrations are stored in the legacy encryption format",
-                        registered_domains.len()
-                    );
-                }
-
                 return Ok(registered_domains);
             }
         }
@@ -1767,25 +1722,25 @@ mod test {
     // Cipher test doubles
     // ---------------------------------------------------------------------------------------
 
-    /// Reversible, observable stand-in for the real cipher: encryption prepends a marker and
-    /// the associated data, decryption removes them, so tests can tell whether data went
-    /// through the cipher at all, in which direction and in which context.
+    /// Reversible, observable stand-in for the real cipher: encryption prepends a marker,
+    /// decryption strips it, so tests can tell whether data went through the cipher at all
+    /// and in which direction.
     #[derive(Debug)]
     struct PrefixCipher;
 
-    /// What [`PrefixCipher`] produces for `data` in the context of `field` of `domain`.
-    fn enc(field: &str, domain: &str, data: &[u8]) -> Vec<u8> {
-        [ENC, &aad(field, domain), b"|", data].concat()
+    /// What [`PrefixCipher`] produces for `data`
+    fn enc(data: &[u8]) -> Vec<u8> {
+        [ENC, data].concat()
     }
 
     impl CiphersCertificates for PrefixCipher {
-        fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
-            Ok([ENC, aad, b"|", data].concat())
+        fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError> {
+            Ok(enc(data))
         }
 
-        fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn decrypt(&self, encrypted_data: &[u8]) -> Result<Vec<u8>, CipherError> {
             encrypted_data
-                .strip_prefix([ENC, aad, b"|"].concat().as_slice())
+                .strip_prefix(ENC)
                 .map(<[u8]>::to_vec)
                 .ok_or_else(|| CipherError::DecryptionFailed("missing marker".into()))
         }
@@ -1796,11 +1751,11 @@ mod test {
     struct FailingCipher;
 
     impl CiphersCertificates for FailingCipher {
-        fn encrypt(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn encrypt(&self, _: &[u8]) -> Result<Vec<u8>, CipherError> {
             Err(CipherError::EncryptionFailed("no key".into()))
         }
 
-        fn decrypt(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn decrypt(&self, _: &[u8]) -> Result<Vec<u8>, CipherError> {
             Err(CipherError::DecryptionFailed("no key".into()))
         }
     }
@@ -1810,13 +1765,13 @@ mod test {
     struct SlowCipher;
 
     impl CiphersCertificates for SlowCipher {
-        fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
-            PrefixCipher.encrypt(data, aad)
+        fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError> {
+            PrefixCipher.encrypt(data)
         }
 
-        fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn decrypt(&self, encrypted_data: &[u8]) -> Result<Vec<u8>, CipherError> {
             std::thread::sleep(Duration::from_millis(300));
-            PrefixCipher.decrypt(encrypted_data, aad)
+            PrefixCipher.decrypt(encrypted_data)
         }
     }
 
@@ -1825,13 +1780,13 @@ mod test {
     struct SignalingCipher(Arc<AtomicBool>);
 
     impl CiphersCertificates for SignalingCipher {
-        fn encrypt(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
-            PrefixCipher.encrypt(data, aad)
+        fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError> {
+            PrefixCipher.encrypt(data)
         }
 
-        fn decrypt(&self, encrypted_data: &[u8], aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+        fn decrypt(&self, encrypted_data: &[u8]) -> Result<Vec<u8>, CipherError> {
             self.0.store(true, Ordering::SeqCst);
-            PrefixCipher.decrypt(encrypted_data, aad)
+            PrefixCipher.decrypt(encrypted_data)
         }
     }
 
@@ -2294,12 +2249,8 @@ mod test {
         RegisteredDomainApi {
             domain: domain.to_string(),
             canister_id: principal!("aaaaa-aa"),
-            enc_cert: enc(FIELD_CERT, domain, &[b"CERT-", suffix.as_bytes()].concat()),
-            enc_priv_key: enc(
-                FIELD_PRIV_KEY,
-                domain,
-                &[b"KEY-", suffix.as_bytes()].concat(),
-            ),
+            enc_cert: enc(&[b"CERT-", suffix.as_bytes()].concat()),
+            enc_priv_key: enc(&[b"KEY-", suffix.as_bytes()].concat()),
         }
     }
 
@@ -3069,11 +3020,8 @@ mod test {
         let TaskOutcomeApi::Success(TaskOutputApi::Issue(issued)) = sent.outcome else {
             panic!("expected a successful issuance outcome");
         };
-        assert_eq!(issued.enc_cert, enc(FIELD_CERT, "example.com", b"CERT"));
-        assert_eq!(
-            issued.enc_priv_key,
-            enc(FIELD_PRIV_KEY, "example.com", b"KEY")
-        );
+        assert_eq!(issued.enc_cert, enc(b"CERT"));
+        assert_eq!(issued.enc_priv_key, enc(b"KEY"));
         assert_eq!(issued.canister_id, principal!("aaaaa-aa"));
         assert_eq!(issued.not_before, 1);
         assert_eq!(issued.not_after, 2);
@@ -3251,32 +3199,6 @@ mod test {
         assert_eq!(client.last_change_time.load(Ordering::SeqCst), 77);
         assert_eq!(mock.methods(), ["list_certificates_page"]);
         assert!(!mock.state().calls[0].update);
-    }
-
-    #[tokio::test]
-    async fn all_registrations_rejects_blobs_of_another_record() {
-        // Certificate & key of `a.example.com` attached to another domain
-        let mut forged = api_domain("a.example.com", "A");
-        forged.domain = "b.example.com".into();
-        // Certificate & key swapped within the same record
-        let mut swapped = api_domain("a.example.com", "A");
-        std::mem::swap(&mut swapped.enc_cert, &mut swapped.enc_priv_key);
-
-        for reg in [forged, swapped] {
-            let mock = Mock::start().await;
-            mock.reply::<_, ListCertificatesPageError>(
-                "list_certificates_page",
-                Ok(CertificatesPage::new(vec![reg], None)),
-            );
-
-            let client = mock.client(Arc::new(PrefixCipher));
-            authorize_plain_queries(&client);
-            let err = client.all_registrations(false).await.unwrap_err();
-            assert!(
-                err.to_string().contains("Failed to decrypt data"),
-                "unexpected error: {err}"
-            );
-        }
     }
 
     #[tokio::test]

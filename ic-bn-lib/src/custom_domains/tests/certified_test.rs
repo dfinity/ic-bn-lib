@@ -46,11 +46,11 @@ use crate::{
 struct PlainCipher;
 
 impl CiphersCertificates for PlainCipher {
-    fn encrypt(&self, data: &[u8], _aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+    fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError> {
         Ok(data.to_vec())
     }
 
-    fn decrypt(&self, data: &[u8], _aad: &[u8]) -> Result<Vec<u8>, CipherError> {
+    fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>, CipherError> {
         Ok(data.to_vec())
     }
 }
