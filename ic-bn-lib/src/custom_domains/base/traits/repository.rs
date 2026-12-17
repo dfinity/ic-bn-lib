@@ -4,10 +4,12 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
-    FetchTaskError as ApiFetchTaskError, GetDomainStatusError as ApiGetDomainStatusError,
+    CertifiedListingError as ApiCertifiedListingError, FetchTaskError as ApiFetchTaskError,
+    GetDomainStatusError as ApiGetDomainStatusError,
     GetLastChangeTimeError as ApiGetLastChangeTimeError, HasNextTaskError as ApiHasNextTaskError,
     ListCertificatesPageError as ApiListCertificatesPageError,
-    SubmitTaskError as ApiSubmitTaskError, TryAddTaskError as ApiTryAddTaskError,
+    RearmTimersError as ApiRearmTimersError, SubmitTaskError as ApiSubmitTaskError,
+    TryAddTaskError as ApiTryAddTaskError,
 };
 use strum::IntoStaticStr;
 use thiserror::Error;
@@ -128,6 +130,17 @@ impl TryFrom<ApiFetchTaskError> for RepositoryError {
     }
 }
 
+impl TryFrom<ApiRearmTimersError> for RepositoryError {
+    type Error = anyhow::Error;
+
+    fn try_from(err: ApiRearmTimersError) -> Result<Self, Self::Error> {
+        match err {
+            ApiRearmTimersError::Unauthorized => Ok(Self::Unauthorized),
+            ApiRearmTimersError::InternalError(err) => Ok(Self::InternalError(anyhow!(err))),
+        }
+    }
+}
+
 impl TryFrom<ApiGetLastChangeTimeError> for RepositoryError {
     type Error = anyhow::Error;
 
@@ -148,6 +161,17 @@ impl TryFrom<ApiListCertificatesPageError> for RepositoryError {
             ApiListCertificatesPageError::InternalError(err) => {
                 Ok(Self::InternalError(anyhow!(err)))
             }
+        }
+    }
+}
+
+impl TryFrom<ApiCertifiedListingError> for RepositoryError {
+    type Error = anyhow::Error;
+
+    fn try_from(err: ApiCertifiedListingError) -> Result<Self, Self::Error> {
+        match err {
+            ApiCertifiedListingError::Unauthorized => Ok(Self::Unauthorized),
+            err => Ok(Self::InternalError(anyhow!(err))),
         }
     }
 }

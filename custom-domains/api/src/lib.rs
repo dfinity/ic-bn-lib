@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use strum::{EnumIter, IntoStaticStr};
 use thiserror::Error;
 
+pub mod certification;
+
 type TaskId = u64;
 type UtcTimestamp = u64;
 
@@ -55,6 +57,16 @@ pub const DEFAULT_PAGE_LIMIT: u32 = 100;
 // Maximum number of domains that can be returned in a single page to safely stay lower than 2MB response
 pub const MAX_PAGE_LIMIT: u32 = 400;
 
+/// Longest domain name, in bytes, that the canister registers and lists (as the registration
+/// API does): above the longest DNS name (253 bytes in text form). It bounds the names in a
+/// page of certificates and in its witness.
+pub const MAX_DOMAIN_LEN: usize = 255;
+
+/// Largest encrypted certificate and private key, together in bytes, that the canister accepts:
+/// far above real ones (a few KB), and small enough that any registration it accepts fits in a
+/// page of certificates.
+pub const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
+
 // Interval for purging stale, unregistered domains
 pub const STALE_DOMAINS_CLEANUP_INTERVAL: Duration = Duration::from_hours(3);
 
@@ -64,9 +76,13 @@ pub type TryAddTaskResult = Result<(), TryAddTaskError>;
 pub type GetDomainStatusResult = Result<Option<DomainStatus>, GetDomainStatusError>;
 pub type GetDomainEntryResult = Result<Option<DomainEntry>, GetDomainEntryError>;
 pub type GetLastChangeTimeResult = Result<UtcTimestamp, GetLastChangeTimeError>;
+pub type RearmTimersResult = Result<(), RearmTimersError>;
 pub type ListCertificatesPageResult = Result<CertificatesPage, ListCertificatesPageError>;
 pub type ListDomainsPageResult = Result<DomainsPage, ListDomainsPageError>;
 pub type HasNextTaskResult = Result<bool, HasNextTaskError>;
+pub type GetCertifiedListingStateResult = Result<CertifiedListingState, CertifiedListingError>;
+pub type ListCertificatesPageCertifiedResult =
+    Result<CertifiedCertificatesPage, CertifiedListingError>;
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
 pub struct InitArg {
@@ -111,6 +127,9 @@ pub struct ScheduledTask {
     pub kind: TaskKind,
     pub domain: String,
     pub id: TaskId,
+    /// The domain's current certificate, if any, for the worker to revoke once it's replaced
+    /// or deleted. Left out if it's over `MAX_CERTIFICATE_BYTES`, as stored before that was
+    /// enforced: it could make the reply too large.
     pub enc_cert: Option<Vec<u8>>,
     // Whether to also include a `*.domain` wildcard SAN in the certificate
     pub wildcard: Option<bool>,
@@ -250,7 +269,8 @@ impl CertificatesPage {
 pub struct ListCertificatesPageInput {
     /// Optional starting point for pagination (domain name to start from)
     pub start_key: Option<String>,
-    /// Maximum number of items to return per page
+    /// Maximum number of items to return per page. A page may hold fewer, so that it fits in
+    /// a reply: follow `next_key` until it's `None`.
     pub limit: Option<u32>,
 }
 
@@ -275,6 +295,38 @@ pub struct RegisteredDomain {
     pub canister_id: Principal,
     pub enc_cert: Vec<u8>,
     pub enc_priv_key: Vec<u8>,
+}
+
+/// The certified state of the registrations that `list_certificates_page` lists,
+/// see [`certification`]
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub struct CertifiedListingState {
+    /// Time of the last change of the listed registrations (as `get_last_change_time` returns).
+    /// A version that serves certified queries advances it on every change of the listed
+    /// registrations, and on an upgrade that has to compute the listing anew (e.g. after a
+    /// downgrade), whether or not the listing changed: then past any value published before, as
+    /// a version without certified queries may have changed registrations without advancing
+    /// it, or set it back. A fresh install starts it at the install time. So the certified
+    /// states only show it growing, except across a reinstall or a loaded snapshot, which can
+    /// set it back: to the install time, or to the value in the snapshot.
+    pub last_change: UtcTimestamp,
+    /// IC data certificate (CBOR) of the canister's certified data
+    pub certificate: Vec<u8>,
+    /// Witness (CBOR hash tree) of `last_change` and of the root hash of the registrations
+    pub witness: Vec<u8>,
+}
+
+/// A page of registrations like [`CertificatesPage`], with what certifies it
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
+pub struct CertifiedCertificatesPage {
+    pub items: Vec<RegisteredDomain>,
+    pub next_key: Option<String>,
+    /// See [`CertifiedListingState::last_change`]
+    pub last_change: UtcTimestamp,
+    /// IC data certificate (CBOR) of the canister's certified data
+    pub certificate: Vec<u8>,
+    /// Witness (CBOR hash tree) of the page, see [`certification::verify_page`]
+    pub witness: Vec<u8>,
 }
 
 /// A page of domain entries with pagination information (items exclude enc_cert and enc_priv_key).
@@ -330,6 +382,14 @@ pub enum GetLastChangeTimeError {
     InternalError(String),
 }
 
+#[derive(CandidType, Deserialize, Serialize, Debug, Clone, Error)]
+pub enum RearmTimersError {
+    #[error("Unauthorized")]
+    Unauthorized,
+    #[error("Internal error: {0}")]
+    InternalError(String),
+}
+
 #[derive(CandidType, Deserialize, Serialize, Debug, Clone, IntoStaticStr, Error)]
 #[strum(serialize_all = "snake_case")]
 pub enum FetchTaskError {
@@ -359,6 +419,23 @@ pub enum GetDomainEntryError {
 pub enum ListCertificatesPageError {
     #[error("Unauthorized")]
     Unauthorized,
+    #[error("Internal error: {0}")]
+    InternalError(String),
+}
+
+#[derive(CandidType, Deserialize, Serialize, Debug, Clone, PartialEq, Eq, IntoStaticStr, Error)]
+#[strum(serialize_all = "snake_case")]
+pub enum CertifiedListingError {
+    #[error("Unauthorized")]
+    Unauthorized,
+    /// The certified tree is still being built after an upgrade: with the data certificate
+    /// (CBOR) of the canister's certified data, `certification::BUILDING_CERTIFIED_DATA`
+    /// meanwhile, which shows it
+    #[error("Certified registrations are not ready yet")]
+    NotReady(Vec<u8>),
+    /// There's a data certificate only in query calls, not in update or inter-canister calls
+    #[error("No data certificate: the method must be called as a query")]
+    CertificateUnavailable,
     #[error("Internal error: {0}")]
     InternalError(String),
 }
@@ -631,11 +708,35 @@ mod test {
     }
 
     #[test]
+    fn test_candid_type_of_certified_types() {
+        let state = "record { last_change : nat64; certificate : blob; witness : blob }";
+        let page = format!(
+            "record {{ next_key : opt text; last_change : nat64; certificate : blob; \
+             witness : blob; items : vec {} }}",
+            candid_ty::<RegisteredDomain>()
+        );
+        let error = "variant { NotReady : blob; Unauthorized; CertificateUnavailable; InternalError : text }";
+
+        assert_eq!(candid_ty::<CertifiedListingState>(), state);
+        assert_eq!(candid_ty::<CertifiedCertificatesPage>(), page);
+        assert_eq!(candid_ty::<CertifiedListingError>(), error);
+        assert_eq!(
+            candid_ty::<GetCertifiedListingStateResult>(),
+            format!("variant {{ Ok : {state}; Err : {error} }}")
+        );
+        assert_eq!(
+            candid_ty::<ListCertificatesPageCertifiedResult>(),
+            format!("variant {{ Ok : {page}; Err : {error} }}")
+        );
+    }
+
+    #[test]
     fn test_candid_type_of_error_types() {
         // Every "plain" error is just Unauthorized/InternalError; if one of them ever grows a
         // variant, this test is the reminder to bump the interface deliberately.
         assert_eq!(candid_ty::<ListDomainsPageError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetLastChangeTimeError>(), AUTH_ERROR_TY);
+        assert_eq!(candid_ty::<RearmTimersError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<FetchTaskError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetDomainStatusError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetDomainEntryError>(), AUTH_ERROR_TY);
@@ -677,6 +778,10 @@ mod test {
         assert_eq!(
             candid_ty::<GetLastChangeTimeResult>(),
             format!("variant {{ Ok : nat64; Err : {AUTH_ERROR_TY} }}")
+        );
+        assert_eq!(
+            candid_ty::<RearmTimersResult>(),
+            format!("variant {{ Ok; Err : {AUTH_ERROR_TY} }}")
         );
         assert_eq!(
             candid_ty::<GetDomainStatusResult>(),
@@ -1055,6 +1160,8 @@ mod test {
         round_trip(&GetDomainEntryError::InternalError("i".into()));
         round_trip(&GetLastChangeTimeError::Unauthorized);
         round_trip(&GetLastChangeTimeError::InternalError("i".into()));
+        round_trip(&RearmTimersError::Unauthorized);
+        round_trip(&RearmTimersError::InternalError("i".into()));
         round_trip(&ListCertificatesPageError::Unauthorized);
         round_trip(&ListCertificatesPageError::InternalError("i".into()));
         round_trip(&ListDomainsPageError::Unauthorized);

@@ -118,7 +118,7 @@ impl BackendService {
 fn parse_domain(domain: &str) -> Result<FQDN, ApiError> {
     if domain.is_empty() {
         return Err(ApiError::BadRequest("Domain cannot be empty".to_string()));
-    } else if domain.len() > 255 {
+    } else if domain.len() > ic_custom_domains_canister_api::MAX_DOMAIN_LEN {
         return Err(ApiError::BadRequest("Domain is too long".to_string()));
     }
 

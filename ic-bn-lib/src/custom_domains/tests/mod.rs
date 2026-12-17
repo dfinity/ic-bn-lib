@@ -17,6 +17,7 @@ const TICKS_AFTER_TIME_ADVANCE: u32 = 5; // make pocket-ic progress by some bloc
 const CERTIFICATE_VALIDITY_DURATION_SECS: u64 = 500_000;
 const RATE_LIMIT_MAX_ATTEMPTS: u32 = 3;
 
+mod certified_test;
 mod e2e_test;
 mod helpers;
 mod http_request_test;

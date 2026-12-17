@@ -71,9 +71,10 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = [
 hyper-util = { version = "0.1.21", features = ["full"] }
 indoc = "2.0.8"
 ic-agent = { version = "0.50.0" }
+ic-certification = "3.2.0"
 ic-cdk = "0.20.3"
 ic-cdk-timers = "1.0.1"
-ic-custom-domains-canister-api = { version = "0.4", path = "./custom-domains/api" }
+ic-custom-domains-canister-api = { version = "0.5", path = "./custom-domains/api" }
 ic-http-types = "0.1.0"
 ic-smtp-gateway-protocol = "0.1.0"
 ic-stable-structures = "0.7.2"
