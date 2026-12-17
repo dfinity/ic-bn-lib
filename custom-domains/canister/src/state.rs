@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::Hash,
     ops::Bound as RangeBound,
     time::Duration,
@@ -12,11 +12,11 @@ use ic_custom_domains_canister_api::{
     CERT_EXPIRATION_ALERT_THRESHOLD, CERTIFICATE_VALIDITY_FRACTION, CertificatesPage,
     CertifiedCertificatesPage, CertifiedListingError, CertifiedListingState, DEFAULT_PAGE_LIMIT,
     DomainEntry as DomainEntryApi, DomainStatus, DomainsPage, EXPIRED_DOMAIN_EXPIRATION_TIME,
-    FetchTaskError, FetchTaskResult, GetCertifiedListingStateResult, GetDomainEntryResult,
-    GetDomainStatusResult, GetLastChangeTimeResult, HasNextTaskResult, InputTask,
-    ListCertificatesPageCertifiedResult, ListCertificatesPageInput, ListCertificatesPageResult,
-    ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry, MAX_CERTIFICATE_BYTES,
-    MAX_DOMAIN_LEN, MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
+    FetchTaskResult, GetCertifiedListingStateResult, GetDomainEntryResult, GetDomainStatusResult,
+    GetLastChangeTimeResult, HasNextTaskResult, InputTask, ListCertificatesPageCertifiedResult,
+    ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageInput,
+    ListDomainsPageResult, ListedDomainEntry, MAX_CERTIFICATE_BYTES, MAX_DOMAIN_LEN,
+    MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
     RegisteredDomain, RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult,
     TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
     TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
@@ -43,6 +43,7 @@ use crate::{
         LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS,
         PUBLISHED_LAST_CHANGE_MEMORY_ID, STATE,
     },
+    task_index::{GroupTasks, Name, Schedule, TaskIndex, TaskSchedule},
 };
 
 /// Timestamp representing seconds in UTC since the UNIX epoch (January 1, 1970).
@@ -66,9 +67,16 @@ pub const MAX_QUERY_SCANNED_ENTRIES: u64 = 50_000;
 /// `MAX_QUERY_SCANNED_ENTRIES` assumes, until `cleanup_stale_domains` has shortened them all.
 const QUERY_SCAN_INSTRUCTION_BUDGET: u64 = 2_500_000_000;
 
-/// Time after which a registry too large for a query to scan is checked for tasks again (see
-/// `has_next_task`) once no task was found, unless a task was submitted in the meantime
+/// Time after which `has_next_task` reports a task again while the timers seem to have stopped,
+/// once an update call set them again (see `stalled_timers_rearmed_recently`)
 const NO_TASK_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Instructions that `fetch_next_task` may use for each step of bringing the index of the tasks
+/// up to date: evaluating changes (see `TaskIndex::refresh`), creating renewals, and placing
+/// groups in the queue (see `GroupQueue::update`). Together, they stay well within the instruction
+/// limit of an update call however many entries changed at once (e.g. all of them after an
+/// upgrade, which indexes them anew): the next calls continue.
+pub const TASK_INDEX_REFRESH_INSTRUCTIONS: u64 = 8_000_000_000;
 
 /// Interval of the refresh of the stats served by `http_request` for a registry too large for
 /// a query to scan. The most frequent of the periodic timers, which are always pending: it
@@ -118,8 +126,8 @@ const MAX_UNISSUED_PER_CANISTER: u32 = 1_000;
 const MIN_CANISTER_UPDATE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// The party a task is attributed to, so that tasks are dispatched fairly between parties.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TaskGroup {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum TaskGroup {
     /// Tasks of domains pointing to the same canister
     Canister(Principal),
     /// Tasks of domains whose canister isn't known (entries predating `validated_canister_id`,
@@ -131,7 +139,7 @@ enum TaskGroup {
 /// Groups tasks by the canister their domain points to, which one registrant controls. A
 /// submitted `Issue`/`Update` belongs to the canister it was validated against at submission,
 /// other tasks (renewals, deletions) to the one confirmed by the last successful task.
-fn task_group(entry: &DomainEntry) -> TaskGroup {
+pub(crate) fn task_group(entry: &DomainEntry) -> TaskGroup {
     let canister_id = match entry.task {
         Some(TaskKind::Issue | TaskKind::Update) => {
             entry.validated_canister_id.or(entry.canister_id)
@@ -162,15 +170,133 @@ pub struct GroupQueue {
     /// The sequence number each waiting group last joined the queue of a class with (its place
     /// in it), by whether the class is that of renewal-critical tasks, and group
     groups: HashMap<(bool, TaskGroup), u64>,
+    /// The groups in the queue of renewal-critical tasks, by place
+    critical: BTreeSet<(u64, TaskGroup)>,
+    /// The groups in the queue of other tasks, by place
+    other: BTreeSet<(u64, TaskGroup)>,
+    /// Groups now waiting in a class that `update` didn't place in its queue yet, by their
+    /// oldest task of the class, whether it is that of renewal-critical tasks, and group: they
+    /// join the back of the queue in this order
+    joining: BTreeSet<((UtcTimestamp, Name), bool, TaskGroup)>,
+    /// The oldest task of the class of each group in `joining`, by class and group
+    joining_oldest: HashMap<(bool, TaskGroup), (UtcTimestamp, Name)>,
 }
 
-/// The tasks of one class (see `GroupQueue`) of a group waiting for a dispatch
-#[derive(Debug)]
-struct WaitingTasks {
-    /// The oldest one, by (`task_created_at`, domain)
-    oldest: (UtcTimestamp, String),
-    /// Number of them
-    pending: usize,
+impl GroupQueue {
+    /// Updates the places of the groups whose waiting tasks in `index` changed (see
+    /// `TaskIndex::pop_touched_group`): groups no longer waiting in a class leave its queue,
+    /// and groups now waiting in a class join its back, in the order their oldest tasks of the
+    /// class were queued. Stops once the instruction counter reaches `instruction_limit`: the
+    /// groups it didn't take from `index`, and those found joining that it didn't place yet,
+    /// are left for the next call.
+    fn update(&mut self, index: &mut TaskIndex, instruction_limit: u64) {
+        while instructions_used() < instruction_limit
+            && let Some(group) = index.pop_touched_group()
+        {
+            for critical in [true, false] {
+                let oldest = self.update_group(critical, group.clone(), index);
+                self.set_joining(critical, group.clone(), oldest);
+            }
+        }
+
+        while instructions_used() < instruction_limit
+            && let Some((_, critical, group)) = self.joining.pop_first()
+        {
+            self.joining_oldest.remove(&(critical, group.clone()));
+            // Its tasks may have changed since it was found joining, if a later call has yet to
+            // update it
+            if index
+                .waiting(&group)
+                .is_some_and(|tasks| !tasks_of_class(tasks, critical).is_empty())
+            {
+                self.join(critical, group);
+            }
+        }
+    }
+
+    /// Makes `group` join the queue of renewal-critical tasks or of the others (`critical`) in
+    /// the order of its oldest task of the class `oldest`, or not (`None`)
+    fn set_joining(
+        &mut self,
+        critical: bool,
+        group: TaskGroup,
+        oldest: Option<(UtcTimestamp, Name)>,
+    ) {
+        if let Some(previous) = self.joining_oldest.remove(&(critical, group.clone())) {
+            self.joining.remove(&(previous, critical, group.clone()));
+        }
+        if let Some(oldest) = oldest {
+            self.joining_oldest
+                .insert((critical, group.clone()), oldest.clone());
+            self.joining.insert((oldest, critical, group));
+        }
+    }
+
+    /// Updates the place of `group` in the queue of renewal-critical tasks or of the others
+    /// (`critical`) as its waiting tasks in `index` tell: it leaves the queue if it has none of
+    /// the class. Returns its oldest task of the class if it has some and isn't in the queue,
+    /// for the caller to place it at the back.
+    fn update_group(
+        &mut self,
+        critical: bool,
+        group: TaskGroup,
+        index: &TaskIndex,
+    ) -> Option<(UtcTimestamp, Name)> {
+        let oldest = index
+            .waiting(&group)
+            .and_then(|tasks| tasks_of_class(tasks, critical).first());
+        match (self.groups.contains_key(&(critical, group.clone())), oldest) {
+            (true, None) => self.remove(critical, &group),
+            (false, Some(oldest)) => return Some(oldest.clone()),
+            (true, Some(_)) | (false, None) => {}
+        }
+        None
+    }
+
+    /// The queue of renewal-critical tasks or of the others (`critical`)
+    fn queue_mut(&mut self, critical: bool) -> &mut BTreeSet<(u64, TaskGroup)> {
+        if critical {
+            &mut self.critical
+        } else {
+            &mut self.other
+        }
+    }
+
+    /// Places `group` at the back of the queue of the class
+    fn join(&mut self, critical: bool, group: TaskGroup) {
+        self.last_seq += 1;
+        let seq = self.last_seq;
+        self.queue_mut(critical).insert((seq, group.clone()));
+        self.groups.insert((critical, group), seq);
+    }
+
+    /// Moves `group` to the back of the queue of the class
+    fn requeue(&mut self, critical: bool, group: &TaskGroup) {
+        if let Some(seq) = self.groups.get_mut(&(critical, group.clone())) {
+            self.last_seq += 1;
+            let old = std::mem::replace(seq, self.last_seq);
+            let seq = self.last_seq;
+            let queue = self.queue_mut(critical);
+            queue.remove(&(old, group.clone()));
+            queue.insert((seq, group.clone()));
+        }
+    }
+
+    /// Removes `group` from the queue of the class
+    fn remove(&mut self, critical: bool, group: &TaskGroup) {
+        if let Some(seq) = self.groups.remove(&(critical, group.clone())) {
+            self.queue_mut(critical).remove(&(seq, group.clone()));
+        }
+    }
+}
+
+/// The waiting renewal-critical tasks of a group, or the others (`critical`)
+fn tasks_of_class(tasks: &GroupTasks, critical: bool) -> &BTreeSet<(UtcTimestamp, Name)> {
+    if critical {
+        &tasks.critical
+    } else {
+        &tasks.other
+    }
 }
 
 /// Most renewal-critical tasks (see `renewal_critical`) dispatched in a row while other tasks
@@ -192,8 +318,14 @@ pub struct DispatchPeriod {
 
 impl DispatchPeriod {
     /// Whether the period lasts at `now`: a task was dispatched less than `TASK_TIMEOUT` ago
-    fn ongoing(&self, now: UtcTimestamp) -> bool {
+    pub(crate) fn ongoing(&self, now: UtcTimestamp) -> bool {
         now < self.last.saturating_add(TASK_TIMEOUT.as_secs())
+    }
+
+    /// Whether a registration that expired at `expires_at` and never got a turn was starved at
+    /// `now` (see `registration_starved`): the period lasts, and started before it expired
+    pub(crate) fn starved(&self, expires_at: UtcTimestamp, now: UtcTimestamp) -> bool {
+        self.ongoing(now) && self.since < expires_at
     }
 }
 
@@ -669,9 +801,6 @@ pub struct CanisterState {
     pub consecutive_renewal_dispatches: u32,
     /// The ongoing period of dispatches, if any (kept on the heap only), see `DispatchPeriod`
     pub dispatching: Option<DispatchPeriod>,
-    /// Time when `fetch_next_task` last found no task to dispatch, reset when a task or a task
-    /// result is submitted (kept on the heap only)
-    pub no_task_since: Option<UtcTimestamp>,
     /// Time when a timer last ran, or `init`/`post_upgrade` set them, if ever (kept on the heap
     /// only: a loaded snapshot restores the one from before it was taken), see `timers_stalled`
     pub timers_ran_at: Option<UtcTimestamp>,
@@ -710,7 +839,6 @@ impl CanisterState {
             group_queue: GroupQueue::default(),
             consecutive_renewal_dispatches: 0,
             dispatching: None,
-            no_task_since: None,
             timers_ran_at: None,
             stalled_timers_rearmed_at: None,
             listing_build_ran_at: None,
@@ -724,41 +852,25 @@ impl CanisterState {
             dirty: BTreeMap::new(),
         }
     }
-    /// Processes all domains and returns true if next task exists. If a query can't check all
-    /// of them (see `query_scan_exhausted`), it returns true so that the caller falls back to
-    /// `fetch_next_task`, which scans them all, unless that found no task less than
-    /// `NO_TASK_RECHECK_INTERVAL` ago and no task was submitted since. Until then, only tasks
-    /// that became due over time (renewals, retries after back-off, expired leases) can be
-    /// pending, and they are dispatched at most that much later.
+    /// Returns true if a task may be waiting for a dispatch, as the index of the tasks tells
+    /// (see `TaskIndex::may_have_task`), without reading the registry: one is waiting, or
+    /// `fetch_next_task` has to evaluate changes that may make one wait.
     ///
     /// It also returns true while the timers seem to have stopped (see `timers_stalled`), so
     /// that the caller's `fetch_next_task`, an update call, sets them again (see
     /// `rearm_global_timer`): an idle canister gets no other update call. Once an update call
     /// did, not again until `NO_TASK_RECHECK_INTERVAL` later if no timer ran since: timers
-    /// that fail every time would otherwise get a `fetch_next_task`, and its scan of the
-    /// registry, on every poll of every worker.
+    /// that fail every time would otherwise get a `fetch_next_task` on every poll of every
+    /// worker.
     pub fn has_next_task(&self, now: UtcTimestamp) -> HasNextTaskResult {
         if self.timers_stalled(now) && !self.stalled_timers_rearmed_recently(now) {
             return Ok(true);
         }
 
-        let mut checked_all = self.domains.len() <= MAX_QUERY_SCANNED_ENTRIES;
-        if checked_all {
-            for (scanned, entry) in (0..).zip(self.domains.values()) {
-                if query_scan_exhausted(scanned) {
-                    checked_all = false;
-                    break;
-                }
-                if next_pending_task(&entry, now, self.dispatching.as_ref()).is_some() {
-                    return Ok(true);
-                }
-            }
-        }
-
-        Ok(!checked_all
-            && self.no_task_since.is_none_or(|since| {
-                now >= since.saturating_add(NO_TASK_RECHECK_INTERVAL.as_secs())
-            }))
+        Ok(self
+            .domains
+            .tasks()
+            .may_have_task(now, self.dispatching.as_ref()))
     }
 
     /// Records that a timer ran, or that `init`/`post_upgrade` set the timers
@@ -843,168 +955,201 @@ impl CanisterState {
     }
 
     fn fetch_next_task_inner(&mut self, now: UtcTimestamp) -> FetchTaskResult {
-        let mut domains_to_update = Vec::new();
-        // The pending tasks of each class of each group, by whether they are renewal-critical,
-        // and group (see `GroupQueue`)
-        let mut waiting: HashMap<(bool, TaskGroup), WaitingTasks> = HashMap::new();
+        // Bring the waiting tasks up to date (see `TaskIndex`), creating the renewals that are
+        // due (possibly replacing a failing task, see `next_pending_task`), each step within its
+        // share of the instructions (see `TASK_INDEX_REFRESH_INSTRUCTIONS`)
+        let limit = |steps| {
+            instructions_used()
+                .saturating_add(TASK_INDEX_REFRESH_INSTRUCTIONS.saturating_mul(steps))
+        };
+        let (refresh_limit, renewals_limit, queue_limit, discrepancies_limit) =
+            (limit(1), limit(2), limit(3), limit(4));
+        self.domains
+            .tasks_mut()
+            .refresh(now, self.dispatching.as_ref(), refresh_limit);
+        // The renewals that this call doesn't get to create stay in the index for the next ones
+        let mut renewed = false;
+        while instructions_used() < renewals_limit
+            && let Some(domain) = self.domains.tasks_mut().pop_renewal()
+        {
+            self.create_renewal(&domain, now);
+            renewed = true;
+        }
+        if renewed {
+            // Evaluates the renewals created. If the first step ran out of instructions, this
+            // continues it, and may find more renewals due: the next call creates them.
+            self.domains
+                .tasks_mut()
+                .refresh(now, self.dispatching.as_ref(), renewals_limit);
+        }
 
-        // Pass through all domains:
-        // - create all needed renewal tasks and track domain entries that need updates
-        // - find the oldest pending task of each class of each group
-        for entry in self.domains.iter() {
-            let domain = entry.key();
-            let mut domain_entry = entry.value();
+        // The tasks starved during a period of dispatches that ended are evaluated again before
+        // the next dispatch, which starts a new one (see `TaskIndex::abandons_starved`). The
+        // next call continues if this one ran out of instructions.
+        if self
+            .domains
+            .tasks()
+            .abandons_starved(now, self.dispatching.as_ref())
+        {
+            return Ok(None);
+        }
 
-            if let Some(task_kind) =
-                next_pending_task(&domain_entry, now, self.dispatching.as_ref())
-            {
-                // Create Renew task (possibly replacing a failing task, see `next_pending_task`).
-                // It starts with a fresh retry budget and back-off, so failures of earlier
-                // tasks can't delay it.
-                if task_kind == TaskKind::Renew && domain_entry.task != Some(TaskKind::Renew) {
-                    domain_entry.task = Some(task_kind);
-                    domain_entry.task_created_at = Some(now);
-                    // Not taken until dispatched below (the replaced task's lease may have expired)
-                    domain_entry.taken_at = None;
-                    domain_entry.last_fail_time = None;
-                    domain_entry.failures_count = 0;
-                    domain_entry.last_failure_reason = None;
-                    domain_entry.rate_limit_failures_count = 0;
-                    domains_to_update.push((domain.clone(), domain_entry.clone()));
-                }
-
-                requeue_expired_lease(&mut domain_entry, now);
-
-                // Keep track of the oldest task of each class of the group
-                if let Some(task_created_at) = domain_entry.task_created_at {
-                    let key = (
-                        renewal_critical(&domain_entry, now),
-                        task_group(&domain_entry),
-                    );
-                    let tasks = waiting.entry(key).or_insert_with(|| WaitingTasks {
-                        oldest: (task_created_at, domain.clone()),
-                        pending: 0,
-                    });
-                    tasks.pending += 1;
-                    if task_created_at < tasks.oldest.0 {
-                        tasks.oldest = (task_created_at, domain.clone());
-                    }
-                }
+        loop {
+            // Every discrepancy that `defer` handles below takes its share of the instructions
+            if instructions_used() >= discrepancies_limit {
+                return Ok(None);
             }
-        }
 
-        // Update all domains with renewal tasks created
-        for (domain, domain_entry) in domains_to_update {
-            self.put_domain(domain, domain_entry);
-        }
+            // Groups no longer waiting in a class leave its queue, and groups now waiting join
+            // its back
+            self.group_queue
+                .update(self.domains.tasks_mut(), queue_limit);
 
-        // Groups no longer waiting in a class leave its queue, and groups now waiting join its
-        // back, in the order their oldest tasks were queued
-        let queue = &mut self.group_queue;
-        queue.groups.retain(|key, _| waiting.contains_key(key));
-        let mut joining: Vec<_> = waiting
-            .iter()
-            .filter(|(key, _)| !queue.groups.contains_key(*key))
-            .map(|(key, tasks)| (&tasks.oldest, key))
-            .collect();
-        joining.sort_by_key(|(oldest, _)| *oldest);
-        for (_, key) in joining {
-            queue.last_seq += 1;
-            queue.groups.insert(key.clone(), queue.last_seq);
-        }
-
-        // Renewal-critical tasks (see `renewal_critical`) and the others take turns (see
-        // `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`), so that neither can be starved by any number of
-        // the other (e.g. renewals that their registrant makes fail, or new registrations).
-        // Within each, schedule the oldest task of the group first in the class's queue: groups
-        // take turns, so however many tasks one group (e.g. a registrant's canister) has
-        // pending, the others' tasks don't wait behind them.
-        let critical_waiting = waiting.keys().any(|(critical, _)| *critical);
-        let others_waiting = waiting.keys().any(|(critical, _)| !*critical);
-        let critical = critical_waiting
-            && (!others_waiting
-                || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
-        let next_task = waiting
-            .into_iter()
-            .filter(|((task_critical, _), _)| *task_critical == critical)
-            .map(|(key, tasks)| {
-                let (task_created_at, domain) = tasks.oldest;
-                let place = queue.groups.get(&key).copied().unwrap_or_default();
-                ((place, task_created_at), domain, (key, tasks.pending))
-            })
-            .min_by(|(key_a, domain_a, _), (key_b, domain_b, _)| {
-                (key_a, domain_a).cmp(&(key_b, domain_b))
-            });
-
-        self.no_task_since = next_task.is_none().then_some(now);
-
-        match next_task {
-            Some((_, domain, (key, pending))) => {
-                // Load the entry again (with its renewal task, if created above) and requeue
-                // its expired lease as it was when it was chosen
-                let mut domain_entry = self.domains.get(&domain).ok_or_else(|| {
-                    FetchTaskError::InternalError(format!("domain {domain} disappeared"))
-                })?;
-                requeue_expired_lease(&mut domain_entry, now);
-
-                // After its turn, the group goes to the back of the class's queue if it has
-                // other tasks of the class waiting, and leaves it otherwise
-                if pending > 1 {
-                    queue.last_seq += 1;
-                    queue.groups.insert(key, queue.last_seq);
-                } else {
-                    queue.groups.remove(&key);
+            // Renewal-critical tasks (see `renewal_critical`) and the others take turns (see
+            // `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`), so that neither can be starved by any
+            // number of the other (e.g. renewals that their registrant makes fail, or new
+            // registrations). Within each, schedule the oldest task of the group first in the
+            // class's queue: groups take turns, so however many tasks one group (e.g. a
+            // registrant's canister) has pending, the others' tasks don't wait behind them.
+            let critical = !self.group_queue.critical.is_empty()
+                && (self.group_queue.other.is_empty()
+                    || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
+            let by_place = if critical {
+                &self.group_queue.critical
+            } else {
+                &self.group_queue.other
+            };
+            let Some((place, group)) = by_place.first().cloned() else {
+                // No task is waiting (unless the index or the queue isn't up to date yet), so
+                // none can be starved
+                if self.domains.tasks().is_settled(now) && self.group_queue.joining.is_empty() {
+                    self.dispatching = None;
                 }
+                return Ok(None);
+            };
+            let tasks = self
+                .domains
+                .tasks()
+                .waiting(&group)
+                .map(|tasks| tasks_of_class(tasks, critical));
+            let pending = tasks.map_or(0, BTreeSet::len);
+            let Some((_, domain)) = tasks.and_then(BTreeSet::first) else {
+                // Its place wasn't updated yet (see `GroupQueue::update`): it has no task of
+                // the class waiting
+                debug_assert_eq!(
+                    self.group_queue.groups.get(&(critical, group.clone())),
+                    Some(&place)
+                );
+                self.group_queue.remove(critical, &group);
+                continue;
+            };
+            let domain = domain.to_string();
 
-                self.record_dispatch(critical, now);
+            // The index mirrors `next_pending_task` (see `schedule_of`), so this only guards
+            // against a discrepancy: the entry is evaluated again later. An entry without a
+            // stored task is one too, even when `next_pending_task` finds none either: the index
+            // holds tasks only of entries with one (`create_renewal` stores a renewal before it's
+            // dispatched).
+            let entry = self.domains.get(&domain);
+            let Some(mut domain_entry) = entry.filter(|entry| {
+                entry.task.is_some()
+                    && next_pending_task(entry, now, self.dispatching.as_ref()) == entry.task
+            }) else {
+                #[cfg(target_family = "wasm")]
+                ic_cdk::println!("the task index disagrees with the entry of {domain}");
+                self.domains
+                    .tasks_mut()
+                    .defer(&domain, now.saturating_add(MIN_TASK_RETRY_DELAY.as_secs()));
+                continue;
+            };
 
-                // A registration dispatched after it expired was starved (see
-                // `registration_starved`): its expiration window starts anew with its first
-                // attempt
-                if registration_expired(&domain_entry, now) {
-                    domain_entry.created_at = now;
-                }
+            // Requeue its expired lease as it was when it was chosen
+            requeue_expired_lease(&mut domain_entry, now);
 
-                // Mark task as taken with a unique ID (several tasks of a domain may be
-                // dispatched within the same second, see `last_task_id`) and update the value
-                let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
-                domain_entry.taken_at = Some(now);
-                domain_entry.last_task_id = task_id;
-                self.put_domain(domain.clone(), domain_entry.clone());
-
-                // The current certificate, for the worker to revoke once it's replaced. One
-                // over `MAX_CERTIFICATE_BYTES` (stored before it was enforced, and not a real
-                // certificate) is left out: one over 2 MiB would make the reply too large for
-                // an update call, so every fetch would fail with this task first in line, and
-                // the renewal that replaces it (see `MAX_LISTED_RECORD_BYTES`) never come.
-                let enc_cert = self
-                    .certificates
-                    .get(&domain)
-                    .map(|cert| cert.enc_cert)
-                    .filter(|enc_cert| enc_cert.len() <= MAX_CERTIFICATE_BYTES);
-
-                Ok(Some(ScheduledTask::new(
-                    domain_entry.task.unwrap(),
-                    domain,
-                    task_id,
-                    enc_cert,
-                    Some(domain_entry.wildcard),
-                    // Only trust `canister_id` outright when this domain is flagged for
-                    // bypass -- applies uniformly to Issue, Update, and a
-                    // canister-generated Renew alike, since none of them re-derive this
-                    // decision themselves.
-                    domain_entry
-                        .bypass_validation
-                        .then_some(domain_entry.canister_id)
-                        .flatten(),
-                )))
+            // After its turn, the group goes to the back of the class's queue if it has other
+            // tasks of the class waiting, and leaves it otherwise
+            if pending > 1 {
+                self.group_queue.requeue(critical, &group);
+            } else {
+                self.group_queue.remove(critical, &group);
             }
-            None => {
-                // No task is waiting, so none can be starved
-                self.dispatching = None;
-                Ok(None)
+
+            self.record_dispatch(critical, now);
+
+            // A registration dispatched after it expired was starved (see
+            // `registration_starved`): its expiration window starts anew with its first
+            // attempt
+            if registration_expired(&domain_entry, now) {
+                domain_entry.created_at = now;
             }
+
+            // Mark task as taken with a unique ID (several tasks of a domain may be
+            // dispatched within the same second, see `last_task_id`) and update the value
+            let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
+            domain_entry.taken_at = Some(now);
+            domain_entry.last_task_id = task_id;
+            self.put_domain(domain.clone(), domain_entry.clone());
+
+            // The current certificate, for the worker to revoke once it's replaced. One
+            // over `MAX_CERTIFICATE_BYTES` (stored before it was enforced, and not a real
+            // certificate) is left out: one over 2 MiB would make the reply too large for
+            // an update call, so every fetch would fail with this task first in line, and
+            // the renewal that replaces it (see `MAX_LISTED_RECORD_BYTES`) never come.
+            let enc_cert = self
+                .certificates
+                .get(&domain)
+                .map(|cert| cert.enc_cert)
+                .filter(|enc_cert| enc_cert.len() <= MAX_CERTIFICATE_BYTES);
+
+            return Ok(Some(ScheduledTask::new(
+                domain_entry.task.unwrap(),
+                domain,
+                task_id,
+                enc_cert,
+                Some(domain_entry.wildcard),
+                // Only trust `canister_id` outright when this domain is flagged for
+                // bypass -- applies uniformly to Issue, Update, and a
+                // canister-generated Renew alike, since none of them re-derive this
+                // decision themselves.
+                domain_entry
+                    .bypass_validation
+                    .then_some(domain_entry.canister_id)
+                    .flatten(),
+            )));
         }
+    }
+
+    /// Replaces the task of `domain` (if any) by a renewal, as its certificate needs one (see
+    /// `next_pending_task`). It starts with a fresh retry budget and back-off, so failures of
+    /// earlier tasks can't delay it.
+    fn create_renewal(&mut self, domain: &str, now: UtcTimestamp) {
+        let domain = domain.to_string();
+        let Some(mut entry) = self.domains.get(&domain) else {
+            return;
+        };
+
+        // The index mirrors `next_pending_task` (see `schedule_of`), so this only guards against
+        // a discrepancy: the entry is evaluated again later
+        if entry.task == Some(TaskKind::Renew)
+            || next_pending_task(&entry, now, self.dispatching.as_ref()) != Some(TaskKind::Renew)
+        {
+            #[cfg(target_family = "wasm")]
+            ic_cdk::println!("the task index disagrees with the entry of {domain}");
+            self.domains
+                .tasks_mut()
+                .defer(&domain, now.saturating_add(MIN_TASK_RETRY_DELAY.as_secs()));
+            return;
+        }
+
+        entry.task = Some(TaskKind::Renew);
+        entry.task_created_at = Some(now);
+        // Not taken until dispatched (the replaced task's lease may have expired)
+        entry.taken_at = None;
+        entry.last_fail_time = None;
+        entry.failures_count = 0;
+        entry.last_failure_reason = None;
+        entry.rate_limit_failures_count = 0;
+        self.put_domain(domain, entry);
     }
 
     /// Records a dispatch of a task, renewal-critical or not, at `now`
@@ -1510,7 +1655,6 @@ impl CanisterState {
         // Upsert the domain entry
         domain_entry.bound_failure_reasons();
         self.put_domain(domain, domain_entry);
-        self.no_task_since = None;
 
         Ok(())
     }
@@ -1610,9 +1754,6 @@ impl CanisterState {
                 "Certificate and key larger than {MAX_CERTIFICATE_BYTES} bytes"
             )));
         }
-
-        // A result may make a task dispatchable (e.g. a renewal replaced by a failed `Delete`)
-        self.no_task_since = None;
 
         // Handle task result based on the outcome
         match task_result.outcome {
@@ -2375,14 +2516,20 @@ fn keys_from<V: Storable>(
 }
 
 #[cfg(target_family = "wasm")]
-fn instructions_used() -> u64 {
+pub(crate) fn instructions_used() -> u64 {
     ic_cdk::api::instruction_counter()
 }
 
 /// Outside a canister (unit tests), only the number of entries read bounds a query scan
-#[cfg(not(target_family = "wasm"))]
-fn instructions_used() -> u64 {
+#[cfg(all(not(target_family = "wasm"), not(test)))]
+pub(crate) fn instructions_used() -> u64 {
     0
+}
+
+/// Like the above, unless a test counts the instructions (see `tests::count_instructions`)
+#[cfg(all(not(target_family = "wasm"), test))]
+pub(crate) fn instructions_used() -> u64 {
+    tests::counted_instructions()
 }
 
 /// Whether the entry never got a certificate and is older than
@@ -2457,11 +2604,12 @@ fn registration_starved(
         && entry.taken_at.is_none()
         && entry.last_fail_time.is_none()
         && dispatching.is_some_and(|period| {
-            period.ongoing(now)
-                && period.since
-                    < entry
-                        .created_at
-                        .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs())
+            period.starved(
+                entry
+                    .created_at
+                    .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs()),
+                now,
+            )
         })
 }
 
@@ -2514,6 +2662,64 @@ fn next_pending_task(
         .and_then(|task| handle_existing_task(entry, task, now))
 }
 
+/// How `next_pending_task` and `fetch_next_task` treat the entry over time, for the index of the
+/// tasks (see `TaskIndex`). Mirrors them: `TaskSchedule::state_at` must agree with them at any
+/// time.
+pub(crate) fn schedule_of(entry: &DomainEntry) -> Schedule {
+    let renewal_due_at = entry
+        .not_before
+        .zip(entry.not_after)
+        .map(|(not_before, not_after)| renewal_needed_from(not_before, not_after));
+
+    let Some(task) = entry.task else {
+        return match renewal_due_at {
+            Some(at) => Schedule::Renewal(at),
+            None => Schedule::Idle,
+        };
+    };
+
+    let lease_end = entry
+        .taken_at
+        .map(|taken_at| taken_at.saturating_add(TASK_TIMEOUT.as_secs()));
+    // A lease that expires counts toward the renewal priority budget (see
+    // `requeue_expired_lease`)
+    let failures = entry
+        .failures_count
+        .saturating_add(entry.rate_limit_failures_count)
+        .saturating_add(u32::from(entry.taken_at.is_some()));
+
+    Schedule::Task(TaskSchedule {
+        group: task_group(entry),
+        // As `requeue_expired_lease` requeues it
+        queued_at: lease_end.or(entry.task_created_at),
+        // See `handle_existing_task`
+        ready_at: match (lease_end, entry.last_fail_time) {
+            (Some(lease_end), _) => Some(lease_end),
+            (None, Some(last_fail_time)) => (!retries_exhausted(entry))
+                .then(|| last_fail_time.saturating_add(retry_delay(entry))),
+            (None, None) => Some(0),
+        },
+        // See `renewal_critical`
+        critical_at: renewal_due_at
+            .filter(|_| task != TaskKind::Delete && failures < MAX_TASK_FAILURES),
+        // A due renewal replaces a failed task (but a renewal) that no worker executes (see
+        // `next_pending_task`)
+        renewal_at: renewal_due_at
+            .filter(|_| task != TaskKind::Renew && entry.last_fail_time.is_some())
+            .map(|at| at.max(lease_end.unwrap_or_default())),
+        // See `registration_abandoned`
+        expires_at: entry.not_after.is_none().then(|| {
+            entry
+                .created_at
+                .saturating_add(UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs())
+        }),
+        starvable: entry.not_after.is_none()
+            && task == TaskKind::Issue
+            && entry.taken_at.is_none()
+            && entry.last_fail_time.is_none(),
+    })
+}
+
 /// Whether a domain entry's failures reached the retry limit. Rate-limited attempts are
 /// capped too for domains that never had a certificate issued. Renewals of issued
 /// certificates are never given up on, only backed off, as they must keep being attempted
@@ -2531,20 +2737,20 @@ fn retry_allowed(entry: &DomainEntry, now: UtcTimestamp) -> bool {
     }
 
     match entry.last_fail_time {
-        Some(last_fail_time) => {
-            // Exponential back-off: the delay doubles with every consecutive failure
-            let failures = entry
-                .failures_count
-                .saturating_add(entry.rate_limit_failures_count);
-            let delay = MIN_TASK_RETRY_DELAY
-                .as_secs()
-                .saturating_mul(1u64 << failures.saturating_sub(1).min(16))
-                .min(MAX_TASK_RETRY_DELAY.as_secs());
-
-            now >= last_fail_time.saturating_add(delay)
-        }
+        Some(last_fail_time) => now >= last_fail_time.saturating_add(retry_delay(entry)),
         None => true,
     }
+}
+
+/// Exponential back-off of a failed task: the delay doubles with every consecutive failure
+fn retry_delay(entry: &DomainEntry) -> u64 {
+    let failures = entry
+        .failures_count
+        .saturating_add(entry.rate_limit_failures_count);
+    MIN_TASK_RETRY_DELAY
+        .as_secs()
+        .saturating_mul(1u64 << failures.saturating_sub(1).min(16))
+        .min(MAX_TASK_RETRY_DELAY.as_secs())
 }
 
 /// Whether the entry's task gets most dispatches (see `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`) as
@@ -2590,6 +2796,27 @@ fn handle_existing_task(
 
     // Case 3: Task is new and has never been taken or failed
     Some(task)
+}
+
+/// The first time when `renewal_needed` holds for a certificate valid from `not_before` to
+/// `not_after`: it holds from then on
+fn renewal_needed_from(not_before: UtcTimestamp, not_after: UtcTimestamp) -> UtcTimestamp {
+    let validity = not_after.saturating_sub(not_before);
+    if validity == 0 {
+        return 0;
+    }
+
+    let mut at = not_before
+        .saturating_add((validity as f64 * CERTIFICATE_VALIDITY_FRACTION) as u64)
+        .min(not_after);
+    // Rounding may put it a second or so off
+    while at > 0 && renewal_needed(not_before, not_after, at - 1) {
+        at -= 1;
+    }
+    while !renewal_needed(not_before, not_after, at) {
+        at += 1;
+    }
+    at
 }
 
 fn renewal_needed(not_before: UtcTimestamp, not_after: UtcTimestamp, now: UtcTimestamp) -> bool {
@@ -2690,8 +2917,11 @@ fn domain_entry_to_api(entry: DomainEntry, cert: Option<CertificateEntry>) -> Do
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task_index::TaskState;
     use candid::Principal;
-    use ic_custom_domains_canister_api::{IssueCertificateOutput, TaskKind as TaskKindApi};
+    use ic_custom_domains_canister_api::{
+        FetchTaskError, IssueCertificateOutput, TaskKind as TaskKindApi,
+    };
 
     /// Mirrors the `DomainEntry` layout *before* the `wildcard` field was added, so we can
     /// produce stable-storage bytes exactly as a pre-upgrade canister would have written them.
@@ -2997,8 +3227,223 @@ mod tests {
         );
     }
 
+    /// The tasks of one class (see `GroupQueue`) of a group waiting for a dispatch
+    #[derive(Debug)]
+    struct WaitingTasks {
+        /// The oldest one, by (`task_created_at`, domain)
+        oldest: (UtcTimestamp, String),
+        /// Number of them
+        pending: usize,
+    }
+
+    impl CanisterState {
+        /// `fetch_next_task` as it was before the tasks were indexed (see `TaskIndex`): it scans
+        /// the whole registry. The model that `fetch_next_task` must agree with.
+        fn fetch_next_task_by_scan(&mut self, now: UtcTimestamp) -> FetchTaskResult {
+            let mut domains_to_update = Vec::new();
+            // The pending tasks of each class of each group, by whether they are
+            // renewal-critical, and group (see `GroupQueue`)
+            let mut waiting: HashMap<(bool, TaskGroup), WaitingTasks> = HashMap::new();
+
+            // Pass through all domains:
+            // - create all needed renewal tasks and track domain entries that need updates
+            // - find the oldest pending task of each class of each group
+            for entry in self.domains.iter() {
+                let domain = entry.key();
+                let mut domain_entry = entry.value();
+
+                if let Some(task_kind) =
+                    super::next_pending_task(&domain_entry, now, self.dispatching.as_ref())
+                {
+                    // Create Renew task (possibly replacing a failing task, see `next_pending_task`).
+                    // It starts with a fresh retry budget and back-off, so failures of earlier
+                    // tasks can't delay it.
+                    if task_kind == TaskKind::Renew && domain_entry.task != Some(TaskKind::Renew) {
+                        domain_entry.task = Some(task_kind);
+                        domain_entry.task_created_at = Some(now);
+                        // Not taken until dispatched below (the replaced task's lease may have expired)
+                        domain_entry.taken_at = None;
+                        domain_entry.last_fail_time = None;
+                        domain_entry.failures_count = 0;
+                        domain_entry.last_failure_reason = None;
+                        domain_entry.rate_limit_failures_count = 0;
+                        domains_to_update.push((domain.clone(), domain_entry.clone()));
+                    }
+
+                    requeue_expired_lease(&mut domain_entry, now);
+
+                    // Keep track of the oldest task of each class of the group
+                    if let Some(task_created_at) = domain_entry.task_created_at {
+                        let key = (
+                            renewal_critical(&domain_entry, now),
+                            task_group(&domain_entry),
+                        );
+                        let tasks = waiting.entry(key).or_insert_with(|| WaitingTasks {
+                            oldest: (task_created_at, domain.clone()),
+                            pending: 0,
+                        });
+                        tasks.pending += 1;
+                        if task_created_at < tasks.oldest.0 {
+                            tasks.oldest = (task_created_at, domain.clone());
+                        }
+                    }
+                }
+            }
+
+            // Update all domains with renewal tasks created
+            for (domain, domain_entry) in domains_to_update {
+                self.put_domain(domain, domain_entry);
+            }
+
+            // Groups no longer waiting in a class leave its queue, and groups now waiting join its
+            // back, in the order their oldest tasks were queued
+            let queue = &mut self.group_queue;
+            queue.groups.retain(|key, _| waiting.contains_key(key));
+            let mut joining: Vec<_> = waiting
+                .iter()
+                .filter(|(key, _)| !queue.groups.contains_key(*key))
+                .map(|(key, tasks)| (&tasks.oldest, key))
+                .collect();
+            joining.sort_by_key(|(oldest, _)| *oldest);
+            for (_, key) in joining {
+                queue.last_seq += 1;
+                queue.groups.insert(key.clone(), queue.last_seq);
+            }
+
+            // Renewal-critical tasks (see `renewal_critical`) and the others take turns (see
+            // `MAX_CONSECUTIVE_RENEWAL_DISPATCHES`), so that neither can be starved by any number of
+            // the other (e.g. renewals that their registrant makes fail, or new registrations).
+            // Within each, schedule the oldest task of the group first in the class's queue: groups
+            // take turns, so however many tasks one group (e.g. a registrant's canister) has
+            // pending, the others' tasks don't wait behind them.
+            let critical_waiting = waiting.keys().any(|(critical, _)| *critical);
+            let others_waiting = waiting.keys().any(|(critical, _)| !*critical);
+            let critical = critical_waiting
+                && (!others_waiting
+                    || self.consecutive_renewal_dispatches < MAX_CONSECUTIVE_RENEWAL_DISPATCHES);
+            let next_task = waiting
+                .into_iter()
+                .filter(|((task_critical, _), _)| *task_critical == critical)
+                .map(|(key, tasks)| {
+                    let (task_created_at, domain) = tasks.oldest;
+                    let place = queue.groups.get(&key).copied().unwrap_or_default();
+                    ((place, task_created_at), domain, (key, tasks.pending))
+                })
+                .min_by(|(key_a, domain_a, _), (key_b, domain_b, _)| {
+                    (key_a, domain_a).cmp(&(key_b, domain_b))
+                });
+
+            match next_task {
+                Some((_, domain, (key, pending))) => {
+                    // Load the entry again (with its renewal task, if created above) and requeue
+                    // its expired lease as it was when it was chosen
+                    let mut domain_entry = self.domains.get(&domain).ok_or_else(|| {
+                        FetchTaskError::InternalError(format!("domain {domain} disappeared"))
+                    })?;
+                    requeue_expired_lease(&mut domain_entry, now);
+
+                    // After its turn, the group goes to the back of the class's queue if it has
+                    // other tasks of the class waiting, and leaves it otherwise
+                    if pending > 1 {
+                        queue.last_seq += 1;
+                        queue.groups.insert(key, queue.last_seq);
+                    } else {
+                        queue.groups.remove(&key);
+                    }
+
+                    self.record_dispatch(critical, now);
+
+                    // A registration dispatched after it expired was starved (see
+                    // `registration_starved`): its expiration window starts anew with its first
+                    // attempt
+                    if registration_expired(&domain_entry, now) {
+                        domain_entry.created_at = now;
+                    }
+
+                    // Mark task as taken with a unique ID (several tasks of a domain may be
+                    // dispatched within the same second, see `last_task_id`) and update the value
+                    let task_id = now.max(domain_entry.last_task_id).saturating_add(1);
+                    domain_entry.taken_at = Some(now);
+                    domain_entry.last_task_id = task_id;
+                    self.put_domain(domain.clone(), domain_entry.clone());
+
+                    // The current certificate, for the worker to revoke once it's replaced. One
+                    // over `MAX_CERTIFICATE_BYTES` (stored before it was enforced, and not a real
+                    // certificate) is left out: one over 2 MiB would make the reply too large for
+                    // an update call, so every fetch would fail with this task first in line, and
+                    // the renewal that replaces it (see `MAX_LISTED_RECORD_BYTES`) never come.
+                    let enc_cert = self
+                        .certificates
+                        .get(&domain)
+                        .map(|cert| cert.enc_cert)
+                        .filter(|enc_cert| enc_cert.len() <= MAX_CERTIFICATE_BYTES);
+
+                    Ok(Some(ScheduledTask::new(
+                        domain_entry.task.unwrap(),
+                        domain,
+                        task_id,
+                        enc_cert,
+                        Some(domain_entry.wildcard),
+                        // Only trust `canister_id` outright when this domain is flagged for
+                        // bypass -- applies uniformly to Issue, Update, and a
+                        // canister-generated Renew alike, since none of them re-derive this
+                        // decision themselves.
+                        domain_entry
+                            .bypass_validation
+                            .then_some(domain_entry.canister_id)
+                            .flatten(),
+                    )))
+                }
+                None => {
+                    // No task is waiting, so none can be starved
+                    self.dispatching = None;
+                    Ok(None)
+                }
+            }
+        }
+
+        /// `fetch_next_task` with `fetch_next_task_by_scan`
+        fn fetch_next_task_with_scan(&mut self, now: UtcTimestamp) -> FetchTaskResult {
+            let result = self.fetch_next_task_by_scan(now);
+            self.flush_listing(now);
+            result
+        }
+    }
+
     fn create_test_empty_state() -> CanisterState {
         CanisterState::new(&MemoryManager::init(DefaultMemoryImpl::default()))
+    }
+
+    thread_local! {
+        /// What `instructions_used` returns in this test, and how many instructions each call
+        /// of it adds (none unless the test counts them, see `count_instructions`)
+        static COUNTED_INSTRUCTIONS: std::cell::Cell<(u64, u64)> =
+            const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// See `instructions_used`
+    pub(super) fn counted_instructions() -> u64 {
+        COUNTED_INSTRUCTIONS.with(|counted| {
+            let (used, per_call) = counted.get();
+            counted.set((used.saturating_add(per_call), per_call));
+            used
+        })
+    }
+
+    /// Makes each call of `instructions_used` in this test take `per_call` instructions, so
+    /// that budgets of instructions run out after so many checks, until the returned guard is
+    /// dropped
+    #[must_use]
+    fn count_instructions(per_call: u64) -> impl Drop {
+        struct Counting;
+        impl Drop for Counting {
+            fn drop(&mut self) {
+                COUNTED_INSTRUCTIONS.set((0, 0));
+            }
+        }
+
+        COUNTED_INSTRUCTIONS.set((0, per_call));
+        Counting
     }
 
     /// `super::next_pending_task` outside of any period of dispatches
@@ -3446,20 +3891,18 @@ mod tests {
         assert_eq!(listed, vec!["b.com", "d.com"]);
         assert_eq!(pages, 4);
 
-        // Too many entries for a query to check them all: the caller has to fetch the task,
-        // but not again until the recheck interval passed or a task was submitted
-        assert_eq!(state.has_next_task(now), Ok(true));
+        // Too many entries for a query to check them all, but whether a task waits is known
+        // without reading them (see `TaskIndex`)
+        assert_eq!(state.has_next_task(now), Ok(false));
         assert!(state.fetch_next_task(now).unwrap().is_none());
         assert_eq!(state.has_next_task(now), Ok(false));
-        let recheck_at = now + NO_TASK_RECHECK_INTERVAL.as_secs();
-        assert_eq!(state.has_next_task(recheck_at - 1), Ok(false));
-        assert_eq!(state.has_next_task(recheck_at), Ok(true));
         state
             .try_add_task(input_task("new.com", TaskKind::Issue), now)
             .unwrap();
         assert_eq!(state.has_next_task(now), Ok(true));
         assert!(state.fetch_next_task(now).unwrap().is_some());
-        assert_eq!(state.has_next_task(now), Ok(true));
+        assert_eq!(state.has_next_task(now), Ok(false));
+        assert_eq!(state.has_next_task(now + TASK_TIMEOUT.as_secs()), Ok(true));
         state.domains.remove(&"new.com".to_string());
         let excess = state.domains.len() - MAX_QUERY_SCANNED_ENTRIES;
         let keys: Vec<String> = state.domains.keys().take(excess as usize).collect();
@@ -4537,6 +4980,618 @@ mod tests {
         assert!(state.fetch_next_task(stopped).unwrap().is_none());
         state.cleanup_stale_domains(stopped, None);
         assert_eq!(state.domains.len(), 0);
+    }
+
+    /// Runs the same random operations on two states, one dispatching tasks with
+    /// `fetch_next_task`, the other with `fetch_next_task_by_scan`, which reads the whole
+    /// registry. Checks that they dispatch the same tasks, and that `has_next_task` tells
+    /// whether one is dispatched. The first is upgraded now and then, which indexes the tasks
+    /// anew (and resets the order of the groups, as for the other).
+    #[test]
+    fn test_indexed_dispatch_agrees_with_a_scan_of_the_registry() {
+        let canisters: Vec<_> = (0..3u8).map(|i| Principal::from_slice(&[i])).collect();
+        let domains: Vec<_> = (0..12).map(|i| format!("d{i}.r{}.com", i % 4)).collect();
+        let mut dispatches = 0;
+        let mut renewals = 0;
+        let mut upgrades = 0;
+
+        for seed in 1..=25u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let memory = DefaultMemoryImpl::default();
+            let mut indexed = CanisterState::new(&MemoryManager::init(memory.clone()));
+            let mut scanned = create_test_empty_state();
+            let mut now = 1_000_000;
+            let mut leased: Vec<ScheduledTask> = Vec::new();
+            let mut deferred = 0;
+
+            for step in 0..600 {
+                // Time goes on by seconds to hours, sometimes by a day
+                now += match rng.below(10) {
+                    0..=2 => 0,
+                    3..=5 => rng.below(120),
+                    6..=8 => rng.below(4 * 3600),
+                    _ => rng.below(2 * UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs()),
+                };
+                let at = format!("seed {seed}, step {step}, now {now}");
+                let domain = domains[rng.below(domains.len() as u64) as usize].clone();
+
+                match rng.below(13) {
+                    0..=2 => {
+                        let kind = rng.pick(&[
+                            TaskKind::Issue,
+                            TaskKind::Issue,
+                            TaskKind::Update,
+                            TaskKind::Delete,
+                            TaskKind::Renew,
+                        ]);
+                        let task = InputTask {
+                            domain,
+                            kind,
+                            wildcard: None,
+                            canister_id: (rng.below(10) == 0).then(|| rng.pick(&canisters)),
+                            validated_canister_id: (rng.below(4) > 0).then(|| rng.pick(&canisters)),
+                        };
+                        let a = indexed.try_add_task(task.clone(), now);
+                        let b = scanned.try_add_task(task, now);
+                        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{at}");
+                    }
+                    3..=6 => {
+                        let has_next_task = indexed.has_next_task(now).unwrap();
+                        let a = indexed.fetch_next_task(now).unwrap();
+                        let b = scanned.fetch_next_task_with_scan(now).unwrap();
+                        assert_eq!(a, b, "{at}");
+                        assert_eq!(has_next_task, a.is_some(), "{at}");
+                        if let Some(task) = a {
+                            dispatches += 1;
+                            renewals += usize::from(task.kind == TaskKind::Renew);
+                            leased.push(task);
+                        }
+                    }
+                    // Results, also late ones, and some never come
+                    7..=9 if !leased.is_empty() => {
+                        let task = leased.swap_remove(rng.below(leased.len() as u64) as usize);
+                        let outcome = match (rng.below(6), task.kind) {
+                            (0, _) => continue,
+                            (1 | 2, TaskKind::Issue | TaskKind::Renew) => {
+                                TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                                    canister_id: rng.pick(&canisters),
+                                    enc_cert: b"cert".to_vec(),
+                                    enc_priv_key: b"key".to_vec(),
+                                    not_before: now,
+                                    not_after: now + 1000 + rng.below(300_000),
+                                }))
+                            }
+                            (1 | 2, TaskKind::Update) => {
+                                TaskOutcome::Success(TaskOutput::Update(rng.pick(&canisters)))
+                            }
+                            (1 | 2, TaskKind::Delete) => TaskOutcome::Success(TaskOutput::Delete),
+                            (3, _) => TaskOutcome::Failure(TaskFailReason::RateLimited),
+                            (4, _) => {
+                                TaskOutcome::Failure(TaskFailReason::Timeout { duration_secs: 60 })
+                            }
+                            _ => {
+                                TaskOutcome::Failure(TaskFailReason::ValidationFailed("no".into()))
+                            }
+                        };
+                        let result = TaskResult {
+                            domain: task.domain.clone(),
+                            outcome,
+                            task_id: task.id,
+                            task_kind: task.kind,
+                            duration_secs: 1,
+                        };
+                        let a = indexed.submit_task_result(result.clone(), now);
+                        let b = scanned.submit_task_result(result, now);
+                        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{at}");
+                    }
+                    // A registered domain, whose renewal is due at some point
+                    10 if !indexed.domains.contains_key(&domain) => {
+                        let mut entry = DomainEntry::new(None, now);
+                        entry.canister_id = Some(rng.pick(&canisters));
+                        entry.not_before = Some(now - rng.below(100_000));
+                        entry.not_after = Some(entry.not_before.unwrap() + 1 + rng.below(300_000));
+                        for state in [&mut indexed, &mut scanned] {
+                            state.domains.insert(domain.clone(), entry.clone());
+                            state
+                                .certificates
+                                .insert(domain.clone(), CertificateEntry::default());
+                        }
+                    }
+                    11 => {
+                        indexed.cleanup_stale_domains(now, None);
+                        scanned.cleanup_stale_domains(now, None);
+                    }
+                    _ if rng.below(4) == 0 => {
+                        // Rebuilding the index resets its counter: add up its deferrals so far
+                        deferred += indexed.domains.tasks().deferred;
+                        indexed = CanisterState::new(&MemoryManager::init(memory.clone()));
+                        scanned.group_queue = GroupQueue::default();
+                        scanned.consecutive_renewal_dispatches = 0;
+                        scanned.dispatching = None;
+                        upgrades += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            let entries = |state: &CanisterState| {
+                state
+                    .domains
+                    .iter()
+                    .map(|entry| (entry.key().clone(), entry.value()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(entries(&indexed), entries(&scanned), "seed {seed}");
+            // The index never disagreed with the registry (see `TaskIndex::defer`), also
+            // before an upgrade
+            deferred += indexed.domains.tasks().deferred;
+            assert_eq!(deferred, 0, "seed {seed}");
+        }
+
+        // The runs dispatched many tasks, renewals among them
+        assert!(dispatches > 2_000, "{dispatches} dispatches");
+        assert!(renewals > 200, "{renewals} renewals");
+        assert!(upgrades > 100, "{upgrades} upgrades");
+    }
+
+    /// `count` pending `Issue` tasks, each of its own canister, the older the higher its number
+    fn add_issues_of_own_canisters(state: &mut CanisterState, count: u8, now: UtcTimestamp) {
+        for i in 0..count {
+            state
+                .try_add_task(issue_for(&format!("d{i}.com"), &[i]), now - u64::from(i))
+                .unwrap();
+        }
+    }
+
+    /// Groups that join the queue at once are placed within the instructions given, in the
+    /// order of their oldest tasks, and the next calls place the others without them being
+    /// touched again. One that stops waiting before its turn isn't placed. The groups touched
+    /// that a call doesn't get to are left in the index for the next ones.
+    #[test]
+    fn test_group_queue_places_joining_groups_within_the_budget() {
+        let mut state = create_test_empty_state();
+        let now = 1000;
+        let groups = 20;
+        add_issues_of_own_canisters(&mut state, groups, now);
+        state.domains.tasks_mut().refresh(now, None, u64::MAX);
+
+        // Each check of the instruction counter takes an instruction: enough to take half of
+        // the groups touched, then the others and to place a few of them
+        let _counting = count_instructions(1);
+        let limit = instructions_used() + u64::from(groups) / 2;
+        state.group_queue.update(state.domains.tasks_mut(), limit);
+        assert!(state.group_queue.groups.is_empty());
+        assert_eq!(state.group_queue.joining.len(), usize::from(groups) / 2 - 1);
+        assert!(!state.domains.tasks().is_settled(now));
+        let limit = instructions_used() + u64::from(groups) / 2 + 6;
+        state.group_queue.update(state.domains.tasks_mut(), limit);
+        assert!(state.domains.tasks().is_settled(now));
+        let placed = state.group_queue.groups.len();
+        assert!(placed > 0 && placed < 6, "{placed} groups placed");
+
+        // The newest stops waiting
+        state.domains.remove(&"d0.com".to_string());
+        for _ in 0..usize::from(groups) {
+            let limit = instructions_used() + 3;
+            state.group_queue.update(state.domains.tasks_mut(), limit);
+        }
+        assert!(state.group_queue.joining.is_empty());
+        assert!(state.group_queue.joining_oldest.is_empty());
+
+        // In the queue of the tasks that aren't renewal-critical
+        let mut places: Vec<_> = state.group_queue.groups.iter().collect();
+        places.sort_by_key(|(_, place)| **place);
+        let order: Vec<_> = places.into_iter().map(|(key, _)| key.clone()).collect();
+        let expected: Vec<_> = (1..groups)
+            .rev()
+            .map(|i| (false, TaskGroup::Canister(Principal::from_slice(&[i]))))
+            .collect();
+        assert_eq!(order, expected);
+        assert_eq!(state.group_queue.other.len(), expected.len());
+        drop(_counting);
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, format!("d{}.com", groups - 1));
+    }
+
+    /// While groups wait to join the queue, as the instructions ran out before they were placed,
+    /// the period of dispatches doesn't end (see `registration_starved`)
+    #[test]
+    fn test_dispatch_period_lasts_while_groups_wait_to_join() {
+        let now = 100_000;
+        for groups in 1..=40 {
+            let mut state = create_test_empty_state();
+            add_issues_of_own_canisters(&mut state, groups, now);
+            state.domains.tasks_mut().refresh(now, None, u64::MAX);
+            state.dispatching = Some(DispatchPeriod {
+                since: now - 100,
+                last: now - 1,
+            });
+
+            // Each check of the instruction counter takes an eighth of a step's budget, so the
+            // groups are placed over several calls (exactly as many as can be found in a step,
+            // for one of them)
+            let _counting = count_instructions(TASK_INDEX_REFRESH_INSTRUCTIONS / 8);
+            let mut dispatched = 0;
+            for i in 0..100 {
+                if state.fetch_next_task(now + i).unwrap().is_some() {
+                    dispatched += 1;
+                }
+                if dispatched == groups {
+                    break;
+                }
+                assert!(state.dispatching.is_some(), "{groups} groups, call {i}");
+            }
+            assert_eq!(dispatched, groups);
+        }
+    }
+
+    /// Tasks starved during a period of dispatches are abandoned once it ends, before any other
+    /// task is dispatched, also when that takes several calls (here, as each check of the
+    /// instruction counter takes an eighth of a step's budget): a dispatch would start a new
+    /// period, during which they would wait though they're abandoned
+    #[test]
+    fn test_starved_registrations_are_abandoned_before_the_next_dispatch() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let day = UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        let timeout = TASK_TIMEOUT.as_secs();
+        let starved = 40;
+        state.try_add_task(issue_for("x.com", b"x"), start).unwrap();
+        for i in 0..starved {
+            state
+                .try_add_task(issue_for(&format!("s{i}.com"), &[i]), start + 1)
+                .unwrap();
+        }
+        insert_registered(&mut state, "r.com", start + 1 + day);
+
+        // Another registration is dispatched shortly before the windows of the others end, and
+        // a renewal afterwards, while they are starved
+        let task = state.fetch_next_task(start + day - 10).unwrap().unwrap();
+        assert_eq!(task.domain, "x.com");
+        let expired = start + 1 + day;
+        let task = state.fetch_next_task(expired).unwrap().unwrap();
+        assert_eq!(task.domain, "r.com");
+        assert_eq!(state.domains.tasks().starved_len(), usize::from(starved));
+
+        // No task is dispatched for a lease's time: the renewal, whose lease expired, waits for
+        // the others to be abandoned, each call taking some of them
+        let stopped = expired + timeout;
+        let _counting = count_instructions(TASK_INDEX_REFRESH_INSTRUCTIONS / 8);
+        let mut calls = 0;
+        let task = loop {
+            let left = state.domains.tasks().starved_len();
+            let task = state.fetch_next_task(stopped + calls).unwrap();
+            assert!(state.domains.tasks().starved_len() < left || left == 0);
+            calls += 1;
+            if let Some(task) = task {
+                assert_eq!(state.domains.tasks().starved_len(), 0);
+                break task;
+            }
+            assert!(calls < 100);
+        };
+        assert!(calls > 5, "{calls} calls");
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("r.com", TaskKind::Renew)
+        );
+        drop(_counting);
+
+        // The index never disagreed with the registry (see `TaskIndex::defer`), and the
+        // abandoned ones are removed
+        let now = stopped + calls;
+        assert_eq!(state.domains.tasks().starved_len(), 0);
+        assert!(!state.has_next_task(now).unwrap());
+        assert!(state.fetch_next_task(now).unwrap().is_none());
+        assert_eq!(state.domains.tasks().deferred, 0);
+        state.cleanup_stale_domains(now, None);
+        assert!(
+            (0..starved).all(|i| !state.domains.contains_key(&format!("s{i}.com"))),
+            "{} entries left",
+            state.domains.len()
+        );
+    }
+
+    /// A wakeup that `defer` added doesn't outlive the task it was added for: once the task
+    /// succeeded, the entry wakes up only when its renewal is due
+    #[test]
+    fn test_wakeups_of_a_deferred_task_end_with_it() {
+        let mut state = create_test_empty_state();
+        let now = 1000;
+        let canister_id = Principal::from_slice(b"a");
+        state.try_add_task(issue_for("a.com", b"a"), now).unwrap();
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+
+        // The index defers it (as on a discrepancy) while a worker executes it
+        let retry_at = now + MIN_TASK_RETRY_DELAY.as_secs();
+        state.domains.tasks_mut().defer("a.com", retry_at);
+        let result = TaskResult {
+            domain: task.domain,
+            task_id: task.id,
+            task_kind: task.kind,
+            outcome: TaskOutcome::Success(TaskOutput::Issue(IssueCertificateOutput {
+                canister_id,
+                enc_cert: b"cert".to_vec(),
+                enc_priv_key: b"key".to_vec(),
+                not_before: now,
+                not_after: now + 90 * 86_400,
+            })),
+            duration_secs: 1,
+        };
+        state.submit_task_result(result, now + 1).unwrap();
+
+        for at in [retry_at, retry_at + 10 * MIN_TASK_RETRY_DELAY.as_secs()] {
+            assert!(!state.has_next_task(at).unwrap());
+            assert!(state.fetch_next_task(at).unwrap().is_none());
+        }
+        assert_eq!(state.domains.tasks().deferred, 1);
+    }
+
+    /// A waiting task in the index whose entry has none stored (and no renewal due, so that
+    /// `next_pending_task` finds none either) is deferred like any other discrepancy, and the
+    /// next task is dispatched
+    #[test]
+    fn test_indexed_task_of_an_entry_without_one_is_deferred() {
+        let mut state = create_test_empty_state();
+        let now = 1000;
+        let stored = DomainEntry::new(None, now - 10);
+        state.domains.insert("a.com".to_string(), stored.clone());
+        // The index holds an older task for it, as on a discrepancy, so it's first in line
+        let indexed = DomainEntry {
+            task_created_at: Some(now - 10),
+            ..DomainEntry::new(Some(TaskKind::Issue), now - 10)
+        };
+        state
+            .domains
+            .tasks_mut()
+            .add("a.com", schedule_of(&indexed));
+        state.try_add_task(issue_for("b.com", b"b"), now).unwrap();
+
+        let task = state.fetch_next_task(now).unwrap().unwrap();
+        assert_eq!(task.domain, "b.com");
+        assert_eq!(state.domains.tasks().deferred, 1);
+        assert_eq!(state.domains.get(&"a.com".to_string()), Some(stored));
+    }
+
+    /// Renewals due that `fetch_next_task` finds once it ran out of instructions to create them
+    /// (here, as each check of the instruction counter takes a good part of a step's budget, by
+    /// several ratios) are all created by the next calls
+    #[test]
+    fn test_renewals_due_beyond_the_budget_are_created() {
+        let now = 1_000_000;
+        let domains: Vec<_> = (0..30u8).map(|i| format!("d{i}.com")).collect();
+        let renewed = |state: &CanisterState| {
+            domains
+                .iter()
+                .filter(|domain| {
+                    state
+                        .domains
+                        .get(*domain)
+                        .is_some_and(|entry| entry.task == Some(TaskKind::Renew))
+                })
+                .count()
+        };
+
+        // Quarters of the checks that a step's budget takes
+        for quarters in (24..=64).step_by(8) {
+            let mut state = create_test_empty_state();
+            for (i, domain) in (0u8..).zip(&domains) {
+                let mut entry = DomainEntry::new(None, now - 200_000);
+                entry.canister_id = Some(Principal::from_slice(&[i]));
+                entry.not_before = Some(now - 100_000 - u64::from(i));
+                entry.not_after = Some(now + 100);
+                state.domains.insert(domain.clone(), entry);
+            }
+
+            let _counting = count_instructions(4 * TASK_INDEX_REFRESH_INSTRUCTIONS / quarters);
+            state.fetch_next_task(now).unwrap();
+            assert!(renewed(&state) < domains.len(), "{quarters}");
+            for i in 1..100 {
+                if renewed(&state) == domains.len() {
+                    break;
+                }
+                state.fetch_next_task(now + i).unwrap();
+            }
+            assert_eq!(renewed(&state), domains.len(), "{quarters}");
+        }
+    }
+
+    #[test]
+    fn test_renewal_needed_from() {
+        let mut rng = Rng(7);
+        for _ in 0..100_000 {
+            let not_before = rng.below(2_000_000_000);
+            let not_after = match rng.below(10) {
+                0 => not_before.saturating_sub(rng.below(1000)),
+                _ => not_before + rng.below(100_000_000),
+            };
+            let from = renewal_needed_from(not_before, not_after);
+            for now in [
+                from.saturating_sub(1 + rng.below(1000)),
+                from.saturating_sub(1),
+                from,
+                from + rng.below(1000),
+                rng.below(2_200_000_000),
+            ] {
+                assert_eq!(
+                    renewal_needed(not_before, not_after, now),
+                    now >= from,
+                    "{not_before} {not_after} {now}"
+                );
+            }
+        }
+    }
+
+    /// Checks that `schedule_of` mirrors `next_pending_task` and how `fetch_next_task` treats a
+    /// pending task (see `requeue_expired_lease`), for random entries at random times
+    #[test]
+    fn test_schedule_mirrors_next_pending_task() {
+        let mut rng = Rng(11);
+        let canisters: Vec<_> = (0..2u8).map(|i| Principal::from_slice(&[i])).collect();
+        let base = 1_000_000;
+        let around = |rng: &mut Rng| base + rng.below(400_000);
+        let mut states = HashMap::new();
+
+        for _ in 0..200_000 {
+            let mut entry = DomainEntry::new(
+                [
+                    None,
+                    Some(TaskKind::Issue),
+                    Some(TaskKind::Renew),
+                    Some(TaskKind::Update),
+                    Some(TaskKind::Delete),
+                ][rng.below(5) as usize],
+                around(&mut rng),
+            );
+            entry.task_created_at = (rng.below(8) > 0).then(|| around(&mut rng));
+            entry.taken_at = (rng.below(3) == 0).then(|| around(&mut rng));
+            entry.last_fail_time = (rng.below(2) == 0).then(|| around(&mut rng));
+            entry.failures_count = rng.pick(&[0, 1, 5, 18, 19, 20, 21]);
+            entry.rate_limit_failures_count = rng.pick(&[0, 0, 1, 19, 20]);
+            if rng.below(2) == 0 {
+                let not_before = around(&mut rng).saturating_sub(200_000);
+                entry.not_before = Some(not_before);
+                entry.not_after = Some(not_before + 1 + rng.below(400_000));
+            }
+            entry.canister_id = (rng.below(2) == 0).then(|| rng.pick(&canisters));
+            entry.validated_canister_id = (rng.below(2) == 0).then(|| rng.pick(&canisters));
+            let schedule = schedule_of(&entry);
+
+            for _ in 0..8 {
+                let now = around(&mut rng) + rng.below(200_000);
+                let dispatching = match rng.below(3) {
+                    0 => None,
+                    _ => {
+                        let since = around(&mut rng) + rng.below(100_000);
+                        Some(DispatchPeriod {
+                            since,
+                            last: (since + rng.below(200_000)).min(now),
+                        })
+                    }
+                }
+                .filter(|period| period.since <= period.last);
+                let pending = super::next_pending_task(&entry, now, dispatching.as_ref());
+                let context = format!("{entry:?} {now} {dispatching:?} {schedule:?}");
+
+                let Schedule::Task(task) = &schedule else {
+                    // Only a renewal is ever created for an entry without a task
+                    assert_eq!(entry.task, None, "{context}");
+                    let renewal_at = match schedule {
+                        Schedule::Renewal(at) => Some(at),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        pending == Some(TaskKind::Renew),
+                        renewal_at.is_some_and(|at| at <= now),
+                        "{context}"
+                    );
+                    assert!(pending.is_none() || pending == Some(TaskKind::Renew));
+                    continue;
+                };
+
+                assert_eq!(task.group, task_group(&entry), "{context}");
+                let state = task.state_at(now, dispatching.as_ref());
+                *states.entry(format!("{state:?}")).or_insert(0) += 1;
+                match pending {
+                    // A renewal replaces the task
+                    Some(TaskKind::Renew) if entry.task != Some(TaskKind::Renew) => {
+                        assert_eq!(state, TaskState::Renewal, "{context}");
+                    }
+                    // The task waits, if it was ever queued
+                    Some(kind) => {
+                        assert_eq!(Some(kind), entry.task, "{context}");
+                        let mut requeued = entry.clone();
+                        requeue_expired_lease(&mut requeued, now);
+                        assert_eq!(task.queued_at, requeued.task_created_at, "{context}");
+                        let critical = renewal_critical(&requeued, now);
+                        match requeued.task_created_at {
+                            Some(_) if registration_expired(&entry, now) => {
+                                assert_eq!(state, TaskState::Starved, "{context}");
+                                assert!(!critical, "{context}");
+                            }
+                            Some(_) => {
+                                assert_eq!(state, TaskState::Waiting { critical }, "{context}")
+                            }
+                            // Never dispatched
+                            None => assert!(
+                                matches!(state, TaskState::Later | TaskState::Abandoned),
+                                "{context}"
+                            ),
+                        }
+                    }
+                    None => assert!(
+                        matches!(state, TaskState::Later | TaskState::Abandoned),
+                        "{context}"
+                    ),
+                }
+
+                // An abandoned task (that was queued) is never dispatched again
+                if state == TaskState::Abandoned && task.queued_at.is_some() {
+                    assert!(registration_abandoned(&entry, now, dispatching.as_ref()));
+                }
+                // Until the next change, the task is treated the same
+                let next = task.changes().filter(|at| *at > now).min();
+                if let Some(next) = next
+                    && next > now + 1
+                    && state != TaskState::Starved
+                {
+                    let later = now + 1 + rng.below(next - now - 1);
+                    assert_eq!(
+                        task.state_at(later, dispatching.as_ref()),
+                        state,
+                        "{context} {later}"
+                    );
+                }
+            }
+        }
+
+        // All states were seen many times
+        for state in ["Renewal", "Starved", "Later", "Abandoned"] {
+            assert!(states.get(state).is_some_and(|n| *n > 1000), "{states:?}");
+        }
+        for critical in [true, false] {
+            let state = format!("{:?}", TaskState::Waiting { critical });
+            assert!(states.get(&state).is_some_and(|n| *n > 1000), "{states:?}");
+        }
+    }
+
+    #[test]
+    fn test_starved_registration_waiting_for_its_turn_expires_once_dispatches_stop() {
+        let mut state = create_test_empty_state();
+        let start = 1000;
+        let day = UNREGISTERED_DOMAIN_EXPIRATION_TIME.as_secs();
+        let timeout = TASK_TIMEOUT.as_secs();
+        state.try_add_task(issue_for("x.com", b"x"), start).unwrap();
+        state
+            .try_add_task(issue_for("s.com", b"s"), start + 1)
+            .unwrap();
+        insert_registered(&mut state, "r.com", start + 1 + day);
+
+        // Another registration is dispatched shortly before the window of `s.com` ends, and a
+        // renewal afterwards, while `s.com` is starved
+        let task = state.fetch_next_task(start + day - 10).unwrap().unwrap();
+        assert_eq!(task.domain, "x.com");
+        let expired = start + 1 + day;
+        let task = state.fetch_next_task(expired).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("r.com", TaskKind::Renew)
+        );
+        assert!(state.has_next_task(expired).unwrap());
+
+        // No task is dispatched for a lease's time: `s.com` expires, while the leases of the
+        // others expire, and only the renewal is dispatched again
+        let stopped = expired + timeout;
+        assert!(state.has_next_task(stopped).unwrap());
+        let task = state.fetch_next_task(stopped).unwrap().unwrap();
+        assert_eq!(
+            (task.domain.as_str(), task.kind),
+            ("r.com", TaskKind::Renew)
+        );
+        assert!(!state.has_next_task(stopped).unwrap());
+        assert!(state.fetch_next_task(stopped).unwrap().is_none());
+        assert_eq!(state.domains.tasks().deferred, 0);
+        state.cleanup_stale_domains(stopped, None);
+        assert!(!state.domains.contains_key(&"s.com".to_string()));
     }
 
     #[test]

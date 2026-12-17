@@ -5,7 +5,10 @@ use std::{collections::HashMap, ops::Deref};
 use candid::Principal;
 use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, memory_manager::VirtualMemory};
 
-use crate::state::DomainEntry;
+use crate::{
+    state::{DomainEntry, schedule_of},
+    task_index::TaskIndex,
+};
 
 type Entries = StableBTreeMap<String, DomainEntry, VirtualMemory<DefaultMemoryImpl>>;
 
@@ -17,6 +20,8 @@ pub struct Registry {
     entries: Entries,
     /// The registrations without a certificate, by registrant (see `Registrant`)
     unissued: UnissuedRegistrations,
+    /// The tasks of the entries
+    tasks: TaskIndex,
 }
 
 impl Deref for Registry {
@@ -27,28 +32,51 @@ impl Deref for Registry {
     }
 }
 
+#[cfg(feature = "bench")]
+thread_local! {
+    /// Instructions that indexing the entries took when the registry was last loaded (in `init`
+    /// or `post_upgrade`), for the benchmarks: for a full registry, it takes more instructions
+    /// than an update call may use, so it can only be measured there
+    pub static LAST_INDEX_INSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Registry {
     /// Loads the registry kept in `memory`, and indexes its entries
     pub fn init(memory: VirtualMemory<DefaultMemoryImpl>) -> Self {
         let mut registry = Self {
             entries: StableBTreeMap::init(memory),
             unissued: UnissuedRegistrations::default(),
+            tasks: TaskIndex::default(),
         };
-
-        for entry in registry.entries.iter() {
-            registry.unissued.add(entry.key(), &entry.value());
-        }
-
+        #[cfg(feature = "bench")]
+        let start = crate::state::instructions_used();
+        registry.index();
+        #[cfg(feature = "bench")]
+        LAST_INDEX_INSTRUCTIONS.set(crate::state::instructions_used().saturating_sub(start));
         registry
+    }
+
+    /// Indexes all the entries anew
+    pub fn index(&mut self) {
+        self.unissued = UnissuedRegistrations::default();
+        self.tasks = TaskIndex::default();
+        for entry in self.entries.iter() {
+            let value = entry.value();
+            self.unissued.add(entry.key(), &value);
+            self.tasks.add(entry.key(), schedule_of(&value));
+        }
     }
 
     /// Inserts or replaces the entry of `name`, and returns the previous one
     pub fn insert(&mut self, name: String, entry: DomainEntry) -> Option<DomainEntry> {
+        let schedule = schedule_of(&entry);
         self.unissued.add(&name, &entry);
         let previous = self.entries.insert(name.clone(), entry);
         if let Some(previous) = &previous {
             self.unissued.remove(&name, previous);
+            self.tasks.remove(&name, schedule_of(previous));
         }
+        self.tasks.add(&name, schedule);
         previous
     }
 
@@ -57,8 +85,19 @@ impl Registry {
         let previous = self.entries.remove(name);
         if let Some(previous) = &previous {
             self.unissued.remove(name, previous);
+            self.tasks.remove(name, schedule_of(previous));
         }
         previous
+    }
+
+    /// The index of the tasks of the entries
+    pub fn tasks(&self) -> &TaskIndex {
+        &self.tasks
+    }
+
+    /// Like `tasks`, to bring it up to date (see `TaskIndex::refresh`)
+    pub fn tasks_mut(&mut self) -> &mut TaskIndex {
+        &mut self.tasks
     }
 
     /// Number of registrations without a certificate (see `Registrant::of_unissued`) of names

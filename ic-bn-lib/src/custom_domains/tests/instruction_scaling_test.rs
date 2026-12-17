@@ -1,10 +1,11 @@
 //! Measures how many WASM instructions `CanisterState`'s full-scan methods
-//! (`has_next_task`, `fetch_next_task`, `compute_stats`, `domains_nearing_expiration`)
-//! consume as a function of the number of domains held, then extrapolates the domain count at
-//! which each would hit the IC's 40B-instruction per-message budget of update calls (and
-//! timers), where they run. `cleanup_stale_domains` scans a bounded number of entries per pass
-//! instead, so each of its passes is checked against the budget separately. It also checks that
-//! what query calls run stays within the much lower budget of a query execution at full capacity.
+//! (`compute_stats`, `domains_nearing_expiration`) consume as a function of the number of domains
+//! held, then extrapolates the domain count at which each would hit the IC's 40B-instruction
+//! per-message budget of update calls (and timers), where they run, and checks that the cost of
+//! `has_next_task` and `fetch_next_task`, which read an index of the tasks instead, doesn't grow
+//! with it. `cleanup_stale_domains` scans a bounded number of entries per pass instead, so each
+//! of its passes is checked against the budget separately. It also checks that what query calls
+//! run stays within the much lower budget of a query execution at full capacity.
 //!
 //! Requires a canister WASM built with the `bench` feature (see `BENCH_CANISTER_WASM_PATH`
 //! in `run_tests.sh`), which adds test-only endpoints to seed synthetic domains directly into
@@ -654,6 +655,217 @@ async fn test_cleanup_timer_continues_until_expired_domains_are_gone() -> anyhow
     Ok(())
 }
 
+/// Canisters over which the seeded pending tasks are spread (see `bench_seed_pending_domains`)
+const PENDING_TASK_GROUPS: u64 = 10_000;
+
+/// Ceiling on the instructions of a `fetch_next_task` call however many tasks are pending, far
+/// below the instruction limit of an update call
+const FETCH_BUDGET: u64 = 100_000_000;
+
+/// Seeds entries `from..to` with pending tasks (see `bench_seed_pending_domains`)
+async fn seed_pending(env: &TestEnv, from: u64, to: u64) -> anyhow::Result<()> {
+    let mut current = from;
+    while current < to {
+        let count = (to - current).min(SEED_CHUNK);
+        env.pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_seed_pending_domains",
+                Encode!(
+                    &count,
+                    &current,
+                    &PENDING_TASK_GROUPS,
+                    &MAX_FAILURE_REASON_LEN
+                )?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_seed_pending_domains failed: {e}"))?;
+        current += count;
+    }
+
+    Ok(())
+}
+
+/// Fills the registry up to its capacity with entries holding pending tasks, costly to read
+/// (long names and failure reasons of the maximum length), spread over many canisters, and
+/// checks that dispatching a task costs far less than the instruction limit, and about as much
+/// however many tasks are pending. Indexing the registry anew, as loading it after an upgrade
+/// does, fits into `post_upgrade`, and an upgrade at capacity succeeds.
+#[ignore]
+#[tokio::test]
+async fn test_dispatch_cost_is_independent_of_pending_tasks() -> anyhow::Result<()> {
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    let mut seeded = 0;
+    let mut steady = Vec::new();
+    for target in [10_000, 100_000, MAX_STORED_DOMAINS] {
+        seed_pending(&env, seeded, target).await?;
+        seeded = target;
+
+        // The first dispatch after seeding also places the groups of the seeded tasks in the
+        // queue of groups
+        let mut dispatches = Vec::new();
+        for _ in 0..6 {
+            dispatches.push(measure(&env, BenchMethod::FetchNextTask).await?);
+        }
+        let query = measure(&env, BenchMethod::HasNextTask).await?;
+        info!("pending={target:>8} fetch_next_task={dispatches:?} has_next_task={query}");
+
+        assert!(
+            dispatches[0] < INSTRUCTION_LIMIT / 2,
+            "fetch_next_task used {} instructions with {target} pending tasks",
+            dispatches[0]
+        );
+        for used in &dispatches[1..] {
+            assert!(
+                *used < FETCH_BUDGET,
+                "fetch_next_task used {used} instructions with {target} pending tasks"
+            );
+        }
+        assert!(
+            query < QUERY_BUDGET,
+            "has_next_task used {query} instructions"
+        );
+        steady.push(*dispatches[1..].iter().max().unwrap());
+    }
+
+    // About as costly however many tasks are pending
+    let (min, max) = (steady.iter().min().unwrap(), steady.iter().max().unwrap());
+    assert!(max < &(3 * min), "fetch_next_task: {steady:?} instructions");
+
+    // Indexing the registry anew, in `post_upgrade` (along with the first step of the listing
+    // build), and evaluating its tasks, in the first calls of `fetch_next_task` afterwards.
+    // Indexing a full registry takes more instructions than an update call may use, so it's
+    // measured in an upgrade.
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: None
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_last_index_instructions",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_last_index_instructions failed: {e}"))?;
+    let indexed = Decode!(&result, u64)?;
+    assert!(indexed > 0, "indexing took {indexed} instructions");
+    let mut steps = Vec::new();
+    loop {
+        let result = env
+            .pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_refresh_tasks",
+                Encode!()?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_refresh_tasks failed: {e}"))?;
+        let (used, (tasks, waiting, wakeups, changed)) =
+            Decode!(&result, u64, (u64, u64, u64, u64))?;
+        info!(
+            "evaluating tasks took {used} instructions: {tasks} tasks, {waiting} waiting, \
+             {wakeups} changes ahead, {changed} still to evaluate"
+        );
+        assert_eq!(tasks, MAX_STORED_DOMAINS);
+        assert!(
+            used < INSTRUCTION_LIMIT / 2,
+            "evaluating took {used} instructions"
+        );
+        steps.push(used);
+        if changed == 0 {
+            break;
+        }
+        assert!(
+            steps.len() < 50,
+            "evaluating takes more than {} steps",
+            steps.len()
+        );
+    }
+    let result = env
+        .pic
+        .update_call(
+            env.canister_id,
+            env.sender,
+            "bench_listing_size",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("bench_listing_size failed: {e}"))?;
+    let (_, heap) = Decode!(&result, u64, u64)?;
+    info!(
+        "indexing took {indexed} instructions, evaluating the tasks {} steps of {steps:?} \
+         instructions; heap: {heap} bytes",
+        steps.len()
+    );
+    // `post_upgrade` takes that, and the first step of the listing build what's left of its
+    // budget after it (see `init`), so the upgrade stays within that budget (see
+    // `FIRST_BUILD_STEP_BUDGET`); indexing leaves the build a good part of it
+    assert!(
+        (indexed as f64) < FIRST_BUILD_STEP_BUDGET * 0.75,
+        "indexing took {indexed} instructions"
+    );
+
+    // An upgrade at capacity succeeds, and tasks are dispatched afterwards, at the usual cost
+    // once the tasks are evaluated
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: None
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
+    assert_eq!(env.has_next_task().await?, Ok(true));
+    let task = env
+        .fetch_next_task()
+        .await?
+        .map_err(|e| anyhow!("fetch_next_task failed: {e:?}"))?
+        .ok_or_else(|| anyhow!("no task fetched"))?;
+    assert_eq!(task.kind, TaskKind::Issue);
+    let mut dispatches = Vec::new();
+    loop {
+        let used = measure(&env, BenchMethod::FetchNextTask).await?;
+        assert!(
+            used < INSTRUCTION_LIMIT / 2,
+            "fetch_next_task used {used} instructions"
+        );
+        dispatches.push(used);
+        if used < FETCH_BUDGET {
+            break;
+        }
+        assert!(
+            dispatches.len() < 50,
+            "fetch_next_task: {dispatches:?} instructions"
+        );
+    }
+    info!("fetch_next_task after the upgrade: {dispatches:?} instructions");
+
+    Ok(())
+}
+
+/// Instruction limit of an upgrade (`pre_upgrade` and `post_upgrade` together, with deterministic
+/// time slicing)
+const UPGRADE_INSTRUCTION_LIMIT: f64 = 300_000_000_000.0;
+
 /// Listed registrations seeded per `bench_seed_listed` call: listing each takes a few million
 /// instructions, so that a call stays well within the update limit
 const LISTED_SEED_CHUNK: u64 = 2_000;
@@ -666,6 +878,8 @@ const LISTED_KEY_LEN: u64 = 1_800;
 /// Instructions that building the certified tree may take in `post_upgrade` and in each later
 /// step, in a timer (mirrors the canister's `*_LISTING_BUILD_STEP_INSTRUCTIONS`)
 const FIRST_BUILD_STEP_BUDGET: f64 = 100_000_000_000.0;
+// An upgrade takes at most half of what it may
+const _: () = assert!(FIRST_BUILD_STEP_BUDGET < UPGRADE_INSTRUCTION_LIMIT / 2.0);
 const BUILD_STEP_BUDGET: f64 = 10_000_000_000.0;
 
 async fn seed_listed(env: &TestEnv, mut current: u64, target: u64) -> anyhow::Result<()> {

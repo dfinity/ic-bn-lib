@@ -25,8 +25,8 @@ use crate::{
     get_time_secs,
     metrics::export_metrics_as_http_response,
     state::{
-        CanisterState, CertificateEntry, DomainEntry, export_expiring_domains_as_http_response,
-        with_state, with_state_mut,
+        CanisterState, CertificateEntry, DomainEntry, TASK_INDEX_REFRESH_INSTRUCTIONS,
+        export_expiring_domains_as_http_response, with_state, with_state_mut,
     },
 };
 
@@ -118,6 +118,69 @@ fn bench_seed_exhausted_domains(count: u64, start_index: u64, reason_len: u64) {
                 .insert(format!("bench-{}.test", start_index + i), entry);
         }
     });
+}
+
+/// Inserts `count` never-issued domain entries (keyed `{prefix}{start_index..start_index+count}
+/// .r{i % groups}.pending.test`, with a long common prefix) with a pending `Issue` task, shaped to
+/// be costly to read: long names, and a failure reason of `reason_len` bytes from an attempt that
+/// failed long enough ago to be retried. They're spread over `groups` canisters (and as many
+/// registrable domains). Then evaluates them in the index of the tasks, as `fetch_next_task` does,
+/// so that what it measures next doesn't depend on how many were seeded.
+#[update]
+fn bench_seed_pending_domains(count: u64, start_index: u64, groups: u64, reason_len: u64) {
+    let now = get_time_secs();
+    let prefix = "p".repeat(220);
+    let reason = "x".repeat(reason_len as usize);
+
+    with_state_mut(|state| {
+        for i in start_index..start_index + count {
+            let mut entry = DomainEntry::new(Some(TaskKind::Issue), now);
+            entry.task_created_at = Some(now.saturating_sub(3600));
+            entry.last_fail_time = Some(now.saturating_sub(3600));
+            entry.failures_count = 1;
+            entry.last_failure_reason = Some(TaskFailReason::GenericFailure(reason.clone()));
+            entry.validated_canister_id = Some(Principal::from_slice(&(i % groups).to_be_bytes()));
+            state.domains.insert(
+                format!("{prefix}{i:07}.r{}.pending.test", i % groups),
+                entry,
+            );
+        }
+        state
+            .domains
+            .tasks_mut()
+            .refresh(now, state.dispatching.as_ref(), u64::MAX);
+    });
+}
+
+/// Returns the instructions that indexing the registry took when the state was last loaded,
+/// in `init` or `post_upgrade` (see `Registry::init`)
+#[update]
+fn bench_last_index_instructions() -> u64 {
+    crate::registry::LAST_INDEX_INSTRUCTIONS.get()
+}
+
+/// Evaluates the tasks of the index as `fetch_next_task` does, within the same budget, and
+/// returns the instructions it took, along with the number of entries with a task, of waiting
+/// tasks, of pending wakeups, and of changes still to evaluate
+#[update]
+fn bench_refresh_tasks() -> (u64, (u64, u64, u64, u64)) {
+    let now = get_time_secs();
+
+    with_state_mut(|state| {
+        let start = instruction_counter();
+        state.domains.tasks_mut().refresh(
+            now,
+            state.dispatching.as_ref(),
+            start.saturating_add(TASK_INDEX_REFRESH_INSTRUCTIONS),
+        );
+        let used = instruction_counter() - start;
+
+        let (tasks, waiting, wakeups, changed) = state.domains.tasks().sizes();
+        (
+            used,
+            (tasks as u64, waiting as u64, wakeups as u64, changed as u64),
+        )
+    })
 }
 
 /// Inserts a domain with an issued certificate under `name`, nearing expiration if `expiring`,
