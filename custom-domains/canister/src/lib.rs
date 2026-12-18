@@ -162,15 +162,26 @@ fn init(init_arg: InitArg) {
 /// Continues building the certified tree with at most `max_instructions` instructions, and if
 /// it's not complete then, in a new message. The certified methods answer `NotReady` until then.
 fn build_listing(max_instructions: u64) {
-    if !with_state_mut(|state| {
+    if with_state_mut(|state| {
         let now = get_time_secs();
         state.record_timers_ran(now);
         state.record_listing_build_ran(now);
         state.build_listing_step(max_instructions, usize::MAX)
     }) {
+        // Tombstones aren't dropped during the build
+        set_timer(Duration::ZERO, async { prune_tombstones() });
+    } else {
         set_timer(Duration::ZERO, async {
             build_listing(LISTING_BUILD_STEP_INSTRUCTIONS)
         });
+    }
+}
+
+/// Drops the tombstones of the log of changes that are due (see
+/// `CanisterState::prune_tombstones`), in new messages until none is
+fn prune_tombstones() {
+    if with_state_mut(|state| state.prune_tombstones(get_time_secs())) {
+        set_timer(Duration::ZERO, async { prune_tombstones() });
     }
 }
 
@@ -200,13 +211,19 @@ fn refresh_domain_snapshots() {
 }
 
 /// Runs one bounded cleanup pass from `start_key` and continues the sweep in a new message
-/// until it reaches the end of the registry
+/// until it reaches the end of the registry. Then drops the tombstones that are due, including
+/// those of the registrations that the sweep removed.
 fn cleanup_stale_domains(start_key: Option<String>) {
     let now = get_time_secs();
-    if let Some(next_key) = with_state_mut(|state| state.cleanup_stale_domains(now, start_key)) {
-        set_timer(Duration::ZERO, async move {
-            cleanup_stale_domains(Some(next_key))
-        });
+    match with_state_mut(|state| state.cleanup_stale_domains(now, start_key)) {
+        Some(next_key) => {
+            set_timer(Duration::ZERO, async move {
+                cleanup_stale_domains(Some(next_key))
+            });
+        }
+        None => {
+            set_timer(Duration::ZERO, async { prune_tombstones() });
+        }
     }
 }
 

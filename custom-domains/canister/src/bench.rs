@@ -331,6 +331,31 @@ fn bench_listing_size() -> (u64, u64) {
     (with_state(|state| state.listing.len()), heap)
 }
 
+/// Adds `count` tombstones (of `bench-gone-{start_index..start_index+count}.test`) to the log of
+/// changes, of registrations removed from the listing at `version`
+#[update]
+fn bench_seed_tombstones(count: u64, start_index: u64, version: u64) {
+    with_state_mut(|state| {
+        for i in 0..count {
+            state.add_tombstone(&format!("bench-gone-{}.test", start_index + i), version);
+        }
+    });
+}
+
+/// Runs one step of dropping the tombstones that are due (see
+/// `CanisterState::prune_tombstones`), and returns the instructions it took, whether more are
+/// due, and then the number of tombstones and the log floor
+#[update]
+fn bench_measure_prune() -> (u64, bool, u64, u64) {
+    let now = get_time_secs();
+    with_state_mut(|state| {
+        let start = instruction_counter();
+        let more = state.prune_tombstones(now);
+        let used = instruction_counter() - start;
+        (used, more, state.tombstones.len(), *state.log_floor.get())
+    })
+}
+
 /// Inserts `count` domain entries that `cleanup_stale_domains` has to remove. They are either
 /// never-issued entries whose registration has expired, like abandoned registrations (keyed
 /// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, listed entries whose

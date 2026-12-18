@@ -1243,3 +1243,94 @@ async fn test_certified_listing_scaling() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Mirrors `ic_custom_domains_canister::state::MAX_TOMBSTONES`
+const MAX_TOMBSTONES: u64 = 100_000;
+
+/// Mirrors `ic_custom_domains_canister::state::MAX_PRUNED_TOMBSTONES`
+const MAX_PRUNED_TOMBSTONES: u64 = 5_000;
+
+/// Mirrors `ic_custom_domains_canister::state::TOMBSTONE_RETENTION`
+const TOMBSTONE_RETENTION: Duration = Duration::from_hours(7 * 24);
+
+/// Adds `count` tombstones from `start` on, removed at `version`, in chunks
+async fn seed_tombstones(
+    env: &TestEnv,
+    start: u64,
+    count: u64,
+    version: u64,
+) -> anyhow::Result<()> {
+    const CHUNK: u64 = 10_000;
+    let mut seeded = 0;
+    while seeded < count {
+        let chunk = (count - seeded).min(CHUNK);
+        env.pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_seed_tombstones",
+                Encode!(&chunk, &(start + seeded), &version)?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_seed_tombstones failed: {e}"))?;
+        seeded += chunk;
+    }
+
+    Ok(())
+}
+
+/// Dropping tombstones from the log of changes at the production limits: each step drops
+/// `MAX_PRUNED_TOMBSTONES` well within an update's instruction limit, and the steps go on until
+/// all that are due are dropped, those older than `TOMBSTONE_RETENTION` and the oldest beyond
+/// `MAX_TOMBSTONES`
+#[ignore]
+#[tokio::test]
+async fn test_dropping_tombstones_stays_within_budget() -> anyhow::Result<()> {
+    const EXPIRED: u64 = 20_000;
+    const EXCESS: u64 = 10_000;
+
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+
+    // Listed registrations, which the log holds too
+    seed_listed(&env, 0, 20_000).await?;
+
+    // Removals get the current `last_change`, which an install sets a little ahead of the time
+    let now = env.pic.get_time().await.as_nanos_since_unix_epoch() / 1_000_000_000;
+    let expired_at = now - TOMBSTONE_RETENTION.as_secs() - 60;
+    let removed_at = now + 10;
+    seed_tombstones(&env, 0, EXPIRED, expired_at).await?;
+    seed_tombstones(&env, EXPIRED, MAX_TOMBSTONES + EXCESS, removed_at).await?;
+
+    let mut steps = 0;
+    loop {
+        let result = env
+            .pic
+            .update_call(
+                env.canister_id,
+                env.sender,
+                "bench_measure_prune",
+                Encode!()?,
+            )
+            .await
+            .map_err(|e| anyhow!("bench_measure_prune failed: {e}"))?;
+        let (used, more, tombstones, log_floor) = Decode!(&result, u64, bool, u64, u64)?;
+        info!("prune_tombstones: instructions={used} tombstones={tombstones} floor={log_floor}");
+        assert!(
+            used < INSTRUCTION_LIMIT / 4,
+            "dropping {MAX_PRUNED_TOMBSTONES} tombstones used {used} instructions"
+        );
+
+        steps += 1;
+        if !more {
+            assert_eq!(tombstones, MAX_TOMBSTONES);
+            assert_eq!(log_floor, removed_at);
+            break;
+        }
+    }
+    assert_eq!(steps, (EXPIRED + EXCESS).div_ceil(MAX_PRUNED_TOMBSTONES));
+
+    Ok(())
+}

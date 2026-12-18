@@ -617,15 +617,19 @@ impl Storable for ListingWatermark {
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_hours(7 * 24);
 
 /// Most tombstones the log of changes keeps: the oldest ones beyond are dropped, like those
-/// older than `TOMBSTONE_RETENTION`
+/// older than `TOMBSTONE_RETENTION`, after each cleanup sweep (which may add many). In between,
+/// removals may add more.
 #[cfg(not(test))]
 pub const MAX_TOMBSTONES: u64 = 100_000;
 #[cfg(test)]
 pub const MAX_TOMBSTONES: u64 = 4;
 
-/// Most tombstones dropped at once (see `CanisterState::prune_tombstones`), the most that one
-/// cleanup pass may add (see `MAX_REMOVED_ENTRIES_PER_CLEANUP`), so that drops keep up
-const MAX_PRUNED_TOMBSTONES: usize = MAX_REMOVED_ENTRIES_PER_CLEANUP;
+/// Most tombstones dropped by one message (see `CanisterState::prune_tombstones`): the drops
+/// continue in new messages until none is due
+#[cfg(not(test))]
+pub const MAX_PRUNED_TOMBSTONES: usize = 5_000;
+#[cfg(test)]
+pub const MAX_PRUNED_TOMBSTONES: usize = 2;
 
 /// Bytes that a change in a page of `list_changes_certified` takes besides those that
 /// `certified_record_size` counts: its version, in the change and in its label in the witness
@@ -1523,11 +1527,9 @@ impl CanisterState {
         let mut next_key = None;
         let mut domains_to_update = Vec::new();
 
-        // Keep the order budgets of recent registrants only, as their number is unbounded, and
-        // the recent tombstones only
+        // Keep the order budgets of recent registrants only, as their number is unbounded
         if start_key.is_none() {
             self.order_budget.prune(now);
-            self.prune_tombstones(now);
         }
 
         let domains_iter = match &start_key {
@@ -2306,7 +2308,7 @@ impl CanisterState {
     }
 
     /// Records the removal of `domain` from the listing at `version` in the log of changes
-    fn add_tombstone(&mut self, domain: &str, version: UtcTimestamp) {
+    pub(crate) fn add_tombstone(&mut self, domain: &str, version: UtcTimestamp) {
         self.tombstones.insert(domain.to_string(), version);
         if self.log_covers_tombstone(domain) {
             self.log_change(version, domain, tombstone_hash(domain));
@@ -2358,7 +2360,6 @@ impl CanisterState {
         }
         let version = *self.last_change.get();
 
-        let mut removed = false;
         for (domain, leaf, listing_changed) in changed {
             // Not yet covered entries are added by the build, from the stored listing
             let covered = self.certified_covers(&domain);
@@ -2390,42 +2391,43 @@ impl CanisterState {
                     // migration didn't reach it yet) in what `list_certificates_page` returned
                     if stored.is_some() || listing_changed {
                         self.add_tombstone(&domain, version);
-                        removed = true;
                     }
                 }
             }
         }
-
-        if removed {
-            self.prune_tombstones(now);
-        }
     }
 
-    /// Drops the tombstones older than `TOMBSTONE_RETENTION` (by their version, which is the
-    /// time of the change, or a little later after many changes in the same second), and the
-    /// oldest ones beyond `MAX_TOMBSTONES`, at most `MAX_PRUNED_TOMBSTONES` of them, raising
-    /// the log floor past them. Not while the listing is built, as the index of the tombstones
-    /// is incomplete then.
-    pub fn prune_tombstones(&mut self, now: UtcTimestamp) {
+    /// Whether the oldest tombstone is due to be dropped: it's `TOMBSTONE_RETENTION` old (by its
+    /// version, which is the time of the change, or a little later after many changes in the
+    /// same second), or there are more than `MAX_TOMBSTONES`
+    fn tombstone_due(&self, cutoff: UtcTimestamp) -> Option<(UtcTimestamp, String)> {
+        let (version, domain) = self.tombstone_index.first()?;
+        (*version <= cutoff || self.tombstones.len() > MAX_TOMBSTONES)
+            .then(|| (*version, domain.clone()))
+    }
+
+    /// Drops the tombstones that are due (see `tombstone_due`), at most `MAX_PRUNED_TOMBSTONES`
+    /// of them, raising the log floor past them. Returns whether more are due, for the caller
+    /// to continue in a new message. Not while the listing is built, as the index of the
+    /// tombstones is incomplete then: the drops run once the build ends.
+    pub fn prune_tombstones(&mut self, now: UtcTimestamp) -> bool {
         if self.listing_build.is_some() {
-            return;
+            return false;
         }
 
         let cutoff = now.saturating_sub(TOMBSTONE_RETENTION.as_secs());
         for _ in 0..MAX_PRUNED_TOMBSTONES {
-            let Some((version, domain)) = self.tombstone_index.first().cloned() else {
-                return;
+            let Some((version, domain)) = self.tombstone_due(cutoff) else {
+                return false;
             };
-            // Kept until it's `TOMBSTONE_RETENTION` old
-            if version > cutoff && self.tombstones.len() <= MAX_TOMBSTONES {
-                return;
-            }
 
             self.tombstones.remove(&domain);
             self.tombstone_index.remove(&(version, domain.clone()));
             self.unlog_change(version, &domain);
             self.raise_log_floor(version);
         }
+
+        self.tombstone_due(cutoff).is_some()
     }
 
     /// Raises the log floor to `version` (see `log_floor`), if it is lower
@@ -11856,7 +11858,9 @@ mod tests {
             }
 
             7 => {
+                // A sweep, then the drops of tombstones that follow it
                 let _ = state.cleanup_stale_domains(*now, None);
+                while state.prune_tombstones(*now) {}
             }
 
             _ => *now += rng.pick(&[1, 60, 3_600, 30 * 86_400, 80 * 86_400]),
@@ -12486,6 +12490,157 @@ mod tests {
             .collect()
     }
 
+    /// Pages through the log of changes from after `since` as a client does, with `limit` changes
+    /// per page, while the registry changes between pages (`between` runs before every page but
+    /// the first), verifying each page against the certified data of its own state. `None` if
+    /// the log dropped some of the changes since `since` meanwhile.
+    fn changes_across_states(
+        state: &mut CanisterState,
+        since: u64,
+        limit: u32,
+        mut between: impl FnMut(&mut CanisterState),
+    ) -> Option<Vec<RegistrationChange>> {
+        let mut start = ChangeKey::after(since);
+        let mut min = 0;
+        let mut out = vec![];
+
+        loop {
+            let page = state
+                .list_changes_certified(
+                    ListChangesInput {
+                        start: start.clone(),
+                        limit: Some(limit),
+                    },
+                    vec![],
+                )
+                .unwrap();
+            let info = verify_changes(
+                &state.certified_data(),
+                &decode_tree(&page.witness).unwrap(),
+                (start.version, &start.domain),
+                &page.items,
+                page.next_key
+                    .as_ref()
+                    .map(|k| (k.version, k.domain.as_str())),
+                page.last_change,
+            )
+            .unwrap_or_else(|e| panic!("page from {start:?}: {e}"));
+            if info.log_floor.is_none_or(|floor| floor > since) {
+                return None;
+            }
+            assert!(page.last_change >= min);
+            min = page.last_change;
+
+            out.extend(page.items);
+            match page.next_key {
+                Some(next) => start = next,
+                None => return Some(out),
+            }
+            between(state);
+        }
+    }
+
+    /// What a client that read `base` has after applying `changes`
+    fn applied(base: &[Record], changes: Vec<RegistrationChange>) -> Vec<Record> {
+        let mut records = base
+            .iter()
+            .map(|r| (r.0.clone(), r.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for change in changes {
+            match change.registered_domain() {
+                Some(r) => {
+                    records.insert(
+                        r.domain.clone(),
+                        (r.domain, r.canister_id, r.enc_cert, r.enc_priv_key),
+                    );
+                }
+                None => {
+                    records.remove(&change.domain);
+                }
+            }
+        }
+        records.into_values().collect()
+    }
+
+    #[test]
+    fn test_changes_read_across_states_end_at_the_last_state() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let since = *state.last_change.get();
+        for (i, domain) in ["a.com", "b.com", "c.com"].iter().enumerate() {
+            register(&mut state, domain, 1, 1_000 + i as u64);
+        }
+
+        // One change per page. After the first page (a.com): a.com, already read, is removed and
+        // registered again, and b.com, where the next page starts, is removed. After the
+        // second: b.com is registered again.
+        let mut pages = 0;
+        let changes = changes_across_states(&mut state, since, 1, |state| {
+            pages += 1;
+            match pages {
+                1 => {
+                    unregister(state, "a.com", 1_010);
+                    unregister(state, "b.com", 1_011);
+                    register(state, "a.com", 2, 1_012);
+                }
+                2 => register(state, "b.com", 3, 1_013),
+                _ => {}
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            changes
+                .iter()
+                .map(|c| c.domain.as_str())
+                .collect::<Vec<_>>(),
+            ["a.com", "c.com", "a.com", "b.com"]
+        );
+        assert_eq!(applied(&[], changes), uncertified_listing(&state));
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_random_changes_read_across_states_end_at_the_last_state() {
+        let mut replayed = 0;
+
+        for seed in 1..=30u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407));
+            let mut state = create_test_empty_state();
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            let mut now = 1_000_000;
+
+            for _ in 0..100 {
+                random_step(&mut state, &mut rng, &mut now);
+            }
+
+            for _ in 0..20 {
+                let since = *state.last_change.get();
+                let base = uncertified_listing(&state);
+                for _ in 0..rng.below(20) {
+                    random_step(&mut state, &mut rng, &mut now);
+                }
+
+                let limit = rng.pick(&[1, 2, 3]) as u32;
+                let changes = changes_across_states(&mut state, since, limit, |state| {
+                    for _ in 0..rng.below(4) {
+                        random_step(state, &mut rng, &mut now);
+                    }
+                });
+                if let Some(changes) = changes {
+                    assert_eq!(
+                        applied(&base, changes),
+                        uncertified_listing(&state),
+                        "seed {seed}"
+                    );
+                    replayed += 1;
+                }
+            }
+        }
+
+        assert!(replayed > 300, "only {replayed} replays");
+    }
+
     #[test]
     fn test_tombstones_are_kept_by_an_upgrade() {
         let memory = DefaultMemoryImpl::default();
@@ -12559,12 +12714,12 @@ mod tests {
 
         // Within the retention, nothing is dropped
         let retention = TOMBSTONE_RETENTION.as_secs();
-        state.prune_tombstones(a_removed + retention - 1);
+        assert!(!state.prune_tombstones(a_removed + retention - 1));
         assert_eq!(state.tombstones.len(), 2);
 
         let certified_data = state.certified_data();
         let last_change = *state.last_change.get();
-        state.prune_tombstones(a_removed + retention);
+        assert!(!state.prune_tombstones(a_removed + retention));
         assert_eq!(tombstones(&state), [("b.com".to_string(), b_removed)]);
         assert_eq!(*state.log_floor.get(), a_removed);
         assert_ne!(state.certified_data(), certified_data);
@@ -12576,11 +12731,51 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].domain, "b.com");
 
-        // The cleanup drops them too
-        state.cleanup_stale_domains(b_removed + retention, None);
+        assert!(!state.prune_tombstones(b_removed + retention));
         assert!(state.tombstones.is_empty());
         assert_eq!(*state.log_floor.get(), b_removed);
         check_listing(&state);
+    }
+
+    #[test]
+    fn test_tombstones_are_dropped_a_bounded_number_at_a_time() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let mut now = 1_000_000;
+        let domains = (0..MAX_TOMBSTONES)
+            .map(|i| format!("d{i}.com"))
+            .collect::<Vec<_>>();
+        for domain in &domains {
+            now += 10;
+            register(&mut state, domain, 1, now);
+        }
+        for domain in &domains {
+            now += 10;
+            unregister(&mut state, domain, now);
+        }
+
+        // Once all are due, each call drops `MAX_PRUNED_TOMBSTONES` and tells whether more are
+        now += TOMBSTONE_RETENTION.as_secs();
+        let mut calls = 1;
+        while state.prune_tombstones(now) {
+            assert_eq!(
+                state.tombstones.len() as usize,
+                domains.len() - calls * MAX_PRUNED_TOMBSTONES
+            );
+            calls += 1;
+        }
+        assert_eq!(calls, domains.len().div_ceil(MAX_PRUNED_TOMBSTONES));
+        assert!(state.tombstones.is_empty());
+        assert_eq!(*state.log_floor.get(), *state.last_change.get());
+        check_listing(&state);
+
+        // None while the listing is built, as its index of the tombstones is incomplete
+        register(&mut state, "a.com", 1, now);
+        unregister(&mut state, "a.com", now + 1);
+        state.save_listing_watermark(10);
+        state.start_listing_build(11);
+        assert!(!state.prune_tombstones(now + 2 * TOMBSTONE_RETENTION.as_secs()));
+        assert_eq!(state.tombstones.len(), 1);
     }
 
     #[test]
@@ -12603,7 +12798,9 @@ mod tests {
             removed.push(*state.last_change.get());
         }
 
-        // The oldest two are dropped
+        // The oldest two are dropped (after the cleanup sweep, which may add many)
+        assert_eq!(state.tombstones.len(), MAX_TOMBSTONES + 2);
+        while state.prune_tombstones(now) {}
         assert_eq!(state.tombstones.len(), MAX_TOMBSTONES);
         assert!(state.tombstones.get(&domains[1]).is_none());
         assert!(state.tombstones.get(&domains[2]).is_some());
