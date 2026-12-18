@@ -154,8 +154,9 @@ const MAX_RATE_LIMIT_DEFERRAL: Duration = Duration::from_hours(48);
 const RATE_LIMITED_RETRY_WINDOW: Duration = Duration::from_hours(1);
 
 /// Minimum time after a change of a domain's canister mapping before another `Update` task is
-/// accepted for it. Each change advances `last_change`, which makes every consumer re-download
-/// the whole registry, so the rate at which a single domain can cause that is bounded.
+/// accepted for it. Each change advances `last_change`, which makes every consumer read the
+/// changes since its cached registrations (or download them all, when the log of changes doesn't
+/// hold them), so the rate at which a single domain can cause that is bounded.
 const MIN_CANISTER_UPDATE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// The party a task is attributed to, so that tasks are dispatched fairly between parties.
@@ -2067,8 +2068,8 @@ impl CanisterState {
                 entry.task_created_at = None;
 
                 // `last_change` is only advanced when what `list_certificates_page_certified` returns
-                // changes (see `flush_listing`), as each advance makes every consumer
-                // re-download the whole registry
+                // changes (see `flush_listing`), as each advance makes every consumer read the
+                // registry again (its changes, or all of it)
                 match output {
                     TaskOutput::Issue(output) => {
                         // A renewal revalidates the mapping, and may change it too
@@ -4443,8 +4444,7 @@ mod tests {
         }
     }
 
-    /// More registry entries than a query could read (a query execution is limited to 5B
-    /// instructions, while reading an entry costs up to ~30k)
+    /// A large registry, of the size that queries used to stop scanning at
     const MANY_ENTRIES: u64 = 50_000;
 
     #[test]
