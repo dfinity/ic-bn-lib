@@ -229,14 +229,23 @@ async fn test_certified_reads_on_a_fiduciary_subnet() -> anyhow::Result<()> {
         b"1".to_vec()
     );
 
-    // A full download with certified queries costs the canister nothing
-    let cycles = env.pic.cycle_balance(canister_id).await;
     client.refresh(true).await?;
-    let spent = cycles - env.pic.cycle_balance(canister_id).await;
-
     assert_eq!(client.get_custom_domains().await?.len(), domains.len());
     assert_eq!(client.get_certificates().await?.len(), domains.len());
-    // An update call would cost it ~17M cycles, a page as an update hundreds of millions
+
+    // A full download with certified queries costs the canister nothing. An update call would
+    // cost it ~17M cycles, a page as an update hundreds of millions. PocketIC charges the
+    // canister for its resources from time to time (a large charge, as its clock jumped when
+    // it went live), so a download that a charge falls into is measured again.
+    let mut spent = u128::MAX;
+    for _ in 0..3 {
+        let cycles = env.pic.cycle_balance(canister_id).await;
+        assert_eq!(client.certified_registrations().await?.len(), domains.len());
+        spent = spent.min(cycles - env.pic.cycle_balance(canister_id).await);
+        if spent < 1_000_000 {
+            break;
+        }
+    }
     assert!(spent < 1_000_000, "spent {spent} cycles");
 
     // A registration added since is picked up by a poll
