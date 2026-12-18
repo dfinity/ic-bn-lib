@@ -4553,6 +4553,45 @@ mod test {
         assert_eq!(count(&mock, "list_changes_certified"), 1);
     }
 
+    /// The changes read at once are bounded (`MAX_MIXED_STATE_REGISTRATIONS`): more aren't
+    /// applied at all, and all registrations are downloaded instead
+    #[tokio::test]
+    async fn too_many_changes_are_downloaded_in_full() {
+        let mock = Mock::start().await;
+        let client = logged_client(&mock).await;
+
+        // More changes since 500 than are read: an addition and many removals
+        let names = (0..MAX_MIXED_STATE_REGISTRATIONS)
+            .map(|i| format!("gone{i}.example.com"))
+            .collect::<Vec<_>>();
+        let removed = names.iter().map(|n| (n.as_str(), 600)).collect::<Vec<_>>();
+        let listed = [(A, 400), (B, 450), (C, 500), (D, 600)];
+        let mut changed = FakeCanister::logged(&listed, &removed, 600, 100);
+        changed.page_size = MAX_PAGE_LIMIT as usize;
+
+        // Without a full download to fall back to, the caches stay as they are
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(changed.state()));
+        changed.program_changes(&mock, 500);
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unable to fetch certified registrations"),
+            "{err:#}"
+        );
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 450), (C, 500)])
+        );
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 500);
+
+        // With one, the canister's registrations are taken
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(changed.state()));
+        changed.program_changes(&mock, 500);
+        changed.program_pages(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(cached_certs(&client), logged_certs(&listed));
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 600);
+    }
+
     /// Changes read from the log aren't paced like full downloads (see `change_download_due`)
     #[tokio::test]
     async fn changes_read_from_the_log_are_not_paced() {
