@@ -171,8 +171,8 @@ struct Floor {
 }
 
 /// The cached registrations, by the domain they're listed under: their certificate and key, and
-/// their custom domain
-type Entries = BTreeMap<String, (Pem, CustomDomain)>;
+/// their custom domain. Shared, so that applying changes copies none of the others.
+type Entries = BTreeMap<String, Arc<(Pem, CustomDomain)>>;
 
 /// How the cached registrations relate to the canister's, as refreshes keep it (see
 /// `CanisterClient::sync`)
@@ -449,7 +449,8 @@ impl CanisterClient {
                     .store(true, Ordering::SeqCst);
                 return Ok(());
             }
-            last_change
+            // Nor any state older than one that a failed read of the changes verified
+            last_change.max(self.floor().last_change)
         };
 
         // Not held back anymore: if this download fails, a later one waits for a poll that
@@ -469,7 +470,7 @@ impl CanisterClient {
             download
                 .registrations
                 .into_iter()
-                .map(|(domain, registration)| (domain, self.cache_entry(registration)))
+                .map(|(domain, registration)| (domain, Arc::new(self.cache_entry(registration))))
                 .collect(),
         ));
         sync.base = Some(download.first_last_change);
@@ -537,7 +538,10 @@ impl CanisterClient {
             for change in page.items {
                 let entry = change
                     .registered_domain()
-                    .map(|r| self.decrypt_registration(r).map(|r| self.cache_entry(r)))
+                    .map(|r| {
+                        self.decrypt_registration(r)
+                            .map(|r| Arc::new(self.cache_entry(r)))
+                    })
                     .transpose()?;
                 staged.push((change.domain, entry));
             }
@@ -1251,7 +1255,7 @@ impl ProvidesCertificates for CanisterClient {
             .cache
             .load()
             .values()
-            .map(|(pem, _)| pem.clone())
+            .map(|entry| entry.0.clone())
             .collect())
     }
 }
@@ -1263,7 +1267,7 @@ impl ProvidesCustomDomains for CanisterClient {
             .cache
             .load()
             .values()
-            .map(|(_, domain)| domain.clone())
+            .map(|entry| entry.1.clone())
             .collect())
     }
 }
@@ -2639,7 +2643,7 @@ mod test {
             .cache
             .load()
             .values()
-            .map(|(pem, _)| pem.clone())
+            .map(|entry| entry.0.clone())
             .collect()
     }
 
@@ -4121,6 +4125,119 @@ mod test {
             ),
             None
         );
+    }
+
+    /// A full download whose pages came from different states leaves the cache with some
+    /// registrations of an older state: the next poll reads the changes since the oldest page's
+    /// state, which brings it to the canister's
+    #[tokio::test]
+    async fn changes_since_a_mixed_download_repair_it() {
+        let mock = Mock::start().await;
+
+        // Every download sees a change between its pages (a z registration replaced by the next
+        // one), and the last one sees B renewed as well, in a page already read
+        let names = (0..4)
+            .map(|i| format!("z{i}.example.com"))
+            .collect::<Vec<_>>();
+        let states = (0..4u64)
+            .map(|i| {
+                let version = 500 + i;
+                let b = if i == 3 { 503 } else { 450 };
+                let listed = [
+                    (A, 400),
+                    (B, b),
+                    (C, 500),
+                    (names[i as usize].as_str(), version),
+                ];
+                let removed = (0..i)
+                    .map(|j| (names[j as usize].as_str(), 501 + j))
+                    .collect::<Vec<_>>();
+                FakeCanister::logged(&listed, &removed, version, 100)
+            })
+            .collect::<Vec<_>>();
+        mock.reply::<_, CertifiedListingError>(
+            "get_certified_listing_state",
+            Ok(states[0].state()),
+        );
+        for pair in states.windows(2) {
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[0].page(None)),
+            );
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[1].page(Some(C))),
+            );
+        }
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        client.refresh(false).await.unwrap();
+        assert!(client.certified_root.load().is_none());
+        // B of state 502, from the last download's first page
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 450), (C, 500), (&names[3], 503)])
+        );
+
+        let last = &states[3];
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(last.state()));
+        last.program_changes(&mock, 502);
+        let from = calls(&mock);
+        client.refresh(false).await.unwrap();
+
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 503), (C, 500), (&names[3], 503)])
+        );
+        assert_eq!(
+            client.certified_root.load_full().as_deref(),
+            Some(&last.root())
+        );
+        assert_eq!(
+            mock.state().arg::<ListChangesInput>(from + 1).start,
+            ChangeKey::after(502)
+        );
+        assert_eq!(count(&mock, "list_certificates_page_certified"), 6);
+    }
+
+    /// A read of the changes that verified a newer state than the poll's, and then failed, falls
+    /// back to a full download of no older state
+    #[tokio::test]
+    async fn a_full_download_after_failed_changes_takes_no_older_state() {
+        let mock = Mock::start().await;
+        let client = logged_client(&mock).await;
+
+        // The poll finds 600, the first page of changes verifies 700, the next one fails
+        let at_600 = changed_at_600();
+        let at_700 = FakeCanister::logged(&[(A, 400), (C, 600)], &[(B, 600), (D, 700)], 700, 100);
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(at_600.state()));
+        let first = at_700.changes_page(&ChangeKey::after(500));
+        assert!(first.next_key.is_some());
+        mock.reply::<_, CertifiedListingError>("list_changes_certified", Ok(first));
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<CertifiedChangesPage, _>(
+                "list_changes_certified",
+                Err(CertifiedListingError::InternalError("failed".into())),
+            );
+        }
+
+        // The pages of 600 are older than a verified state now: none is taken
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(at_600.page(None)),
+            );
+        }
+        let err = client.refresh(false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("older than 700"), "{err:#}");
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 450), (C, 500)])
+        );
+
+        at_700.program(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(cached_certs(&client), logged_certs(&[(A, 400), (C, 600)]));
     }
 
     /// Changes read from the log aren't paced like full downloads (see `change_download_due`)
