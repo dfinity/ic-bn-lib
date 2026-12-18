@@ -4453,6 +4453,60 @@ mod test {
         assert!(!client.full_download_required.load(Ordering::SeqCst));
     }
 
+    /// A page of a full download may show the canister's last change time going back, though
+    /// the probe didn't: the download ends without a retry and leaves the caches as they are,
+    /// and the next download reads all registrations again
+    #[tokio::test]
+    async fn a_set_back_shown_by_a_page_of_a_full_download_ends_it() {
+        let mock = Mock::start().await;
+        let mut client = logged_client(&mock).await;
+        client.certified_resync_interval = Duration::ZERO;
+        let at = now_ns();
+
+        // A forced refresh probes 600, then gets a page of 450 certified after it
+        let mut at_600 = changed_at_600();
+        at_600.certificate_time = Some(at);
+        let mut set_back = FakeCanister::logged(&[(A, 400), (B, 450)], &[], 450, 100);
+        set_back.certificate_time = Some(at + 1_000_000_000);
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(at_600.state()));
+        mock.reply::<_, CertifiedListingError>(
+            "list_certificates_page_certified",
+            Ok(set_back.page(None)),
+        );
+        let from = calls(&mock);
+        let err = client.refresh(true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("went back from 600 to 450"),
+            "{err:#}"
+        );
+
+        // Not retried, and nothing cached
+        assert_eq!(
+            methods_since(&mock, from),
+            [
+                "get_certified_listing_state",
+                "list_certificates_page_certified"
+            ]
+        );
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 450), (C, 500)])
+        );
+        assert!(client.full_download_required.load(Ordering::SeqCst));
+
+        // The next poll reads all registrations, though the log would hold the changes since
+        let mut at_700 = FakeCanister::logged(&[(A, 400), (B, 450), (D, 700)], &[], 700, 100);
+        at_700.certificate_time = Some(at + 2_000_000_000);
+        at_700.program(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 450), (D, 700)])
+        );
+        assert_eq!(count(&mock, "list_changes_certified"), 0);
+        assert!(!client.full_download_required.load(Ordering::SeqCst));
+    }
+
     /// After the canister's last change time went back and its registrations were read again
     /// at the version cached before, a replica lagging behind in the history since is taken for
     /// what it is, not for another set-back
