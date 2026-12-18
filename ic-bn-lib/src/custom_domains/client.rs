@@ -28,7 +28,7 @@ use ic_custom_domains_canister_api::{
     TryAddTaskError,
     certification::{
         BUILDING_CERTIFIED_DATA, CertifiedStateInfo, decode_certificate, decode_tree,
-        verify_changes, verify_page, verify_state_info,
+        verify_changes, verify_page, verify_state, verify_state_info,
     },
 };
 use tokio::{
@@ -455,8 +455,8 @@ impl CanisterClient {
                 floor.last_change
             );
 
-            self.note_set_back(last_change, time);
-
+            // If it's a set-back rather than a replay, `get_certified_state` noted it (see
+            // `note_set_back`).
             // A newer state that a poll found, but held back the download of, is downloaded
             // once it may be, as if this poll found it, rather than left to a poll that finds
             // it again (see `certified_download_held_back`)
@@ -652,7 +652,6 @@ impl CanisterClient {
         // From the verified state on, as a refresh: its probe also deals with a canister whose
         // certified registrations answer `NotReady` (see `certified_not_ready`)
         let VerifiedState { info, time } = self.get_certified_state().await?;
-        self.note_set_back(info.last_change, time);
         self.raise_floor(info.last_change, time);
         let min_last_change = self.floor().last_change;
 
@@ -714,7 +713,9 @@ impl CanisterClient {
         Ok((certified_data.to_vec(), time))
     }
 
-    /// The certified state of the registrations: their `last_change`, root hash and log floor
+    /// The certified state of the registrations: their `last_change`, root hash and log floor.
+    /// A set-back that a verified certificate shows is noted (see `note_set_back`), also if the
+    /// rest of its reply fails the checks.
     async fn get_certified_state(&self) -> Result<VerifiedState, anyhow::Error> {
         let mut error = None;
         let mut not_ready = false;
@@ -732,6 +733,8 @@ impl CanisterClient {
                 let (certified_data, time) = self.verify_certificate(&state.certificate)?;
                 let witness = decode_tree(&state.witness)?;
                 let info = verify_state_info(&certified_data, &witness)?;
+                // The caller deals with an older state, see `refresh_certified`
+                self.note_set_back(info.last_change, time);
                 if info.last_change != state.last_change {
                     return Err(anyhow!(
                         "certified last change time is {}, the reply has {}",
@@ -853,6 +856,11 @@ impl CanisterClient {
 
                 let (certified_data, time) = self.verify_certificate(&page.certificate)?;
                 let witness = decode_tree(&page.witness)?;
+                // Whatever else the reply holds, its certificate shows the state
+                let (last_change, _) = verify_state(&certified_data, &witness)?;
+                if let Some(set_back) = self.note_set_back(last_change, time) {
+                    return Err(anyhow::Error::new(set_back));
+                }
                 let root = verify_page(
                     &certified_data,
                     &witness,
@@ -862,9 +870,6 @@ impl CanisterClient {
                     page.last_change,
                 )?;
 
-                if let Some(set_back) = self.note_set_back(page.last_change, time) {
-                    return Err(anyhow::Error::new(set_back));
-                }
                 // A replica may replay a page of an older state (and another one likely has
                 // a fresh one)
                 if page.last_change < min_last_change {
@@ -922,6 +927,11 @@ impl CanisterClient {
 
                 let (certified_data, time) = self.verify_certificate(&page.certificate)?;
                 let witness = decode_tree(&page.witness)?;
+                // Whatever else the reply holds, its certificate shows the state
+                let (last_change, _) = verify_state(&certified_data, &witness)?;
+                if let Some(set_back) = self.note_set_back(last_change, time) {
+                    return Err(anyhow::Error::new(set_back));
+                }
                 let info = verify_changes(
                     &certified_data,
                     &witness,
@@ -933,9 +943,6 @@ impl CanisterClient {
                     page.last_change,
                 )?;
 
-                if let Some(set_back) = self.note_set_back(page.last_change, time) {
-                    return Err(anyhow::Error::new(set_back));
-                }
                 // A replica may replay a page of an older state (and another one likely has
                 // a fresh one)
                 if page.last_change < min_last_change {
@@ -4505,6 +4512,89 @@ mod test {
         );
         assert_eq!(count(&mock, "list_changes_certified"), 0);
         assert!(!client.full_download_required.load(Ordering::SeqCst));
+    }
+
+    /// A verified certificate that shows the canister's last change time going back shows it
+    /// whatever else its reply holds: the set-back is noted also if the reply fails other checks,
+    /// in the probe, in a page of changes, and in a page of a full download
+    #[tokio::test]
+    async fn a_set_back_is_noted_from_replies_that_fail_other_checks() {
+        let at = now_ns();
+        let set_back_at = at + 1_000_000_000;
+        let canisters = || {
+            let mut at_600 = changed_at_600();
+            at_600.certificate_time = Some(at);
+            let mut set_back = FakeCanister::logged(&[(A, 400), (B, 450)], &[], 450, 100);
+            set_back.certificate_time = Some(set_back_at);
+            (at_600, set_back)
+        };
+
+        // A probe that replies another last change time than its witness certifies
+        let mock = Mock::start().await;
+        let client = logged_client(&mock).await;
+        let (_, set_back) = canisters();
+        let mut state = set_back.state();
+        state.last_change = 500;
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<_, CertifiedListingError>(
+                "get_certified_listing_state",
+                Ok(state.clone()),
+            );
+        }
+        client.refresh(false).await.unwrap_err();
+        assert!(client.full_download_required.load(Ordering::SeqCst));
+        assert_eq!(client.set_back_at.load(Ordering::SeqCst), set_back_at);
+
+        // A page of changes with a forged removal: not retried, and all registrations are read
+        let mock = Mock::start().await;
+        let client = logged_client(&mock).await;
+        let (at_600, set_back) = canisters();
+        let mut page = set_back.changes_page(&ChangeKey::after(500));
+        page.items.push(RegistrationChange {
+            version: 501,
+            domain: "forged.example.com".into(),
+            registration: None,
+        });
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(at_600.state()));
+        mock.reply::<_, CertifiedListingError>("list_changes_certified", Ok(page));
+        let mut at_700 = FakeCanister::logged(&[(A, 400), (B, 450), (D, 700)], &[], 700, 100);
+        at_700.certificate_time = Some(at + 2_000_000_000);
+        at_700.program_pages(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(count(&mock, "list_changes_certified"), 1);
+        assert_eq!(client.set_back_at.load(Ordering::SeqCst), set_back_at);
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 450), (D, 700)])
+        );
+
+        // A page of a full download that misses a registration: not retried, nothing cached
+        let mock = Mock::start().await;
+        let mut client = logged_client(&mock).await;
+        client.certified_resync_interval = Duration::ZERO;
+        let (at_600, set_back) = canisters();
+        let mut page = set_back.page(None);
+        page.items.pop();
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(at_600.state()));
+        mock.reply::<_, CertifiedListingError>("list_certificates_page_certified", Ok(page));
+        let from = calls(&mock);
+        let err = client.refresh(true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("went back from 600 to 450"),
+            "{err:#}"
+        );
+        assert_eq!(
+            methods_since(&mock, from),
+            [
+                "get_certified_listing_state",
+                "list_certificates_page_certified"
+            ]
+        );
+        assert!(client.full_download_required.load(Ordering::SeqCst));
+        assert_eq!(
+            cached_certs(&client),
+            logged_certs(&[(A, 400), (B, 450), (C, 500)])
+        );
     }
 
     /// After the canister's last change time went back and its registrations were read again
