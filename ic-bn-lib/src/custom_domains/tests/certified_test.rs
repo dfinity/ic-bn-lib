@@ -34,7 +34,7 @@ use crate::{
                 TaskOutput, TaskResult,
             },
         },
-        client::{CanisterClient, ReadMode},
+        client::CanisterClient,
     },
     ic_agent::{Agent, AgentError, Identity},
     tls::ProvidesCertificates,
@@ -229,15 +229,23 @@ async fn test_certified_reads_on_a_fiduciary_subnet() -> anyhow::Result<()> {
         b"1".to_vec()
     );
 
-    // A full download with certified queries costs the canister nothing
-    let cycles = env.pic.cycle_balance(canister_id).await;
     client.refresh(true).await?;
-    let spent = cycles - env.pic.cycle_balance(canister_id).await;
-
-    assert_eq!(client.read_mode(), ReadMode::Certified);
     assert_eq!(client.get_custom_domains().await?.len(), domains.len());
     assert_eq!(client.get_certificates().await?.len(), domains.len());
-    // An update call would cost it ~17M cycles, a page as an update hundreds of millions
+
+    // A full download with certified queries costs the canister nothing. An update call would
+    // cost it ~17M cycles, a page as an update hundreds of millions. PocketIC charges the
+    // canister for its resources from time to time (a large charge, as its clock jumped when
+    // it went live), so a download that a charge falls into is measured again.
+    let mut spent = u128::MAX;
+    for _ in 0..3 {
+        let cycles = env.pic.cycle_balance(canister_id).await;
+        assert_eq!(client.certified_registrations().await?.len(), domains.len());
+        spent = spent.min(cycles - env.pic.cycle_balance(canister_id).await);
+        if spent < 1_000_000 {
+            break;
+        }
+    }
     assert!(spent < 1_000_000, "spent {spent} cycles");
 
     // A registration added since is picked up by a poll
@@ -262,9 +270,9 @@ async fn metadata_agent(env: &TestEnv) -> Agent {
     agent
 }
 
-/// A gateway reads a canister that predates certified queries with plain queries, as its
-/// certified metadata proves that it serves none, and switches to certified ones once it's
-/// upgraded, which builds the certified listing from its existing registrations
+/// A canister that predates certified queries can't be read (the client only reads certified
+/// queries), until it's upgraded, which builds the certified listing from its existing
+/// registrations
 #[ignore]
 #[tokio::test]
 async fn test_upgrade_from_canister_without_certified_reads() -> anyhow::Result<()> {
@@ -292,9 +300,12 @@ async fn test_upgrade_from_canister_without_certified_reads() -> anyhow::Result<
         "{absent:?}"
     );
 
-    client.refresh(false).await?;
-    assert_eq!(client.read_mode(), ReadMode::PlainQueries);
-    assert_eq!(client.get_custom_domains().await?.len(), domains.len());
+    let err = client.refresh(false).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no verified certified state"),
+        "{err:#}"
+    );
+    assert!(client.get_custom_domains().await?.is_empty());
 
     // The upgrade builds the certified listing from the stored registrations
     env.pic
@@ -310,9 +321,7 @@ async fn test_upgrade_from_canister_without_certified_reads() -> anyhow::Result<
         .await
         .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
 
-    // Polls keep using plain queries, full refreshes check again and switch
-    client.refresh(true).await?;
-    assert_eq!(client.read_mode(), ReadMode::Certified);
+    client.refresh(false).await?;
     assert_eq!(client.get_custom_domains().await?.len(), domains.len());
     assert_eq!(client.get_certificates().await?.len(), domains.len());
 
@@ -409,7 +418,6 @@ async fn assert_certified_domains(
     expected: &[(&str, Principal)],
 ) -> anyhow::Result<()> {
     client.refresh(true).await?;
-    assert_eq!(client.read_mode(), ReadMode::Certified);
 
     let domains = client
         .get_custom_domains()
