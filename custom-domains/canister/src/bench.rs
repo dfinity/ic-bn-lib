@@ -344,6 +344,12 @@ fn bench_seed_tombstones(count: u64, start_index: u64, version: u64, removed_at:
     });
 }
 
+/// The number of tombstones and the log floor
+#[update]
+fn bench_tombstones() -> (u64, u64) {
+    with_state(|state| (state.tombstones.len(), *state.log_floor.get()))
+}
+
 /// Runs one step of dropping the tombstones that are due (see
 /// `CanisterState::prune_tombstones`), and returns the instructions it took, whether more are
 /// due, and then the number of tombstones and the log floor

@@ -1345,3 +1345,62 @@ async fn test_dropping_tombstones_stays_within_budget() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// The number of tombstones and the log floor
+async fn tombstones(env: &TestEnv) -> anyhow::Result<(u64, u64)> {
+    let result = env
+        .pic
+        .update_call(env.canister_id, env.sender, "bench_tombstones", Encode!()?)
+        .await
+        .map_err(|e| anyhow!("bench_tombstones failed: {e}"))?;
+    Ok(Decode!(&result, u64, u64)?)
+}
+
+/// The tombstones that are due are dropped on their own, in as many messages as it takes (of
+/// `MAX_PRUNED_TOMBSTONES` each): once a cleanup sweep ends, and once the listing build of an
+/// upgrade does
+#[ignore]
+#[tokio::test]
+async fn test_tombstones_are_dropped_after_sweeps_and_builds() -> anyhow::Result<()> {
+    const DUE: u64 = 2 * MAX_PRUNED_TOMBSTONES + 1_000;
+
+    init_logging();
+
+    let sender = Principal::from_text("oqjvn-fqaaa-aaaab-qab5q-cai")?;
+    let env = TestEnv::new_with_wasm_env("BENCH_CANISTER_WASM_PATH", Some(sender), sender).await?;
+    let secs = |t: pocket_ic::Time| t.as_nanos_since_unix_epoch() / 1_000_000_000;
+
+    // Removed long ago, at versions above the log floor
+    let now = secs(env.pic.get_time().await);
+    let version = now + 10;
+    let removed_at = now - TOMBSTONE_RETENTION.as_secs() - 60;
+    seed_tombstones(&env, 0, DUE, version, removed_at).await?;
+    assert_eq!(tombstones(&env).await?.0, DUE);
+
+    // The next cleanup sweep, and the drops after it
+    env.pic.advance_time(STALE_DOMAINS_CLEANUP_INTERVAL).await;
+    env.ticks(20).await;
+    assert_eq!(tombstones(&env).await?, (0, version + DUE - 1));
+
+    // Likewise once an upgrade's listing build ends
+    let now = secs(env.pic.get_time().await);
+    let version = version + DUE + 10;
+    let removed_at = now - TOMBSTONE_RETENTION.as_secs() - 60;
+    seed_tombstones(&env, DUE, DUE, version, removed_at).await?;
+    env.pic
+        .upgrade_canister(
+            env.canister_id,
+            env.wasm.clone(),
+            Encode!(&InitArg {
+                authorized_principal: Some(sender),
+                order_limits: None,
+            })?,
+            Some(env.controller),
+        )
+        .await
+        .map_err(|e| anyhow!("upgrade failed: {e:?}"))?;
+    env.ticks(20).await;
+    assert_eq!(tombstones(&env).await?, (0, version + DUE - 1));
+
+    Ok(())
+}
