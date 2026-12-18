@@ -1,4 +1,8 @@
-//! Certification of the listed registrations (those with a certificate and a canister).
+//! Certification of the listed registrations: those with a certificate and a canister, except
+//! any whose name is longer than [`MAX_DOMAIN_LEN`](crate::MAX_DOMAIN_LEN) or whose record is
+//! too large for a query reply on its own (over 2.875 MiB in a certified page). Only
+//! registrations stored before these limits were enforced can exceed them: they stay
+//! registered, unlisted.
 //!
 //! The canister keeps the listed registrations (domain => leaf hash of the record) in a Merkle
 //! tree and certifies its root together with `last_change` (`ic0.certified_data_set`).

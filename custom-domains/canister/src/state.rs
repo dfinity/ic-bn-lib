@@ -2946,7 +2946,9 @@ impl CanisterState {
 }
 
 /// Leaf hash of the registration of `domain` with `entry` and `certificate`, if it's listed:
-/// if it has a certificate (`not_after` is only ever set along with it) and a canister
+/// if it has a certificate (`not_after` is only ever set along with it) and a canister, a name
+/// of at most `MAX_DOMAIN_LEN` bytes, and a record that fits in a query reply on its own (see
+/// `MAX_LISTED_RECORD_BYTES`)
 fn leaf_of(
     domain: &str,
     entry: Option<&DomainEntry>,

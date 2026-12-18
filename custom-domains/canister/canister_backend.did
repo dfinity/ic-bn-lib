@@ -359,8 +359,11 @@ type CertifiedListingError = variant {
   InternalError: text;
 };
 
-// `last_change` and the root hash of the listed registrations (those with a certificate and a
-// canister), with what certifies them
+// `last_change` and the root hash of the listed registrations, with what certifies them. The
+// listed registrations are those with a certificate and a canister, except any whose name is
+// longer than 255 bytes or whose record is too large for a query reply on its own (over
+// 2.875 MiB in a certified page). Only registrations stored before these limits were enforced
+// can exceed them: they stay registered, unlisted.
 type CertifiedListingState = record {
   // The time of the most recent change of the listed registrations: a new domain registered,
   // the certificate of a domain renewed, a registration removed, or the domain-to-canister
@@ -555,8 +558,8 @@ service: (InitArg) -> {
   // Only a query call gets a data certificate.
   get_certified_listing_state: () -> (GetCertifiedListingStateResult) query;
 
-  // Retrieves a page of the listed registrations (those with a certificate and a canister),
-  // with the IC data certificate and a witness that certify the page: it reveals every listed
+  // Retrieves a page of the listed registrations (see `CertifiedListingState`), with the IC
+  // data certificate and a witness that certify the page: it reveals every listed
   // domain from `start_key` up to `next_key` (or to the end), so that a client can check that
   // the page holds exactly the certified registrations.
   //
