@@ -352,14 +352,33 @@ impl CanisterClient {
         Ok(())
     }
 
-    /// All registrations, downloaded with certified queries (as `refresh` does) without touching
-    /// the caches, e.g. to check what the canister stores
+    /// All registrations of a certified state, downloaded with certified queries as `refresh`
+    /// does, but without touching the caches: e.g. to check what the canister stores. Fails if
+    /// the registrations kept changing during the download (see `CertifiedDownload::root`).
+    ///
+    /// It waits for a running refresh, and refreshes wait for it, as both raise
+    /// `certified_floor`: a refresh mustn't publish a state older than one that this verified.
     pub async fn certified_registrations(&self) -> Result<Vec<RegisteredDomain>, anyhow::Error> {
-        let min_last_change = self.certified_floor.load(Ordering::SeqCst);
-        Ok(self
-            .all_registrations_certified(min_last_change)
-            .await?
-            .registrations)
+        let _refreshing = self.refreshing.lock().await;
+
+        // From the verified state on, as a refresh: its probe also deals with a canister whose
+        // certified registrations answer `NotReady` (see `certified_not_ready`)
+        let (last_change, _) = self.get_certified_state().await?;
+        let min_last_change = self
+            .certified_floor
+            .fetch_max(last_change, Ordering::SeqCst)
+            .max(last_change);
+
+        let download = self.all_registrations_certified(min_last_change).await?;
+        if download.root.is_none() {
+            return Err(anyhow!(
+                "the registrations kept changing during the download, up to their certified \
+                 state of {}",
+                download.last_change
+            ));
+        }
+
+        Ok(download.registrations)
     }
 
     /// Checks a certificate from a query reply (the canister's data certificate) and returns the
@@ -2281,6 +2300,80 @@ mod test {
             "unexpected error: {err:#}"
         );
         assert!(cached_certs(&client).is_empty());
+    }
+
+    #[tokio::test]
+    async fn certified_registrations_are_those_of_a_verified_state() {
+        let mock = Mock::start().await;
+        let canister = FakeCanister::new(DOMAINS, 500);
+        canister.program(&mock);
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        let registrations = client.certified_registrations().await.unwrap();
+        assert_eq!(
+            registrations
+                .iter()
+                .map(|r| r.domain.to_string())
+                .collect::<Vec<_>>(),
+            DOMAINS
+        );
+        // The state is probed first, and the caches aren't touched
+        assert_eq!(
+            mock.methods(),
+            [
+                "get_certified_listing_state",
+                "list_certificates_page_certified",
+                "list_certificates_page_certified"
+            ]
+        );
+        assert!(cached_certs(&client).is_empty());
+        assert_eq!(client.certified_floor.load(Ordering::SeqCst), 500);
+
+        // Not from a state older than one verified before (as replicas replaying it serve)
+        let older = FakeCanister::new(DOMAINS, 400);
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(older.state()));
+        for _ in 0..CERTIFIED_QUERY_ATTEMPTS {
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(older.page(None)),
+            );
+        }
+        let err = client.certified_registrations().await.unwrap_err();
+        assert!(format!("{err:#}").contains("older than 500"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn certified_registrations_of_mixed_states_are_rejected() {
+        let mock = Mock::start().await;
+
+        // Every download sees a change between its pages
+        let states = (0..=CERTIFIED_DOWNLOAD_ATTEMPTS)
+            .map(|i| {
+                let last = format!("z{i}.example.com");
+                FakeCanister::new(&[DOMAINS, &[last.as_str()]].concat(), 500 + i as u64)
+            })
+            .collect::<Vec<_>>();
+        mock.reply::<_, CertifiedListingError>(
+            "get_certified_listing_state",
+            Ok(states[0].state()),
+        );
+        for pair in states.windows(2) {
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[0].page(None)),
+            );
+            mock.reply::<_, CertifiedListingError>(
+                "list_certificates_page_certified",
+                Ok(pair[1].page(Some("c.example.com"))),
+            );
+        }
+
+        let client = mock.client(Arc::new(PrefixCipher));
+        let err = client.certified_registrations().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("kept changing during the download"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
