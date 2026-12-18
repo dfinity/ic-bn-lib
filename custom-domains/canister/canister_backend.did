@@ -362,13 +362,13 @@ type CertifiedListingError = variant {
 // `last_change` and the root hash of the listed registrations (those with a certificate and a
 // canister), with what certifies them
 type CertifiedListingState = record {
-  // The time of the most recent change of the listed registrations. A change can be any of:
-  // - a new domain was registered
-  // - the certificate of a domain was renewed
-  // - a registration was removed
-  // - the domain-to-canister mapping of a domain was updated
-  // It's strictly increasing, so it may run ahead of the actual time when several changes
-  // occur within the same second.
+  // The time of the most recent change of the listed registrations: a new domain registered,
+  // the certificate of a domain renewed, a registration removed, or the domain-to-canister
+  // mapping of a domain updated. Every change advances it, so it may run ahead of the actual
+  // time when several changes occur within the same second. An upgrade that has to compute
+  // the listing anew advances it too, whether or not the listing changed. It only grows, except
+  // across a reinstall or a loaded snapshot, which can set it back: to the install time, or to
+  // the value in the snapshot.
   last_change: UtcTimestamp;
   // IC data certificate (CBOR) of the canister's certified data
   certificate: blob;

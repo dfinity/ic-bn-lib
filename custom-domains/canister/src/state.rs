@@ -11585,14 +11585,13 @@ mod tests {
         }
     }
 
-    /// The listing as the registry defines it
+    /// The listing as the registry defines it (see `listed_records`), with the leaf hashes
     fn expected_listing(state: &CanisterState) -> Vec<(String, [u8; 32])> {
-        state
-            .domains
-            .iter()
-            .filter_map(|e| {
-                let domain = e.key().clone();
-                state.listed_leaf(&domain).map(|leaf| (domain, leaf))
+        listed_records(state)
+            .into_iter()
+            .map(|(domain, canister_id, enc_cert, enc_priv_key)| {
+                let leaf = leaf_hash(&domain, &canister_id, &enc_cert, &enc_priv_key);
+                (domain, leaf)
             })
             .collect()
     }
@@ -11655,19 +11654,32 @@ mod tests {
         }
     }
 
-    /// The listed registrations, as the registry defines them
+    /// The listed registrations, as the registry defines them, worked out here without the
+    /// canister's `leaf_of`: those with a canister and a certificate (`not_after` is set along
+    /// with it), a name of at most `MAX_DOMAIN_LEN` bytes, and a record that fits in a reply
+    /// (its certificate, key and name twice, and `CERTIFIED_RECORD_OVERHEAD`, at most
+    /// `MAX_LISTED_RECORD_BYTES`)
     fn listed_records(state: &CanisterState) -> Vec<Record> {
-        expected_listing(state)
-            .into_iter()
-            .map(|(domain, _)| {
-                let canister_id = state.domains.get(&domain).unwrap().canister_id.unwrap();
-                let certificate = state.certificates.get(&domain).unwrap();
-                (
+        state
+            .domains
+            .iter()
+            .filter_map(|e| {
+                let domain = e.key().clone();
+                let entry = e.value();
+                let canister_id = entry.canister_id?;
+                entry.not_after?;
+                let certificate = state.certificates.get(&domain)?;
+
+                let size = certificate.enc_cert.len()
+                    + certificate.enc_priv_key.len()
+                    + 2 * domain.len()
+                    + CERTIFIED_RECORD_OVERHEAD;
+                (domain.len() <= MAX_DOMAIN_LEN && size <= MAX_LISTED_RECORD_BYTES).then_some((
                     domain,
                     canister_id,
                     certificate.enc_cert,
                     certificate.enc_priv_key,
-                )
+                ))
             })
             .collect()
     }
@@ -12293,7 +12305,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a.com", "c.com", "a.com", "b.com"]
         );
-        assert_eq!(applied(&[], changes), uncertified_listing(&state));
+        assert_eq!(applied(&[], changes), listed_records(&state));
         check_listing(&state);
     }
 
@@ -12313,7 +12325,7 @@ mod tests {
 
             for _ in 0..20 {
                 let since = *state.last_change.get();
-                let base = uncertified_listing(&state);
+                let base = listed_records(&state);
                 for _ in 0..rng.below(20) {
                     random_step(&mut state, &mut rng, &mut now);
                 }
@@ -12327,7 +12339,7 @@ mod tests {
                 if let Some(changes) = changes {
                     assert_eq!(
                         applied(&base, changes),
-                        uncertified_listing(&state),
+                        listed_records(&state),
                         "seed {seed}"
                     );
                     replayed += 1;
