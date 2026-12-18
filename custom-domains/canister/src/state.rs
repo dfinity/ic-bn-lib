@@ -4570,8 +4570,8 @@ mod tests {
         refresh_expiring_domains(now);
         assert_eq!(body(), "expiring.com");
 
-        // Changes to the registry are served after the next refresh only, also when the
-        // registry is too large for a query to scan
+        // Changes to the registry are served after the next refresh only, also in a large
+        // registry (see `MANY_ENTRIES`)
         with_state_mut(|state| {
             insert_registered(state, "expiring.org", 10_000);
             insert_unissued(state, "a", MANY_ENTRIES, now);
