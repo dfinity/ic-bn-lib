@@ -282,15 +282,17 @@ async fn seed_certified(env: &TestEnv, names: &[String], expiring: bool) -> anyh
 }
 
 /// Lists all listed domains page by page with `list_certificates_page_certified`, checking that
-/// no page uses more than `QUERY_BUDGET` instructions
+/// no page uses more than `QUERY_BUDGET` instructions. The first page holds a single domain, so
+/// that the later ones (of the default size) continue a listing too.
 async fn list_certified(env: &TestEnv) -> anyhow::Result<Vec<String>> {
     let mut listed = Vec::new();
     let mut start_key = None;
     let mut pages = 0;
     loop {
+        let limit = (pages == 0).then_some(1);
         let used = measure(
             env,
-            BenchMethod::ListCertificatesPageCertified(start_key.clone(), None),
+            BenchMethod::ListCertificatesPageCertified(start_key.clone(), limit),
         )
         .await?;
         info!("list_certificates_page_certified from {start_key:?} instructions={used}");
@@ -299,10 +301,7 @@ async fn list_certified(env: &TestEnv) -> anyhow::Result<Vec<String>> {
             "list_certificates_page_certified used {used} instructions"
         );
 
-        let input = ListCertificatesPageInput {
-            start_key,
-            limit: None,
-        };
+        let input = ListCertificatesPageInput { start_key, limit };
         let result = env
             .pic
             .query_call(
@@ -325,6 +324,7 @@ async fn list_certified(env: &TestEnv) -> anyhow::Result<Vec<String>> {
     }
 
     info!("listed {} certified domains in {pages} pages", listed.len());
+    assert!(pages > 1 || listed.len() <= 1, "no continuation page");
     Ok(listed)
 }
 
