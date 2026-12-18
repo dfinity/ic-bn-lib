@@ -30,7 +30,7 @@ use super::helpers::{TestEnv, init_logging};
 const INSTRUCTION_LIMIT: u64 = 40_000_000_000;
 
 /// Instruction limit enforced by the IC for a single execution of a query method, also when it
-/// is called as an update call (as `CanisterClient::all_registrations(true)` can do)
+/// is called as an update call (as older clients could do with `list_certificates_page`)
 const QUERY_INSTRUCTION_LIMIT: u64 = 5_000_000_000;
 
 /// Mirrors `ic_custom_domains_canister::storage::MAX_STORED_DOMAINS`
@@ -284,7 +284,7 @@ async fn seed_certified(env: &TestEnv, names: &[String], expiring: bool) -> anyh
     Ok(())
 }
 
-/// Lists all certified domains page by page as `CanisterClient::all_registrations` does,
+/// Lists all listed domains page by page with `list_certificates_page`,
 /// checking that no page uses more than `QUERY_BUDGET` instructions
 async fn list_certified(env: &TestEnv) -> anyhow::Result<Vec<String>> {
     let mut listed = Vec::new();
