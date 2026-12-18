@@ -1253,12 +1253,14 @@ const MAX_PRUNED_TOMBSTONES: u64 = 5_000;
 /// Mirrors `ic_custom_domains_canister::state::TOMBSTONE_RETENTION`
 const TOMBSTONE_RETENTION: Duration = Duration::from_hours(7 * 24);
 
-/// Adds `count` tombstones from `start` on, removed at `version`, in chunks
+/// Adds `count` tombstones from `start` on, removed at `removed_at`, at increasing versions from
+/// `version` on, in chunks
 async fn seed_tombstones(
     env: &TestEnv,
     start: u64,
     count: u64,
     version: u64,
+    removed_at: u64,
 ) -> anyhow::Result<()> {
     const CHUNK: u64 = 10_000;
     let mut seeded = 0;
@@ -1269,7 +1271,7 @@ async fn seed_tombstones(
                 env.canister_id,
                 env.sender,
                 "bench_seed_tombstones",
-                Encode!(&chunk, &(start + seeded), &version)?,
+                Encode!(&chunk, &(start + seeded), &(version + seeded), &removed_at)?,
             )
             .await
             .map_err(|e| anyhow!("bench_seed_tombstones failed: {e}"))?;
@@ -1297,12 +1299,20 @@ async fn test_dropping_tombstones_stays_within_budget() -> anyhow::Result<()> {
     // Listed registrations, which the log holds too
     seed_listed(&env, 0, 20_000).await?;
 
-    // Removals get the current `last_change`, which an install sets a little ahead of the time
+    // Removals in separate messages, at increasing versions above the log floor (an install sets
+    // `last_change` a little ahead of the time), so that every drop raises the floor
     let now = env.pic.get_time().await.as_nanos_since_unix_epoch() / 1_000_000_000;
+    let version = now + 10;
     let expired_at = now - TOMBSTONE_RETENTION.as_secs() - 60;
-    let removed_at = now + 10;
-    seed_tombstones(&env, 0, EXPIRED, expired_at).await?;
-    seed_tombstones(&env, EXPIRED, MAX_TOMBSTONES + EXCESS, removed_at).await?;
+    seed_tombstones(&env, 0, EXPIRED, version, expired_at).await?;
+    seed_tombstones(
+        &env,
+        EXPIRED,
+        MAX_TOMBSTONES + EXCESS,
+        version + EXPIRED,
+        now,
+    )
+    .await?;
 
     let mut steps = 0;
     loop {
@@ -1326,7 +1336,8 @@ async fn test_dropping_tombstones_stays_within_budget() -> anyhow::Result<()> {
         steps += 1;
         if !more {
             assert_eq!(tombstones, MAX_TOMBSTONES);
-            assert_eq!(log_floor, removed_at);
+            // The newest one dropped: the last of the excess
+            assert_eq!(log_floor, version + EXPIRED + EXCESS - 1);
             break;
         }
     }

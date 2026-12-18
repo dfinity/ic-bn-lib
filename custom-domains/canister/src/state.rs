@@ -559,6 +559,45 @@ impl Storable for ListingEntry {
     }
 }
 
+/// A registration removed from the listing, as the log of changes keeps it (see
+/// `CanisterState::tombstones`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tombstone {
+    /// `last_change` of the removal: its place in the log of changes
+    pub version: UtcTimestamp,
+    /// When it was removed: it's kept `TOMBSTONE_RETENTION` from then on. Versions may run
+    /// ahead of the time, by changes that come faster than one per second (see `record_change`).
+    pub removed_at: UtcTimestamp,
+}
+
+const TOMBSTONE_SIZE: u32 = 16;
+
+impl Storable for Tombstone {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: TOMBSTONE_SIZE,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        [self.version, self.removed_at]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect()
+    }
+
+    fn from_bytes(bytes: std::borrow::Cow<[u8]>) -> Self {
+        let (fields, _) = bytes.as_chunks::<8>();
+        Self {
+            version: UtcTimestamp::from_be_bytes(fields[0]),
+            removed_at: UtcTimestamp::from_be_bytes(fields[1]),
+        }
+    }
+}
+
 /// The registry as `pre_upgrade` left it, from which `CanisterState::start_listing_build`
 /// finds out whether the stored listing still reflects the registry after the upgrade
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,7 +650,7 @@ impl Storable for ListingWatermark {
 }
 
 /// How long the log of changes keeps the removal of a registration from the listing (its
-/// tombstone, see `CanisterState::tombstones`), by its version. A client that last read the
+/// tombstone, see `CanisterState::tombstones`), from the time of the removal. A client that last read the
 /// registrations before the oldest removal the log still holds downloads them all again (see
 /// `CanisterState::log_floor`).
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_hours(7 * 24);
@@ -940,10 +979,10 @@ pub struct CanisterState {
     /// Time when a step of `listing_build` last ran, see `listing_build_stalled` (kept on the
     /// heap only)
     pub listing_build_ran_at: Option<UtcTimestamp>,
-    /// The registrations removed from the listing that the log of changes keeps, with the
-    /// version (`last_change`) of their removal (see `TOMBSTONE_RETENTION`). A registration is
-    /// either listed (in `listing`), or has a tombstone, or neither, never both.
-    pub tombstones: StableBTreeMap<String, UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
+    /// The registrations removed from the listing that the log of changes keeps (see
+    /// `TOMBSTONE_RETENTION`). A registration is either listed (in `listing`), or has a
+    /// tombstone, or neither, never both.
+    pub tombstones: StableBTreeMap<String, Tombstone, VirtualMemory<DefaultMemoryImpl>>,
     /// The version from which on the log of changes is complete: it holds every change of the
     /// listing at a later version. Raised as tombstones are dropped, and set to `last_change`
     /// when the tombstones can't be trusted (see `start_listing_build`).
@@ -957,8 +996,9 @@ pub struct CanisterState {
     /// The entries of the log of changes, by version (kept on the heap only), which
     /// `list_changes_certified` pages through: the log's tree can't be read from a key on
     pub change_index: BTreeSet<(UtcTimestamp, String)>,
-    /// The tombstones by version (kept on the heap only), see `prune_tombstones`
-    pub tombstone_index: BTreeSet<(UtcTimestamp, String)>,
+    /// The tombstones by removal time, with their version (kept on the heap only), see
+    /// `prune_tombstones`
+    pub tombstone_index: BTreeSet<(UtcTimestamp, UtcTimestamp, String)>,
     /// Progress of building `certified`, `None` once it's complete
     pub listing_build: Option<ListingBuild>,
     /// Domains whose listing may have changed in the current call, see `flush_listing`, with
@@ -2307,22 +2347,37 @@ impl CanisterState {
         self.change_index.remove(&(version, domain.to_string()));
     }
 
-    /// Records the removal of `domain` from the listing at `version` in the log of changes
-    pub(crate) fn add_tombstone(&mut self, domain: &str, version: UtcTimestamp) {
-        self.tombstones.insert(domain.to_string(), version);
+    /// Records the removal of `domain` from the listing at `version`, at the time `removed_at`,
+    /// in the log of changes
+    pub(crate) fn add_tombstone(
+        &mut self,
+        domain: &str,
+        version: UtcTimestamp,
+        removed_at: UtcTimestamp,
+    ) {
+        let tombstone = Tombstone {
+            version,
+            removed_at,
+        };
+        self.tombstones.insert(domain.to_string(), tombstone);
         if self.log_covers_tombstone(domain) {
             self.log_change(version, domain, tombstone_hash(domain));
-            self.tombstone_index.insert((version, domain.to_string()));
+            self.tombstone_index
+                .insert((removed_at, version, domain.to_string()));
         }
     }
 
     /// Removes the tombstone of `domain`, if it has one
     fn remove_tombstone(&mut self, domain: &str) {
-        if let Some(version) = self.tombstones.remove(&domain.to_string())
+        if let Some(tombstone) = self.tombstones.remove(&domain.to_string())
             && self.log_covers_tombstone(domain)
         {
-            self.unlog_change(version, domain);
-            self.tombstone_index.remove(&(version, domain.to_string()));
+            self.unlog_change(tombstone.version, domain);
+            self.tombstone_index.remove(&(
+                tombstone.removed_at,
+                tombstone.version,
+                domain.to_string(),
+            ));
         }
     }
 
@@ -2390,20 +2445,18 @@ impl CanisterState {
                     // Clients may have listed it: it was in the stored listing, or (if a
                     // migration didn't reach it yet) in what `list_certificates_page` returned
                     if stored.is_some() || listing_changed {
-                        self.add_tombstone(&domain, version);
+                        self.add_tombstone(&domain, version, now);
                     }
                 }
             }
         }
     }
 
-    /// Whether the oldest tombstone is due to be dropped: it's `TOMBSTONE_RETENTION` old (by its
-    /// version, which is the time of the change, or a little later after many changes in the
-    /// same second), or there are more than `MAX_TOMBSTONES`
-    fn tombstone_due(&self, cutoff: UtcTimestamp) -> Option<(UtcTimestamp, String)> {
-        let (version, domain) = self.tombstone_index.first()?;
-        (*version <= cutoff || self.tombstones.len() > MAX_TOMBSTONES)
-            .then(|| (*version, domain.clone()))
+    /// The oldest tombstone (its removal time, version and domain), if it's due to be dropped:
+    /// it was removed `TOMBSTONE_RETENTION` ago, or there are more than `MAX_TOMBSTONES`
+    fn tombstone_due(&self, cutoff: UtcTimestamp) -> Option<(UtcTimestamp, UtcTimestamp, String)> {
+        let oldest = self.tombstone_index.first()?;
+        (oldest.0 <= cutoff || self.tombstones.len() > MAX_TOMBSTONES).then(|| oldest.clone())
     }
 
     /// Drops the tombstones that are due (see `tombstone_due`), at most `MAX_PRUNED_TOMBSTONES`
@@ -2416,17 +2469,21 @@ impl CanisterState {
         }
 
         let cutoff = now.saturating_sub(TOMBSTONE_RETENTION.as_secs());
+        let mut floor = 0;
         for _ in 0..MAX_PRUNED_TOMBSTONES {
-            let Some((version, domain)) = self.tombstone_due(cutoff) else {
-                return false;
+            let Some(oldest) = self.tombstone_due(cutoff) else {
+                break;
             };
+            let (_, version, domain) = &oldest;
 
-            self.tombstones.remove(&domain);
-            self.tombstone_index.remove(&(version, domain.clone()));
-            self.unlog_change(version, &domain);
-            self.raise_log_floor(version);
+            self.tombstones.remove(domain);
+            self.unlog_change(*version, domain);
+            floor = floor.max(*version);
+            self.tombstone_index.remove(&oldest);
         }
 
+        // Once per call, as versions may increase with every tombstone
+        self.raise_log_floor(floor);
         self.tombstone_due(cutoff).is_some()
     }
 
@@ -2603,9 +2660,13 @@ impl CanisterState {
                         }
                     }
                     (ListingBuildPhase::Tombstones, _) => {
-                        if let Some(version) = self.tombstones.get(&key) {
-                            self.log_change(version, &key, tombstone_hash(&key));
-                            self.tombstone_index.insert((version, key));
+                        if let Some(tombstone) = self.tombstones.get(&key) {
+                            self.log_change(tombstone.version, &key, tombstone_hash(&key));
+                            self.tombstone_index.insert((
+                                tombstone.removed_at,
+                                tombstone.version,
+                                key,
+                            ));
                         }
                     }
                 }
@@ -2831,7 +2892,11 @@ impl CanisterState {
         version: UtcTimestamp,
         domain: &String,
     ) -> Result<Option<ListedRegistration>, CertifiedListingError> {
-        if self.tombstones.get(domain) == Some(version) {
+        if self
+            .tombstones
+            .get(domain)
+            .is_some_and(|t| t.version == version)
+        {
             return Ok(None);
         }
 
@@ -11984,12 +12049,12 @@ mod tests {
         let mut log = stored_listing(state)
             .into_iter()
             .map(|(d, e)| (change_label(e.version, &d), e.leaf))
-            .chain(
-                state
-                    .tombstones
-                    .iter()
-                    .map(|e| (change_label(e.value(), e.key()), tombstone_hash(e.key()))),
-            )
+            .chain(state.tombstones.iter().map(|e| {
+                (
+                    change_label(e.value().version, e.key()),
+                    tombstone_hash(e.key()),
+                )
+            }))
             .collect::<Vec<_>>();
         log.sort();
         log
@@ -12020,17 +12085,17 @@ mod tests {
         let tombstones = state
             .tombstones
             .iter()
-            .map(|e| (e.value(), e.key().clone()))
+            .map(|e| (e.value().removed_at, e.value().version, e.key().clone()))
             .collect::<BTreeSet<_>>();
         assert_eq!(state.tombstone_index, tombstones, "index of the tombstones");
-        for (_, domain) in &tombstones {
+        for (_, _, domain) in &tombstones {
             assert!(state.listing.get(domain).is_none(), "{domain} is listed");
         }
 
         let floor = *state.log_floor.get();
         assert_eq!(state.certified.log_floor(), Some(floor));
         assert!(floor <= *state.last_change.get());
-        assert!(tombstones.iter().all(|(v, _)| *v >= floor));
+        assert!(tombstones.iter().all(|(_, v, _)| *v >= floor));
 
         // The whole log, page by page
         for limit in [1, 3, 100] {
@@ -12482,11 +12547,12 @@ mod tests {
         state.flush_listing(now);
     }
 
+    /// The domains of the tombstones, with their version
     fn tombstones(state: &CanisterState) -> Vec<(String, UtcTimestamp)> {
         state
             .tombstones
             .iter()
-            .map(|e| (e.key().clone(), e.value()))
+            .map(|e| (e.key().clone(), e.value().version))
             .collect()
     }
 
@@ -12776,6 +12842,42 @@ mod tests {
         state.start_listing_build(11);
         assert!(!state.prune_tombstones(now + 2 * TOMBSTONE_RETENTION.as_secs()));
         assert_eq!(state.tombstones.len(), 1);
+    }
+
+    /// Tombstones are kept `TOMBSTONE_RETENTION` from their removal, also when their versions ran
+    /// ahead of the time, by changes that came faster than one per second
+    #[test]
+    fn test_tombstones_are_dropped_by_their_removal_time() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let now = 1_000_000;
+        for i in 0..3 {
+            register(&mut state, &format!("d{i}.com"), 1, now);
+        }
+        for i in 0..3 {
+            unregister(&mut state, &format!("d{i}.com"), now);
+        }
+        // Six changes within the same second
+        assert_eq!(*state.last_change.get(), now + 5);
+
+        let retention = TOMBSTONE_RETENTION.as_secs();
+        assert!(!state.prune_tombstones(now + retention - 1));
+        assert_eq!(state.tombstones.len(), 3);
+        while state.prune_tombstones(now + retention) {}
+        assert!(state.tombstones.is_empty());
+        assert_eq!(*state.log_floor.get(), now + 5);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_tombstone_storable_round_trip() {
+        let tombstone = Tombstone {
+            version: 1_700_000_123,
+            removed_at: 1_700_000_100,
+        };
+        let bytes = tombstone.to_bytes();
+        assert_eq!(bytes.len(), TOMBSTONE_SIZE as usize);
+        assert_eq!(Tombstone::from_bytes(bytes), tombstone);
     }
 
     #[test]

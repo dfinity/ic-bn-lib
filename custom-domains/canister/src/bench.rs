@@ -332,12 +332,14 @@ fn bench_listing_size() -> (u64, u64) {
 }
 
 /// Adds `count` tombstones (of `bench-gone-{start_index..start_index+count}.test`) to the log of
-/// changes, of registrations removed from the listing at `version`
+/// changes, of registrations removed from the listing at `removed_at`, at increasing versions
+/// from `version` on, as removals in separate messages get
 #[update]
-fn bench_seed_tombstones(count: u64, start_index: u64, version: u64) {
+fn bench_seed_tombstones(count: u64, start_index: u64, version: u64, removed_at: u64) {
     with_state_mut(|state| {
         for i in 0..count {
-            state.add_tombstone(&format!("bench-gone-{}.test", start_index + i), version);
+            let domain = format!("bench-gone-{}.test", start_index + i);
+            state.add_tombstone(&domain, version + i, removed_at);
         }
     });
 }
