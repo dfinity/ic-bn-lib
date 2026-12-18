@@ -1,4 +1,8 @@
-//! Certification of the registrations that `list_certificates_page` lists.
+//! Certification of the listed registrations: those with a certificate and a canister, except
+//! any whose name is longer than [`MAX_DOMAIN_LEN`](crate::MAX_DOMAIN_LEN) or whose record is
+//! too large for a query reply on its own (over 2.875 MiB in a certified page). Only
+//! registrations stored before these limits were enforced can exceed them: they stay
+//! registered, unlisted.
 //!
 //! The canister keeps the listed registrations (domain => leaf hash of the record) in a Merkle
 //! tree and certifies its root together with `last_change` (`ic0.certified_data_set`).
@@ -132,7 +136,7 @@ pub fn change_hash(change: &RegistrationChange) -> Hash {
     }
 }
 
-/// [`leaf_hash`] of a registration as `list_certificates_page` returns it
+/// [`leaf_hash`] of a registration as `list_certificates_page_certified` returns it
 pub fn registration_hash(r: &RegisteredDomain) -> Hash {
     leaf_hash(&r.domain, &r.canister_id, &r.enc_cert, &r.enc_priv_key)
 }
@@ -271,7 +275,7 @@ impl CertifiedListing {
         self.state_tree(pruned(self.root()), last_change)
     }
 
-    /// Witness of a page of registrations, as `list_certificates_page` returns it: the page
+    /// Witness of a page of registrations, as `list_certificates_page_certified` returns it: the page
     /// starts at `start_key` (or at the first registration), `last_item` is the last
     /// registration in it (if any) and `next_key` the one after it (if any).
     ///

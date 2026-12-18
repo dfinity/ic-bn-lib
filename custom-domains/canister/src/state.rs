@@ -9,18 +9,18 @@ use std::{
 
 use candid::Principal;
 use ic_custom_domains_canister_api::{
-    CERT_EXPIRATION_ALERT_THRESHOLD, CERTIFICATE_VALIDITY_FRACTION, CertificatesPage,
-    CertifiedCertificatesPage, CertifiedChangesPage, CertifiedListingError, CertifiedListingState,
-    ChangeKey, DEFAULT_PAGE_LIMIT, DomainEntry as DomainEntryApi, DomainStatus, DomainsPage,
+    CERT_EXPIRATION_ALERT_THRESHOLD, CERTIFICATE_VALIDITY_FRACTION, CertifiedCertificatesPage,
+    CertifiedChangesPage, CertifiedListingError, CertifiedListingState, ChangeKey,
+    DEFAULT_PAGE_LIMIT, DomainEntry as DomainEntryApi, DomainStatus, DomainsPage,
     EXPIRED_DOMAIN_EXPIRATION_TIME, FetchTaskResult, GetCertifiedListingStateResult,
-    GetDomainEntryResult, GetDomainStatusResult, GetLastChangeTimeResult, HasNextTaskResult,
-    InputTask, ListCertificatesPageCertifiedResult, ListCertificatesPageInput,
-    ListCertificatesPageResult, ListChangesCertifiedResult, ListChangesInput, ListDomainsPageInput,
-    ListDomainsPageResult, ListedDomainEntry, ListedRegistration, MAX_CERTIFICATE_BYTES,
-    MAX_DOMAIN_LEN, MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
-    RegisteredDomain, RegistrationChange, RegistrationStatus, ScheduledTask, SubmitTaskError,
-    SubmitTaskResult, TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult,
-    TryAddTaskError, TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    GetDomainEntryResult, GetDomainStatusResult, HasNextTaskResult, InputTask,
+    ListCertificatesPageCertifiedResult, ListCertificatesPageInput, ListChangesCertifiedResult,
+    ListChangesInput, ListDomainsPageInput, ListDomainsPageResult, ListedDomainEntry,
+    ListedRegistration, MAX_CERTIFICATE_BYTES, MAX_DOMAIN_LEN, MAX_PAGE_LIMIT, MAX_TASK_FAILURES,
+    MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY, RegisteredDomain, RegistrationChange,
+    RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult, TASK_TIMEOUT,
+    TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
+    TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
     certification::{
         BUILDING_CERTIFIED_DATA, CertifiedListing, change_label, encode_tree, leaf_hash,
         tombstone_hash,
@@ -63,17 +63,6 @@ pub const MAX_EXPIRING_DOMAINS_LISTED: usize = 1_000;
 /// Maximum size in bytes of the `/expired_domains` body (names plus newline separators).
 /// The canister does not limit stored name lengths, so the count cap alone does not bound it.
 pub const MAX_EXPIRING_DOMAINS_BYTES: usize = 256 * 1024;
-
-/// Maximum number of domain entries read by one query call. A query execution is limited to
-/// 5B instructions, while reading an entry costs up to ~30k of them (measured for long names
-/// and failure reasons), so a query could not scan a registry of `MAX_STORED_DOMAINS` entries.
-/// This keeps the scans of queries below ~1.5B instructions.
-pub const MAX_QUERY_SCANNED_ENTRIES: u64 = 50_000;
-
-/// Instructions a query may use before it stops reading registry entries, well below its 5B
-/// limit. Entries stored before failure reasons were bounded can be far costlier to read than
-/// `MAX_QUERY_SCANNED_ENTRIES` assumes, until `cleanup_stale_domains` has shortened them all.
-const QUERY_SCAN_INSTRUCTION_BUDGET: u64 = 2_500_000_000;
 
 /// Time after which `has_next_task` reports a task again while the timers seem to have stopped,
 /// once an update call set them again (see `stalled_timers_rearmed_recently`)
@@ -165,8 +154,9 @@ const MAX_RATE_LIMIT_DEFERRAL: Duration = Duration::from_hours(48);
 const RATE_LIMITED_RETRY_WINDOW: Duration = Duration::from_hours(1);
 
 /// Minimum time after a change of a domain's canister mapping before another `Update` task is
-/// accepted for it. Each change advances `last_change`, which makes every consumer re-download
-/// the whole registry, so the rate at which a single domain can cause that is bounded.
+/// accepted for it. Each change advances `last_change`, which makes every consumer read the
+/// changes since its cached registrations (or download them all, when the log of changes doesn't
+/// hold them), so the rate at which a single domain can cause that is bounded.
 const MIN_CANISTER_UPDATE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// The party a task is attributed to, so that tasks are dispatched fairly between parties.
@@ -722,16 +712,14 @@ impl ListingBuild {
     }
 }
 
-/// Maximum size of the registrations in a page of `list_certificates_page_certified` or
-/// `list_certificates_page` (unless its only registration is larger), as
-/// `certified_record_size` counts them. That's well within the 2 MiB that the reply to an update
-/// call may take (`list_certificates_page` may be called as one), and the 3 MiB of a query's,
-/// as the rest of a page (the data certificate, the witness's two boundary labels, which are
-/// names of at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes) takes a few KB. Any
-/// registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a page. One accepted
-/// before may not: then it takes a page alone, which still fits in a reply, unless the
-/// registration is too large for one: then it isn't listed (see `MAX_LISTED_RECORD_BYTES`), or
-/// left out of the pages of update calls (see `MAX_UPDATE_PAGE_RECORD_BYTES`).
+/// Maximum size of the registrations in a page of `list_certificates_page_certified` or of
+/// `list_changes_certified` (unless its only registration is larger), as
+/// `certified_record_size` counts them. That's well within the 3 MiB of a query's reply, as the
+/// rest of a page (the data certificate, the witness's two boundary labels, which are names of
+/// at most `MAX_DOMAIN_LEN` bytes, and its pruned hashes) takes a few KB. Any registration
+/// accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a page. One accepted before may
+/// not: then it takes a page alone, which still fits in a reply, unless the registration is too
+/// large for one: then it isn't listed (see `MAX_LISTED_RECORD_BYTES`).
 const MAX_PAGE_BYTES: usize = 1_500_000;
 
 /// Largest registration (see `certified_record_size`) that's listed: one that takes a page alone
@@ -744,21 +732,6 @@ const MAX_PAGE_BYTES: usize = 1_500_000;
 /// `fetch_next_task`).
 const MAX_LISTED_RECORD_BYTES: usize = 3 * 1024 * 1024 - 128 * 1024;
 
-/// Largest registration (its certificate, key and name) in a page of `list_certificates_page`
-/// called as an update: alone in a page, it must still fit in the reply (at most 2 MiB, against
-/// 3 MiB for a query), with `PLAIN_PAGE_OVERHEAD`. A larger one is listed, but left out of
-/// such pages: only queries return it. It can't have come with an ingress message either: one
-/// of at most 2 MiB also holds the task result's other fields and Candid framing (over 200
-/// bytes) and the message's envelope (its signature, public key, sender and CBOR framing: over
-/// 200 bytes too), more than `PLAIN_PAGE_OVERHEAD`.
-const MAX_UPDATE_PAGE_RECORD_BYTES: usize = 2 * 1024 * 1024 - PLAIN_PAGE_OVERHEAD;
-
-/// Bytes that a page of `list_certificates_page` with a single registration takes besides the
-/// registration's certificate, key and name, at most: the Candid framing, its canister ID and
-/// the page's next key (a name of at most `MAX_DOMAIN_LEN` bytes). See
-/// `test_update_pages_fit_in_an_update_reply`.
-const PLAIN_PAGE_OVERHEAD: usize = 400;
-
 /// Bytes that a registration takes in a certified page besides its name, certificate and key:
 /// its canister ID (up to 29 bytes), its leaf in the witness (a 32-byte hash) and the Candid
 /// and CBOR framing of both
@@ -770,11 +743,10 @@ const fn certified_record_size(domain_len: usize, enc_cert_len: usize, key_len: 
     enc_cert_len + key_len + 2 * domain_len + CERTIFIED_RECORD_OVERHEAD
 }
 
-// Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a page (of
-// either listing), and in the pages of update calls too
+// Any registration accepted since `MAX_CERTIFICATE_BYTES` is enforced fits in a page
 const _: () = assert!(
-    certified_record_size(MAX_DOMAIN_LEN, MAX_CERTIFICATE_BYTES, 0) <= MAX_PAGE_BYTES
-        && MAX_CERTIFICATE_BYTES + MAX_DOMAIN_LEN <= MAX_UPDATE_PAGE_RECORD_BYTES
+    certified_record_size(MAX_DOMAIN_LEN, MAX_CERTIFICATE_BYTES, 0) + CHANGE_VERSION_OVERHEAD
+        <= MAX_PAGE_BYTES
 );
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, IntoStaticStr)]
@@ -949,7 +921,7 @@ pub struct CanisterState {
     pub domains: Registry,
     pub last_change: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
     pub certificates: StableBTreeMap<String, CertificateEntry, VirtualMemory<DefaultMemoryImpl>>,
-    /// The listed registrations (those that `list_certificates_page` returns) and their leaf
+    /// The listed registrations (those that `list_certificates_page_certified` returns) and their leaf
     /// hashes, from which the certified tree is rebuilt after an upgrade
     pub listing: StableBTreeMap<String, ListingEntry, VirtualMemory<DefaultMemoryImpl>>,
     /// Version of the format of `listing`, see `LISTING_VERSION`
@@ -1887,7 +1859,7 @@ impl CanisterState {
                     (task.kind, task.canister_id)
                 {
                     entry.bypass_validation = true;
-                    // Retargeting a registered domain changes what `list_certificates_page`
+                    // Retargeting a registered domain changes what `list_certificates_page_certified`
                     // returns right away (`flush_listing` records the change)
                     if entry.not_after.is_some() && entry.canister_id != Some(canister_id) {
                         entry.canister_changed_at = Some(now);
@@ -2095,9 +2067,9 @@ impl CanisterState {
                 entry.deferred_until = None;
                 entry.task_created_at = None;
 
-                // `last_change` is only advanced when what `list_certificates_page` returns
-                // changes (see `flush_listing`), as each advance makes every consumer
-                // re-download the whole registry
+                // `last_change` is only advanced when what `list_certificates_page_certified` returns
+                // changes (see `flush_listing`), as each advance makes every consumer read the
+                // registry again (its changes, or all of it)
                 match output {
                     TaskOutput::Issue(output) => {
                         // A renewal revalidates the mapping, and may change it too
@@ -2311,7 +2283,7 @@ impl CanisterState {
         }
     }
 
-    /// Leaf hash of the registration of `domain`, if `list_certificates_page` lists it
+    /// Leaf hash of the registration of `domain`, if it's listed
     fn listed_leaf(&self, domain: &String) -> Option<[u8; 32]> {
         leaf_of(
             domain,
@@ -2397,7 +2369,7 @@ impl CanisterState {
                 let leaf = self.listed_leaf(&domain);
                 let stored = self.listing.get(&domain).map(|e| e.leaf);
                 // As it was listed before: as stored, unless a migration didn't reach it yet
-                // (then it isn't stored, but `list_certificates_page` may have listed it)
+                // (then it isn't stored, but the registry tells how it was listed)
                 let before = before.unwrap_or(stored);
                 (leaf != stored || leaf != before).then_some((domain, leaf, leaf != before))
             })
@@ -2443,7 +2415,7 @@ impl CanisterState {
                     self.listing.remove(&domain);
 
                     // Clients may have listed it: it was in the stored listing, or (if a
-                    // migration didn't reach it yet) in what `list_certificates_page` returned
+                    // migration didn't reach it yet) in the listing that the registry defines
                     if stored.is_some() || listing_changed {
                         self.add_tombstone(&domain, version, now);
                     }
@@ -2726,11 +2698,12 @@ impl CanisterState {
         })
     }
 
-    /// Like `list_certificates_page`, with the witness that certifies the page. It reads the
-    /// listed registrations only, so a page is never cut short by registrations without a
-    /// certificate. It's cut short by the size of the registrations: it holds no more than
-    /// `MAX_PAGE_BYTES` of them (see `certified_record_size`), but always at least
-    /// one registration, so that listing always progresses.
+    /// A page of the listed registrations from `input.start_key`, with the witness that
+    /// certifies it: at most `input.limit` of them (see `DEFAULT_PAGE_LIMIT` and
+    /// `MAX_PAGE_LIMIT`). It reads the listed registrations only, so a page is never cut short by
+    /// registrations without a certificate. It's cut short by the size of the registrations: it
+    /// holds no more than `MAX_PAGE_BYTES` of them (see `certified_record_size`), but always at
+    /// least one registration, so that listing always progresses.
     pub fn list_certificates_page_certified(
         &self,
         input: ListCertificatesPageInput,
@@ -2925,132 +2898,6 @@ impl CanisterState {
         }))
     }
 
-    pub fn get_last_change_time(&self) -> GetLastChangeTimeResult {
-        Ok(*self.last_change.get())
-    }
-
-    /// A page of the registrations with an issued certificate, from `input.start_key`: at most
-    /// `input.limit` of them (see `DEFAULT_PAGE_LIMIT` and `MAX_PAGE_LIMIT`), and at most
-    /// `MAX_PAGE_BYTES` of them (see `certified_record_size`), but at least one, so that
-    /// the page fits in a query reply. Like `list_certificates_page_certified`, it leaves out
-    /// registrations that `leaf_of` doesn't list.
-    pub fn list_certificates_page(
-        &self,
-        input: ListCertificatesPageInput,
-    ) -> ListCertificatesPageResult {
-        self.list_certificates_page_within(input, false)
-    }
-
-    /// Like `list_certificates_page`, for an update call: the page fits in its reply, as it
-    /// also leaves out registrations too large for it (see `MAX_UPDATE_PAGE_RECORD_BYTES`)
-    pub fn list_certificates_page_for_update(
-        &self,
-        input: ListCertificatesPageInput,
-    ) -> ListCertificatesPageResult {
-        self.list_certificates_page_within(input, true)
-    }
-
-    fn list_certificates_page_within(
-        &self,
-        input: ListCertificatesPageInput,
-        update: bool,
-    ) -> ListCertificatesPageResult {
-        let limit = input
-            .limit
-            .filter(|&lim| lim > 0)
-            .unwrap_or(DEFAULT_PAGE_LIMIT)
-            .min(MAX_PAGE_LIMIT) as usize;
-
-        let mut registered_domains = Vec::with_capacity(limit);
-        let mut next_key = None;
-
-        let domains_iter = match &input.start_key {
-            Some(start_key) => self
-                .domains
-                .range((RangeBound::Included(start_key), RangeBound::Unbounded)),
-            None => self.domains.range(..),
-        };
-
-        let mut count = 0;
-        let mut size = 0;
-
-        for (scanned, entry) in (0..).zip(domains_iter) {
-            let domain = entry.key();
-
-            // Bound the entries read per call (see `query_scan_exhausted`), however many of
-            // them have no certificate: the page then ends early, with fewer than `limit`
-            // (possibly no) items, and the next one resumes from this entry. At least one
-            // entry is read, so that listing always progresses.
-            //
-            // The next key is a name of at most `MAX_DOMAIN_LEN` bytes, as the page's reply
-            // must fit (see `PLAIN_PAGE_OVERHEAD`): a longer one, registered before that was
-            // enforced (with an ingress message of up to 2 MiB), is read past rather than
-            // returned, as it's never listed (see `leaf_of`). Only the authorized principal
-            // could have registered it, and as it can't get a certificate, `cleanup_stale_domains`
-            // removes it once `UNREGISTERED_DOMAIN_EXPIRATION_TIME` passed.
-            if scanned > 0 && query_scan_exhausted(scanned) && domain.len() <= MAX_DOMAIN_LEN {
-                next_key = Some(domain.clone());
-                break;
-            }
-
-            let domain_entry = entry.value();
-
-            // Only include domains with an issued certificate and existing canister_id.
-            // `not_after` is only ever set alongside the certificate, so it's a reliable,
-            // cheap proxy for "certificate issued" that avoids a `certificates` map lookup
-            // for every entry scanned (as opposed to only the ones actually returned below).
-            // Names over `MAX_DOMAIN_LEN` aren't listed (see `leaf_of`).
-            if domain_entry.not_after.is_some()
-                && domain.len() <= MAX_DOMAIN_LEN
-                && let Some(canister_id) = &domain_entry.canister_id
-            {
-                if count >= limit {
-                    next_key = Some(domain.clone());
-                    break;
-                }
-
-                let Some(cert_entry) = self.certificates.get(domain) else {
-                    continue;
-                };
-                if !fits_in_a_reply(domain, &cert_entry) {
-                    continue;
-                }
-                if update && !fits_in_an_update_reply(domain, &cert_entry) {
-                    #[cfg(target_family = "wasm")]
-                    ic_cdk::println!(
-                        "leaving {domain} out of a page of an update call: its certificate and \
-                         key are too large for the reply"
-                    );
-                    continue;
-                }
-
-                // A registration that would take the page over the size limit starts the next one
-                let record_size = certified_record_size(
-                    domain.len(),
-                    cert_entry.enc_cert.len(),
-                    cert_entry.enc_priv_key.len(),
-                );
-                if count > 0 && size + record_size > MAX_PAGE_BYTES {
-                    next_key = Some(domain.clone());
-                    break;
-                }
-                size += record_size;
-
-                registered_domains.push(RegisteredDomain {
-                    domain: domain.clone(),
-                    canister_id: *canister_id,
-                    enc_cert: cert_entry.enc_cert,
-                    enc_priv_key: cert_entry.enc_priv_key,
-                });
-
-                count += 1;
-            }
-        }
-
-        let page = CertificatesPage::new(registered_domains, next_key);
-        Ok(page)
-    }
-
     pub fn list_domains_page(&self, input: ListDomainsPageInput) -> ListDomainsPageResult {
         let limit = input
             .limit
@@ -3098,15 +2945,10 @@ impl CanisterState {
     }
 }
 
-/// Whether a query that read `scanned` registry entries must stop reading more, to stay well
-/// within the instruction limit of a query execution
-fn query_scan_exhausted(scanned: u64) -> bool {
-    scanned >= MAX_QUERY_SCANNED_ENTRIES || instructions_used() >= QUERY_SCAN_INSTRUCTION_BUDGET
-}
-
-/// Leaf hash of the registration of `domain` with `entry` and `certificate`, if
-/// `list_certificates_page` lists it: if it has a certificate (`not_after` is only ever set along
-/// with it) and a canister
+/// Leaf hash of the registration of `domain` with `entry` and `certificate`, if it's listed:
+/// if it has a certificate (`not_after` is only ever set along with it) and a canister, a name
+/// of at most `MAX_DOMAIN_LEN` bytes, and a record that fits in a query reply on its own (see
+/// `MAX_LISTED_RECORD_BYTES`)
 fn leaf_of(
     domain: &str,
     entry: Option<&DomainEntry>,
@@ -3146,13 +2988,6 @@ fn fits_in_a_reply(domain: &str, certificate: &CertificateEntry) -> bool {
         certificate.enc_cert.len(),
         certificate.enc_priv_key.len(),
     ) <= MAX_LISTED_RECORD_BYTES
-}
-
-/// Whether the registration of `domain` with `certificate` fits in the reply to an update call,
-/// alone in a page of `list_certificates_page` (see `MAX_UPDATE_PAGE_RECORD_BYTES`)
-fn fits_in_an_update_reply(domain: &str, certificate: &CertificateEntry) -> bool {
-    certificate.enc_cert.len() + certificate.enc_priv_key.len() + domain.len()
-        <= MAX_UPDATE_PAGE_RECORD_BYTES
 }
 
 /// Up to `n` keys of `map` from `from` (inclusive) on
@@ -4602,160 +4437,6 @@ mod tests {
         assert!(result.join("\n").len() <= MAX_EXPIRING_DOMAINS_BYTES);
     }
 
-    #[test]
-    fn test_list_certificates_page_basic_functionality() {
-        let state = create_test_populated_state();
-
-        let input = ListCertificatesPageInput {
-            start_key: None,
-            limit: None,
-        };
-        let result = state.list_certificates_page(input).unwrap();
-
-        // Should return only domains with certificates
-        assert_eq!(result.items.len(), 4);
-
-        // Verify the domains are sorted alphabetically
-        let domains: Vec<&str> = result.items.iter().map(|d| d.domain.as_str()).collect();
-        assert_eq!(
-            domains,
-            vec!["dfinity.org", "example.com", "test.org", "website.io"]
-        );
-
-        let first_domain = &result.items[1];
-        assert_eq!(first_domain.domain, "example.com");
-        assert_eq!(first_domain.enc_cert, b"cert1_data");
-        assert_eq!(first_domain.enc_priv_key, b"key1_data");
-        assert_eq!(
-            first_domain.canister_id,
-            Principal::from_text("rdmx6-jaaaa-aaaaa-aaadq-cai").unwrap()
-        );
-    }
-
-    #[test]
-    fn test_list_certificates_page_with_limit() {
-        let state = create_test_populated_state();
-
-        let input = ListCertificatesPageInput {
-            start_key: None,
-            limit: Some(2),
-        };
-        let result = state.list_certificates_page(input).unwrap();
-
-        // Should return only 2 domains due to limit
-        assert_eq!(result.items.len(), 2);
-        assert_eq!(result.items[0].domain, "dfinity.org");
-        assert_eq!(result.items[1].domain, "example.com");
-
-        // Should have next_key for pagination
-        assert_eq!(result.next_key, Some("test.org".to_string()));
-    }
-
-    #[test]
-    fn test_list_certificates_page_pagination_with_start_key() {
-        let state = create_test_populated_state();
-
-        let input = ListCertificatesPageInput {
-            start_key: Some("test.org".to_string()),
-            limit: None,
-        };
-        let result = state.list_certificates_page(input).unwrap();
-
-        assert_eq!(result.items.len(), 2);
-        assert_eq!(result.items[0].domain, "test.org");
-        assert_eq!(result.items[1].domain, "website.io");
-
-        // No next key since we've reached the end
-        assert_eq!(result.next_key, None);
-    }
-
-    #[test]
-    fn test_list_certificates_page_pagination_continuation() {
-        let state = create_test_populated_state();
-
-        // First page with limit 1
-        let input1 = ListCertificatesPageInput {
-            start_key: None,
-            limit: Some(1),
-        };
-        let result1 = state.list_certificates_page(input1).unwrap();
-
-        assert_eq!(result1.items.len(), 1);
-        assert_eq!(result1.items[0].domain, "dfinity.org");
-        assert_eq!(result1.next_key, Some("example.com".to_string()));
-
-        // Second page using next_key and limit 2
-        let input2 = ListCertificatesPageInput {
-            start_key: result1.next_key,
-            limit: Some(2),
-        };
-        let result2 = state.list_certificates_page(input2).unwrap();
-
-        assert_eq!(result2.items.len(), 2);
-        assert_eq!(result2.items[0].domain, "example.com");
-        assert_eq!(result2.items[1].domain, "test.org");
-        assert_eq!(result2.next_key, Some("website.io".to_string()));
-
-        // Third page using next_key and limit 3
-        let input3 = ListCertificatesPageInput {
-            start_key: result2.next_key,
-            limit: Some(3),
-        };
-        let result3 = state.list_certificates_page(input3).unwrap();
-
-        assert_eq!(result3.items.len(), 1);
-        assert_eq!(result3.items[0].domain, "website.io");
-        assert_eq!(result3.next_key, None);
-    }
-
-    #[test]
-    fn test_list_certificates_page_nonexistent_start_key() {
-        let state = create_test_populated_state();
-
-        // Use a start_key that doesn't exist but is lexicographically between domains
-        let input = ListCertificatesPageInput {
-            start_key: Some("middle.com".to_string()), // Between "example.com" and "test.org"
-            limit: None,
-        };
-        let result = state.list_certificates_page(input).unwrap();
-
-        // Should return domains that come after "middle.com" lexicographically
-        assert_eq!(result.items.len(), 2);
-        assert_eq!(result.items[0].domain, "test.org");
-        assert_eq!(result.items[1].domain, "website.io");
-    }
-
-    #[test]
-    fn test_list_certificates_page_empty_state() {
-        let state = CanisterState::new(&MemoryManager::init(DefaultMemoryImpl::default()));
-
-        let input = ListCertificatesPageInput {
-            start_key: None,
-            limit: None,
-        };
-        let result = state.list_certificates_page(input).unwrap();
-
-        assert_eq!(result.items.len(), 0);
-        assert_eq!(result.next_key, None);
-    }
-
-    #[test]
-    fn test_list_certificates_page_start_key_at_end() {
-        let state = create_test_populated_state();
-
-        // Use the last domain as start_key
-        let input = ListCertificatesPageInput {
-            start_key: Some("website.io".to_string()),
-            limit: None,
-        };
-        let result = state.list_certificates_page(input).unwrap();
-
-        // Should return this domain only
-        assert_eq!(result.items.len(), 1);
-        assert_eq!(result.next_key, None);
-        assert_eq!(result.items[0].domain, "website.io");
-    }
-
     /// Inserts `count` entries without a certificate and without a dispatchable task
     fn insert_unissued(state: &mut CanisterState, prefix: &str, count: u64, now: u64) {
         for i in 0..count {
@@ -4765,46 +4446,20 @@ mod tests {
         }
     }
 
+    /// A large registry, of the size that queries used to stop scanning at
+    const MANY_ENTRIES: u64 = 50_000;
+
     #[test]
-    fn test_queries_scan_a_bounded_number_of_entries() {
+    fn test_has_next_task_reads_no_entries() {
         let mut state = create_test_empty_state();
         let now = 10_000;
 
         // Runs of entries without a certificate before, between and after certified ones
-        insert_unissued(&mut state, "a", MAX_QUERY_SCANNED_ENTRIES + 1, now);
+        insert_unissued(&mut state, "a", MANY_ENTRIES + 1, now);
         insert_registered(&mut state, "b.com", now + 100_000);
-        insert_unissued(&mut state, "c", MAX_QUERY_SCANNED_ENTRIES + 1, now);
+        insert_unissued(&mut state, "c", MANY_ENTRIES + 1, now);
         insert_registered(&mut state, "d.com", now + 100_000);
-        insert_unissued(&mut state, "e", MAX_QUERY_SCANNED_ENTRIES + 1, now);
-
-        // Every certified domain is listed exactly once, and no page reads more entries
-        let mut listed = Vec::new();
-        let mut start_key = None;
-        let mut pages = 0;
-        loop {
-            let page = state
-                .list_certificates_page(ListCertificatesPageInput {
-                    start_key: start_key.clone(),
-                    limit: None,
-                })
-                .unwrap();
-            pages += 1;
-
-            let start = start_key.clone().unwrap_or_default();
-            let scanned = match &page.next_key {
-                Some(next_key) => state.domains.keys_range(start..next_key.clone()).count(),
-                None => state.domains.keys_range(start..).count(),
-            };
-            assert!(scanned as u64 <= MAX_QUERY_SCANNED_ENTRIES);
-
-            listed.extend(page.items.into_iter().map(|item| item.domain));
-            start_key = page.next_key;
-            if start_key.is_none() {
-                break;
-            }
-        }
-        assert_eq!(listed, vec!["b.com", "d.com"]);
-        assert_eq!(pages, 4);
+        insert_unissued(&mut state, "e", MANY_ENTRIES + 1, now);
 
         // Too many entries for a query to check them all, but whether a task waits is known
         // without reading them (see `TaskIndex`)
@@ -4819,7 +4474,7 @@ mod tests {
         assert_eq!(state.has_next_task(now), Ok(false));
         assert_eq!(state.has_next_task(now + TASK_TIMEOUT.as_secs()), Ok(true));
         state.domains.remove(&"new.com".to_string());
-        let excess = state.domains.len() - MAX_QUERY_SCANNED_ENTRIES;
+        let excess = state.domains.len() - MANY_ENTRIES;
         let keys: Vec<String> = state.domains.keys().take(excess as usize).collect();
         for key in keys {
             state.domains.remove(&key);
@@ -4915,11 +4570,11 @@ mod tests {
         refresh_expiring_domains(now);
         assert_eq!(body(), "expiring.com");
 
-        // Changes to the registry are served after the next refresh only, also when the
-        // registry is too large for a query to scan
+        // Changes to the registry are served after the next refresh only, also in a large
+        // registry (see `MANY_ENTRIES`)
         with_state_mut(|state| {
             insert_registered(state, "expiring.org", 10_000);
-            insert_unissued(state, "a", MAX_QUERY_SCANNED_ENTRIES, now);
+            insert_unissued(state, "a", MANY_ENTRIES, now);
         });
         assert_eq!(body(), "expiring.com");
 
@@ -11932,14 +11587,13 @@ mod tests {
         }
     }
 
-    /// The listing as the registry defines it
+    /// The listing as the registry defines it (see `listed_records`), with the leaf hashes
     fn expected_listing(state: &CanisterState) -> Vec<(String, [u8; 32])> {
-        state
-            .domains
-            .iter()
-            .filter_map(|e| {
-                let domain = e.key().clone();
-                state.listed_leaf(&domain).map(|leaf| (domain, leaf))
+        listed_records(state)
+            .into_iter()
+            .map(|(domain, canister_id, enc_cert, enc_priv_key)| {
+                let leaf = leaf_hash(&domain, &canister_id, &enc_cert, &enc_priv_key);
+                (domain, leaf)
             })
             .collect()
     }
@@ -12002,28 +11656,38 @@ mod tests {
         }
     }
 
-    fn uncertified_listing(state: &CanisterState) -> Vec<Record> {
-        let mut start = None;
-        let mut out = vec![];
+    /// The listed registrations, as the registry defines them, worked out here without the
+    /// canister's `leaf_of`: those with a canister and a certificate (`not_after` is set along
+    /// with it), a name of at most `MAX_DOMAIN_LEN` bytes, and a record that fits in a reply
+    /// (its certificate, key and name twice, and `CERTIFIED_RECORD_OVERHEAD`, at most
+    /// `MAX_LISTED_RECORD_BYTES`)
+    fn listed_records(state: &CanisterState) -> Vec<Record> {
+        state
+            .domains
+            .iter()
+            .filter_map(|e| {
+                let domain = e.key().clone();
+                let entry = e.value();
+                let canister_id = entry.canister_id?;
+                entry.not_after?;
+                let certificate = state.certificates.get(&domain)?;
 
-        loop {
-            let page = state
-                .list_certificates_page(ListCertificatesPageInput {
-                    start_key: start.clone(),
-                    limit: Some(3),
-                })
-                .unwrap();
-
-            out.extend(records(page.items));
-            match page.next_key {
-                Some(next) => start = Some(next),
-                None => return out,
-            }
-        }
+                let size = certificate.enc_cert.len()
+                    + certificate.enc_priv_key.len()
+                    + 2 * domain.len()
+                    + CERTIFIED_RECORD_OVERHEAD;
+                (domain.len() <= MAX_DOMAIN_LEN && size <= MAX_LISTED_RECORD_BYTES).then_some((
+                    domain,
+                    canister_id,
+                    certificate.enc_cert,
+                    certificate.enc_priv_key,
+                ))
+            })
+            .collect()
     }
 
     /// Checks that the stored listing, the certified tree and the certified pages all match
-    /// what the registry defines (and `list_certificates_page` returns)
+    /// what the registry defines
     fn check_listing(state: &CanisterState) {
         let expected = expected_listing(state);
         assert_eq!(leaves(&stored_listing(state)), expected, "stored listing");
@@ -12036,9 +11700,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(certified, expected, "certified tree");
 
-        let plain = uncertified_listing(state);
+        let listed = listed_records(state);
         for limit in [1, 2, 100] {
-            assert_eq!(verified_listing(state, limit), plain, "limit {limit}");
+            assert_eq!(verified_listing(state, limit), listed, "limit {limit}");
         }
 
         check_log(state);
@@ -12208,7 +11872,7 @@ mod tests {
 
                 // A client that read the registrations of an earlier version catches up with
                 // the changes since, as long as the log still holds them all
-                let current = uncertified_listing(&state);
+                let current = listed_records(&state);
                 if changed {
                     snapshots.push((after_change, current.clone()));
                 }
@@ -12261,7 +11925,7 @@ mod tests {
         assert!(state.listing.get(&"b.com".to_string()).is_none());
         let before = *state.last_change.get();
 
-        // `list_certificates_page` listed "b.com": removing it is a change for its clients
+        // The registry listed "b.com": removing it is a change for clients
         state
             .submit_task_result(
                 TaskResult {
@@ -12643,7 +12307,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a.com", "c.com", "a.com", "b.com"]
         );
-        assert_eq!(applied(&[], changes), uncertified_listing(&state));
+        assert_eq!(applied(&[], changes), listed_records(&state));
         check_listing(&state);
     }
 
@@ -12663,7 +12327,7 @@ mod tests {
 
             for _ in 0..20 {
                 let since = *state.last_change.get();
-                let base = uncertified_listing(&state);
+                let base = listed_records(&state);
                 for _ in 0..rng.below(20) {
                     random_step(&mut state, &mut rng, &mut now);
                 }
@@ -12677,7 +12341,7 @@ mod tests {
                 if let Some(changes) = changes {
                     assert_eq!(
                         applied(&base, changes),
-                        uncertified_listing(&state),
+                        listed_records(&state),
                         "seed {seed}"
                     );
                     replayed += 1;
@@ -13408,203 +13072,6 @@ mod tests {
             ]
         );
         check_listing(&state);
-
-        // Including in the pages of update calls: any registration that came in an ingress
-        // message fits in their reply (see `MAX_UPDATE_PAGE_RECORD_BYTES`)
-        assert_eq!(
-            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, true)),
-            ["a.com", "b.com", "c.com", "d.com"]
-        );
-    }
-
-    /// The pages of `list_certificates_page` from the start, with `limit`, as a query or an
-    /// update call returns them, and the length of each encoded reply
-    fn plain_page_replies(
-        state: &CanisterState,
-        limit: u32,
-        update: bool,
-    ) -> Vec<(CertificatesPage, usize)> {
-        let mut start_key = None;
-        let mut pages = vec![];
-        loop {
-            let input = ListCertificatesPageInput {
-                start_key: start_key.clone(),
-                limit: Some(limit),
-            };
-            let reply = if update {
-                state.list_certificates_page_for_update(input)
-            } else {
-                state.list_certificates_page(input)
-            };
-            let len = candid::encode_one(&reply).unwrap().len();
-            let page = reply.unwrap();
-            start_key = page.next_key.clone();
-            pages.push((page, len));
-            if start_key.is_none() {
-                return pages;
-            }
-        }
-    }
-
-    /// Stores registrations with a certificate and key of `bytes` each, for the largest
-    /// canister ID
-    fn insert_sized_certificates(state: &mut CanisterState, registrations: &[(&str, usize)]) {
-        let now = 1_000;
-        for (domain, bytes) in registrations {
-            let mut entry = DomainEntry::new(None, now);
-            entry.canister_id = Some(Principal::from_slice(&[0xff; 29]));
-            entry.not_after = Some(now + 1_000);
-            state.put_domain(domain.to_string(), entry);
-            state.put_certificate(
-                domain.to_string(),
-                CertificateEntry {
-                    enc_cert: vec![1; bytes - bytes / 4],
-                    enc_priv_key: vec![2; bytes / 4],
-                },
-            );
-        }
-        state.flush_listing(now);
-    }
-
-    /// The domains of all the pages
-    fn domains_of(pages: &[(CertificatesPage, usize)]) -> Vec<&str> {
-        pages
-            .iter()
-            .flat_map(|(page, _)| page.items.iter().map(|item| item.domain.as_str()))
-            .collect()
-    }
-
-    #[test]
-    fn test_update_pages_fit_in_an_update_reply() {
-        const MAX_UPDATE_REPLY_BYTES: usize = 2 * 1024 * 1024;
-
-        // The largest registration in the pages of update calls, with the shortest and longest
-        // names, alone in a page with the longest next key
-        let longest = |c: char| format!("{}.com", c.to_string().repeat(MAX_DOMAIN_LEN - 4));
-        for (domain, next) in [
-            ("a.com".to_string(), longest('b')),
-            (longest('a'), longest('b')),
-        ] {
-            let mut state = create_test_empty_state();
-            assert!(state.build_listing_step(u64::MAX, usize::MAX));
-            insert_sized_certificates(
-                &mut state,
-                &[
-                    (&domain, MAX_UPDATE_PAGE_RECORD_BYTES - domain.len()),
-                    (&next, 1),
-                ],
-            );
-
-            let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, true);
-            assert_eq!(pages.len(), 2);
-            let (page, len) = &pages[0];
-            assert_eq!(page.items.len(), 1);
-            assert_eq!(page.next_key.as_ref(), Some(&next));
-            assert!(len <= &MAX_UPDATE_REPLY_BYTES, "{}: {len}", domain.len());
-            check_listing(&state);
-        }
-
-        // A larger one is listed, and returned by queries, but left out of those pages
-        let mut state = create_test_empty_state();
-        assert!(state.build_listing_step(u64::MAX, usize::MAX));
-        insert_sized_certificates(
-            &mut state,
-            &[("a.com", MAX_UPDATE_PAGE_RECORD_BYTES - 4), ("b.com", 1)],
-        );
-        assert_eq!(
-            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, false)),
-            ["a.com", "b.com"]
-        );
-        assert_eq!(
-            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, true)),
-            ["b.com"]
-        );
-        check_listing(&state);
-    }
-
-    #[test]
-    fn test_plain_pages_of_accepted_registrations_fit_in_an_update_reply() {
-        const MAX_UPDATE_REPLY_BYTES: usize = 2 * 1024 * 1024;
-
-        // Registrations accepted since `MAX_CERTIFICATE_BYTES` is enforced: their pages are
-        // bounded by size too, not only by count
-        let mut state = create_test_empty_state();
-        assert!(state.build_listing_step(u64::MAX, usize::MAX));
-        let names = (0..6).map(|i| format!("d{i}.com")).collect::<Vec<_>>();
-        let registrations = names
-            .iter()
-            .map(|name| (name.as_str(), MAX_CERTIFICATE_BYTES))
-            .collect::<Vec<_>>();
-        insert_sized_certificates(&mut state, &registrations);
-
-        let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, true);
-        assert_eq!(
-            pages
-                .iter()
-                .map(|(page, _)| page.items.len())
-                .collect::<Vec<_>>(),
-            [1; 6]
-        );
-        assert_eq!(
-            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, false)),
-            domains_of(&pages)
-        );
-        for (_, len) in &pages {
-            assert!(*len <= MAX_UPDATE_REPLY_BYTES, "{len}");
-        }
-
-        // Smaller ones share pages, up to `MAX_PAGE_BYTES`
-        let mut state = create_test_empty_state();
-        assert!(state.build_listing_step(u64::MAX, usize::MAX));
-        let registrations = names
-            .iter()
-            .map(|name| (name.as_str(), 400_000))
-            .collect::<Vec<_>>();
-        insert_sized_certificates(&mut state, &registrations);
-
-        let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, true);
-        assert_eq!(
-            pages
-                .iter()
-                .map(|(page, _)| page.items.len())
-                .collect::<Vec<_>>(),
-            [3, 3]
-        );
-        for (_, len) in &pages {
-            assert!(*len <= MAX_UPDATE_REPLY_BYTES, "{len}");
-        }
-        check_listing(&state);
-    }
-
-    #[test]
-    fn test_plain_pages_never_end_at_a_name_over_the_limit() {
-        const MAX_UPDATE_REPLY_BYTES: usize = 2 * 1024 * 1024;
-
-        // The largest registration in the pages of update calls, then enough entries without a
-        // certificate for the page to end at a name over `MAX_DOMAIN_LEN` (registered before
-        // it was enforced), then another registration
-        let mut state = create_test_empty_state();
-        assert!(state.build_listing_step(u64::MAX, usize::MAX));
-        let now = 1_000;
-        insert_sized_certificates(&mut state, &[("a.com", MAX_UPDATE_PAGE_RECORD_BYTES - 5)]);
-        insert_unissued(&mut state, "b", MAX_QUERY_SCANNED_ENTRIES - 1, now);
-        let too_long = format!("c{}.com", "c".repeat(8 * 1024));
-        state
-            .domains
-            .insert(too_long.clone(), DomainEntry::new(None, now));
-        insert_sized_certificates(&mut state, &[("d.com", 1)]);
-
-        // The page reads past it: its next key is the next name, and its reply fits
-        for update in [false, true] {
-            let pages = plain_page_replies(&state, MAX_PAGE_LIMIT, update);
-            assert_eq!(pages.len(), 2);
-            let (page, len) = &pages[0];
-            assert_eq!(domains_of(&pages[..1]), ["a.com"]);
-            assert_eq!(page.next_key.as_deref(), Some("d.com"));
-            assert!(*len <= MAX_UPDATE_REPLY_BYTES, "{len}");
-            assert_eq!(domains_of(&pages[1..]), ["d.com"]);
-        }
-        assert!(state.domains.contains_key(&too_long));
     }
 
     #[test]
@@ -13633,17 +13100,6 @@ mod tests {
             assert!(state.domains.contains_key(&domain.to_string()));
             assert!(state.certificates.contains_key(&domain.to_string()));
         }
-
-        // The largest one listed fits in a query reply, but not in the reply to an update call,
-        // whose pages leave it out
-        assert_eq!(
-            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, false)),
-            ["a.com", "b.com", "e.com"]
-        );
-        assert_eq!(
-            domains_of(&plain_page_replies(&state, MAX_PAGE_LIMIT, true)),
-            ["a.com", "e.com"]
-        );
     }
 
     #[test]
