@@ -79,6 +79,7 @@ enum BenchMethod {
     ExpiredDomainsHttpRequest,
     ListCertificatesPageCertified(Option<String>, Option<u32>),
     CertifiedListingState,
+    ListChangesCertified(u64, Option<u32>),
 }
 
 const METHODS: [(&str, BenchMethod); 4] = [
@@ -1182,9 +1183,11 @@ async fn test_certified_listing_scaling() -> anyhow::Result<()> {
             .max(0.0),
     );
 
-    // A full registry is rebuilt within ~100 timer steps (minutes), and migrated within ~400
+    // A full registry is rebuilt within ~150 timer steps (minutes), and migrated within ~400.
+    // A rebuild fills two certified trees, of the registrations and of their log of changes,
+    // at ~1.3M instructions per entry.
     assert!(
-        rebuild_per_entry * capacity < 100.0 * BUILD_STEP_BUDGET,
+        rebuild_per_entry * capacity < 150.0 * BUILD_STEP_BUDGET,
         "rebuild: {rebuild_per_entry:.0} instructions per entry"
     );
     assert!(
@@ -1208,6 +1211,18 @@ async fn test_certified_listing_scaling() -> anyhow::Result<()> {
     info!("certified page of {MAX_PAGE_LIMIT}: {page}, certified state: {state} instructions");
     assert!(page < QUERY_BUDGET, "certified page: {page} instructions");
     assert!(state < 10_000_000, "certified state: {state} instructions");
+
+    // So are pages of the log of changes
+    let changes = measure(
+        &env,
+        BenchMethod::ListChangesCertified(0, Some(MAX_PAGE_LIMIT)),
+    )
+    .await?;
+    info!("page of {MAX_PAGE_LIMIT} changes: {changes} instructions");
+    assert!(
+        changes < QUERY_BUDGET,
+        "page of changes: {changes} instructions"
+    );
 
     let result = env
         .pic

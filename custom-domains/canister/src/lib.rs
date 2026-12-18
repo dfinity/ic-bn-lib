@@ -14,10 +14,10 @@ use ic_custom_domains_canister_api::{
     GetDomainEntryError, GetDomainEntryResult, GetDomainStatusError, GetDomainStatusResult,
     GetLastChangeTimeError, GetLastChangeTimeResult, HasNextTaskError, HasNextTaskResult, InitArg,
     InputTask, ListCertificatesPageCertifiedResult, ListCertificatesPageError,
-    ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageError,
-    ListDomainsPageInput, ListDomainsPageResult, RearmTimersError, RearmTimersResult,
-    STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError, SubmitTaskResult, TaskResult, TryAddTaskError,
-    TryAddTaskResult,
+    ListCertificatesPageInput, ListCertificatesPageResult, ListChangesCertifiedResult,
+    ListChangesInput, ListDomainsPageError, ListDomainsPageInput, ListDomainsPageResult,
+    RearmTimersError, RearmTimersResult, STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError,
+    SubmitTaskResult, TaskResult, TryAddTaskError, TryAddTaskResult,
 };
 use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 
@@ -211,9 +211,10 @@ fn cleanup_stale_domains(start_key: Option<String>) {
 }
 
 /// Run before every upgrade, to any version: records the registry that the stored listing
-/// reflects, so that the next version can tell whether it's still up to date (see
-/// `CanisterState::start_listing_build`). It only rewrites a few bytes of stable memory that
-/// `init` or `post_upgrade` allocated, so that it can't make an upgrade fail.
+/// reflects, and that the tombstones are kept, so that the next version can tell whether they
+/// are still up to date (see `CanisterState::start_listing_build`). It only rewrites a few bytes
+/// of stable memory that `init` or `post_upgrade` allocated, so that it can't make an upgrade
+/// fail.
 #[pre_upgrade]
 fn pre_upgrade() {
     STATE.with(|s| s.borrow_mut().save_listing_watermark(canister_version()));
@@ -334,6 +335,16 @@ fn list_certificates_page_certified(
     validate_caller(CertifiedListingError::Unauthorized)?;
     let certificate = data_certificate().ok_or(CertifiedListingError::CertificateUnavailable)?;
     with_state(|state| state.list_certificates_page_certified(input, certificate))
+}
+
+/// A page of the log of changes of the listed registrations, with the data certificate & a
+/// witness that certify it (see `ic_custom_domains_canister_api::certification`). Only a query
+/// call gets a data certificate.
+#[query]
+fn list_changes_certified(input: ListChangesInput) -> ListChangesCertifiedResult {
+    validate_caller(CertifiedListingError::Unauthorized)?;
+    let certificate = data_certificate().ok_or(CertifiedListingError::CertificateUnavailable)?;
+    with_state(|state| state.list_changes_certified(input, certificate))
 }
 
 #[query]

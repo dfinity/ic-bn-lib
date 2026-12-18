@@ -25,6 +25,8 @@ pub struct CanisterMetrics {
     pub canister_api_calls: CounterVec,
     pub certified_listing_entries: IntGauge,
     pub certified_listing_ready: IntGauge,
+    pub certified_log_floor: IntGauge,
+    pub certified_log_tombstones: IntGauge,
     pub cycle_balance: Gauge,
     pub domains_nearing_expiration: IntGauge,
     pub domains_total: GaugeVec,
@@ -65,6 +67,18 @@ impl CanisterMetrics {
         let certified_listing_ready = register_int_gauge_with_registry!(
             "certified_listing_ready",
             "Whether the certified listing is built (1), or still being built after an upgrade (0).",
+            &registry,
+        )?;
+
+        let certified_log_floor = register_int_gauge_with_registry!(
+            "certified_log_floor",
+            "Version (last change time) from which on the certified log of changes is complete: clients that read the registrations before download them all again.",
+            &registry,
+        )?;
+
+        let certified_log_tombstones = register_int_gauge_with_registry!(
+            "certified_log_tombstones",
+            "Number of registrations removed from the listing that the certified log of changes keeps.",
             &registry,
         )?;
 
@@ -144,6 +158,8 @@ impl CanisterMetrics {
             canister_api_calls,
             certified_listing_entries,
             certified_listing_ready,
+            certified_log_floor,
+            certified_log_tombstones,
             cycle_balance,
             domains_nearing_expiration,
             domains_total,
@@ -196,10 +212,18 @@ pub fn recompute_metrics(now: UtcTimestamp) {
         cell.stable_memory_size.set(memory);
         cell.cycle_balance.set(cycles);
 
-        let (entries, ready) =
-            with_state(|state| (state.listing.len(), state.listing_build.is_none()));
+        let (entries, ready, log_floor, tombstones) = with_state(|state| {
+            (
+                state.listing.len(),
+                state.listing_build.is_none(),
+                *state.log_floor.get(),
+                state.tombstones.len(),
+            )
+        });
         cell.certified_listing_entries.set(entries as i64);
         cell.certified_listing_ready.set(ready.into());
+        cell.certified_log_floor.set(log_floor as i64);
+        cell.certified_log_tombstones.set(tombstones as i64);
 
         let ((new_orders, all_orders), (domains, canisters)) = with_state(|state| {
             (
@@ -305,6 +329,16 @@ mod test {
             &[],
         ),
         (
+            "certified_log_floor",
+            "Version (last change time) from which on the certified log of changes is complete: clients that read the registrations before download them all again.",
+            &[],
+        ),
+        (
+            "certified_log_tombstones",
+            "Number of registrations removed from the listing that the certified log of changes keeps.",
+            &[],
+        ),
+        (
             "cycle_balance",
             "Amount of funds available in the canister.",
             &[],
@@ -361,6 +395,8 @@ mod test {
     const SCALAR_METRICS: &[&str] = &[
         "certified_listing_entries",
         "certified_listing_ready",
+        "certified_log_floor",
+        "certified_log_tombstones",
         "cycle_balance",
         "domains_nearing_expiration",
         "last_domain_stats_refresh_time",
@@ -375,6 +411,8 @@ mod test {
             &m.canister_api_calls,
             &m.certified_listing_entries,
             &m.certified_listing_ready,
+            &m.certified_log_floor,
+            &m.certified_log_tombstones,
             &m.cycle_balance,
             &m.domains_nearing_expiration,
             &m.domains_total,
@@ -403,6 +441,8 @@ mod test {
             .inc_by(2.0);
         m.certified_listing_entries.set(5);
         m.certified_listing_ready.set(1);
+        m.certified_log_floor.set(1_700_000_000);
+        m.certified_log_tombstones.set(2);
         m.cycle_balance.set(1234.0);
         m.domains_nearing_expiration.set(3);
         m.domains_total.with_label_values(&["registered"]).set(7.0);
@@ -512,6 +552,12 @@ certified_listing_entries 5
 # HELP certified_listing_ready Whether the certified listing is built (1), or still being built after an upgrade (0).
 # TYPE certified_listing_ready gauge
 certified_listing_ready 1
+# HELP certified_log_floor Version (last change time) from which on the certified log of changes is complete: clients that read the registrations before download them all again.
+# TYPE certified_log_floor gauge
+certified_log_floor 1700000000
+# HELP certified_log_tombstones Number of registrations removed from the listing that the certified log of changes keeps.
+# TYPE certified_log_tombstones gauge
+certified_log_tombstones 2
 # HELP cycle_balance Amount of funds available in the canister.
 # TYPE cycle_balance gauge
 cycle_balance 1234

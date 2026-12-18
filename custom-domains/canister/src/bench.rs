@@ -15,8 +15,8 @@ use ic_cdk::{
     update,
 };
 use ic_custom_domains_canister_api::{
-    EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
-    TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    ChangeKey, EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, ListChangesInput,
+    MAX_TASK_FAILURES, TaskFailReason, TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
 };
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
@@ -48,6 +48,9 @@ pub enum BenchMethod {
     ListCertificatesPageCertified(Option<String>, Option<u32>),
     /// `get_certified_listing_state` and the encoding of its reply, as above
     CertifiedListingState,
+    /// `list_changes_certified` of the changes since the given version, with the given limit
+    /// (the default if none), and the encoding of its reply, as above
+    ListChangesCertified(u64, Option<u32>),
 }
 
 /// Inserts `count` synthetic domain entries (keyed `bench-{start_index..start_index+count}.test`)
@@ -429,6 +432,15 @@ fn bench_measure(method: BenchMethod) -> u64 {
             let certificate = vec![0; BENCH_DATA_CERTIFICATE_LEN];
             let listing_state = with_state(|state| state.certified_listing_state(certificate));
             std::hint::black_box(candid::encode_one(listing_state).ok());
+        }
+        BenchMethod::ListChangesCertified(since, limit) => {
+            let input = ListChangesInput {
+                start: ChangeKey::after(since),
+                limit,
+            };
+            let certificate = vec![0; BENCH_DATA_CERTIFICATE_LEN];
+            let page = with_state(|state| state.list_changes_certified(input, certificate));
+            std::hint::black_box(candid::encode_one(page).ok());
         }
     }
 

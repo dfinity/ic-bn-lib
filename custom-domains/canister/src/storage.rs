@@ -24,6 +24,9 @@ pub const LISTING_VERSION_MEMORY_ID: MemoryId = MemoryId::new(6);
 pub const LISTING_WATERMARK_MEMORY_ID: MemoryId = MemoryId::new(7);
 pub const PUBLISHED_LAST_CHANGE_MEMORY_ID: MemoryId = MemoryId::new(8);
 const ORDER_LIMITS_MEMORY_ID: MemoryId = MemoryId::new(9);
+pub const TOMBSTONES_MEMORY_ID: MemoryId = MemoryId::new(10);
+pub const LOG_FLOOR_MEMORY_ID: MemoryId = MemoryId::new(11);
+pub const CHANGES_WATERMARK_MEMORY_ID: MemoryId = MemoryId::new(12);
 
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
@@ -75,6 +78,9 @@ mod tests {
             LISTING_WATERMARK_MEMORY_ID,
             PUBLISHED_LAST_CHANGE_MEMORY_ID,
             ORDER_LIMITS_MEMORY_ID,
+            TOMBSTONES_MEMORY_ID,
+            LOG_FLOOR_MEMORY_ID,
+            CHANGES_WATERMARK_MEMORY_ID,
         ];
         let unique = ids
             .iter()
