@@ -369,7 +369,19 @@ impl CanisterClient {
             .fetch_max(last_change, Ordering::SeqCst)
             .max(last_change);
 
-        let download = self.all_registrations_certified(min_last_change).await?;
+        let download = self.all_registrations_certified(min_last_change).await;
+
+        // A newer state than the cached one, which this verified (also if the download failed),
+        // is downloaded by the next refresh, as if its poll had found it but held it back,
+        // whatever state its probe gets (see `certified_download_held_back`)
+        if self.certified_floor.load(Ordering::SeqCst)
+            > self.last_change_time.load(Ordering::SeqCst)
+        {
+            self.certified_download_held_back
+                .store(true, Ordering::SeqCst);
+        }
+
+        let download = download?;
         if download.root.is_none() {
             return Err(anyhow!(
                 "the registrations kept changing during the download, up to their certified \
@@ -2340,6 +2352,26 @@ mod test {
         }
         let err = client.certified_registrations().await.unwrap_err();
         assert!(format!("{err:#}").contains("older than 500"), "{err:#}");
+    }
+
+    /// A newer state that `certified_registrations` verified is downloaded by the next refresh,
+    /// though its probe then gets the older, cached state (from a replica lagging behind)
+    #[tokio::test]
+    async fn refreshes_download_a_newer_state_that_certified_registrations_verified() {
+        let mock = Mock::start().await;
+        let old = FakeCanister::new(DOMAINS, 500);
+        let client = certified_client(&mock, &old).await;
+
+        let new = FakeCanister::new(&DOMAINS[..2], 600);
+        new.program(&mock);
+        client.certified_registrations().await.unwrap();
+        assert_eq!(cached_certs(&client), certs_of(DOMAINS));
+
+        mock.reply::<_, CertifiedListingError>("get_certified_listing_state", Ok(old.state()));
+        new.program_pages(&mock);
+        client.refresh(false).await.unwrap();
+        assert_eq!(cached_certs(&client), certs_of(&DOMAINS[..2]));
+        assert_eq!(client.last_change_time.load(Ordering::SeqCst), 600);
     }
 
     #[tokio::test]
