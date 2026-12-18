@@ -15,8 +15,8 @@ use ic_cdk::{
     update,
 };
 use ic_custom_domains_canister_api::{
-    EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, MAX_TASK_FAILURES, TaskFailReason,
-    TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    ChangeKey, EXPIRED_DOMAIN_EXPIRATION_TIME, ListCertificatesPageInput, ListChangesInput,
+    MAX_TASK_FAILURES, TaskFailReason, TaskKind, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
 };
 use ic_http_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
@@ -48,6 +48,9 @@ pub enum BenchMethod {
     ListCertificatesPageCertified(Option<String>, Option<u32>),
     /// `get_certified_listing_state` and the encoding of its reply, as above
     CertifiedListingState,
+    /// `list_changes_certified` of the changes since the given version, with the given limit
+    /// (the default if none), and the encoding of its reply, as above
+    ListChangesCertified(u64, Option<u32>),
 }
 
 /// Inserts `count` synthetic domain entries (keyed `bench-{start_index..start_index+count}.test`)
@@ -328,6 +331,39 @@ fn bench_listing_size() -> (u64, u64) {
     (with_state(|state| state.listing.len()), heap)
 }
 
+/// Adds `count` tombstones (of `bench-gone-{start_index..start_index+count}.test`) to the log of
+/// changes, of registrations removed from the listing at `removed_at`, at increasing versions
+/// from `version` on, as removals in separate messages get
+#[update]
+fn bench_seed_tombstones(count: u64, start_index: u64, version: u64, removed_at: u64) {
+    with_state_mut(|state| {
+        for i in 0..count {
+            let domain = format!("bench-gone-{}.test", start_index + i);
+            state.add_tombstone(&domain, version + i, removed_at);
+        }
+    });
+}
+
+/// The number of tombstones and the log floor
+#[update]
+fn bench_tombstones() -> (u64, u64) {
+    with_state(|state| (state.tombstones.len(), *state.log_floor.get()))
+}
+
+/// Runs one step of dropping the tombstones that are due (see
+/// `CanisterState::prune_tombstones`), and returns the instructions it took, whether more are
+/// due, and then the number of tombstones and the log floor
+#[update]
+fn bench_measure_prune() -> (u64, bool, u64, u64) {
+    let now = get_time_secs();
+    with_state_mut(|state| {
+        let start = instruction_counter();
+        let more = state.prune_tombstones(now);
+        let used = instruction_counter() - start;
+        (used, more, state.tombstones.len(), *state.log_floor.get())
+    })
+}
+
 /// Inserts `count` domain entries that `cleanup_stale_domains` has to remove. They are either
 /// never-issued entries whose registration has expired, like abandoned registrations (keyed
 /// `bench-expired-{start_index..start_index+count}.test`), or, if `issued`, listed entries whose
@@ -429,6 +465,15 @@ fn bench_measure(method: BenchMethod) -> u64 {
             let certificate = vec![0; BENCH_DATA_CERTIFICATE_LEN];
             let listing_state = with_state(|state| state.certified_listing_state(certificate));
             std::hint::black_box(candid::encode_one(listing_state).ok());
+        }
+        BenchMethod::ListChangesCertified(since, limit) => {
+            let input = ListChangesInput {
+                start: ChangeKey::after(since),
+                limit,
+            };
+            let certificate = vec![0; BENCH_DATA_CERTIFICATE_LEN];
+            let page = with_state(|state| state.list_changes_certified(input, certificate));
+            std::hint::black_box(candid::encode_one(page).ok());
         }
     }
 

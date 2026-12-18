@@ -10,17 +10,21 @@ use std::{
 use candid::Principal;
 use ic_custom_domains_canister_api::{
     CERT_EXPIRATION_ALERT_THRESHOLD, CERTIFICATE_VALIDITY_FRACTION, CertificatesPage,
-    CertifiedCertificatesPage, CertifiedListingError, CertifiedListingState, DEFAULT_PAGE_LIMIT,
-    DomainEntry as DomainEntryApi, DomainStatus, DomainsPage, EXPIRED_DOMAIN_EXPIRATION_TIME,
-    FetchTaskResult, GetCertifiedListingStateResult, GetDomainEntryResult, GetDomainStatusResult,
-    GetLastChangeTimeResult, HasNextTaskResult, InputTask, ListCertificatesPageCertifiedResult,
-    ListCertificatesPageInput, ListCertificatesPageResult, ListDomainsPageInput,
-    ListDomainsPageResult, ListedDomainEntry, MAX_CERTIFICATE_BYTES, MAX_DOMAIN_LEN,
-    MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
-    RegisteredDomain, RegistrationStatus, ScheduledTask, SubmitTaskError, SubmitTaskResult,
-    TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult, TryAddTaskError,
-    TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
-    certification::{BUILDING_CERTIFIED_DATA, CertifiedListing, encode_tree, leaf_hash},
+    CertifiedCertificatesPage, CertifiedChangesPage, CertifiedListingError, CertifiedListingState,
+    ChangeKey, DEFAULT_PAGE_LIMIT, DomainEntry as DomainEntryApi, DomainStatus, DomainsPage,
+    EXPIRED_DOMAIN_EXPIRATION_TIME, FetchTaskResult, GetCertifiedListingStateResult,
+    GetDomainEntryResult, GetDomainStatusResult, GetLastChangeTimeResult, HasNextTaskResult,
+    InputTask, ListCertificatesPageCertifiedResult, ListCertificatesPageInput,
+    ListCertificatesPageResult, ListChangesCertifiedResult, ListChangesInput, ListDomainsPageInput,
+    ListDomainsPageResult, ListedDomainEntry, ListedRegistration, MAX_CERTIFICATE_BYTES,
+    MAX_DOMAIN_LEN, MAX_PAGE_LIMIT, MAX_TASK_FAILURES, MAX_TASK_RETRY_DELAY, MIN_TASK_RETRY_DELAY,
+    RegisteredDomain, RegistrationChange, RegistrationStatus, ScheduledTask, SubmitTaskError,
+    SubmitTaskResult, TASK_TIMEOUT, TaskFailReason, TaskKind, TaskOutcome, TaskOutput, TaskResult,
+    TryAddTaskError, TryAddTaskResult, UNREGISTERED_DOMAIN_EXPIRATION_TIME,
+    certification::{
+        BUILDING_CERTIFIED_DATA, CertifiedListing, change_label, encode_tree, leaf_hash,
+        tombstone_hash,
+    },
 };
 use ic_http_types::{HttpResponse, HttpResponseBuilder};
 use ic_stable_structures::{
@@ -40,9 +44,10 @@ use crate::{
     order_budget::{HeldBack, OrderBudget},
     registry::{Registrant, Registry},
     storage::{
-        CERTIFICATES_MEMORY_ID, DOMAINS_MEMORY_ID, LAST_CHANGE_MEMORY_ID, LISTING_MEMORY_ID,
-        LISTING_VERSION_MEMORY_ID, LISTING_WATERMARK_MEMORY_ID, MAX_STORED_DOMAINS,
-        PUBLISHED_LAST_CHANGE_MEMORY_ID, STATE,
+        CERTIFICATES_MEMORY_ID, CHANGES_WATERMARK_MEMORY_ID, DOMAINS_MEMORY_ID,
+        LAST_CHANGE_MEMORY_ID, LISTING_MEMORY_ID, LISTING_VERSION_MEMORY_ID,
+        LISTING_WATERMARK_MEMORY_ID, LOG_FLOOR_MEMORY_ID, MAX_STORED_DOMAINS,
+        PUBLISHED_LAST_CHANGE_MEMORY_ID, STATE, TOMBSTONES_MEMORY_ID,
     },
     task_index::{
         CLASSES, GroupTasks, Name, OrderNeed, Schedule, TaskIndex, TaskSchedule, classes,
@@ -554,6 +559,45 @@ impl Storable for ListingEntry {
     }
 }
 
+/// A registration removed from the listing, as the log of changes keeps it (see
+/// `CanisterState::tombstones`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tombstone {
+    /// `last_change` of the removal: its place in the log of changes
+    pub version: UtcTimestamp,
+    /// When it was removed: it's kept `TOMBSTONE_RETENTION` from then on. Versions may run
+    /// ahead of the time, by changes that come faster than one per second (see `record_change`).
+    pub removed_at: UtcTimestamp,
+}
+
+const TOMBSTONE_SIZE: u32 = 16;
+
+impl Storable for Tombstone {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: TOMBSTONE_SIZE,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        [self.version, self.removed_at]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect()
+    }
+
+    fn from_bytes(bytes: std::borrow::Cow<[u8]>) -> Self {
+        let (fields, _) = bytes.as_chunks::<8>();
+        Self {
+            version: UtcTimestamp::from_be_bytes(fields[0]),
+            removed_at: UtcTimestamp::from_be_bytes(fields[1]),
+        }
+    }
+}
+
 /// The registry as `pre_upgrade` left it, from which `CanisterState::start_listing_build`
 /// finds out whether the stored listing still reflects the registry after the upgrade
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -605,6 +649,31 @@ impl Storable for ListingWatermark {
     }
 }
 
+/// How long the log of changes keeps the removal of a registration from the listing (its
+/// tombstone, see `CanisterState::tombstones`), from the time of the removal. A client that last
+/// read the registrations before the oldest removal the log still holds downloads them all again
+/// (see `CanisterState::log_floor`).
+pub const TOMBSTONE_RETENTION: Duration = Duration::from_hours(7 * 24);
+
+/// Most tombstones the log of changes keeps: the oldest ones beyond are dropped, like those
+/// older than `TOMBSTONE_RETENTION`, after each cleanup sweep (which may add many) and after a
+/// listing build. In between, removals may add more.
+#[cfg(not(test))]
+pub const MAX_TOMBSTONES: u64 = 100_000;
+#[cfg(test)]
+pub const MAX_TOMBSTONES: u64 = 4;
+
+/// Most tombstones dropped by one message (see `CanisterState::prune_tombstones`): the drops
+/// continue in new messages until none is due
+#[cfg(not(test))]
+pub const MAX_PRUNED_TOMBSTONES: usize = 5_000;
+#[cfg(test)]
+pub const MAX_PRUNED_TOMBSTONES: usize = 2;
+
+/// Bytes that a change in a page of `list_changes_certified` takes besides those that
+/// `certified_record_size` counts: its version, in the change and in its label in the witness
+const CHANGE_VERSION_OVERHEAD: usize = 2 * 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListingBuildMode {
     /// Computes the listing from the registry, for a stored listing of an older version (or
@@ -614,13 +683,43 @@ pub enum ListingBuildMode {
     Rebuild,
 }
 
+/// What a listing build walks, in order
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingBuildPhase {
+    /// The registry (`Migrate`) or the stored listing (`Rebuild`): it fills the certified tree
+    /// of the listed registrations, and their entries in the log of changes
+    Listing,
+    /// The tombstones: it adds them to the log of changes
+    Tombstones,
+}
+
 /// Progress of building the certified tree after an install or an upgrade. Until it ends,
 /// the certified methods answer `NotReady`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingBuild {
     pub mode: ListingBuildMode,
-    /// Next key to process: every key before it is processed
+    pub phase: ListingBuildPhase,
+    /// Next key to process in this phase: every key before it is processed
     pub cursor: Option<String>,
+}
+
+impl ListingBuild {
+    const fn start(mode: ListingBuildMode) -> Self {
+        Self {
+            mode,
+            phase: ListingBuildPhase::Listing,
+            cursor: None,
+        }
+    }
+
+    /// Whether the build processed `key` in `phase`
+    fn passed(&self, phase: ListingBuildPhase, key: &str) -> bool {
+        match (self.phase, phase) {
+            (ListingBuildPhase::Tombstones, ListingBuildPhase::Listing) => true,
+            (ListingBuildPhase::Listing, ListingBuildPhase::Tombstones) => false,
+            _ => self.cursor.as_deref().is_some_and(|cursor| key < cursor),
+        }
+    }
 }
 
 /// Maximum size of the registrations in a page of `list_certificates_page_certified` or
@@ -880,8 +979,26 @@ pub struct CanisterState {
     /// Time when a step of `listing_build` last ran, see `listing_build_stalled` (kept on the
     /// heap only)
     pub listing_build_ran_at: Option<UtcTimestamp>,
-    /// The certified tree of the listing (kept on the heap only)
+    /// The registrations removed from the listing that the log of changes keeps (see
+    /// `TOMBSTONE_RETENTION`). A registration is either listed (in `listing`), or has a
+    /// tombstone, or neither, never both.
+    pub tombstones: StableBTreeMap<String, Tombstone, VirtualMemory<DefaultMemoryImpl>>,
+    /// The version from which on the log of changes is complete: it holds every change of the
+    /// listing at a later version. Raised as tombstones are dropped, and set to `last_change`
+    /// when the tombstones can't be trusted (see `start_listing_build`).
+    pub log_floor: StableCell<UtcTimestamp, VirtualMemory<DefaultMemoryImpl>>,
+    /// Canister version in the last `pre_upgrade` of a version that keeps the tombstones: the
+    /// next version trusts them only if no other version ran in between (see
+    /// `start_listing_build`)
+    pub changes_watermark: StableCell<Option<u64>, VirtualMemory<DefaultMemoryImpl>>,
+    /// The certified tree of the listing, and the log of its changes (kept on the heap only)
     pub certified: CertifiedListing,
+    /// The entries of the log of changes, by version (kept on the heap only), which
+    /// `list_changes_certified` pages through: the log's tree can't be read from a key on
+    pub change_index: BTreeSet<(UtcTimestamp, String)>,
+    /// The tombstones by removal time, with their version (kept on the heap only), see
+    /// `prune_tombstones`
+    pub tombstone_index: BTreeSet<(UtcTimestamp, UtcTimestamp, String)>,
     /// Progress of building `certified`, `None` once it's complete
     pub listing_build: Option<ListingBuild>,
     /// Domains whose listing may have changed in the current call, see `flush_listing`, with
@@ -891,6 +1008,9 @@ pub struct CanisterState {
 
 impl CanisterState {
     pub fn new(memory_manager: &MemoryManager<DefaultMemoryImpl>) -> Self {
+        let log_floor = StableCell::init(memory_manager.get(LOG_FLOOR_MEMORY_ID), 0);
+        let floor = *log_floor.get();
+
         Self {
             domains: Registry::init(memory_manager.get(DOMAINS_MEMORY_ID)),
             last_change: StableCell::init(memory_manager.get(LAST_CHANGE_MEMORY_ID), 0),
@@ -905,6 +1025,12 @@ impl CanisterState {
                 memory_manager.get(PUBLISHED_LAST_CHANGE_MEMORY_ID),
                 0,
             ),
+            tombstones: StableBTreeMap::init(memory_manager.get(TOMBSTONES_MEMORY_ID)),
+            log_floor,
+            changes_watermark: StableCell::init(
+                memory_manager.get(CHANGES_WATERMARK_MEMORY_ID),
+                None,
+            ),
             max_domains: MAX_STORED_DOMAINS,
             group_queue: GroupQueue::default(),
             consecutive_renewal_dispatches: 0,
@@ -913,13 +1039,13 @@ impl CanisterState {
             timers_ran_at: None,
             stalled_timers_rearmed_at: None,
             listing_build_ran_at: None,
-            certified: CertifiedListing::new(),
+            // Rebuilt by `start_listing_build`, which `init` and `post_upgrade` call
+            certified: CertifiedListing::with_log_floor(floor),
+            change_index: BTreeSet::new(),
+            tombstone_index: BTreeSet::new(),
             // Computes the listing from the registry, as on a fresh install, unless
-            // `start_listing_build` (which `init` and `post_upgrade` call) decides otherwise
-            listing_build: Some(ListingBuild {
-                mode: ListingBuildMode::Migrate,
-                cursor: None,
-            }),
+            // `start_listing_build` decides otherwise
+            listing_build: Some(ListingBuild::start(ListingBuildMode::Migrate)),
             dirty: BTreeMap::new(),
         }
     }
@@ -2178,10 +2304,9 @@ impl CanisterState {
     /// computes it, for the domains that it didn't process yet
     fn listing_stored(&self, domain: &str) -> bool {
         match &self.listing_build {
-            Some(ListingBuild {
-                mode: ListingBuildMode::Migrate,
-                cursor,
-            }) => cursor.as_deref().is_some_and(|cursor| domain < cursor),
+            Some(build) if build.mode == ListingBuildMode::Migrate => {
+                build.passed(ListingBuildPhase::Listing, domain)
+            }
             _ => true,
         }
     }
@@ -2195,22 +2320,76 @@ impl CanisterState {
         )
     }
 
-    /// Whether the certified tree covers `domain` yet: always, once it's built
+    /// Whether the certified tree, and the log of changes for its listed registrations, cover
+    /// `domain` yet: always, once they're built
     fn certified_covers(&self, domain: &str) -> bool {
-        self.listing_build.as_ref().is_none_or(|build| {
-            build
-                .cursor
-                .as_deref()
-                .is_some_and(|cursor| domain < cursor)
-        })
+        self.listing_build
+            .as_ref()
+            .is_none_or(|build| build.passed(ListingBuildPhase::Listing, domain))
     }
 
-    /// Brings the listing and the certified tree up to date with the registrations changed
-    /// since the last call (see `put_domain` & co), and if any of them changed, advances
-    /// `last_change` once and records it as their version. Runs at the end of every method
-    /// that changes the registry, so that every change of the listing advances `last_change`.
-    /// Besides, only an upgrade that has to compute the listing anew advances it (see
-    /// `start_listing_build`), and only `init_last_change` sets it on an install.
+    /// Whether the log of changes covers the tombstone of `domain` yet: always, once it's built
+    fn log_covers_tombstone(&self, domain: &str) -> bool {
+        self.listing_build
+            .as_ref()
+            .is_none_or(|build| build.passed(ListingBuildPhase::Tombstones, domain))
+    }
+
+    /// Adds an entry to the log of changes
+    fn log_change(&mut self, version: UtcTimestamp, domain: &str, value: [u8; 32]) {
+        self.certified.insert_change(version, domain, value);
+        self.change_index.insert((version, domain.to_string()));
+    }
+
+    /// Removes an entry from the log of changes
+    fn unlog_change(&mut self, version: UtcTimestamp, domain: &str) {
+        self.certified.remove_change(version, domain);
+        self.change_index.remove(&(version, domain.to_string()));
+    }
+
+    /// Records the removal of `domain` from the listing at `version`, at the time `removed_at`,
+    /// in the log of changes
+    pub(crate) fn add_tombstone(
+        &mut self,
+        domain: &str,
+        version: UtcTimestamp,
+        removed_at: UtcTimestamp,
+    ) {
+        let tombstone = Tombstone {
+            version,
+            removed_at,
+        };
+        self.tombstones.insert(domain.to_string(), tombstone);
+        if self.log_covers_tombstone(domain) {
+            self.log_change(version, domain, tombstone_hash(domain));
+            self.tombstone_index
+                .insert((removed_at, version, domain.to_string()));
+        }
+    }
+
+    /// Removes the tombstone of `domain`, if it has one
+    fn remove_tombstone(&mut self, domain: &str) {
+        if let Some(tombstone) = self.tombstones.remove(&domain.to_string())
+            && self.log_covers_tombstone(domain)
+        {
+            self.unlog_change(tombstone.version, domain);
+            self.tombstone_index.remove(&(
+                tombstone.removed_at,
+                tombstone.version,
+                domain.to_string(),
+            ));
+        }
+    }
+
+    /// Brings the listing, the certified tree and the log of changes up to date with the
+    /// registrations changed since the last call (see `put_domain` & co), and if any of them
+    /// changed, advances `last_change` once and records it as their version. Runs at the end
+    /// of every method that changes the registry, so that every change of the listing advances
+    /// `last_change`. Besides, only an upgrade that has to compute the listing anew advances it
+    /// (see `start_listing_build`), and only `init_last_change` sets it on an install.
+    ///
+    /// The log keeps a single entry per registration: its previous one is replaced by one at
+    /// the new version, with its leaf hash, or a tombstone if it left the listing.
     pub fn flush_listing(&mut self, now: UtcTimestamp) {
         let changed: Vec<(String, Option<[u8; 32]>, bool)> = std::mem::take(&mut self.dirty)
             .into_iter()
@@ -2236,14 +2415,24 @@ impl CanisterState {
         }
         let version = *self.last_change.get();
 
-        for (domain, leaf, _) in changed {
+        for (domain, leaf, listing_changed) in changed {
             // Not yet covered entries are added by the build, from the stored listing
             let covered = self.certified_covers(&domain);
+
+            // Its previous entry in the log of changes
+            let stored = self.listing.get(&domain);
+            if let Some(entry) = stored
+                && covered
+            {
+                self.unlog_change(entry.version, &domain);
+            }
+            self.remove_tombstone(&domain);
 
             match leaf {
                 Some(leaf) => {
                     if covered {
                         self.certified.upsert(&domain, leaf);
+                        self.log_change(version, &domain, leaf);
                     }
                     self.listing.insert(domain, ListingEntry { leaf, version });
                 }
@@ -2252,8 +2441,57 @@ impl CanisterState {
                         self.certified.remove(&domain);
                     }
                     self.listing.remove(&domain);
+
+                    // Clients may have listed it: it was in the stored listing, or (if a
+                    // migration didn't reach it yet) in what `list_certificates_page` returned
+                    if stored.is_some() || listing_changed {
+                        self.add_tombstone(&domain, version, now);
+                    }
                 }
             }
+        }
+    }
+
+    /// The oldest tombstone (its removal time, version and domain), if it's due to be dropped:
+    /// it was removed `TOMBSTONE_RETENTION` ago, or there are more than `MAX_TOMBSTONES`
+    fn tombstone_due(&self, cutoff: UtcTimestamp) -> Option<(UtcTimestamp, UtcTimestamp, String)> {
+        let oldest = self.tombstone_index.first()?;
+        (oldest.0 <= cutoff || self.tombstones.len() > MAX_TOMBSTONES).then(|| oldest.clone())
+    }
+
+    /// Drops the tombstones that are due (see `tombstone_due`), at most `MAX_PRUNED_TOMBSTONES`
+    /// of them, raising the log floor past them. Returns whether more are due, for the caller
+    /// to continue in a new message. Not while the listing is built, as the index of the
+    /// tombstones is incomplete then: the drops run once the build ends.
+    pub fn prune_tombstones(&mut self, now: UtcTimestamp) -> bool {
+        if self.listing_build.is_some() {
+            return false;
+        }
+
+        let cutoff = now.saturating_sub(TOMBSTONE_RETENTION.as_secs());
+        let mut floor = 0;
+        for _ in 0..MAX_PRUNED_TOMBSTONES {
+            let Some(oldest) = self.tombstone_due(cutoff) else {
+                break;
+            };
+            let (_, version, domain) = &oldest;
+
+            self.tombstones.remove(domain);
+            self.unlog_change(*version, domain);
+            floor = floor.max(*version);
+            self.tombstone_index.remove(&oldest);
+        }
+
+        // Once per call, as versions may increase with every tombstone
+        self.raise_log_floor(floor);
+        self.tombstone_due(cutoff).is_some()
+    }
+
+    /// Raises the log floor to `version` (see `log_floor`), if it is lower
+    fn raise_log_floor(&mut self, version: UtcTimestamp) {
+        if version > *self.log_floor.get() {
+            self.log_floor.set(version);
+            self.certified.raise_log_floor(version);
         }
     }
 
@@ -2267,11 +2505,13 @@ impl CanisterState {
         }
     }
 
-    /// Records the registry that the stored listing reflects, for `start_listing_build` after
-    /// the upgrade. Called in `pre_upgrade`, at `canister_version`.
+    /// Records the registry that the stored listing reflects, and that this version kept the
+    /// tombstones, for `start_listing_build` after the upgrade. Called in `pre_upgrade`, at
+    /// `canister_version`.
     pub fn save_listing_watermark(&mut self, canister_version: u64) {
         let watermark = self.listing_watermark_at(canister_version);
         self.listing_watermark.set(Some(watermark));
+        self.changes_watermark.set(Some(canister_version));
     }
 
     /// Starts building the certified tree from scratch, as on an install or an upgrade (in
@@ -2319,8 +2559,24 @@ impl CanisterState {
             ListingBuildMode::Rebuild
         };
 
-        self.certified = CertifiedListing::new();
-        self.listing_build = Some(ListingBuild { mode, cursor: None });
+        // The tombstones are trusted like the listing, and only if the version that ran last
+        // kept them (versions before the log of changes keep the listing, but not them). Else
+        // removals from the listing may be missing from the log, which is then complete only
+        // from now on: clients that read the registrations before download them all again.
+        let tombstones_trusted = trusted
+            && mode == ListingBuildMode::Rebuild
+            && canister_version
+                .checked_sub(1)
+                .is_some_and(|version| *self.changes_watermark.get() == Some(version));
+        if !tombstones_trusted {
+            self.tombstones.clear_new();
+            self.log_floor.set(*self.last_change.get());
+        }
+
+        self.certified = CertifiedListing::with_log_floor(*self.log_floor.get());
+        self.change_index.clear();
+        self.tombstone_index.clear();
+        self.listing_build = Some(ListingBuild::start(mode));
     }
 
     /// Empties the stored listing, so that the build computes it anew from the registry. A
@@ -2330,13 +2586,19 @@ impl CanisterState {
         self.listing_version.set(0);
     }
 
-    /// Continues building the certified tree (see `ListingBuild`) until `max_entries` more
-    /// entries are processed or `max_instructions` more instructions are used. Returns whether
-    /// the build is complete. The registry may change between steps (see `flush_listing`).
+    /// Continues building the certified tree and the log of changes (see `ListingBuild`) until
+    /// `max_entries` more entries are processed or `max_instructions` more instructions are
+    /// used. Returns whether the build is complete. The registry may change between steps (see
+    /// `flush_listing`).
     pub fn build_listing_step(&mut self, max_instructions: u64, max_entries: usize) -> bool {
         const BATCH: usize = 256;
 
-        let Some(ListingBuild { mode, mut cursor }) = self.listing_build.clone() else {
+        let Some(ListingBuild {
+            mode,
+            mut phase,
+            mut cursor,
+        }) = self.listing_build.clone()
+        else {
             return true;
         };
 
@@ -2346,9 +2608,16 @@ impl CanisterState {
 
         loop {
             // A batch of keys from the cursor on, and the one after it
-            let mut keys = match mode {
-                ListingBuildMode::Migrate => keys_from(&self.domains, cursor.as_ref(), BATCH + 1),
-                ListingBuildMode::Rebuild => keys_from(&self.listing, cursor.as_ref(), BATCH + 1),
+            let mut keys = match (phase, mode) {
+                (ListingBuildPhase::Listing, ListingBuildMode::Migrate) => {
+                    keys_from(&self.domains, cursor.as_ref(), BATCH + 1)
+                }
+                (ListingBuildPhase::Listing, ListingBuildMode::Rebuild) => {
+                    keys_from(&self.listing, cursor.as_ref(), BATCH + 1)
+                }
+                (ListingBuildPhase::Tombstones, _) => {
+                    keys_from(&self.tombstones, cursor.as_ref(), BATCH + 1)
+                }
             };
             let next = (keys.len() > BATCH).then(|| keys.pop()).flatten();
 
@@ -2356,28 +2625,48 @@ impl CanisterState {
                 if processed >= max_entries || instructions_used() >= instructions_limit {
                     self.listing_build = Some(ListingBuild {
                         mode,
+                        phase,
                         cursor: Some(key),
                     });
                     return false;
                 }
 
-                match mode {
-                    ListingBuildMode::Migrate => match self.listed_leaf(&key) {
-                        Some(leaf) => {
-                            self.certified.upsert(&key, leaf);
-                            // An entry stored by `flush_listing` (or by a migration that an
-                            // upgrade interrupted) is up to date, and keeps its version
-                            if self.listing.get(&key).map(|e| e.leaf) != Some(leaf) {
-                                self.listing.insert(key, ListingEntry { leaf, version });
+                match (phase, mode) {
+                    (ListingBuildPhase::Listing, ListingBuildMode::Migrate) => {
+                        match self.listed_leaf(&key) {
+                            Some(leaf) => {
+                                self.certified.upsert(&key, leaf);
+                                // An entry stored by `flush_listing` (or by a migration that an
+                                // upgrade interrupted) is up to date, and keeps its version
+                                let entry = match self.listing.get(&key) {
+                                    Some(entry) if entry.leaf == leaf => entry,
+                                    _ => {
+                                        let entry = ListingEntry { leaf, version };
+                                        self.listing.insert(key.clone(), entry);
+                                        entry
+                                    }
+                                };
+                                self.log_change(entry.version, &key, leaf);
+                            }
+                            None => {
+                                self.listing.remove(&key);
                             }
                         }
-                        None => {
-                            self.listing.remove(&key);
-                        }
-                    },
-                    ListingBuildMode::Rebuild => {
+                    }
+                    (ListingBuildPhase::Listing, ListingBuildMode::Rebuild) => {
                         if let Some(entry) = self.listing.get(&key) {
                             self.certified.upsert(&key, entry.leaf);
+                            self.log_change(entry.version, &key, entry.leaf);
+                        }
+                    }
+                    (ListingBuildPhase::Tombstones, _) => {
+                        if let Some(tombstone) = self.tombstones.get(&key) {
+                            self.log_change(tombstone.version, &key, tombstone_hash(&key));
+                            self.tombstone_index.insert((
+                                tombstone.removed_at,
+                                tombstone.version,
+                                key,
+                            ));
                         }
                     }
                 }
@@ -2385,9 +2674,13 @@ impl CanisterState {
                 processed += 1;
             }
 
-            match next {
-                Some(next) => cursor = Some(next),
-                None => break,
+            match (next, phase) {
+                (Some(next), _) => cursor = Some(next),
+                (None, ListingBuildPhase::Listing) => {
+                    phase = ListingBuildPhase::Tombstones;
+                    cursor = None;
+                }
+                (None, ListingBuildPhase::Tombstones) => break,
             }
         }
 
@@ -2510,6 +2803,126 @@ impl CanisterState {
             certificate,
             witness: encode_tree(&witness),
         })
+    }
+
+    /// A page of the log of changes from `input.start` (see `ListChangesInput`), with the
+    /// witness that certifies it. Like a page of `list_certificates_page_certified`, it holds at
+    /// most `input.limit` changes, and no more than `MAX_PAGE_BYTES` of them, but always at
+    /// least one.
+    pub fn list_changes_certified(
+        &self,
+        input: ListChangesInput,
+        certificate: Vec<u8>,
+    ) -> ListChangesCertifiedResult {
+        if self.listing_build.is_some() {
+            return Err(CertifiedListingError::NotReady(certificate));
+        }
+
+        let limit = input
+            .limit
+            .filter(|&lim| lim > 0)
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .min(MAX_PAGE_LIMIT) as usize;
+
+        let start = (input.start.version, input.start.domain.clone());
+        let mut items = Vec::new();
+        let mut size = 0;
+        let mut next_key = None;
+
+        for (version, domain) in self.change_index.range(start..) {
+            if items.len() >= limit {
+                next_key = Some(ChangeKey {
+                    version: *version,
+                    domain: domain.clone(),
+                });
+                break;
+            }
+
+            let registration = self.logged_registration(*version, domain)?;
+            let record_size = match &registration {
+                Some(r) => {
+                    certified_record_size(domain.len(), r.enc_cert.len(), r.enc_priv_key.len())
+                }
+                None => certified_record_size(domain.len(), 0, 0),
+            } + CHANGE_VERSION_OVERHEAD;
+
+            // A change that would take the page over the size limit starts the next one
+            if !items.is_empty() && size + record_size > MAX_PAGE_BYTES {
+                next_key = Some(ChangeKey {
+                    version: *version,
+                    domain: domain.clone(),
+                });
+                break;
+            }
+
+            size += record_size;
+            items.push(RegistrationChange {
+                version: *version,
+                domain: domain.clone(),
+                registration,
+            });
+        }
+
+        let last_change = *self.last_change.get();
+        let start = change_label(input.start.version, &input.start.domain);
+        let last_item = items.last().map(|c| change_label(c.version, &c.domain));
+        let next = next_key
+            .as_ref()
+            .map(|k: &ChangeKey| change_label(k.version, &k.domain));
+        let witness = self.certified.changes_witness(
+            &start,
+            last_item.as_deref(),
+            next.as_deref(),
+            last_change,
+        );
+
+        Ok(CertifiedChangesPage {
+            items,
+            next_key,
+            last_change,
+            certificate,
+            witness: encode_tree(&witness),
+        })
+    }
+
+    /// The registration that the entry of `domain` at `version` in the log of changes lists,
+    /// `None` for a tombstone
+    fn logged_registration(
+        &self,
+        version: UtcTimestamp,
+        domain: &String,
+    ) -> Result<Option<ListedRegistration>, CertifiedListingError> {
+        if self
+            .tombstones
+            .get(domain)
+            .is_some_and(|t| t.version == version)
+        {
+            return Ok(None);
+        }
+
+        let listed = self
+            .listing
+            .get(domain)
+            .is_some_and(|e| e.version == version);
+        let (Some(canister_id), Some(cert)) = (
+            self.domains.get(domain).and_then(|e| e.canister_id),
+            self.certificates.get(domain),
+        ) else {
+            return Err(CertifiedListingError::InternalError(format!(
+                "logged domain {domain} is not registered"
+            )));
+        };
+        if !listed {
+            return Err(CertifiedListingError::InternalError(format!(
+                "logged change of {domain} at {version} is not its last one"
+            )));
+        }
+
+        Ok(Some(ListedRegistration {
+            canister_id,
+            enc_cert: cert.enc_cert,
+            enc_priv_key: cert.enc_priv_key,
+        }))
     }
 
     pub fn get_last_change_time(&self) -> GetLastChangeTimeResult {
@@ -4808,6 +5221,11 @@ mod tests {
     fn sync_domain(state: &mut CanisterState, domain: &str) {
         let domain = domain.to_string();
         let covered = state.certified_covers(&domain);
+        if let Some(entry) = state.listing.get(&domain)
+            && covered
+        {
+            state.unlog_change(entry.version, &domain);
+        }
         match state.listed_leaf(&domain) {
             Some(leaf) => {
                 let version = *state.last_change.get();
@@ -4816,6 +5234,7 @@ mod tests {
                     .insert(domain.clone(), ListingEntry { leaf, version });
                 if covered {
                     state.certified.upsert(&domain, leaf);
+                    state.log_change(version, &domain, leaf);
                 }
             }
             None => {
@@ -11406,7 +11825,9 @@ mod tests {
     // Certified listing
     // ---------------------------------------------------------------------------------------
 
-    use ic_custom_domains_canister_api::certification::{decode_tree, verify_page};
+    use ic_custom_domains_canister_api::certification::{
+        CertifiedStateInfo, decode_tree, verify_changes, verify_page,
+    };
 
     /// Deterministic pseudo-random numbers (xorshift64*)
     struct Rng(u64);
@@ -11502,7 +11923,9 @@ mod tests {
             }
 
             7 => {
+                // A sweep, then the drops of tombstones that follow it
                 let _ = state.cleanup_stale_domains(*now, None);
+                while state.prune_tombstones(*now) {}
             }
 
             _ => *now += rng.pick(&[1, 60, 3_600, 30 * 86_400, 80 * 86_400]),
@@ -11617,17 +12040,141 @@ mod tests {
         for limit in [1, 2, 100] {
             assert_eq!(verified_listing(state, limit), plain, "limit {limit}");
         }
+
+        check_log(state);
+    }
+
+    /// The log of changes as the stored listing and tombstones define it, in label order
+    fn expected_log(state: &CanisterState) -> Vec<(Vec<u8>, [u8; 32])> {
+        let mut log = stored_listing(state)
+            .into_iter()
+            .map(|(d, e)| (change_label(e.version, &d), e.leaf))
+            .chain(state.tombstones.iter().map(|e| {
+                (
+                    change_label(e.value().version, e.key()),
+                    tombstone_hash(e.key()),
+                )
+            }))
+            .collect::<Vec<_>>();
+        log.sort();
+        log
+    }
+
+    /// Checks that the log of changes, its indexes and its certified pages match what the
+    /// stored listing and tombstones define
+    fn check_log(state: &CanisterState) {
+        let expected = expected_log(state);
+        let logged = state
+            .certified
+            .changes()
+            .map(|(l, h)| (l.to_vec(), *h))
+            .collect::<Vec<_>>();
+        assert_eq!(logged, expected, "log of changes");
+
+        let index = state
+            .change_index
+            .iter()
+            .map(|(v, d)| change_label(*v, d))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            index,
+            expected.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
+            "index of the log"
+        );
+
+        let tombstones = state
+            .tombstones
+            .iter()
+            .map(|e| (e.value().removed_at, e.value().version, e.key().clone()))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(state.tombstone_index, tombstones, "index of the tombstones");
+        for (_, _, domain) in &tombstones {
+            assert!(state.listing.get(domain).is_none(), "{domain} is listed");
+        }
+
+        let floor = *state.log_floor.get();
+        assert_eq!(state.certified.log_floor(), Some(floor));
+        assert!(floor <= *state.last_change.get());
+        assert!(tombstones.iter().all(|(_, v, _)| *v >= floor));
+
+        // The whole log, page by page
+        for limit in [1, 3, 100] {
+            let changes = verified_changes(state, 0, limit);
+            assert_eq!(changes.len(), expected.len(), "limit {limit}");
+        }
+    }
+
+    /// Pages through the log of changes from after `since`, verifying every page as a client
+    /// does
+    fn verified_changes(state: &CanisterState, since: u64, limit: u32) -> Vec<RegistrationChange> {
+        let certified_data = state.certified_data();
+        let mut start = ChangeKey::after(since);
+        let mut out = vec![];
+
+        loop {
+            let page = state
+                .list_changes_certified(
+                    ListChangesInput {
+                        start: start.clone(),
+                        limit: Some(limit),
+                    },
+                    vec![],
+                )
+                .unwrap();
+
+            let witness = decode_tree(&page.witness).unwrap();
+            let info = verify_changes(
+                &certified_data,
+                &witness,
+                (start.version, &start.domain),
+                &page.items,
+                page.next_key
+                    .as_ref()
+                    .map(|k| (k.version, k.domain.as_str())),
+                page.last_change,
+            )
+            .unwrap_or_else(|e| panic!("page from {start:?}: {e}"));
+            assert_eq!(
+                info,
+                CertifiedStateInfo {
+                    last_change: *state.last_change.get(),
+                    root: state.certified.root(),
+                    log_floor: Some(*state.log_floor.get()),
+                }
+            );
+
+            out.extend(page.items);
+            match page.next_key {
+                Some(next) => start = next,
+                None => return out,
+            }
+        }
+    }
+
+    /// What a client that read `base` (the listed registrations of the version `since`) has
+    /// after applying the changes since
+    fn apply_changes(
+        state: &CanisterState,
+        base: &[Record],
+        since: u64,
+        limit: u32,
+    ) -> Vec<Record> {
+        applied(base, verified_changes(state, since, limit))
     }
 
     #[test]
     fn test_listing_follows_the_registry() {
         let mut changes = 0;
+        let mut replayed = 0;
+        let mut pruned = 0;
 
         for seed in 1..=40u64 {
             let mut state = create_test_empty_state();
             assert!(state.build_listing_step(u64::MAX, usize::MAX));
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut now = 1_000_000;
+            // The listed registrations at each version, as clients read them
+            let mut snapshots = vec![(*state.last_change.get(), vec![])];
 
             for step in 0..400 {
                 let before = stored_listing(&state);
@@ -11658,11 +12205,32 @@ mod tests {
                 }
 
                 check_listing(&state);
+
+                // A client that read the registrations of an earlier version catches up with
+                // the changes since, as long as the log still holds them all
+                let current = uncertified_listing(&state);
+                if changed {
+                    snapshots.push((after_change, current.clone()));
+                }
+                let (since, base) = &snapshots[rng.below(snapshots.len() as u64) as usize];
+                if *since >= *state.log_floor.get() {
+                    let limit = rng.pick(&[1, 2, 100]);
+                    assert_eq!(
+                        apply_changes(&state, base, *since, limit),
+                        current,
+                        "seed {seed} step {step}: changes since {since}"
+                    );
+                    replayed += 1;
+                } else {
+                    pruned += 1;
+                }
             }
         }
 
-        // The operations must have exercised the listing
+        // The operations must have exercised the listing, and the log
         assert!(changes > 500, "only {changes} changes");
+        assert!(replayed > 5_000, "only {replayed} replays");
+        assert!(pruned > 500, "only {pruned} replays of pruned changes");
     }
 
     #[test]
@@ -11753,13 +12321,19 @@ mod tests {
             for migrate in [false, true] {
                 // An upgrade: the tree is rebuilt from the stored listing, or (if another
                 // version ran since `pre_upgrade`) the listing from the registry
+                let tombstones = state.tombstones.len();
+                let floor = *state.log_floor.get();
                 state.save_listing_watermark(10);
                 state.start_listing_build(if migrate { 12 } else { 11 });
                 if migrate {
                     assert_eq!(build_mode(&state), Some(ListingBuildMode::Migrate));
                     assert!(state.listing.is_empty());
+                    assert!(state.tombstones.is_empty());
+                    assert_eq!(*state.log_floor.get(), *state.last_change.get());
                 } else {
                     assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
+                    assert_eq!(state.tombstones.len(), tombstones);
+                    assert_eq!(*state.log_floor.get(), floor);
                 }
 
                 // The registry keeps changing while the build progresses in small steps
@@ -11945,6 +12519,427 @@ mod tests {
         // The stored listing is kept as it is, with the versions of its entries
         assert_eq!(stored_listing(&state), stored);
         check_listing(&state);
+    }
+
+    /// Removes `domain` from the registry through the methods that maintain the listing
+    fn unregister(state: &mut CanisterState, domain: &str, now: UtcTimestamp) {
+        state.remove_domain(&domain.to_string());
+        state.remove_certificate(&domain.to_string());
+        state.flush_listing(now);
+    }
+
+    /// The domains of the tombstones, with their version
+    fn tombstones(state: &CanisterState) -> Vec<(String, UtcTimestamp)> {
+        state
+            .tombstones
+            .iter()
+            .map(|e| (e.key().clone(), e.value().version))
+            .collect()
+    }
+
+    /// Pages through the log of changes from after `since` as a client does, with `limit` changes
+    /// per page, while the registry changes between pages (`between` runs before every page but
+    /// the first), verifying each page against the certified data of its own state. `None` if
+    /// the log dropped some of the changes since `since` meanwhile.
+    fn changes_across_states(
+        state: &mut CanisterState,
+        since: u64,
+        limit: u32,
+        mut between: impl FnMut(&mut CanisterState),
+    ) -> Option<Vec<RegistrationChange>> {
+        let mut start = ChangeKey::after(since);
+        let mut min = 0;
+        let mut out = vec![];
+
+        loop {
+            let page = state
+                .list_changes_certified(
+                    ListChangesInput {
+                        start: start.clone(),
+                        limit: Some(limit),
+                    },
+                    vec![],
+                )
+                .unwrap();
+            let info = verify_changes(
+                &state.certified_data(),
+                &decode_tree(&page.witness).unwrap(),
+                (start.version, &start.domain),
+                &page.items,
+                page.next_key
+                    .as_ref()
+                    .map(|k| (k.version, k.domain.as_str())),
+                page.last_change,
+            )
+            .unwrap_or_else(|e| panic!("page from {start:?}: {e}"));
+            if info.log_floor.is_none_or(|floor| floor > since) {
+                return None;
+            }
+            assert!(page.last_change >= min);
+            min = page.last_change;
+
+            out.extend(page.items);
+            match page.next_key {
+                Some(next) => start = next,
+                None => return Some(out),
+            }
+            between(state);
+        }
+    }
+
+    /// What a client that read `base` has after applying `changes`
+    fn applied(base: &[Record], changes: Vec<RegistrationChange>) -> Vec<Record> {
+        let mut records = base
+            .iter()
+            .map(|r| (r.0.clone(), r.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for change in changes {
+            match change.registered_domain() {
+                Some(r) => {
+                    records.insert(
+                        r.domain.clone(),
+                        (r.domain, r.canister_id, r.enc_cert, r.enc_priv_key),
+                    );
+                }
+                None => {
+                    records.remove(&change.domain);
+                }
+            }
+        }
+        records.into_values().collect()
+    }
+
+    #[test]
+    fn test_changes_read_across_states_end_at_the_last_state() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let since = *state.last_change.get();
+        for (i, domain) in ["a.com", "b.com", "c.com"].iter().enumerate() {
+            register(&mut state, domain, 1, 1_000 + i as u64);
+        }
+
+        // One change per page. After the first page (a.com): a.com, already read, is removed and
+        // registered again, and b.com, where the next page starts, is removed. After the
+        // second: b.com is registered again.
+        let mut pages = 0;
+        let changes = changes_across_states(&mut state, since, 1, |state| {
+            pages += 1;
+            match pages {
+                1 => {
+                    unregister(state, "a.com", 1_010);
+                    unregister(state, "b.com", 1_011);
+                    register(state, "a.com", 2, 1_012);
+                }
+                2 => register(state, "b.com", 3, 1_013),
+                _ => {}
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            changes
+                .iter()
+                .map(|c| c.domain.as_str())
+                .collect::<Vec<_>>(),
+            ["a.com", "c.com", "a.com", "b.com"]
+        );
+        assert_eq!(applied(&[], changes), uncertified_listing(&state));
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_random_changes_read_across_states_end_at_the_last_state() {
+        let mut replayed = 0;
+
+        for seed in 1..=30u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407));
+            let mut state = create_test_empty_state();
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            let mut now = 1_000_000;
+
+            for _ in 0..100 {
+                random_step(&mut state, &mut rng, &mut now);
+            }
+
+            for _ in 0..20 {
+                let since = *state.last_change.get();
+                let base = uncertified_listing(&state);
+                for _ in 0..rng.below(20) {
+                    random_step(&mut state, &mut rng, &mut now);
+                }
+
+                let limit = rng.pick(&[1, 2, 3]) as u32;
+                let changes = changes_across_states(&mut state, since, limit, |state| {
+                    for _ in 0..rng.below(4) {
+                        random_step(state, &mut rng, &mut now);
+                    }
+                });
+                if let Some(changes) = changes {
+                    assert_eq!(
+                        applied(&base, changes),
+                        uncertified_listing(&state),
+                        "seed {seed}"
+                    );
+                    replayed += 1;
+                }
+            }
+        }
+
+        assert!(replayed > 300, "only {replayed} replays");
+    }
+
+    #[test]
+    fn test_tombstones_are_kept_by_an_upgrade() {
+        let memory = DefaultMemoryImpl::default();
+        let mut state = before_upgrade(&memory);
+        let now = *state.last_change.get() + 10;
+        unregister(&mut state, "a.com", now);
+        let removed_at = *state.last_change.get();
+        assert_eq!(tombstones(&state), [("a.com".to_string(), removed_at)]);
+        let floor = *state.log_floor.get();
+        state.save_listing_watermark(20);
+        drop(state);
+
+        let mut state = upgraded(&memory, 21);
+        assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        assert_eq!(tombstones(&state), [("a.com".to_string(), removed_at)]);
+        assert_eq!(*state.log_floor.get(), floor);
+        check_listing(&state);
+
+        // A client that read the registrations before the removal learns about it
+        let changes = verified_changes(&state, removed_at - 1, 100);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].domain, "a.com");
+        assert_eq!(changes[0].registration, None);
+    }
+
+    #[test]
+    fn test_the_log_starts_anew_after_a_version_without_it() {
+        // `None`: the first upgrade to a version with the log. `Some(10)`: a round trip
+        // through a version without it, whose `pre_upgrade` recorded the listing only.
+        for changes_watermark in [None, Some(10)] {
+            let memory = DefaultMemoryImpl::default();
+            let mut state = before_upgrade(&memory);
+            let since = *state.last_change.get();
+
+            // That version removes a registration, keeping the listing but leaving no tombstone
+            unregister(&mut state, "a.com", since + 10);
+            state.tombstones.remove(&"a.com".to_string());
+            state.changes_watermark.set(changes_watermark);
+            let watermark = state.listing_watermark_at(20);
+            state.listing_watermark.set(Some(watermark));
+            drop(state);
+
+            // The listing is trusted, the log isn't: a client of before the removal can't
+            // catch up with it, and has to read all registrations again
+            let mut state = upgraded(&memory, 21);
+            assert_eq!(build_mode(&state), Some(ListingBuildMode::Rebuild));
+            assert_eq!(*state.log_floor.get(), *state.last_change.get());
+            assert!(since < *state.log_floor.get());
+            assert!(state.build_listing_step(u64::MAX, usize::MAX));
+            check_listing(&state);
+        }
+    }
+
+    #[test]
+    fn test_old_tombstones_are_dropped_and_raise_the_log_floor() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let mut now = 1_000_000;
+        for domain in ["a.com", "b.com", "c.com"] {
+            now += 10;
+            register(&mut state, domain, 1, now);
+        }
+        now += 10;
+        unregister(&mut state, "a.com", now);
+        let a_removed = *state.last_change.get();
+        now += 3 * 86_400;
+        unregister(&mut state, "b.com", now);
+        let b_removed = *state.last_change.get();
+        check_listing(&state);
+
+        // Within the retention, nothing is dropped
+        let retention = TOMBSTONE_RETENTION.as_secs();
+        assert!(!state.prune_tombstones(a_removed + retention - 1));
+        assert_eq!(state.tombstones.len(), 2);
+
+        let certified_data = state.certified_data();
+        let last_change = *state.last_change.get();
+        assert!(!state.prune_tombstones(a_removed + retention));
+        assert_eq!(tombstones(&state), [("b.com".to_string(), b_removed)]);
+        assert_eq!(*state.log_floor.get(), a_removed);
+        assert_ne!(state.certified_data(), certified_data);
+        assert_eq!(*state.last_change.get(), last_change);
+        check_listing(&state);
+
+        // A client that read the registrations from the floor on still catches up
+        let changes = verified_changes(&state, a_removed, 100);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].domain, "b.com");
+
+        assert!(!state.prune_tombstones(b_removed + retention));
+        assert!(state.tombstones.is_empty());
+        assert_eq!(*state.log_floor.get(), b_removed);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_tombstones_are_dropped_a_bounded_number_at_a_time() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let mut now = 1_000_000;
+        let domains = (0..MAX_TOMBSTONES)
+            .map(|i| format!("d{i}.com"))
+            .collect::<Vec<_>>();
+        for domain in &domains {
+            now += 10;
+            register(&mut state, domain, 1, now);
+        }
+        for domain in &domains {
+            now += 10;
+            unregister(&mut state, domain, now);
+        }
+
+        // Once all are due, each call drops `MAX_PRUNED_TOMBSTONES` and tells whether more are
+        now += TOMBSTONE_RETENTION.as_secs();
+        let mut calls = 1;
+        while state.prune_tombstones(now) {
+            assert_eq!(
+                state.tombstones.len() as usize,
+                domains.len() - calls * MAX_PRUNED_TOMBSTONES
+            );
+            calls += 1;
+        }
+        assert_eq!(calls, domains.len().div_ceil(MAX_PRUNED_TOMBSTONES));
+        assert!(state.tombstones.is_empty());
+        assert_eq!(*state.log_floor.get(), *state.last_change.get());
+        check_listing(&state);
+
+        // None while the listing is built, as its index of the tombstones is incomplete
+        register(&mut state, "a.com", 1, now);
+        unregister(&mut state, "a.com", now + 1);
+        state.save_listing_watermark(10);
+        state.start_listing_build(11);
+        assert!(!state.prune_tombstones(now + 2 * TOMBSTONE_RETENTION.as_secs()));
+        assert_eq!(state.tombstones.len(), 1);
+    }
+
+    /// Tombstones are kept `TOMBSTONE_RETENTION` from their removal, also when their versions ran
+    /// ahead of the time, by changes that came faster than one per second
+    #[test]
+    fn test_tombstones_are_dropped_by_their_removal_time() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let now = 1_000_000;
+        for i in 0..3 {
+            register(&mut state, &format!("d{i}.com"), 1, now);
+        }
+        for i in 0..3 {
+            unregister(&mut state, &format!("d{i}.com"), now);
+        }
+        // Six changes within the same second
+        assert_eq!(*state.last_change.get(), now + 5);
+
+        let retention = TOMBSTONE_RETENTION.as_secs();
+        assert!(!state.prune_tombstones(now + retention - 1));
+        assert_eq!(state.tombstones.len(), 3);
+        while state.prune_tombstones(now + retention) {}
+        assert!(state.tombstones.is_empty());
+        assert_eq!(*state.log_floor.get(), now + 5);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_tombstone_storable_round_trip() {
+        let tombstone = Tombstone {
+            version: 1_700_000_123,
+            removed_at: 1_700_000_100,
+        };
+        let bytes = tombstone.to_bytes();
+        assert_eq!(bytes.len(), TOMBSTONE_SIZE as usize);
+        assert_eq!(Tombstone::from_bytes(bytes), tombstone);
+    }
+
+    #[test]
+    fn test_tombstones_beyond_the_most_kept_are_dropped() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        let mut now = 1_000_000;
+        let domains = (0..MAX_TOMBSTONES + 2)
+            .map(|i| format!("d{i}.com"))
+            .collect::<Vec<_>>();
+        for domain in &domains {
+            now += 10;
+            register(&mut state, domain, 1, now);
+        }
+
+        let mut removed = vec![];
+        for domain in &domains {
+            now += 10;
+            unregister(&mut state, domain, now);
+            removed.push(*state.last_change.get());
+        }
+
+        // The oldest two are dropped (after the cleanup sweep, which may add many)
+        assert_eq!(state.tombstones.len(), MAX_TOMBSTONES + 2);
+        while state.prune_tombstones(now) {}
+        assert_eq!(state.tombstones.len(), MAX_TOMBSTONES);
+        assert!(state.tombstones.get(&domains[1]).is_none());
+        assert!(state.tombstones.get(&domains[2]).is_some());
+        assert_eq!(*state.log_floor.get(), removed[1]);
+        check_listing(&state);
+    }
+
+    #[test]
+    fn test_a_registration_listed_again_replaces_its_tombstone() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        register(&mut state, "a.com", 1, 1_000);
+        let since = *state.last_change.get();
+        unregister(&mut state, "a.com", 1_010);
+        register(&mut state, "a.com", 2, 1_020);
+
+        assert!(state.tombstones.is_empty());
+        check_listing(&state);
+        let changes = verified_changes(&state, since, 100);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].version, *state.last_change.get());
+        assert_eq!(
+            changes[0].registration.as_ref().map(|r| r.canister_id),
+            Some(registrant(2))
+        );
+    }
+
+    #[test]
+    fn test_pages_of_changes_are_cut_by_size() {
+        let mut state = create_test_empty_state();
+        assert!(state.build_listing_step(u64::MAX, usize::MAX));
+        for (i, domain) in ["a.com", "b.com", "c.com"].iter().enumerate() {
+            let now = 1_000 + i as u64;
+            register(&mut state, domain, 1, now);
+            state.put_certificate(
+                domain.to_string(),
+                CertificateEntry {
+                    enc_cert: vec![1; MAX_PAGE_BYTES / 3],
+                    enc_priv_key: vec![],
+                },
+            );
+            state.flush_listing(now);
+        }
+
+        let page = state
+            .list_changes_certified(
+                ListChangesInput {
+                    start: ChangeKey::after(0),
+                    limit: Some(100),
+                },
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.next_key.is_some());
+        assert_eq!(verified_changes(&state, 0, 100).len(), 3);
     }
 
     #[test]

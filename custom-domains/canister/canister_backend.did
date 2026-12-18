@@ -430,6 +430,55 @@ type ListCertificatesPageCertifiedResult = variant {
   Err: CertifiedListingError;
 };
 
+// A position in the log of changes of the listed registrations: the change of `domain` at
+// `version`
+type ChangeKey = record {
+  version: UtcTimestamp;
+  domain: text;
+};
+
+// Input parameters for paging through the log of changes
+type ListChangesInput = record {
+  // The first position to list (inclusive): `{ version = v + 1; domain = "" }` lists the changes
+  // since `v`, the `next_key` of a page the changes after it
+  start: ChangeKey;
+  // Maximum number of changes per page (default 100, at most 400)
+  limit: opt nat32;
+};
+
+// A registration as listed, see `RegisteredDomain`
+type ListedRegistration = record {
+  canister_id: principal;
+  enc_cert: blob;
+  enc_priv_key: blob;
+};
+
+// The last change of a registration in the listing
+type RegistrationChange = record {
+  // `last_change` at the change
+  version: UtcTimestamp;
+  domain: text;
+  // The registration as listed since the change, null if it was removed from the listing
+  registration: opt ListedRegistration;
+};
+
+// A page of the log of changes, with what certifies it
+type CertifiedChangesPage = record {
+  items: vec RegistrationChange;
+  // Where the next page starts, null if this is the last one
+  next_key: opt ChangeKey;
+  last_change: UtcTimestamp;
+  // IC data certificate (CBOR) of the canister's certified data
+  certificate: blob;
+  // Witness (CBOR hash tree) of the page
+  witness: blob;
+};
+
+type ListChangesCertifiedResult = variant {
+  Ok: CertifiedChangesPage;
+  Err: CertifiedListingError;
+};
+
 // Input parameters for paginated domain entry listing
 type ListDomainsPageInput = record {
   // Optional starting point for pagination (domain name to start from, inclusive)
@@ -556,10 +605,13 @@ service: (InitArg) -> {
   list_certificates_page: (input: ListCertificatesPageInput) -> (ListCertificatesPageResult) query;
 
   // Returns `last_change` (as `get_last_change_time` does) with the IC data certificate and a
-  // witness that certify it, along with the root hash of the listed registrations.
-  // The certified data of the canister is the root hash of:
-  //   fork(labeled("domains", <tree of domain => leaf hash>), labeled("last_change", leaf(<u64 BE>)))
-  // where the leaf hash is that of `ic_custom_domains_canister_api::certification::leaf_hash`.
+  // witness that certify it, along with the root hash of the listed registrations and the log
+  // floor. The certified data of the canister is the root hash of:
+  //   fork(
+  //     fork(labeled("changes", <tree of be64(version) ++ domain => leaf or tombstone hash>),
+  //          labeled("domains", <tree of domain => leaf hash>)),
+  //     fork(labeled("last_change", leaf(<u64 BE>)), labeled("log_floor", leaf(<u64 BE>))))
+  // with the hashes of `ic_custom_domains_canister_api::certification`.
   // Only a query call gets a data certificate.
   get_certified_listing_state: () -> (GetCertifiedListingStateResult) query;
 
@@ -570,6 +622,14 @@ service: (InitArg) -> {
   // they would hold exceed 1.5 MB (each holds at least one item). Only a query call gets a
   // data certificate.
   list_certificates_page_certified: (input: ListCertificatesPageInput) -> (ListCertificatesPageCertifiedResult) query;
+
+  // Lists the log of changes of the listed registrations from `input.start`, with the IC data
+  // certificate and a witness that certify the page, like `list_certificates_page_certified`.
+  // The log holds an entry per listed registration, at the version (`last_change`) of its last
+  // change, and one per registration removed from the listing after the log floor (with no
+  // registration). So the changes since a version at or after the log floor are the entries
+  // from `{ version = v + 1; domain = "" }` on. Only a query call gets a data certificate.
+  list_changes_certified: (input: ListChangesInput) -> (ListChangesCertifiedResult) query;
 
   // Retrieves a paginated list of all domain entries (content of CanisterState domains).
   //

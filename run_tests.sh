@@ -18,6 +18,12 @@ readonly LEGACY_CANISTER_COMMIT="25c336ed19d039475aaa5fc3044e439f3087fc0a"
 readonly LEGACY_CANISTER_SRC_DIR="${WORKDIR}/target/legacy-canister-src"
 readonly LEGACY_CANISTER_TARGET_DIR="${WORKDIR}/target/legacy-canister"
 export LEGACY_CANISTER_WASM_PATH="${LEGACY_CANISTER_TARGET_DIR}/wasm32-unknown-unknown/release/ic_custom_domains_canister.wasm"
+# Last canister version that certifies the registrations but keeps no log of their changes, used
+# to test round trips through it. Built from its own source tree into a separate target dir.
+readonly PRE_LOG_CANISTER_COMMIT="49799e553e2c80ae26701d80bcbb5aa0bc663d53"
+readonly PRE_LOG_CANISTER_SRC_DIR="${WORKDIR}/target/pre-log-canister-src"
+readonly PRE_LOG_CANISTER_TARGET_DIR="${WORKDIR}/target/pre-log-canister"
+export PRE_LOG_CANISTER_WASM_PATH="${PRE_LOG_CANISTER_TARGET_DIR}/wasm32-unknown-unknown/release/ic_custom_domains_canister.wasm"
 
 log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" >&2; }
 
@@ -87,6 +93,15 @@ rm -rf "${LEGACY_CANISTER_SRC_DIR}" && mkdir -p "${LEGACY_CANISTER_SRC_DIR}"
 git archive "${LEGACY_CANISTER_COMMIT}" | tar -x -C "${LEGACY_CANISTER_SRC_DIR}" || { log "Failed to extract the legacy canister source"; exit 1; }
 CARGO_TARGET_DIR="${LEGACY_CANISTER_TARGET_DIR}" cargo build --manifest-path "${LEGACY_CANISTER_SRC_DIR}/Cargo.toml" --package ic-custom-domains-canister --target wasm32-unknown-unknown --release --locked || { log "Failed to build the legacy canister wasm"; exit 1; }
 log "Legacy canister wasm built successfully at ${LEGACY_CANISTER_WASM_PATH}"
+
+log "Building the canister wasm without the log of changes from ${PRE_LOG_CANISTER_COMMIT}"
+git cat-file -e "${PRE_LOG_CANISTER_COMMIT}^{commit}" 2>/dev/null \
+  || git fetch --depth=1 origin "${PRE_LOG_CANISTER_COMMIT}" \
+  || { log "Failed to fetch ${PRE_LOG_CANISTER_COMMIT}"; exit 1; }
+rm -rf "${PRE_LOG_CANISTER_SRC_DIR}" && mkdir -p "${PRE_LOG_CANISTER_SRC_DIR}"
+git archive "${PRE_LOG_CANISTER_COMMIT}" | tar -x -C "${PRE_LOG_CANISTER_SRC_DIR}" || { log "Failed to extract the canister source without the log"; exit 1; }
+CARGO_TARGET_DIR="${PRE_LOG_CANISTER_TARGET_DIR}" cargo build --manifest-path "${PRE_LOG_CANISTER_SRC_DIR}/Cargo.toml" --package ic-custom-domains-canister --target wasm32-unknown-unknown --release --locked || { log "Failed to build the canister wasm without the log"; exit 1; }
+log "Canister wasm without the log built successfully at ${PRE_LOG_CANISTER_WASM_PATH}"
 
 log "Running canister interface compatibility test (without bench feature)"
 cargo test --profile dev -p ic-custom-domains-canister --lib || { log "Canister unit tests failed"; exit 1; }

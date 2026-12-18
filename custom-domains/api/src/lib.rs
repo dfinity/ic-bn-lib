@@ -83,6 +83,7 @@ pub type HasNextTaskResult = Result<bool, HasNextTaskError>;
 pub type GetCertifiedListingStateResult = Result<CertifiedListingState, CertifiedListingError>;
 pub type ListCertificatesPageCertifiedResult =
     Result<CertifiedCertificatesPage, CertifiedListingError>;
+pub type ListChangesCertifiedResult = Result<CertifiedChangesPage, CertifiedListingError>;
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
 pub struct InitArg {
@@ -383,6 +384,81 @@ pub struct CertifiedCertificatesPage {
     /// IC data certificate (CBOR) of the canister's certified data
     pub certificate: Vec<u8>,
     /// Witness (CBOR hash tree) of the page, see [`certification::verify_page`]
+    pub witness: Vec<u8>,
+}
+
+/// A position in the log of changes of the listed registrations (see [`certification`]): the
+/// change of `domain` at `version`
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChangeKey {
+    pub version: UtcTimestamp,
+    pub domain: String,
+}
+
+impl ChangeKey {
+    /// The first position after every change at or before `version`: a page from it starts
+    /// with the changes since `version`
+    pub fn after(version: UtcTimestamp) -> Self {
+        Self {
+            version: version.saturating_add(1),
+            domain: String::new(),
+        }
+    }
+}
+
+/// Input of `list_changes_certified`
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
+pub struct ListChangesInput {
+    /// The first position to list (inclusive): [`ChangeKey::after`] a version lists the changes
+    /// since then, the `next_key` of a page the changes after it
+    pub start: ChangeKey,
+    /// Maximum number of changes per page (see `DEFAULT_PAGE_LIMIT` and `MAX_PAGE_LIMIT`)
+    pub limit: Option<u32>,
+}
+
+/// A registration as listed, see [`RegisteredDomain`]
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub struct ListedRegistration {
+    pub canister_id: Principal,
+    pub enc_cert: Vec<u8>,
+    pub enc_priv_key: Vec<u8>,
+}
+
+/// The last change of a registration in the listing
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub struct RegistrationChange {
+    /// `last_change` at the change (see [`CertifiedListingState::last_change`])
+    pub version: UtcTimestamp,
+    pub domain: String,
+    /// The registration as listed since the change, `None` if it was removed from the listing
+    pub registration: Option<ListedRegistration>,
+}
+
+impl RegistrationChange {
+    /// The registration as listed since the change, if it is
+    pub fn registered_domain(&self) -> Option<RegisteredDomain> {
+        self.registration.as_ref().map(|r| RegisteredDomain {
+            domain: self.domain.clone(),
+            canister_id: r.canister_id,
+            enc_cert: r.enc_cert.clone(),
+            enc_priv_key: r.enc_priv_key.clone(),
+        })
+    }
+}
+
+/// A page of the log of changes of the listed registrations, with what certifies it (see
+/// [`certification::verify_changes`])
+#[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
+pub struct CertifiedChangesPage {
+    /// Changes from the page's start, in the order of their [`ChangeKey`]
+    pub items: Vec<RegistrationChange>,
+    /// Where the next page starts, `None` if this is the last one
+    pub next_key: Option<ChangeKey>,
+    /// See [`CertifiedListingState::last_change`]
+    pub last_change: UtcTimestamp,
+    /// IC data certificate (CBOR) of the canister's certified data
+    pub certificate: Vec<u8>,
+    /// Witness (CBOR hash tree) of the page
     pub witness: Vec<u8>,
 }
 
@@ -795,6 +871,44 @@ mod test {
             candid_ty::<ListCertificatesPageCertifiedResult>(),
             format!("variant {{ Ok : {page}; Err : {error} }}")
         );
+
+        let key = "record { domain : text; version : nat64 }";
+        let change = "record { domain : text; registration : opt record { canister_id : \
+                      principal; enc_priv_key : blob; enc_cert : blob }; version : nat64 }";
+        let changes = format!(
+            "record {{ next_key : opt {key}; last_change : nat64; certificate : blob; \
+             witness : blob; items : vec {change} }}"
+        );
+        assert_eq!(candid_ty::<ChangeKey>(), key);
+        assert_eq!(candid_ty::<RegistrationChange>(), change);
+        assert_eq!(candid_ty::<CertifiedChangesPage>(), changes);
+        assert_eq!(
+            candid_ty::<ListChangesInput>(),
+            format!("record {{ limit : opt nat32; start : {key} }}")
+        );
+        assert_eq!(
+            candid_ty::<ListChangesCertifiedResult>(),
+            format!("variant {{ Ok : {changes}; Err : {error} }}")
+        );
+    }
+
+    #[test]
+    fn test_change_keys_start_after_a_version() {
+        let key = ChangeKey::after(41);
+        assert_eq!((key.version, key.domain.as_str()), (42, ""));
+        assert!(
+            key < ChangeKey {
+                version: 42,
+                domain: "a".into()
+            }
+        );
+        assert!(
+            ChangeKey {
+                version: 41,
+                domain: "zzz".into()
+            } < key
+        );
+        assert_eq!(ChangeKey::after(u64::MAX).version, u64::MAX);
     }
 
     #[test]
