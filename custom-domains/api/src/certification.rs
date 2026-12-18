@@ -508,15 +508,24 @@ pub fn verify_changes(
         .map(|(label, change)| (label.as_slice(), change_hash(change)))
         .collect::<Vec<_>>();
 
-    verify_range(
+    verify_range_with(
         &changes,
         &change_label(start.0, start.1),
         next.map(|(version, domain)| change_label(version, domain))
             .as_deref(),
         &expected,
+        change_name,
     )?;
 
     Ok(info)
+}
+
+/// A label of the log of changes as `version/domain` (see [`change_label`]), for error messages
+fn change_name(label: &[u8]) -> String {
+    parse_change_label(label).map_or_else(
+        || lossy(label),
+        |(version, domain)| format!("{version}/{domain}"),
+    )
 }
 
 /// An element of a tree of labeled values, in key order
@@ -566,6 +575,17 @@ pub fn verify_range(
     start: &[u8],
     end: Option<&[u8]>,
     expected: &[(&[u8], Hash)],
+) -> Result<(), VerificationError> {
+    verify_range_with(tree, start, end, expected, lossy)
+}
+
+/// [`verify_range`], with `name` telling the labels in error messages
+fn verify_range_with(
+    tree: &HashTree,
+    start: &[u8],
+    end: Option<&[u8]>,
+    expected: &[(&[u8], Hash)],
+    name: impl Fn(&[u8]) -> String,
 ) -> Result<(), VerificationError> {
     let entries = entries(tree)?;
 
@@ -619,15 +639,15 @@ pub fn verify_range(
                 let Some((key, hash)) = expected.next() else {
                     return Err(VerificationError::Listing(format!(
                         "{} is missing",
-                        lossy(l)
+                        name(l)
                     )));
                 };
 
                 if key != l {
                     return Err(VerificationError::Listing(format!(
                         "{} is listed instead of {}",
-                        lossy(key),
-                        lossy(l)
+                        name(key),
+                        name(l)
                     )));
                 }
 
@@ -636,7 +656,7 @@ pub fn verify_range(
                     _ => {
                         return Err(VerificationError::Listing(format!(
                             "{} doesn't match its certified hash",
-                            lossy(l)
+                            name(l)
                         )));
                     }
                 }
@@ -647,7 +667,7 @@ pub fn verify_range(
     if let Some((key, _)) = expected.next() {
         return Err(VerificationError::Listing(format!(
             "{} is not certified",
-            lossy(key)
+            name(key)
         )));
     }
 
@@ -1511,6 +1531,22 @@ mod tests {
                 certified: LAST_CHANGE,
                 replied: LAST_CHANGE + 1
             })
+        );
+    }
+
+    #[test]
+    fn errors_name_changes_by_version_and_domain() {
+        let log = Log::new(CHANGES);
+        let start = (5, "");
+        let err = verify_altered_changes(&log, start, 3, |i, _| {
+            i.remove(0);
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            VerificationError::Listing(
+                "7/xn--bcher-kva.example is listed instead of 5/a.com.evil".into()
+            )
         );
     }
 
