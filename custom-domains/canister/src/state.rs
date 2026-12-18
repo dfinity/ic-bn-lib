@@ -650,14 +650,14 @@ impl Storable for ListingWatermark {
 }
 
 /// How long the log of changes keeps the removal of a registration from the listing (its
-/// tombstone, see `CanisterState::tombstones`), from the time of the removal. A client that last read the
-/// registrations before the oldest removal the log still holds downloads them all again (see
-/// `CanisterState::log_floor`).
+/// tombstone, see `CanisterState::tombstones`), from the time of the removal. A client that last
+/// read the registrations before the oldest removal the log still holds downloads them all again
+/// (see `CanisterState::log_floor`).
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_hours(7 * 24);
 
 /// Most tombstones the log of changes keeps: the oldest ones beyond are dropped, like those
-/// older than `TOMBSTONE_RETENTION`, after each cleanup sweep (which may add many). In between,
-/// removals may add more.
+/// older than `TOMBSTONE_RETENTION`, after each cleanup sweep (which may add many) and after a
+/// listing build. In between, removals may add more.
 #[cfg(not(test))]
 pub const MAX_TOMBSTONES: u64 = 100_000;
 #[cfg(test)]
@@ -12159,26 +12159,7 @@ mod tests {
         since: u64,
         limit: u32,
     ) -> Vec<Record> {
-        let mut records = base
-            .iter()
-            .map(|r| (r.0.clone(), r.clone()))
-            .collect::<BTreeMap<_, _>>();
-
-        for change in verified_changes(state, since, limit) {
-            match change.registered_domain() {
-                Some(r) => {
-                    records.insert(
-                        r.domain.clone(),
-                        (r.domain, r.canister_id, r.enc_cert, r.enc_priv_key),
-                    );
-                }
-                None => {
-                    records.remove(&change.domain);
-                }
-            }
-        }
-
-        records.into_values().collect()
+        applied(base, verified_changes(state, since, limit))
     }
 
     #[test]
