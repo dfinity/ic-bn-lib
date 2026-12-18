@@ -35,8 +35,6 @@ pub enum BenchMethod {
     FetchNextTask,
     ComputeStats,
     DomainsNearingExpiration,
-    /// `list_certificates_page` from the given start key, with the default limit
-    ListCertificatesPage(Option<String>),
     /// `http_request` for `/metrics`, with the decoding of its argument and the encoding of its
     /// reply (see `measure_http_request`)
     MetricsHttpRequest,
@@ -224,7 +222,7 @@ fn bench_seed_listed(count: u64, start_index: u64, cert_len: u64, key_len: u64) 
     });
 }
 
-/// Stores a registration that `list_certificates_page` lists, with blobs whose high-valued bytes
+/// Stores a registration that is listed, with blobs whose high-valued bytes
 /// CBOR encodes in two bytes each, like most bytes of a ciphertext
 fn seed_listed(
     state: &mut CanisterState,
@@ -444,13 +442,6 @@ fn bench_measure(method: BenchMethod) -> u64 {
         }
         BenchMethod::DomainsNearingExpiration => {
             let _ = with_state(|state| state.domains_nearing_expiration(now));
-        }
-        BenchMethod::ListCertificatesPage(start_key) => {
-            let input = ListCertificatesPageInput {
-                start_key,
-                limit: None,
-            };
-            let _ = with_state(|state| state.list_certificates_page(input));
         }
         BenchMethod::MetricsHttpRequest => return measure_http_request("/metrics"),
         BenchMethod::ExpiredDomainsHttpRequest => return measure_http_request("/expired_domains"),

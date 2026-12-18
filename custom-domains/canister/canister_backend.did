@@ -311,21 +311,6 @@ type GetDomainEntryError = variant {
   InternalError: text;
 };
 
-// Result of getting the last change time of the stored domains
-type GetLastChangeTimeResult = variant {
-  Ok: UtcTimestamp;
-  // Error occurred while adding task
-  Err: GetLastChangeTimeError;
-};
-
-// Errors that can occur when trying to get the last change time
-type GetLastChangeTimeError = variant {
-  // Indicates an unauthorized operation
-  Unauthorized;
-  // Internal error with details
-  InternalError: text;
-};
-
 // Result of setting the timers again
 type RearmTimersResult = variant {
   Ok;
@@ -361,30 +346,6 @@ type RegisteredDomain = record {
     enc_priv_key: blob;
 };
 
-// Errors that can occur when getting certificates paginated
-type ListCertificatesPageError = variant {
-  // Indicates an unauthorized operation
-  Unauthorized;
-  // Internal processing error
-  InternalError: text;
-};
-
-// A page of certificates with pagination information
-type CertificatesPage = record {
-  // List of domains with certificates
-  items: vec RegisteredDomain;
-  // Domain name to use as start_key for the next page, null if this is the last page
-  next_key: opt text;
-};
-
-// Result type for certificate pagination requests
-type ListCertificatesPageResult = variant {
-  // Success: page of certificates
-  Ok: CertificatesPage;
-  // Error occurred during processing
-  Err: ListCertificatesPageError;
-};
-
 // Errors of the certified queries
 type CertifiedListingError = variant {
   // Indicates an unauthorized operation
@@ -398,10 +359,16 @@ type CertifiedListingError = variant {
   InternalError: text;
 };
 
-// `last_change` and the root hash of the registrations listed by `list_certificates_page`,
-// with what certifies them
+// `last_change` and the root hash of the listed registrations (those with a certificate and a
+// canister), with what certifies them
 type CertifiedListingState = record {
-  // Same as `get_last_change_time` returns
+  // The time of the most recent change of the listed registrations. A change can be any of:
+  // - a new domain was registered
+  // - the certificate of a domain was renewed
+  // - a registration was removed
+  // - the domain-to-canister mapping of a domain was updated
+  // It's strictly increasing, so it may run ahead of the actual time when several changes
+  // occur within the same second.
   last_change: UtcTimestamp;
   // IC data certificate (CBOR) of the canister's certified data
   certificate: blob;
@@ -414,9 +381,11 @@ type GetCertifiedListingStateResult = variant {
   Err: CertifiedListingError;
 };
 
-// A page of certificates like `CertificatesPage`, with what certifies it
+// A page of the listed registrations, with what certifies it
 type CertifiedCertificatesPage = record {
+  // The registrations, in the order of their domain names
   items: vec RegisteredDomain;
+  // Domain name to use as start_key for the next page, null if this is the last page
   next_key: opt text;
   last_change: UtcTimestamp;
   // IC data certificate (CBOR) of the canister's certified data
@@ -568,16 +537,6 @@ service: (InitArg) -> {
   // Tries to submit a new task of certain kind for a domain
   try_add_task: (task: InputTask) -> (TryAddTaskResult);
 
-  // Returns the timestamp of the most recent change affecting stored domains.
-  // A change can be any of the following:
-  // - A new domain was registered
-  // - A certificate for a domain was renewed
-  // - A domain registraion was removed
-  // - The domain-to-canister mapping for any domain was updated
-  // The value is strictly increasing, so it may run ahead of the actual time when several
-  // changes occur within the same second.
-  get_last_change_time: () -> (GetLastChangeTimeResult) query;
-
   // Sets the timers again if they seem to have stopped (e.g. after a snapshot was loaded into
   // an uninstalled canister), and does nothing else. The certified methods answer `NotReady`
   // until the timers finish building the listing: a client that only reads them, with no
@@ -585,26 +544,7 @@ service: (InitArg) -> {
   // certificates that show it).
   rearm_timers: () -> (RearmTimersResult);
 
-  // Retrieves a paginated list of domains with successfully issued certificates.
-  //
-  // Pagination uses cursor-based approach with lexicographically ordered domain names.
-  // The `start_key` parameter specifies the domain to start from (inclusive), and
-  // `limit` controls the maximum number of items returned per page.
-  //
-  // The response includes a `next_key` field that can be used as `start_key`
-  // for the following page. When `next_key` is null, there are no more results.
-  // A page may hold fewer than `limit` (or no) items while `next_key` is not null, as
-  // the number of domain entries read per call is bounded, and so is the size of the
-  // certificates a page holds (1.5 MB, but at least one item). Called as an update, whose
-  // reply may take less than a query's, a page also leaves out registrations too large for
-  // it, which only queries return.
-  //
-  // Default limit: 100 domains per page
-  // Maximum limit: 400 domains per page
-  // Minimum limit: 1 domain per page
-  list_certificates_page: (input: ListCertificatesPageInput) -> (ListCertificatesPageResult) query;
-
-  // Returns `last_change` (as `get_last_change_time` does) with the IC data certificate and a
+  // Returns `last_change` (see `CertifiedListingState`) with the IC data certificate and a
   // witness that certify it, along with the root hash of the listed registrations and the log
   // floor. The certified data of the canister is the root hash of:
   //   fork(
@@ -615,16 +555,21 @@ service: (InitArg) -> {
   // Only a query call gets a data certificate.
   get_certified_listing_state: () -> (GetCertifiedListingStateResult) query;
 
-  // Like `list_certificates_page`, with the IC data certificate and a witness that certify the
-  // page: it reveals every listed domain from `start_key` up to `next_key` (or to the end),
-  // so that a client can check that the page holds exactly the certified registrations.
-  // It reads the listed domains only, so pages hold `limit` items, unless the certificates
-  // they would hold exceed 1.5 MB (each holds at least one item). Only a query call gets a
-  // data certificate.
+  // Retrieves a page of the listed registrations (those with a certificate and a canister),
+  // with the IC data certificate and a witness that certify the page: it reveals every listed
+  // domain from `start_key` up to `next_key` (or to the end), so that a client can check that
+  // the page holds exactly the certified registrations.
+  //
+  // Pagination uses cursor-based approach with lexicographically ordered domain names.
+  // The `start_key` parameter specifies the domain to start from (inclusive), and `limit`
+  // controls the maximum number of items returned per page (default 100, at most 400). The
+  // response includes a `next_key` to use as `start_key` for the following page, null on the
+  // last page. Pages hold `limit` items, unless the certificates they would hold exceed 1.5 MB
+  // (each holds at least one item). Only a query call gets a data certificate.
   list_certificates_page_certified: (input: ListCertificatesPageInput) -> (ListCertificatesPageCertifiedResult) query;
 
   // Lists the log of changes of the listed registrations from `input.start`, with the IC data
-  // certificate and a witness that certify the page, like `list_certificates_page_certified`.
+  // certificate and a witness that certify the page, as `list_certificates_page_certified` does.
   // The log holds an entry per listed registration, at the version (`last_change`) of its last
   // change, and one per registration removed from the listing after the log floor (with no
   // registration). So the changes since a version at or after the log floor are the entries

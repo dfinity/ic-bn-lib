@@ -12,12 +12,11 @@ use ic_cdk_timers::{set_timer, set_timer_interval};
 use ic_custom_domains_canister_api::{
     CertifiedListingError, FetchTaskError, FetchTaskResult, GetCertifiedListingStateResult,
     GetDomainEntryError, GetDomainEntryResult, GetDomainStatusError, GetDomainStatusResult,
-    GetLastChangeTimeError, GetLastChangeTimeResult, HasNextTaskError, HasNextTaskResult, InitArg,
-    InputTask, ListCertificatesPageCertifiedResult, ListCertificatesPageError,
-    ListCertificatesPageInput, ListCertificatesPageResult, ListChangesCertifiedResult,
-    ListChangesInput, ListDomainsPageError, ListDomainsPageInput, ListDomainsPageResult,
-    RearmTimersError, RearmTimersResult, STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError,
-    SubmitTaskResult, TaskResult, TryAddTaskError, TryAddTaskResult,
+    HasNextTaskError, HasNextTaskResult, InitArg, InputTask, ListCertificatesPageCertifiedResult,
+    ListCertificatesPageInput, ListChangesCertifiedResult, ListChangesInput, ListDomainsPageError,
+    ListDomainsPageInput, ListDomainsPageResult, RearmTimersError, RearmTimersResult,
+    STALE_DOMAINS_CLEANUP_INTERVAL, SubmitTaskError, SubmitTaskResult, TaskResult, TryAddTaskError,
+    TryAddTaskResult,
 };
 use ic_http_types::{HttpRequest, HttpResponse, HttpResponseBuilder};
 
@@ -316,23 +315,6 @@ async fn rearm_timers() -> RearmTimersResult {
     Ok(())
 }
 
-#[query]
-async fn get_last_change_time() -> GetLastChangeTimeResult {
-    validate_caller(GetLastChangeTimeError::Unauthorized)?;
-    with_state(|state| state.get_last_change_time())
-}
-
-#[query]
-async fn list_certificates_page(input: ListCertificatesPageInput) -> ListCertificatesPageResult {
-    validate_caller(ListCertificatesPageError::Unauthorized)?;
-    // Called as an update, its reply may take less than a query's
-    if in_replicated_execution() {
-        with_state(|state| state.list_certificates_page_for_update(input))
-    } else {
-        with_state(|state| state.list_certificates_page(input))
-    }
-}
-
 /// `last_change` with the data certificate & a witness that certify it, along with the root
 /// hash of the listed registrations (see `ic_custom_domains_canister_api::certification`).
 /// Only a query call gets a data certificate.
@@ -343,8 +325,9 @@ fn get_certified_listing_state() -> GetCertifiedListingStateResult {
     with_state(|state| state.certified_listing_state(certificate))
 }
 
-/// Like `list_certificates_page`, with the data certificate & a witness that certify the page.
-/// Only a query call gets a data certificate.
+/// A page of the listed registrations, with the data certificate & a witness that certify it
+/// (see `ic_custom_domains_canister_api::certification`). Only a query call gets a data
+/// certificate.
 #[query]
 fn list_certificates_page_certified(
     input: ListCertificatesPageInput,
