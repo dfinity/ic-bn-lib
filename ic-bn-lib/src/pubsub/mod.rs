@@ -1,4 +1,12 @@
-use std::{hash::Hash, marker::PhantomData, sync::Arc, time::Duration};
+use std::{
+    hash::Hash,
+    marker::PhantomData,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use ahash::RandomState;
 use moka::sync::{Cache, CacheBuilder};
@@ -25,11 +33,21 @@ pub struct Opts {
     /// If the topic doesn't get messages or subscribers for that long, then it will be deleted.
     pub idle_timeout: Duration,
     /// Maximum buffer size of the publishing queue (per-topic).
-    /// When it's exceeded (due to slow consumers) - the slow consumers lose the oldest messages
+    /// When it's exceeded (due to slow consumers) - the slow consumers lose the oldest messages.
+    /// The buffer is allocated in full when a topic gets its first subscriber and is freed
+    /// when the last one is gone. It holds `buffer_size` rounded up to a power of two messages,
+    /// each taking about `size_of::<M>() + 24` bytes, and up to `max_active_topics` topics
+    /// can have one at the same time.
     pub buffer_size: usize,
     /// Maximum number of subscribers (per-topic).
     /// No new subscribers can be created if this number is exceeded.
     pub max_subscribers: usize,
+    /// Maximum number of topics that have subscribers (and thus a buffer) at the same time.
+    /// Topics without subscribers can't get new ones if this number is reached.
+    /// This bounds the memory used by the buffers, e.g. to about 0.9 GiB with the defaults
+    /// and 32-byte messages. The limit is shared by all topics, so if clients can choose
+    /// the topics, then the number of subscriptions each of them can hold should be limited.
+    pub max_active_topics: usize,
 }
 
 impl Default for Opts {
@@ -39,6 +57,7 @@ impl Default for Opts {
             idle_timeout: Duration::from_secs(600),
             buffer_size: 10_000,
             max_subscribers: 10_000,
+            max_active_topics: 1_000,
         }
     }
 }
@@ -57,6 +76,8 @@ pub enum PublishError {
 pub enum SubscribeError {
     #[error("Too many subscribers")]
     TooManySubscribers,
+    #[error("Too many topics with subscribers")]
+    TooManyActiveTopics,
 }
 
 /// Metrics for a Broker
@@ -102,10 +123,55 @@ impl Metrics {
     }
 }
 
+/// Counts a topic's buffer as active for as long as it's allocated
+#[derive(Debug)]
+struct Buffer(Arc<AtomicUsize>);
+
+impl Buffer {
+    /// Counts a new buffer, unless there are already `max` of them
+    fn new(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let buffer = Self(count.clone());
+        (count.fetch_add(1, Ordering::SeqCst) < max).then_some(buffer)
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Topic's channel, it exists only while the topic has subscribers
+type Channel<M> = Mutex<Option<(Sender<M>, Arc<Buffer>)>>;
+
+fn lock<M>(chan: &Channel<M>) -> MutexGuard<'_, Option<(Sender<M>, Arc<Buffer>)>> {
+    chan.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Frees the topic's channel (and its buffer) when the last subscriber is gone
+#[derive(Debug)]
+struct Release<M: Message> {
+    chan: Weak<Channel<M>>,
+    _buffer: Arc<Buffer>,
+}
+
+impl<M: Message> Drop for Release<M> {
+    fn drop(&mut self) {
+        if let Some(chan) = self.chan.upgrade() {
+            let mut tx = lock(&chan);
+            if tx.as_ref().is_some_and(|x| x.0.receiver_count() == 0) {
+                *tx = None;
+            }
+        }
+    }
+}
+
 /// Subscriber to receive messages
 #[derive(Debug)]
 pub struct Subscriber<M: Message> {
     rx: Receiver<M>,
+    // Must come after `rx` since the fields are dropped in order
+    _release: Release<M>,
     metrics: Arc<Metrics>,
 }
 
@@ -126,46 +192,77 @@ impl<M: Message> Drop for Subscriber<M> {
 /// Topic to manage subscribers
 #[derive(Debug, Clone)]
 pub struct Topic<M: Message> {
-    tx: Sender<M>,
+    tx: Arc<Channel<M>>,
+    capacity: usize,
     max_subscribers: usize,
+    active_topics: Arc<AtomicUsize>,
+    max_active_topics: usize,
     metrics: Arc<Metrics>,
 }
 
 impl<M: Message> Topic<M> {
-    fn new(capacity: usize, metrics: Arc<Metrics>, max_subscribers: usize) -> Self {
+    fn new(
+        capacity: usize,
+        metrics: Arc<Metrics>,
+        max_subscribers: usize,
+        active_topics: Arc<AtomicUsize>,
+        max_active_topics: usize,
+    ) -> Self {
         metrics.topics.inc();
 
         Self {
-            tx: Sender::new(capacity),
+            tx: Arc::new(Mutex::new(None)),
+            capacity,
             max_subscribers,
+            active_topics,
+            max_active_topics,
             metrics,
         }
     }
 
     /// Returns the number of subscribers on this topic
     pub fn subscriber_count(&self) -> usize {
-        self.tx.receiver_count()
+        lock(&self.tx).as_ref().map_or(0, |x| x.0.receiver_count())
     }
 
     /// Subscribes to this topic.
-    /// Fails if there are already too many subscirbers.
+    /// Fails if there are already too many subscirbers,
+    /// or if this topic has none and too many other topics have some.
     pub fn subscribe(&self) -> Result<Subscriber<M>, SubscribeError> {
+        let mut chan = lock(&self.tx);
+
         // Check if we're at the limit already
-        if self.tx.receiver_count() >= self.max_subscribers {
+        if chan.as_ref().map_or(0, |x| x.0.receiver_count()) >= self.max_subscribers {
             return Err(SubscribeError::TooManySubscribers);
         }
 
+        let (tx, buffer) = match &mut *chan {
+            Some(x) => x,
+            None => {
+                let buffer = Buffer::new(&self.active_topics, self.max_active_topics)
+                    .ok_or(SubscribeError::TooManyActiveTopics)?;
+                chan.insert((Sender::new(self.capacity), Arc::new(buffer)))
+            }
+        };
+        let (rx, buffer) = (tx.subscribe(), buffer.clone());
+        drop(chan);
+
         self.metrics.subscribers.inc();
         Ok(Subscriber {
-            rx: self.tx.subscribe(),
+            rx,
+            _release: Release {
+                chan: Arc::downgrade(&self.tx),
+                _buffer: buffer,
+            },
             metrics: self.metrics.clone(),
         })
     }
 
     /// Publishes the message to this topic
     pub fn publish(&self, message: M) -> Result<usize, PublishError> {
-        self.tx.send(message).map_or_else(
-            |_| {
+        let sent = lock(&self.tx).as_ref().and_then(|x| x.0.send(message).ok());
+        sent.map_or_else(
+            || {
                 self.metrics.msgs_dropped.inc();
                 Err(PublishError::NoSubscribers)
             },
@@ -189,6 +286,7 @@ impl<M: Message> Drop for Topic<M> {
 pub struct Broker<M: Message, T: TopicId> {
     opts: Opts,
     topics: Cache<T, Arc<Topic<M>>, RandomState>,
+    active_topics: Arc<AtomicUsize>,
     metrics: Arc<Metrics>,
 }
 
@@ -204,6 +302,7 @@ impl<M: Message, T: TopicId> Broker<M, T> {
         Self {
             opts,
             topics,
+            active_topics: Arc::new(AtomicUsize::new(0)),
             metrics,
         }
     }
@@ -220,6 +319,8 @@ impl<M: Message, T: TopicId> Broker<M, T> {
                 self.opts.buffer_size,
                 self.metrics.clone(),
                 self.opts.max_subscribers,
+                self.active_topics.clone(),
+                self.opts.max_active_topics,
             ))
         })
     }
@@ -300,6 +401,12 @@ impl<M: Message, T: TopicId> BrokerBuilder<M, T> {
     /// Set per-topic max subscriber limit. Default is 10k.
     pub const fn with_max_subscribers(mut self, max_subscribers: usize) -> Self {
         self.opts.max_subscribers = max_subscribers;
+        self
+    }
+
+    /// Set the max number of topics with subscribers. Default is 1k.
+    pub const fn with_max_active_topics(mut self, max_active_topics: usize) -> Self {
+        self.opts.max_active_topics = max_active_topics;
         self
     }
 
@@ -444,5 +551,65 @@ mod test {
         // Subscribers should error out
         assert_eq!(t1_sub.recv().await.unwrap_err(), RecvError::Closed);
         assert_eq!(t2_sub.recv().await.unwrap_err(), RecvError::Closed);
+    }
+
+    fn has_buffer(b: &Broker<String, String>, topic: &str) -> bool {
+        lock(&b.topic_get(&topic.to_string()).unwrap().tx).is_some()
+    }
+
+    #[test]
+    fn test_pubsub_buffer_freed() {
+        let b: Broker<String, String> = BrokerBuilder::new().with_max_subscribers(2).build();
+
+        // Topics that lost their subscribers don't keep their buffers
+        for i in 0..1000 {
+            drop(b.subscribe(&i.to_string()).unwrap());
+            assert!(!has_buffer(&b, &i.to_string()));
+        }
+
+        // The buffer is kept while there are subscribers
+        let sub1 = b.subscribe(&"foo".into()).unwrap();
+        let sub2 = b.subscribe(&"foo".into()).unwrap();
+        drop(sub1);
+        assert!(has_buffer(&b, "foo"));
+        drop(sub2);
+        assert!(!has_buffer(&b, "foo"));
+
+        // Rejected subscribers don't allocate a buffer
+        let b: Broker<String, String> = BrokerBuilder::new().with_max_subscribers(0).build();
+        assert_eq!(
+            b.subscribe(&"foo".into()).unwrap_err(),
+            SubscribeError::TooManySubscribers
+        );
+        assert!(!has_buffer(&b, "foo"));
+    }
+
+    #[test]
+    fn test_pubsub_max_active_topics() {
+        let b: Broker<String, String> = BrokerBuilder::new().with_max_active_topics(2).build();
+
+        // Active topics can still get subscribers, others can't
+        let sub_a = b.subscribe(&"a".into()).unwrap();
+        let sub_b1 = b.subscribe(&"b".into()).unwrap();
+        let sub_b2 = b.subscribe(&"b".into()).unwrap();
+        assert_eq!(
+            b.subscribe(&"c".into()).unwrap_err(),
+            SubscribeError::TooManyActiveTopics
+        );
+        assert!(!has_buffer(&b, "c"));
+
+        // A topic that lost its subscribers is no longer active
+        drop(sub_a);
+        let _sub_c = b.subscribe(&"c".into()).unwrap();
+
+        // A removed topic's buffer counts until its subscribers are gone
+        b.topic_remove(&"b".into());
+        assert_eq!(
+            b.subscribe(&"d".into()).unwrap_err(),
+            SubscribeError::TooManyActiveTopics
+        );
+        drop(sub_b1);
+        drop(sub_b2);
+        let _sub_d = b.subscribe(&"d".into()).unwrap();
     }
 }
