@@ -130,8 +130,12 @@ struct Buffer(Arc<AtomicUsize>);
 impl Buffer {
     /// Counts a new buffer, unless there are already `max` of them
     fn new(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
-        let buffer = Self(count.clone());
-        (count.fetch_add(1, Ordering::SeqCst) < max).then_some(buffer)
+        // `fetch_update` is deprecated in favour of `try_update`, which older toolchains lack
+        #[allow(deprecated)]
+        let reserved = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < max).then_some(n + 1)
+        });
+        reserved.ok().map(|_| Self(count.clone()))
     }
 }
 
@@ -159,9 +163,9 @@ impl<M: Message> Drop for Release<M> {
     fn drop(&mut self) {
         if let Some(chan) = self.chan.upgrade() {
             let mut tx = lock(&chan);
-            if tx.as_ref().is_some_and(|x| x.0.receiver_count() == 0) {
-                *tx = None;
-            }
+            // Unlock before dropping the channel, since that drops the messages in it
+            let _freed = tx.take_if(|x| x.0.receiver_count() == 0);
+            drop(tx);
         }
     }
 }
@@ -260,7 +264,10 @@ impl<M: Message> Topic<M> {
 
     /// Publishes the message to this topic
     pub fn publish(&self, message: M) -> Result<usize, PublishError> {
-        let sent = lock(&self.tx).as_ref().and_then(|x| x.0.send(message).ok());
+        // Send without holding the lock, since sending can drop messages.
+        // The cloned channel keeps its buffer counted until it's dropped.
+        let chan = lock(&self.tx).clone();
+        let sent = chan.as_ref().and_then(|x| x.0.send(message).ok());
         sent.map_or_else(
             || {
                 self.metrics.msgs_dropped.inc();
@@ -339,6 +346,13 @@ impl<M: Message, T: TopicId> Broker<M, T> {
 
     /// Shorthand for topic_get_or_create().subscribe(topic)
     pub fn subscribe(&self, topic: &T) -> Result<Subscriber<M>, SubscribeError> {
+        // Don't create a topic that can't get a subscriber, adding it could evict another one
+        if !self.topics.contains_key(topic)
+            && self.active_topics.load(Ordering::SeqCst) >= self.opts.max_active_topics
+        {
+            return Err(SubscribeError::TooManyActiveTopics);
+        }
+
         let topic = self.topic_get_or_create(topic);
         topic.subscribe()
     }
@@ -596,7 +610,7 @@ mod test {
             b.subscribe(&"c".into()).unwrap_err(),
             SubscribeError::TooManyActiveTopics
         );
-        assert!(!has_buffer(&b, "c"));
+        assert!(!b.topic_exists(&"c".into()));
 
         // A topic that lost its subscribers is no longer active
         drop(sub_a);
@@ -608,6 +622,7 @@ mod test {
             b.subscribe(&"d".into()).unwrap_err(),
             SubscribeError::TooManyActiveTopics
         );
+        assert!(!b.topic_exists(&"d".into()));
         drop(sub_b1);
         drop(sub_b2);
         let _sub_d = b.subscribe(&"d".into()).unwrap();
