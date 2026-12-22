@@ -1,4 +1,12 @@
-use std::{hash::Hash, marker::PhantomData, sync::Arc, time::Duration};
+use std::{
+    hash::Hash,
+    marker::PhantomData,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use ahash::RandomState;
 use moka::sync::{Cache, CacheBuilder};
@@ -25,11 +33,21 @@ pub struct Opts {
     /// If the topic doesn't get messages or subscribers for that long, then it will be deleted.
     pub idle_timeout: Duration,
     /// Maximum buffer size of the publishing queue (per-topic).
-    /// When it's exceeded (due to slow consumers) - the slow consumers lose the oldest messages
+    /// When it's exceeded (due to slow consumers) - the slow consumers lose the oldest messages.
+    /// The buffer is allocated in full when a topic gets its first subscriber and is freed
+    /// when the last one is gone. It holds `buffer_size` rounded up to a power of two messages,
+    /// each taking about `size_of::<M>() + 24` bytes, and up to `max_active_topics` topics
+    /// can have one at the same time.
     pub buffer_size: usize,
     /// Maximum number of subscribers (per-topic).
     /// No new subscribers can be created if this number is exceeded.
     pub max_subscribers: usize,
+    /// Maximum number of topics that have subscribers (and thus a buffer) at the same time.
+    /// Topics without subscribers can't get new ones if this number is reached.
+    /// This bounds the memory used by the buffers, e.g. to about 0.9 GiB with the defaults
+    /// and 32-byte messages. The limit is shared by all topics, so if clients can choose
+    /// the topics, then the number of subscriptions each of them can hold should be limited.
+    pub max_active_topics: usize,
 }
 
 impl Default for Opts {
@@ -39,6 +57,7 @@ impl Default for Opts {
             idle_timeout: Duration::from_secs(600),
             buffer_size: 10_000,
             max_subscribers: 10_000,
+            max_active_topics: 1_000,
         }
     }
 }
@@ -57,6 +76,8 @@ pub enum PublishError {
 pub enum SubscribeError {
     #[error("Too many subscribers")]
     TooManySubscribers,
+    #[error("Too many topics with subscribers")]
+    TooManyActiveTopics,
 }
 
 /// Metrics for a Broker
@@ -102,10 +123,59 @@ impl Metrics {
     }
 }
 
+/// Counts a topic's buffer as active for as long as it's allocated
+#[derive(Debug)]
+struct Buffer(Arc<AtomicUsize>);
+
+impl Buffer {
+    /// Counts a new buffer, unless there are already `max` of them
+    fn new(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        // `fetch_update` is deprecated in favour of `try_update`, which older toolchains lack
+        #[allow(deprecated)]
+        let reserved = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < max).then_some(n + 1)
+        });
+        reserved.ok().map(|_| Self(count.clone()))
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Topic's channel, it exists only while the topic has subscribers
+type Channel<M> = Mutex<Option<(Sender<M>, Arc<Buffer>)>>;
+
+fn lock<M>(chan: &Channel<M>) -> MutexGuard<'_, Option<(Sender<M>, Arc<Buffer>)>> {
+    chan.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Frees the topic's channel (and its buffer) when the last subscriber is gone
+#[derive(Debug)]
+struct Release<M: Message> {
+    chan: Weak<Channel<M>>,
+    _buffer: Arc<Buffer>,
+}
+
+impl<M: Message> Drop for Release<M> {
+    fn drop(&mut self) {
+        if let Some(chan) = self.chan.upgrade() {
+            let mut tx = lock(&chan);
+            // Unlock before dropping the channel, since that drops the messages in it
+            let _freed = tx.take_if(|x| x.0.receiver_count() == 0);
+            drop(tx);
+        }
+    }
+}
+
 /// Subscriber to receive messages
 #[derive(Debug)]
 pub struct Subscriber<M: Message> {
     rx: Receiver<M>,
+    // Must come after `rx` since the fields are dropped in order
+    _release: Release<M>,
     metrics: Arc<Metrics>,
 }
 
@@ -126,46 +196,80 @@ impl<M: Message> Drop for Subscriber<M> {
 /// Topic to manage subscribers
 #[derive(Debug, Clone)]
 pub struct Topic<M: Message> {
-    tx: Sender<M>,
+    tx: Arc<Channel<M>>,
+    capacity: usize,
     max_subscribers: usize,
+    active_topics: Arc<AtomicUsize>,
+    max_active_topics: usize,
     metrics: Arc<Metrics>,
 }
 
 impl<M: Message> Topic<M> {
-    fn new(capacity: usize, metrics: Arc<Metrics>, max_subscribers: usize) -> Self {
+    fn new(
+        capacity: usize,
+        metrics: Arc<Metrics>,
+        max_subscribers: usize,
+        active_topics: Arc<AtomicUsize>,
+        max_active_topics: usize,
+    ) -> Self {
         metrics.topics.inc();
 
         Self {
-            tx: Sender::new(capacity),
+            tx: Arc::new(Mutex::new(None)),
+            capacity,
             max_subscribers,
+            active_topics,
+            max_active_topics,
             metrics,
         }
     }
 
     /// Returns the number of subscribers on this topic
     pub fn subscriber_count(&self) -> usize {
-        self.tx.receiver_count()
+        lock(&self.tx).as_ref().map_or(0, |x| x.0.receiver_count())
     }
 
     /// Subscribes to this topic.
-    /// Fails if there are already too many subscirbers.
+    /// Fails if there are already too many subscirbers,
+    /// or if this topic has none and too many other topics have some.
     pub fn subscribe(&self) -> Result<Subscriber<M>, SubscribeError> {
+        let mut chan = lock(&self.tx);
+
         // Check if we're at the limit already
-        if self.tx.receiver_count() >= self.max_subscribers {
+        if chan.as_ref().map_or(0, |x| x.0.receiver_count()) >= self.max_subscribers {
             return Err(SubscribeError::TooManySubscribers);
         }
 
+        let (tx, buffer) = match &mut *chan {
+            Some(x) => x,
+            None => {
+                let buffer = Buffer::new(&self.active_topics, self.max_active_topics)
+                    .ok_or(SubscribeError::TooManyActiveTopics)?;
+                chan.insert((Sender::new(self.capacity), Arc::new(buffer)))
+            }
+        };
+        let (rx, buffer) = (tx.subscribe(), buffer.clone());
+        drop(chan);
+
         self.metrics.subscribers.inc();
         Ok(Subscriber {
-            rx: self.tx.subscribe(),
+            rx,
+            _release: Release {
+                chan: Arc::downgrade(&self.tx),
+                _buffer: buffer,
+            },
             metrics: self.metrics.clone(),
         })
     }
 
     /// Publishes the message to this topic
     pub fn publish(&self, message: M) -> Result<usize, PublishError> {
-        self.tx.send(message).map_or_else(
-            |_| {
+        // Send without holding the lock, since sending can drop messages.
+        // The cloned channel keeps its buffer counted until it's dropped.
+        let chan = lock(&self.tx).clone();
+        let sent = chan.as_ref().and_then(|x| x.0.send(message).ok());
+        sent.map_or_else(
+            || {
                 self.metrics.msgs_dropped.inc();
                 Err(PublishError::NoSubscribers)
             },
@@ -189,6 +293,7 @@ impl<M: Message> Drop for Topic<M> {
 pub struct Broker<M: Message, T: TopicId> {
     opts: Opts,
     topics: Cache<T, Arc<Topic<M>>, RandomState>,
+    active_topics: Arc<AtomicUsize>,
     metrics: Arc<Metrics>,
 }
 
@@ -204,6 +309,7 @@ impl<M: Message, T: TopicId> Broker<M, T> {
         Self {
             opts,
             topics,
+            active_topics: Arc::new(AtomicUsize::new(0)),
             metrics,
         }
     }
@@ -215,12 +321,32 @@ impl<M: Message, T: TopicId> Broker<M, T> {
 
     /// Fetches or creates the given topic
     pub fn topic_get_or_create(&self, topic: &T) -> Arc<Topic<M>> {
-        self.topics.get_with_by_ref(topic, || {
-            Arc::new(Topic::new(
+        loop {
+            // Fails only if it waited for a concurrent `subscribe()` that was refused
+            if let Ok(v) = self.topic_get_or_try_create(topic, |_| Ok(())) {
+                return v;
+            }
+        }
+    }
+
+    /// Fetches the given topic, or creates it if `init` succeeds on it.
+    /// All topics must be created here: concurrent calls for the same topic wait
+    /// for each other only when they use the same Moka method and error type.
+    fn topic_get_or_try_create(
+        &self,
+        topic: &T,
+        init: impl FnOnce(&Topic<M>) -> Result<(), SubscribeError>,
+    ) -> Result<Arc<Topic<M>>, Arc<SubscribeError>> {
+        self.topics.try_get_with_by_ref(topic, || {
+            let topic = Topic::new(
                 self.opts.buffer_size,
                 self.metrics.clone(),
                 self.opts.max_subscribers,
-            ))
+                self.active_topics.clone(),
+                self.opts.max_active_topics,
+            );
+            init(&topic)?;
+            Ok(Arc::new(topic))
         })
     }
 
@@ -236,10 +362,20 @@ impl<M: Message, T: TopicId> Broker<M, T> {
         self.topics.run_pending_tasks();
     }
 
-    /// Shorthand for topic_get_or_create().subscribe(topic)
+    /// Subscribes to the given topic, creating it if needed.
+    /// If the subscription is refused, then the topic isn't created.
     pub fn subscribe(&self, topic: &T) -> Result<Subscriber<M>, SubscribeError> {
-        let topic = self.topic_get_or_create(topic);
-        topic.subscribe()
+        // Create a topic only along with its first subscriber,
+        // since adding a topic to the cache can evict another one
+        let mut sub = None;
+        let topic = self
+            .topic_get_or_try_create(topic, |x| {
+                sub = Some(x.subscribe()?);
+                Ok(())
+            })
+            .map_err(Arc::unwrap_or_clone)?;
+
+        sub.map_or_else(|| topic.subscribe(), Ok)
     }
 
     /// Shorthand for topic_get().publish(message)
@@ -300,6 +436,12 @@ impl<M: Message, T: TopicId> BrokerBuilder<M, T> {
     /// Set per-topic max subscriber limit. Default is 10k.
     pub const fn with_max_subscribers(mut self, max_subscribers: usize) -> Self {
         self.opts.max_subscribers = max_subscribers;
+        self
+    }
+
+    /// Set the max number of topics with subscribers. Default is 1k.
+    pub const fn with_max_active_topics(mut self, max_active_topics: usize) -> Self {
+        self.opts.max_active_topics = max_active_topics;
         self
     }
 
@@ -444,5 +586,106 @@ mod test {
         // Subscribers should error out
         assert_eq!(t1_sub.recv().await.unwrap_err(), RecvError::Closed);
         assert_eq!(t2_sub.recv().await.unwrap_err(), RecvError::Closed);
+    }
+
+    fn has_buffer(b: &Broker<String, String>, topic: &str) -> bool {
+        lock(&b.topic_get(&topic.to_string()).unwrap().tx).is_some()
+    }
+
+    #[test]
+    fn test_pubsub_buffer_freed() {
+        let b: Broker<String, String> = BrokerBuilder::new().with_max_subscribers(2).build();
+
+        // Topics that lost their subscribers don't keep their buffers
+        for i in 0..1000 {
+            drop(b.subscribe(&i.to_string()).unwrap());
+            assert!(!has_buffer(&b, &i.to_string()));
+        }
+
+        // The buffer is kept while there are subscribers
+        let sub1 = b.subscribe(&"foo".into()).unwrap();
+        let sub2 = b.subscribe(&"foo".into()).unwrap();
+        drop(sub1);
+        assert!(has_buffer(&b, "foo"));
+        drop(sub2);
+        assert!(!has_buffer(&b, "foo"));
+
+        // Rejected subscribers don't create a topic
+        let b: Broker<String, String> = BrokerBuilder::new().with_max_subscribers(0).build();
+        assert_eq!(
+            b.subscribe(&"foo".into()).unwrap_err(),
+            SubscribeError::TooManySubscribers
+        );
+        assert!(!b.topic_exists(&"foo".into()));
+    }
+
+    #[test]
+    fn test_pubsub_max_active_topics() {
+        let b: Broker<String, String> = BrokerBuilder::new().with_max_active_topics(2).build();
+
+        // Active topics can still get subscribers, others can't
+        let sub_a = b.subscribe(&"a".into()).unwrap();
+        let sub_b1 = b.subscribe(&"b".into()).unwrap();
+        let sub_b2 = b.subscribe(&"b".into()).unwrap();
+        assert_eq!(
+            b.subscribe(&"c".into()).unwrap_err(),
+            SubscribeError::TooManyActiveTopics
+        );
+        assert!(!b.topic_exists(&"c".into()));
+
+        // A topic that lost its subscribers is no longer active
+        drop(sub_a);
+        let _sub_c = b.subscribe(&"c".into()).unwrap();
+
+        // A removed topic's buffer counts until its subscribers are gone
+        b.topic_remove(&"b".into());
+        assert_eq!(
+            b.subscribe(&"d".into()).unwrap_err(),
+            SubscribeError::TooManyActiveTopics
+        );
+        assert!(!b.topic_exists(&"d".into()));
+        drop(sub_b1);
+        drop(sub_b2);
+        let _sub_d = b.subscribe(&"d".into()).unwrap();
+    }
+
+    #[test]
+    fn test_pubsub_max_active_topics_concurrent() {
+        let b: Broker<String, String> = BrokerBuilder::new()
+            .with_buffer_size(1)
+            .with_max_active_topics(1)
+            .build();
+
+        // Subscribes to all given topics at once
+        let subscribe = |topics: &[String]| -> Vec<_> {
+            let barrier = std::sync::Barrier::new(topics.len());
+            std::thread::scope(|s| {
+                let threads = topics
+                    .iter()
+                    .map(|x| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            b.subscribe(x)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                threads.into_iter().map(|x| x.join().unwrap()).collect()
+            })
+        };
+
+        for i in 0..500 {
+            // The same new topic takes a single slot, so nobody is refused
+            let subs = subscribe(&vec![format!("same{i}"); 4]);
+            assert!(subs.iter().all(Result::is_ok));
+            drop(subs);
+
+            // Only one of different new topics gets the slot, others aren't created
+            let topics = (0..4).map(|x| format!("diff{i}-{x}")).collect::<Vec<_>>();
+            let subs = subscribe(&topics);
+            assert_eq!(subs.iter().filter(|x| x.is_ok()).count(), 1);
+            for (topic, sub) in topics.iter().zip(&subs) {
+                assert_eq!(b.topic_exists(topic), sub.is_ok());
+            }
+        }
     }
 }
