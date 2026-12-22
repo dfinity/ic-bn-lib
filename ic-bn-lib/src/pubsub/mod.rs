@@ -321,14 +321,32 @@ impl<M: Message, T: TopicId> Broker<M, T> {
 
     /// Fetches or creates the given topic
     pub fn topic_get_or_create(&self, topic: &T) -> Arc<Topic<M>> {
-        self.topics.get_with_by_ref(topic, || {
-            Arc::new(Topic::new(
+        loop {
+            // Fails only if it waited for a concurrent `subscribe()` that was refused
+            if let Ok(v) = self.topic_get_or_try_create(topic, |_| Ok(())) {
+                return v;
+            }
+        }
+    }
+
+    /// Fetches the given topic, or creates it if `init` succeeds on it.
+    /// All topics must be created here: concurrent calls for the same topic wait
+    /// for each other only when they use the same Moka method and error type.
+    fn topic_get_or_try_create(
+        &self,
+        topic: &T,
+        init: impl FnOnce(&Topic<M>) -> Result<(), SubscribeError>,
+    ) -> Result<Arc<Topic<M>>, Arc<SubscribeError>> {
+        self.topics.try_get_with_by_ref(topic, || {
+            let topic = Topic::new(
                 self.opts.buffer_size,
                 self.metrics.clone(),
                 self.opts.max_subscribers,
                 self.active_topics.clone(),
                 self.opts.max_active_topics,
-            ))
+            );
+            init(&topic)?;
+            Ok(Arc::new(topic))
         })
     }
 
@@ -344,17 +362,20 @@ impl<M: Message, T: TopicId> Broker<M, T> {
         self.topics.run_pending_tasks();
     }
 
-    /// Shorthand for topic_get_or_create().subscribe(topic)
+    /// Subscribes to the given topic, creating it if needed.
+    /// If the subscription is refused, then the topic isn't created.
     pub fn subscribe(&self, topic: &T) -> Result<Subscriber<M>, SubscribeError> {
-        // Don't create a topic that can't get a subscriber, adding it could evict another one
-        if !self.topics.contains_key(topic)
-            && self.active_topics.load(Ordering::SeqCst) >= self.opts.max_active_topics
-        {
-            return Err(SubscribeError::TooManyActiveTopics);
-        }
+        // Create a topic only along with its first subscriber,
+        // since adding a topic to the cache can evict another one
+        let mut sub = None;
+        let topic = self
+            .topic_get_or_try_create(topic, |x| {
+                sub = Some(x.subscribe()?);
+                Ok(())
+            })
+            .map_err(Arc::unwrap_or_clone)?;
 
-        let topic = self.topic_get_or_create(topic);
-        topic.subscribe()
+        sub.map_or_else(|| topic.subscribe(), Ok)
     }
 
     /// Shorthand for topic_get().publish(message)
@@ -589,13 +610,13 @@ mod test {
         drop(sub2);
         assert!(!has_buffer(&b, "foo"));
 
-        // Rejected subscribers don't allocate a buffer
+        // Rejected subscribers don't create a topic
         let b: Broker<String, String> = BrokerBuilder::new().with_max_subscribers(0).build();
         assert_eq!(
             b.subscribe(&"foo".into()).unwrap_err(),
             SubscribeError::TooManySubscribers
         );
-        assert!(!has_buffer(&b, "foo"));
+        assert!(!b.topic_exists(&"foo".into()));
     }
 
     #[test]
@@ -626,5 +647,45 @@ mod test {
         drop(sub_b1);
         drop(sub_b2);
         let _sub_d = b.subscribe(&"d".into()).unwrap();
+    }
+
+    #[test]
+    fn test_pubsub_max_active_topics_concurrent() {
+        let b: Broker<String, String> = BrokerBuilder::new()
+            .with_buffer_size(1)
+            .with_max_active_topics(1)
+            .build();
+
+        // Subscribes to all given topics at once
+        let subscribe = |topics: &[String]| -> Vec<_> {
+            let barrier = std::sync::Barrier::new(topics.len());
+            std::thread::scope(|s| {
+                let threads = topics
+                    .iter()
+                    .map(|x| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            b.subscribe(x)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                threads.into_iter().map(|x| x.join().unwrap()).collect()
+            })
+        };
+
+        for i in 0..500 {
+            // The same new topic takes a single slot, so nobody is refused
+            let subs = subscribe(&vec![format!("same{i}"); 4]);
+            assert!(subs.iter().all(Result::is_ok));
+            drop(subs);
+
+            // Only one of different new topics gets the slot, others aren't created
+            let topics = (0..4).map(|x| format!("diff{i}-{x}")).collect::<Vec<_>>();
+            let subs = subscribe(&topics);
+            assert_eq!(subs.iter().filter(|x| x.is_ok()).count(), 1);
+            for (topic, sub) in topics.iter().zip(&subs) {
+                assert_eq!(b.topic_exists(topic), sub.is_ok());
+            }
+        }
     }
 }
