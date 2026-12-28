@@ -252,7 +252,10 @@ async fn test_certified_reads_on_a_fiduciary_subnet() -> anyhow::Result<()> {
     }
     assert!(spent < 1_000_000, "spent {spent} cycles");
 
-    // A registration added since is picked up by a poll
+    // A registration added since is picked up by a poll, from the log of changes: without
+    // another full download
+    let downloaded = client.last_full_download();
+    assert!(downloaded.is_some());
     register_through_client(&client, "live.example.com").await?;
     client.refresh(false).await?;
     let custom_domains = client.get_custom_domains().await?;
@@ -262,6 +265,46 @@ async fn test_certified_reads_on_a_fiduciary_subnet() -> anyhow::Result<()> {
             .iter()
             .any(|d| d.name == fqdn::fqdn!("live.example.com"))
     );
+
+    // So is its deletion
+    delete_through_client(&client, "live.example.com").await?;
+    client.refresh(false).await?;
+    let custom_domains = client.get_custom_domains().await?;
+    assert_eq!(custom_domains.len(), domains.len());
+    assert_eq!(client.get_certificates().await?.len(), domains.len());
+    assert_eq!(client.last_full_download(), downloaded);
+
+    Ok(())
+}
+
+/// Deletes a registration of `register_through_client` through the client, as workers do (its
+/// canister is set, as it was registered with it)
+async fn delete_through_client(client: &CanisterClient, domain: &str) -> anyhow::Result<()> {
+    let domain = FQDN::from_ascii_str(domain)?;
+    client
+        .try_add_task(InputTask::new(
+            TaskKind::Delete,
+            domain.clone(),
+            false,
+            Some(target()),
+        ))
+        .await?;
+
+    let task = client
+        .fetch_next_task()
+        .await?
+        .ok_or_else(|| anyhow!("no task"))?;
+    client
+        .submit_task_result(TaskResult {
+            domain,
+            outcome: TaskOutcome::Success(TaskOutput::Delete),
+            task_id: task.task_id,
+            task_kind: task.kind,
+            duration: Duration::from_secs(1),
+            order_created: None,
+            rate_limit: None,
+        })
+        .await?;
 
     Ok(())
 }

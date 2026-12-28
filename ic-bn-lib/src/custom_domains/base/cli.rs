@@ -47,14 +47,16 @@ pub struct CustomDomainsCli {
     #[clap(env, long, value_parser = parse_duration, default_value = "5m")]
     pub custom_domains_canister_refresh_interval: Duration,
 
-    /// Minimum time between two downloads of the registrations (domains with their certificates
-    /// and canisters) that changes to them trigger. Each download reads and decrypts all of
-    /// them (tens of MB for ten thousand domains), and they can change every few seconds. A
-    /// change found sooner after the last download is downloaded once this time has passed
-    /// since it, so any change may take up to this much longer to take effect: a new
-    /// certificate to show up, and a domain pointed to another canister, or deleted, to stop
-    /// being routed to its old canister. The default caps those downloads at 120 an hour, and
-    /// that delay at half a minute. `0s` downloads every change at the next poll.
+    /// Minimum time between two full downloads of the registrations (domains with their
+    /// certificates and canisters) that changes to them trigger. Changes are read from the
+    /// canister's log of changes, at the next poll, unless the log doesn't hold them all (e.g.
+    /// the canister keeps none): then all registrations are downloaded, which reads and
+    /// decrypts all of them (tens of MB for ten thousand domains). A change found sooner after
+    /// the last full download is downloaded once this time has passed since it, so such a
+    /// change may take up to this much longer to take effect: a new certificate to show up,
+    /// and a domain pointed to another canister, or deleted, to stop being routed to its old
+    /// canister. The default caps those downloads at 120 an hour, and that delay at half a
+    /// minute. `0s` downloads every change at the next poll.
     #[clap(env, long, value_parser = parse_duration, default_value = "30s")]
     pub custom_domains_canister_min_download_interval: Duration,
 
