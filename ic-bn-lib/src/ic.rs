@@ -1,3 +1,5 @@
+use std::{fmt::Display, ops::Deref};
+
 use ahash::{AHashMap, AHashSet};
 use async_trait::async_trait;
 use candid::Principal;
@@ -7,6 +9,39 @@ use ic_agent::{
     agent::SubnetType,
     hash_tree::{HashTree, HashTreeNode, LookupResult, SubtreeLookupResult},
 };
+
+/// ID of the canister that a request is routed to.
+///
+/// The service (e.g. `ic-gateway`) puts it into the request extensions, and the WAF matches
+/// its `canister_ids` on it, see `http::middleware::waf::RequestMatcher`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Hash)]
+pub struct CanisterId(pub Principal);
+
+impl From<CanisterId> for Principal {
+    fn from(value: CanisterId) -> Self {
+        value.0
+    }
+}
+
+impl From<Principal> for CanisterId {
+    fn from(value: Principal) -> Self {
+        Self(value)
+    }
+}
+
+impl Deref for CanisterId {
+    type Target = Principal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Display for CanisterId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Represents a single canister range of a subnet.
 /// start & end are inclusive.
@@ -275,6 +310,24 @@ mod test {
     use super::*;
 
     type Tree = HashTree<Vec<u8>>;
+
+    #[test]
+    fn test_canister_id() {
+        let principal = Principal::from_text("ryjl3-tyaaa-aaaaa-aaaba-cai").unwrap();
+        let id = CanisterId::from(principal);
+
+        assert_eq!(id, CanisterId(principal));
+        assert_eq!(Principal::from(id), principal);
+        // Derefs to the principal, and is printed like it
+        assert_eq!(id.as_slice(), principal.as_slice());
+        assert_eq!(id.to_string(), "ryjl3-tyaaa-aaaaa-aaaba-cai");
+        assert_eq!(format!("{id}"), format!("{principal}"));
+
+        // Usable as a request extension
+        let mut req = http::Request::new(());
+        req.extensions_mut().insert(id);
+        assert_eq!(req.extensions().get::<CanisterId>(), Some(&id));
+    }
 
     // ic_agent's own DER prefix for BLS12-381 public keys and its state-root domain
     // separator (agent/response_authentication.rs, agent/mod.rs) - not exported by the
