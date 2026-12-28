@@ -7,11 +7,15 @@ use anyhow::anyhow;
 use candid::{Decode, Encode, Principal};
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
-    CertifiedListingError, GetCertifiedListingStateResult, InitArg, InputTask as InputTaskApi,
-    IssueCertificateOutput, RearmTimersResult, TaskKind as TaskKindApi,
+    CertifiedListingError, ChangeKey, GetCertifiedListingStateResult, InitArg,
+    InputTask as InputTaskApi, IssueCertificateOutput, ListChangesCertifiedResult,
+    ListChangesInput, RearmTimersResult, RegistrationChange, TaskKind as TaskKindApi,
     TaskOutcome as TaskOutcomeApi, TaskOutput as TaskOutputApi, TaskResult as TaskResultApi,
     TryAddTaskResult,
-    certification::{BUILDING_CERTIFIED_DATA, CERTIFIED_READS_METADATA, decode_certificate},
+    certification::{
+        BUILDING_CERTIFIED_DATA, CERTIFIED_READS_METADATA, decode_certificate, decode_tree,
+        verify_changes, verify_state_info,
+    },
 };
 use pocket_ic::PocketIcBuilder;
 
@@ -715,6 +719,172 @@ async fn test_rearm_timers_resumes_a_listing_build() -> anyhow::Result<()> {
     let rearmed = Decode!(&reply, RearmTimersResult)?;
     assert!(rearmed.is_ok(), "{rearmed:?}");
     wait_for_listing_build(&env).await?;
+
+    Ok(())
+}
+
+/// The canister's certified data, from a data certificate of a query
+fn certified_data_of(env: &TestEnv, certificate: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let certificate = decode_certificate(certificate)?;
+    Ok(crate::ic_agent::lookup_value(
+        &certificate,
+        [
+            b"canister".as_slice(),
+            env.canister_id.as_slice(),
+            b"certified_data".as_slice(),
+        ],
+    )?
+    .to_vec())
+}
+
+/// The certified `last_change` and log floor of the canister
+async fn certified_versions(env: &TestEnv) -> anyhow::Result<(u64, Option<u64>)> {
+    let reply = env
+        .pic
+        .query_call(
+            env.canister_id,
+            env.sender,
+            "get_certified_listing_state",
+            Encode!()?,
+        )
+        .await
+        .map_err(|e| anyhow!("get_certified_listing_state failed: {e}"))?;
+    let state = Decode!(&reply, GetCertifiedListingStateResult)?.map_err(|e| anyhow!("{e:?}"))?;
+
+    let info = verify_state_info(
+        &certified_data_of(env, &state.certificate)?,
+        &decode_tree(&state.witness)?,
+    )?;
+    assert_eq!(info.last_change, state.last_change);
+    Ok((info.last_change, info.log_floor))
+}
+
+/// The changes since `since`, page by page, each verified against the canister's certified data
+async fn certified_changes(env: &TestEnv, since: u64) -> anyhow::Result<Vec<RegistrationChange>> {
+    let mut start = ChangeKey::after(since);
+    let mut changes = vec![];
+
+    loop {
+        let input = ListChangesInput {
+            start: start.clone(),
+            limit: Some(1),
+        };
+        let reply = env
+            .pic
+            .query_call(
+                env.canister_id,
+                env.sender,
+                "list_changes_certified",
+                Encode!(&input)?,
+            )
+            .await
+            .map_err(|e| anyhow!("list_changes_certified failed: {e}"))?;
+        let page = Decode!(&reply, ListChangesCertifiedResult)?.map_err(|e| anyhow!("{e:?}"))?;
+
+        let info = verify_changes(
+            &certified_data_of(env, &page.certificate)?,
+            &decode_tree(&page.witness)?,
+            (start.version, &start.domain),
+            &page.items,
+            page.next_key
+                .as_ref()
+                .map(|k| (k.version, k.domain.as_str())),
+            page.last_change,
+        )?;
+        assert!(info.log_floor.is_some_and(|floor| floor <= since));
+
+        changes.extend(page.items);
+        match page.next_key {
+            Some(next) => start = next,
+            None => return Ok(changes),
+        }
+    }
+}
+
+/// A client that read the registrations at a version catches up with the changes since through
+/// the canister's log of changes, which its data certificates certify
+#[ignore]
+#[tokio::test]
+async fn test_the_log_of_changes_is_certified() -> anyhow::Result<()> {
+    init_logging();
+
+    let identity = test_identity();
+    let sender = identity.sender().map_err(|e| anyhow!(e))?;
+    let env = TestEnv::new(Some(sender), sender).await?;
+
+    seed(&env, &["a.example.com", "b.example.com"].map(String::from)).await?;
+    let (since, log_floor) = certified_versions(&env).await?;
+    assert!(log_floor.is_some_and(|floor| floor <= since));
+
+    // A registration deleted, and another one added
+    add_task(&env, "b.example.com", TaskKindApi::Delete).await?;
+    add_task(&env, "c.example.com", TaskKindApi::Issue).await?;
+    complete_tasks(&env).await?;
+    let (last_change, _) = certified_versions(&env).await?;
+    assert!(last_change > since);
+
+    let changes = certified_changes(&env, since)
+        .await?
+        .into_iter()
+        .map(|c| (c.domain, c.registration.map(|r| r.canister_id)))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        changes,
+        BTreeMap::from([
+            ("b.example.com".to_string(), None),
+            ("c.example.com".to_string(), Some(target())),
+        ])
+    );
+
+    // An upgrade keeps the log
+    install_version(&env, "CANISTER_WASM_PATH", sender).await?;
+    for _ in 0..10 {
+        env.ticks(1).await;
+    }
+    assert_eq!(certified_versions(&env).await?.0, last_change);
+    assert_eq!(certified_changes(&env, since).await?.len(), 2);
+    assert!(certified_changes(&env, last_change).await?.is_empty());
+
+    Ok(())
+}
+
+/// A round trip through a version that certifies the registrations but keeps no log of their
+/// changes, which removes a registration meanwhile: back on a version with the log, the log
+/// starts anew, as that version kept no tombstones. So a client that read the registrations
+/// before doesn't miss the removal: it reads them all again, as the log's floor is past its
+/// version.
+#[ignore]
+#[tokio::test]
+async fn test_the_log_starts_anew_after_a_version_without_it() -> anyhow::Result<()> {
+    init_logging();
+
+    let identity = test_identity();
+    let sender = identity.sender().map_err(|e| anyhow!(e))?;
+    let env = TestEnv::new(Some(sender), sender).await?;
+
+    seed(&env, &["a.example.com", "b.example.com"].map(String::from)).await?;
+    let (since, log_floor) = certified_versions(&env).await?;
+    assert!(log_floor.is_some_and(|floor| floor <= since));
+
+    install_version(&env, "PRE_LOG_CANISTER_WASM_PATH", sender).await?;
+    add_task(&env, "b.example.com", TaskKindApi::Delete).await?;
+    complete_tasks(&env).await?;
+    install_version(&env, "CANISTER_WASM_PATH", sender).await?;
+    for _ in 0..10 {
+        env.ticks(1).await;
+    }
+
+    let (last_change, log_floor) = certified_versions(&env).await?;
+    assert!(last_change > since);
+    assert_eq!(log_floor, Some(last_change));
+    assert!(certified_changes(&env, last_change).await?.is_empty());
+
+    // The log works on from there
+    add_task(&env, "c.example.com", TaskKindApi::Issue).await?;
+    complete_tasks(&env).await?;
+    let changes = certified_changes(&env, last_change).await?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].domain, "c.example.com");
 
     Ok(())
 }
