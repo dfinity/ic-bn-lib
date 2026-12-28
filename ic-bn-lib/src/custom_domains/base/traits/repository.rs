@@ -5,9 +5,7 @@ use async_trait::async_trait;
 use fqdn::FQDN;
 use ic_custom_domains_canister_api::{
     CertifiedListingError as ApiCertifiedListingError, FetchTaskError as ApiFetchTaskError,
-    GetDomainStatusError as ApiGetDomainStatusError,
-    GetLastChangeTimeError as ApiGetLastChangeTimeError, HasNextTaskError as ApiHasNextTaskError,
-    ListCertificatesPageError as ApiListCertificatesPageError,
+    GetDomainStatusError as ApiGetDomainStatusError, HasNextTaskError as ApiHasNextTaskError,
     RearmTimersError as ApiRearmTimersError, SubmitTaskError as ApiSubmitTaskError,
     TryAddTaskError as ApiTryAddTaskError,
 };
@@ -17,7 +15,7 @@ use thiserror::Error;
 use crate::custom_domains::base::{
     traits::time::UtcTimestamp,
     types::{
-        domain::{DomainStatus, RegisteredDomain},
+        domain::DomainStatus,
         task::{InputTask, ScheduledTask, TaskResult},
     },
 };
@@ -59,13 +57,6 @@ pub trait Repository: Send + Sync {
     async fn submit_task_result(&self, task_result: TaskResult) -> Result<(), RepositoryError>;
     /// Tries to submit a new task of certain kind for a domain.
     async fn try_add_task(&self, task: InputTask) -> Result<(), RepositoryError>;
-    /// Retrieves the timestamp of the last change accross all registration records.
-    async fn get_last_change_time(&self) -> Result<UtcTimestamp, RepositoryError>;
-    /// Fetches all registered domains with valid certificates.
-    async fn all_registrations(
-        &self,
-        use_update: bool,
-    ) -> Result<Vec<RegisteredDomain>, RepositoryError>;
 }
 
 impl TryFrom<ApiSubmitTaskError> for RepositoryError {
@@ -137,30 +128,6 @@ impl TryFrom<ApiRearmTimersError> for RepositoryError {
         match err {
             ApiRearmTimersError::Unauthorized => Ok(Self::Unauthorized),
             ApiRearmTimersError::InternalError(err) => Ok(Self::InternalError(anyhow!(err))),
-        }
-    }
-}
-
-impl TryFrom<ApiGetLastChangeTimeError> for RepositoryError {
-    type Error = anyhow::Error;
-
-    fn try_from(err: ApiGetLastChangeTimeError) -> Result<Self, Self::Error> {
-        match err {
-            ApiGetLastChangeTimeError::Unauthorized => Ok(Self::Unauthorized),
-            ApiGetLastChangeTimeError::InternalError(err) => Ok(Self::InternalError(anyhow!(err))),
-        }
-    }
-}
-
-impl TryFrom<ApiListCertificatesPageError> for RepositoryError {
-    type Error = anyhow::Error;
-
-    fn try_from(err: ApiListCertificatesPageError) -> Result<Self, Self::Error> {
-        match err {
-            ApiListCertificatesPageError::Unauthorized => Ok(Self::Unauthorized),
-            ApiListCertificatesPageError::InternalError(err) => {
-                Ok(Self::InternalError(anyhow!(err)))
-            }
         }
     }
 }
@@ -366,19 +333,6 @@ mod test {
         let e = RepositoryError::try_from(ApiFetchTaskError::Unauthorized).unwrap();
         assert_eq!(kind(&e), "unauthorized");
         let e = RepositoryError::try_from(ApiFetchTaskError::InternalError("foo".into())).unwrap();
-        assert_eq!((kind(&e), e.to_string()), ("internal_error", "foo".into()));
-
-        let e = RepositoryError::try_from(ApiGetLastChangeTimeError::Unauthorized).unwrap();
-        assert_eq!(kind(&e), "unauthorized");
-        let e = RepositoryError::try_from(ApiGetLastChangeTimeError::InternalError("foo".into()))
-            .unwrap();
-        assert_eq!((kind(&e), e.to_string()), ("internal_error", "foo".into()));
-
-        let e = RepositoryError::try_from(ApiListCertificatesPageError::Unauthorized).unwrap();
-        assert_eq!(kind(&e), "unauthorized");
-        let e =
-            RepositoryError::try_from(ApiListCertificatesPageError::InternalError("foo".into()))
-                .unwrap();
         assert_eq!((kind(&e), e.to_string()), ("internal_error", "foo".into()));
 
         let e = RepositoryError::try_from(ApiHasNextTaskError::Unauthorized).unwrap();
