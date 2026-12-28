@@ -16,9 +16,8 @@ use std::time::Duration;
 use anyhow::anyhow;
 use candid::{CandidType, Decode, Encode, Principal};
 use ic_custom_domains_canister_api::{
-    CertificatesPage, DEFAULT_PAGE_LIMIT, InitArg, ListCertificatesPageError,
-    ListCertificatesPageInput, MAX_PAGE_LIMIT, OrderLimits, OrderRate,
-    STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
+    DEFAULT_PAGE_LIMIT, InitArg, ListCertificatesPageCertifiedResult, ListCertificatesPageInput,
+    MAX_PAGE_LIMIT, OrderLimits, OrderRate, STALE_DOMAINS_CLEANUP_INTERVAL, TaskKind,
 };
 use serde::Deserialize;
 use tracing::info;
@@ -29,22 +28,20 @@ use super::helpers::{TestEnv, init_logging};
 /// (with deterministic time slicing). It does not apply to query methods.
 const INSTRUCTION_LIMIT: u64 = 40_000_000_000;
 
-/// Instruction limit enforced by the IC for a single execution of a query method, also when it
-/// is called as an update call (as older clients could do with `list_certificates_page`)
+/// Instruction limit enforced by the IC for a single execution of a query method
 const QUERY_INSTRUCTION_LIMIT: u64 = 5_000_000_000;
 
 /// Mirrors `ic_custom_domains_canister::storage::MAX_STORED_DOMAINS`
 const MAX_STORED_DOMAINS: u64 = 1_000_000;
 
-/// Mirrors `ic_custom_domains_canister::state::MAX_QUERY_SCANNED_ENTRIES`
-const MAX_QUERY_SCANNED_ENTRIES: u64 = 50_000;
+/// The size of a registry that a query could still scan entirely: a query execution is limited
+/// to 5B instructions, while reading an entry costs up to ~30k of them
+const QUERY_SCAN_SIZE: u64 = 50_000;
 
 /// Length of the failure reasons stored since they are bounded
 const MAX_FAILURE_REASON_LEN: u64 = 512;
 
-/// Ceiling on the instructions of the query paths, well below the query instruction limit. Above
-/// the 2.5B at which the canister stops its scans, to allow for the entry read when the budget
-/// runs out and for building the reply.
+/// Ceiling on the instructions of the query paths, well below the query instruction limit
 const QUERY_BUDGET: u64 = 3_000_000_000;
 
 /// Ceiling on the instructions of `http_request` for `/metrics` or `/expired_domains`, with the
@@ -74,7 +71,6 @@ enum BenchMethod {
     FetchNextTask,
     ComputeStats,
     DomainsNearingExpiration,
-    ListCertificatesPage(Option<String>),
     MetricsHttpRequest,
     ExpiredDomainsHttpRequest,
     ListCertificatesPageCertified(Option<String>, Option<u32>),
@@ -285,36 +281,39 @@ async fn seed_certified(env: &TestEnv, names: &[String], expiring: bool) -> anyh
     Ok(())
 }
 
-/// Lists all listed domains page by page with `list_certificates_page`,
-/// checking that no page uses more than `QUERY_BUDGET` instructions
+/// Lists all listed domains page by page with `list_certificates_page_certified`, checking that
+/// no page uses more than `QUERY_BUDGET` instructions. The first page holds a single domain, so
+/// that the later ones (of the default size) continue a listing too.
 async fn list_certified(env: &TestEnv) -> anyhow::Result<Vec<String>> {
     let mut listed = Vec::new();
     let mut start_key = None;
     let mut pages = 0;
     loop {
-        let used = measure(env, BenchMethod::ListCertificatesPage(start_key.clone())).await?;
-        info!("list_certificates_page from {start_key:?} instructions={used}");
+        let limit = (pages == 0).then_some(1);
+        let used = measure(
+            env,
+            BenchMethod::ListCertificatesPageCertified(start_key.clone(), limit),
+        )
+        .await?;
+        info!("list_certificates_page_certified from {start_key:?} instructions={used}");
         assert!(
             used < QUERY_BUDGET,
-            "list_certificates_page used {used} instructions"
+            "list_certificates_page_certified used {used} instructions"
         );
 
-        let input = ListCertificatesPageInput {
-            start_key,
-            limit: None,
-        };
+        let input = ListCertificatesPageInput { start_key, limit };
         let result = env
             .pic
             .query_call(
                 env.canister_id,
                 env.sender,
-                "list_certificates_page",
+                "list_certificates_page_certified",
                 Encode!(&input)?,
             )
             .await
-            .map_err(|e| anyhow!("list_certificates_page failed: {e}"))?;
-        let page = Decode!(&result, Result<CertificatesPage, ListCertificatesPageError>)?
-            .map_err(|e| anyhow!("list_certificates_page failed: {e:?}"))?;
+            .map_err(|e| anyhow!("list_certificates_page_certified failed: {e}"))?;
+        let page = Decode!(&result, ListCertificatesPageCertifiedResult)?
+            .map_err(|e| anyhow!("list_certificates_page_certified failed: {e:?}"))?;
 
         pages += 1;
         listed.extend(page.items.into_iter().map(|item| item.domain));
@@ -325,6 +324,7 @@ async fn list_certified(env: &TestEnv) -> anyhow::Result<Vec<String>> {
     }
 
     info!("listed {} certified domains in {pages} pages", listed.len());
+    assert!(pages > 1 || listed.len() <= 1, "no continuation page");
     Ok(listed)
 }
 
@@ -368,10 +368,10 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
     seed_certified(&env, &certified, false).await?;
     let unissued = MAX_STORED_DOMAINS - certified.len() as u64;
 
-    // The largest registry that queries still scan entirely
-    let scanned = MAX_QUERY_SCANNED_ENTRIES - certified.len() as u64;
+    // A registry that a query could still scan entirely
+    let scanned = QUERY_SCAN_SIZE - certified.len() as u64;
     seed_unissued(&env, 0, scanned, MAX_FAILURE_REASON_LEN, SEED_CHUNK).await?;
-    check_query_methods(&env, &format!("domains={MAX_QUERY_SCANNED_ENTRIES}")).await?;
+    check_query_methods(&env, &format!("domains={QUERY_SCAN_SIZE}")).await?;
 
     seed_unissued(&env, scanned, unissued, MAX_FAILURE_REASON_LEN, SEED_CHUNK).await?;
     let count = env
@@ -426,7 +426,7 @@ async fn test_queries_within_instruction_limit_at_capacity() -> anyhow::Result<(
 
 /// Entries stored before failure reasons were bounded can be far costlier to read, until
 /// `cleanup_stale_domains` has shortened them all. Fills the registry with fewer entries than
-/// `MAX_QUERY_SCANNED_ENTRIES` but too costly for a query to scan entirely, and checks that the
+/// `QUERY_SCAN_SIZE` but too costly for a query to scan entirely, and checks that the
 /// query-executed methods still stay well within the query instruction limit, and that the
 /// certified domains can still be listed page by page.
 #[ignore]
@@ -517,12 +517,7 @@ async fn test_http_request_cost_does_not_grow_with_the_registry() -> anyhow::Res
     let failed = |count| format!("domains_total{{registration_status=\"failed\"}} {count}\n");
     let mut baseline = None;
     let mut seeded = 0;
-    for size in [
-        0,
-        10_000,
-        MAX_QUERY_SCANNED_ENTRIES,
-        4 * MAX_QUERY_SCANNED_ENTRIES,
-    ] {
+    for size in [0, 10_000, QUERY_SCAN_SIZE, 4 * QUERY_SCAN_SIZE] {
         seed_unissued(&env, seeded, size, MAX_FAILURE_REASON_LEN, SEED_CHUNK).await?;
         seeded = size;
 

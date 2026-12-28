@@ -74,7 +74,7 @@ ic-agent = { version = "0.50.0" }
 ic-certification = "3.2.0"
 ic-cdk = "0.20.3"
 ic-cdk-timers = "1.0.1"
-ic-custom-domains-canister-api = { version = "0.6", path = "./custom-domains/api" }
+ic-custom-domains-canister-api = { version = "0.7", path = "./custom-domains/api" }
 ic-http-types = "0.1.0"
 ic-smtp-gateway-protocol = "0.1.0"
 ic-stable-structures = "0.7.2"

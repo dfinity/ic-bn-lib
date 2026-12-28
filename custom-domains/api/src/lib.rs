@@ -75,9 +75,7 @@ pub type SubmitTaskResult = Result<(), SubmitTaskError>;
 pub type TryAddTaskResult = Result<(), TryAddTaskError>;
 pub type GetDomainStatusResult = Result<Option<DomainStatus>, GetDomainStatusError>;
 pub type GetDomainEntryResult = Result<Option<DomainEntry>, GetDomainEntryError>;
-pub type GetLastChangeTimeResult = Result<UtcTimestamp, GetLastChangeTimeError>;
 pub type RearmTimersResult = Result<(), RearmTimersError>;
-pub type ListCertificatesPageResult = Result<CertificatesPage, ListCertificatesPageError>;
 pub type ListDomainsPageResult = Result<DomainsPage, ListDomainsPageError>;
 pub type HasNextTaskResult = Result<bool, HasNextTaskError>;
 pub type GetCertifiedListingStateResult = Result<CertifiedListingState, CertifiedListingError>;
@@ -312,18 +310,6 @@ pub enum RegistrationStatus {
 }
 
 #[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
-pub struct CertificatesPage {
-    pub items: Vec<RegisteredDomain>,
-    pub next_key: Option<String>,
-}
-
-impl CertificatesPage {
-    pub fn new(items: Vec<RegisteredDomain>, next_key: Option<String>) -> Self {
-        Self { items, next_key }
-    }
-}
-
-#[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
 pub struct ListCertificatesPageInput {
     /// Optional starting point for pagination (domain name to start from)
     pub start_key: Option<String>,
@@ -355,11 +341,11 @@ pub struct RegisteredDomain {
     pub enc_priv_key: Vec<u8>,
 }
 
-/// The certified state of the registrations that `list_certificates_page` lists,
+/// The certified state of the registrations that `list_certificates_page_certified` lists,
 /// see [`certification`]
 #[derive(CandidType, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
 pub struct CertifiedListingState {
-    /// Time of the last change of the listed registrations (as `get_last_change_time` returns).
+    /// Time of the last change of the listed registrations.
     /// A version that serves certified queries advances it on every change of the listed
     /// registrations, and on an upgrade that has to compute the listing anew (e.g. after a
     /// downgrade), whether or not the listing changed: then past any value published before, as
@@ -374,7 +360,7 @@ pub struct CertifiedListingState {
     pub witness: Vec<u8>,
 }
 
-/// A page of registrations like [`CertificatesPage`], with what certifies it
+/// A page of registrations, with what certifies it
 #[derive(CandidType, Clone, Deserialize, Serialize, Debug)]
 pub struct CertifiedCertificatesPage {
     pub items: Vec<RegisteredDomain>,
@@ -508,14 +494,6 @@ pub enum ListDomainsPageError {
 }
 
 #[derive(CandidType, Deserialize, Serialize, Debug, Clone, Error)]
-pub enum GetLastChangeTimeError {
-    #[error("Unauthorized")]
-    Unauthorized,
-    #[error("Internal error: {0}")]
-    InternalError(String),
-}
-
-#[derive(CandidType, Deserialize, Serialize, Debug, Clone, Error)]
 pub enum RearmTimersError {
     #[error("Unauthorized")]
     Unauthorized,
@@ -542,14 +520,6 @@ pub enum GetDomainStatusError {
 
 #[derive(CandidType, Deserialize, Serialize, Debug, Clone, Error)]
 pub enum GetDomainEntryError {
-    #[error("Unauthorized")]
-    Unauthorized,
-    #[error("Internal error: {0}")]
-    InternalError(String),
-}
-
-#[derive(CandidType, Deserialize, Serialize, Debug, Clone, Error)]
-pub enum ListCertificatesPageError {
     #[error("Unauthorized")]
     Unauthorized,
     #[error("Internal error: {0}")]
@@ -832,13 +802,6 @@ mod test {
             "record { domain : text; canister_id : principal; enc_priv_key : blob; enc_cert : blob }"
         );
         assert_eq!(
-            candid_ty::<CertificatesPage>(),
-            format!(
-                "record {{ next_key : opt text; items : vec {} }}",
-                candid_ty::<RegisteredDomain>()
-            )
-        );
-        assert_eq!(
             candid_ty::<DomainsPage>(),
             format!(
                 "record {{ next_key : opt text; items : vec {} }}",
@@ -916,12 +879,10 @@ mod test {
         // Every "plain" error is just Unauthorized/InternalError; if one of them ever grows a
         // variant, this test is the reminder to bump the interface deliberately.
         assert_eq!(candid_ty::<ListDomainsPageError>(), AUTH_ERROR_TY);
-        assert_eq!(candid_ty::<GetLastChangeTimeError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<RearmTimersError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<FetchTaskError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetDomainStatusError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<GetDomainEntryError>(), AUTH_ERROR_TY);
-        assert_eq!(candid_ty::<ListCertificatesPageError>(), AUTH_ERROR_TY);
         assert_eq!(candid_ty::<HasNextTaskError>(), AUTH_ERROR_TY);
 
         assert_eq!(
@@ -957,10 +918,6 @@ mod test {
             format!("variant {{ Ok : bool; Err : {AUTH_ERROR_TY} }}")
         );
         assert_eq!(
-            candid_ty::<GetLastChangeTimeResult>(),
-            format!("variant {{ Ok : nat64; Err : {AUTH_ERROR_TY} }}")
-        );
-        assert_eq!(
             candid_ty::<RearmTimersResult>(),
             format!("variant {{ Ok; Err : {AUTH_ERROR_TY} }}")
         );
@@ -976,13 +933,6 @@ mod test {
             format!(
                 "variant {{ Ok : opt {}; Err : {AUTH_ERROR_TY} }}",
                 candid_ty::<DomainEntry>()
-            )
-        );
-        assert_eq!(
-            candid_ty::<ListCertificatesPageResult>(),
-            format!(
-                "variant {{ Ok : {}; Err : {AUTH_ERROR_TY} }}",
-                candid_ty::<CertificatesPage>()
             )
         );
         assert_eq!(
@@ -1323,17 +1273,12 @@ mod test {
 
     #[test]
     fn test_round_trip_pages() {
-        let cert_page = CertificatesPage::new(
-            vec![RegisteredDomain {
-                domain: "a.example.com".into(),
-                canister_id: principal(),
-                enc_cert: vec![1],
-                enc_priv_key: vec![],
-            }],
-            Some("b.example.com".into()),
-        );
-        round_trip(&cert_page);
-        round_trip(&CertificatesPage::new(vec![], None));
+        round_trip(&RegisteredDomain {
+            domain: "a.example.com".into(),
+            canister_id: principal(),
+            enc_cert: vec![1],
+            enc_priv_key: vec![],
+        });
 
         round_trip(&DomainsPage::new(
             vec![full_listed_entry(), full_listed_entry()],
@@ -1397,12 +1342,8 @@ mod test {
         round_trip(&GetDomainStatusError::InternalError("i".into()));
         round_trip(&GetDomainEntryError::Unauthorized);
         round_trip(&GetDomainEntryError::InternalError("i".into()));
-        round_trip(&GetLastChangeTimeError::Unauthorized);
-        round_trip(&GetLastChangeTimeError::InternalError("i".into()));
         round_trip(&RearmTimersError::Unauthorized);
         round_trip(&RearmTimersError::InternalError("i".into()));
-        round_trip(&ListCertificatesPageError::Unauthorized);
-        round_trip(&ListCertificatesPageError::InternalError("i".into()));
         round_trip(&ListDomainsPageError::Unauthorized);
         round_trip(&ListDomainsPageError::InternalError("i".into()));
     }
@@ -1450,13 +1391,6 @@ mod test {
             Err(HasNextTaskError::InternalError("x".into()))
         );
 
-        let v: GetLastChangeTimeResult = Ok(u64::MAX);
-        assert_eq!(round_trip(&v).unwrap(), u64::MAX);
-        let v: GetLastChangeTimeResult = Ok(0);
-        assert_eq!(round_trip(&v).unwrap(), 0);
-        let v: GetLastChangeTimeResult = Err(GetLastChangeTimeError::Unauthorized);
-        assert!(round_trip(&v).is_err());
-
         let v: GetDomainStatusResult = Ok(None);
         assert_eq!(round_trip(&v).unwrap(), None);
         let status = DomainStatus {
@@ -1472,8 +1406,6 @@ mod test {
         let v: GetDomainEntryResult = Err(GetDomainEntryError::Unauthorized);
         assert!(round_trip(&v).is_err());
 
-        let v: ListCertificatesPageResult = Ok(CertificatesPage::new(vec![], None));
-        assert!(round_trip(&v).unwrap().items.is_empty());
         let v: ListDomainsPageResult = Ok(DomainsPage::new(vec![full_listed_entry()], None));
         assert_eq!(round_trip(&v).unwrap().items, vec![full_listed_entry()]);
         let v: ListDomainsPageResult = Err(ListDomainsPageError::Unauthorized);
@@ -1689,14 +1621,6 @@ mod test {
             "Unauthorized"
         );
         assert_eq!(
-            GetLastChangeTimeError::InternalError("x".into()).to_string(),
-            "Internal error: x"
-        );
-        assert_eq!(
-            ListCertificatesPageError::Unauthorized.to_string(),
-            "Unauthorized"
-        );
-        assert_eq!(
             ListDomainsPageError::InternalError("x".into()).to_string(),
             "Internal error: x"
         );
@@ -1728,17 +1652,6 @@ mod test {
 
     #[test]
     fn test_page_constructors_preserve_arguments() {
-        let items = vec![RegisteredDomain {
-            domain: "a.example.com".into(),
-            canister_id: principal(),
-            enc_cert: vec![1],
-            enc_priv_key: vec![2],
-        }];
-        let page = CertificatesPage::new(items.clone(), Some("next".into()));
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].domain, items[0].domain);
-        assert_eq!(page.next_key.as_deref(), Some("next"));
-
         let page = DomainsPage::new(vec![full_listed_entry()], None);
         assert_eq!(page.items, vec![full_listed_entry()]);
         assert!(page.next_key.is_none());
