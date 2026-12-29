@@ -16,7 +16,9 @@ pub struct DnsCli {
 
     /// DNS protocol to use (clear/tls/https) with an optional port separated by a colon.
     /// E.g. "clear:8053". If the port is omitted then the default is used.
-    #[clap(env, long, default_value = "clear")]
+    /// Cleartext lets anyone on the network path forge the answers for unsigned zones,
+    /// so use it only with a trusted resolver, e.g. a local one.
+    #[clap(env, long, default_value = "tls")]
     pub dns_protocol: Protocol,
 
     /// Cache size for the resolver (in number of DNS records)
@@ -31,9 +33,11 @@ pub struct DnsCli {
     #[clap(env, long, default_value = "3")]
     pub dns_attempts: usize,
 
-    /// TLS name to expect for TLS and HTTPS protocols (e.g. "dns.google" or "cloudflare-dns.com")
-    #[clap(env, long, default_value = "cloudflare-dns.com")]
-    pub dns_tls_name: String,
+    /// TLS name to expect for TLS and HTTPS protocols (e.g. "dns.google" or "cloudflare-dns.com"),
+    /// for all the servers. If not set (or empty), then the servers of Cloudflare, Google and
+    /// Quad9 expect their provider's name, and any other server expects its IP address.
+    #[clap(env, long)]
+    pub dns_tls_name: Option<String>,
 
     /// IP Lookup strategy to use. Can be one of `ipv4_only`, `ipv6_only`, `ipv4_and_ipv6`, `ipv4_then_ipv6` or `ipv6_then_ipv4`.
     /// Default is to look up IPv4 and IPv6 in parallel.
@@ -91,11 +95,11 @@ mod test {
         assert_eq!(c.dns_servers.len(), 6);
         assert_eq!(c.dns_servers[0], IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
 
-        assert_eq!(c.dns_protocol, Protocol::Clear(53));
+        assert_eq!(c.dns_protocol, Protocol::Tls(853));
         assert_eq!(c.dns_cache_size, 2048);
         assert_eq!(c.dns_timeout, Duration::from_secs(5));
         assert_eq!(c.dns_attempts, 3);
-        assert_eq!(c.dns_tls_name, "cloudflare-dns.com");
+        assert_eq!(c.dns_tls_name, None);
         assert_eq!(c.dns_lookup_strategy, LookupStrategy::Ipv4AndIpv6);
         // Doc comment promises DNSSEC validation is on by default
         assert!(!c.dns_dnssec_disabled);
@@ -126,7 +130,7 @@ mod test {
         assert_eq!(c.dns_cache_size, 7);
         assert_eq!(c.dns_timeout, Duration::from_secs(90));
         assert_eq!(c.dns_attempts, 11);
-        assert_eq!(c.dns_tls_name, "dns.example.com");
+        assert_eq!(c.dns_tls_name.as_deref(), Some("dns.example.com"));
         assert_eq!(c.dns_lookup_strategy, LookupStrategy::Ipv6ThenIpv4);
         assert!(c.dns_dnssec_disabled);
     }
@@ -441,5 +445,166 @@ mod test {
                 path: Arc::from("/dns-query"),
             }
         );
+    }
+
+    #[test]
+    fn defaults_use_tls_with_each_servers_own_name() {
+        let expected = [
+            ("1.1.1.1", "cloudflare-dns.com"),
+            ("8.8.8.8", "dns.google"),
+            ("9.9.9.9", "dns.quad9.net"),
+            ("2606:4700:4700::1111", "cloudflare-dns.com"),
+            ("2001:4860:4860::8888", "dns.google"),
+            ("2620:fe::fe", "dns.quad9.net"),
+        ];
+
+        let cfg = ResolverConfig::from(&parse(&[]));
+        let servers = cfg.name_servers();
+        assert_eq!(servers.len(), expected.len());
+
+        for (srv, (ip, name)) in servers.iter().zip(expected) {
+            assert_eq!(srv.ip, ip.parse::<IpAddr>().unwrap());
+            // Only TLS: nothing goes to port 53 and there is no cleartext fallback
+            assert_eq!(srv.connections.len(), 1, "{ip}");
+            assert_eq!(srv.connections[0].port, 853, "{ip}");
+            assert_eq!(
+                srv.connections[0].protocol,
+                ProtocolConfig::Tls {
+                    server_name: Arc::from(name)
+                },
+                "{ip}"
+            );
+        }
+
+        // HTTPS also gets each server's own name
+        let cfg = ResolverConfig::from(&parse(&["--dns-protocol=https"]));
+        for (srv, (ip, name)) in cfg.name_servers().iter().zip(expected) {
+            assert_eq!(srv.connections.len(), 1, "{ip}");
+            assert_eq!(
+                srv.connections[0].protocol,
+                ProtocolConfig::Https {
+                    server_name: Arc::from(name),
+                    path: Arc::from("/dns-query"),
+                },
+                "{ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_name_of_other_servers_is_their_ip_unless_given() {
+        let cfg = ResolverConfig::from(&parse(&["--dns-servers=192.0.2.1,2001:db8::1,8.8.4.4"]));
+        let names: Vec<_> = cfg
+            .name_servers()
+            .iter()
+            .map(|x| x.connections[0].protocol.clone())
+            .collect();
+        assert_eq!(
+            names,
+            ["192.0.2.1", "2001:db8::1", "dns.google"]
+                .map(|x| ProtocolConfig::Tls {
+                    server_name: Arc::from(x)
+                })
+                .to_vec()
+        );
+
+        // An empty name counts as not set
+        let cfg = ResolverConfig::from(&parse(&["--dns-servers=8.8.8.8", "--dns-tls-name="]));
+        assert_eq!(
+            cfg.name_servers()[0].connections[0].protocol,
+            ProtocolConfig::Tls {
+                server_name: Arc::from("dns.google")
+            }
+        );
+
+        // An explicit name applies to every server
+        let cfg = ResolverConfig::from(&parse(&[
+            "--dns-servers=192.0.2.1,8.8.8.8",
+            "--dns-tls-name=dns.example.com",
+        ]));
+        for srv in cfg.name_servers() {
+            assert_eq!(
+                srv.connections[0].protocol,
+                ProtocolConfig::Tls {
+                    server_name: Arc::from("dns.example.com")
+                }
+            );
+        }
+    }
+
+    /// A TLS server whose certificate is not trusted, or is for another name, is refused
+    #[tokio::test]
+    async fn tls_server_with_wrong_certificate_is_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hickory_proto::rr::RecordType;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        use crate::{
+            dns::{
+                Options,
+                resolvers::{Resolver, Resolves},
+            },
+            tests::{TEST_CERT_1, TEST_KEY_1},
+        };
+
+        // The test certificate is self-signed for "novg"
+        let certs = CertificateDer::pem_slice_iter(TEST_CERT_1.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_KEY_1.as_bytes()).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let handshakes = Arc::new(AtomicUsize::new(0));
+
+        let (accepted2, handshakes2) = (accepted.clone(), handshakes.clone());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepted2.fetch_add(1, Ordering::SeqCst);
+                let (acceptor, handshakes) = (acceptor.clone(), handshakes2.clone());
+                tokio::spawn(async move {
+                    if acceptor.accept(stream).await.is_ok() {
+                        handshakes.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+
+        for tls_name in ["novg", "dns.example.com"] {
+            let cli = parse(&[
+                "--dns-servers=127.0.0.1",
+                &format!("--dns-protocol=tls:{port}"),
+                &format!("--dns-tls-name={tls_name}"),
+                "--dns-timeout=5s",
+                "--dns-attempts=1",
+            ]);
+            let resolver = Resolver::new(Options::from(&cli)).unwrap();
+
+            let res = tokio::time::timeout(
+                Duration::from_secs(30),
+                resolver.resolve(RecordType::A, "example.com."),
+            )
+            .await
+            .expect("lookup should not hang");
+            assert!(res.is_err(), "{tls_name}: {res:?}");
+        }
+
+        // The client did connect, but never completed a handshake
+        assert!(accepted.load(Ordering::SeqCst) > 0);
+        assert_eq!(handshakes.load(Ordering::SeqCst), 0);
     }
 }
