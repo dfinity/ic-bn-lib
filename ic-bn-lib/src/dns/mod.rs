@@ -193,9 +193,7 @@ impl From<&DnsCli> for ResolverConfig {
 
         for srv in &c.dns_servers {
             // The server's certificate is verified against this name
-            let tls_name: Arc<str> = c
-                .dns_tls_name
-                .as_deref()
+            let tls_name: Arc<str> = Some(c.dns_tls_name.as_str())
                 .filter(|x| !x.is_empty())
                 .or_else(|| known_tls_name(srv))
                 .map_or_else(|| Arc::from(srv.to_string()), Arc::from);

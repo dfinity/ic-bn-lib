@@ -34,10 +34,10 @@ pub struct DnsCli {
     pub dns_attempts: usize,
 
     /// TLS name to expect for TLS and HTTPS protocols (e.g. "dns.google" or "cloudflare-dns.com"),
-    /// for all the servers. If not set (or empty), then the servers of Cloudflare, Google and
+    /// for all the servers. If empty (the default), then the servers of Cloudflare, Google and
     /// Quad9 expect their provider's name, and any other server expects its IP address.
-    #[clap(env, long)]
-    pub dns_tls_name: Option<String>,
+    #[clap(env, long, default_value = "", hide_default_value = true)]
+    pub dns_tls_name: String,
 
     /// IP Lookup strategy to use. Can be one of `ipv4_only`, `ipv6_only`, `ipv4_and_ipv6`, `ipv4_then_ipv6` or `ipv6_then_ipv4`.
     /// Default is to look up IPv4 and IPv6 in parallel.
@@ -99,7 +99,7 @@ mod test {
         assert_eq!(c.dns_cache_size, 2048);
         assert_eq!(c.dns_timeout, Duration::from_secs(5));
         assert_eq!(c.dns_attempts, 3);
-        assert_eq!(c.dns_tls_name, None);
+        assert_eq!(c.dns_tls_name, "");
         assert_eq!(c.dns_lookup_strategy, LookupStrategy::Ipv4AndIpv6);
         // Doc comment promises DNSSEC validation is on by default
         assert!(!c.dns_dnssec_disabled);
@@ -130,7 +130,7 @@ mod test {
         assert_eq!(c.dns_cache_size, 7);
         assert_eq!(c.dns_timeout, Duration::from_secs(90));
         assert_eq!(c.dns_attempts, 11);
-        assert_eq!(c.dns_tls_name.as_deref(), Some("dns.example.com"));
+        assert_eq!(c.dns_tls_name, "dns.example.com");
         assert_eq!(c.dns_lookup_strategy, LookupStrategy::Ipv6ThenIpv4);
         assert!(c.dns_dnssec_disabled);
     }
@@ -508,7 +508,7 @@ mod test {
                 .to_vec()
         );
 
-        // An empty name counts as not set
+        // An explicitly empty name is the same as none
         let cfg = ResolverConfig::from(&parse(&["--dns-servers=8.8.8.8", "--dns-tls-name="]));
         assert_eq!(
             cfg.name_servers()[0].connections[0].protocol,
@@ -532,25 +532,21 @@ mod test {
         }
     }
 
-    /// A TLS server whose certificate is not trusted, or is for another name, is refused
-    #[tokio::test]
-    async fn tls_server_with_wrong_certificate_is_refused() {
+    /// TLS server with the self-signed test certificate (for "novg") on a random local port.
+    /// Returns the port and the numbers of the connections accepted and handshakes completed.
+    async fn spawn_tls_server() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use hickory_proto::rr::RecordType;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
-        use crate::{
-            dns::{
-                Options,
-                resolvers::{Resolver, Resolves},
-            },
-            tests::{TEST_CERT_1, TEST_KEY_1},
-        };
+        use crate::tests::{TEST_CERT_1, TEST_KEY_1};
 
-        // The test certificate is self-signed for "novg"
         let certs = CertificateDer::pem_slice_iter(TEST_CERT_1.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
@@ -577,34 +573,94 @@ mod test {
                 accepted2.fetch_add(1, Ordering::SeqCst);
                 let (acceptor, handshakes) = (acceptor.clone(), handshakes2.clone());
                 tokio::spawn(async move {
-                    if acceptor.accept(stream).await.is_ok() {
+                    // Counted before the connection is closed, so before the client gives up
+                    if let Ok(_stream) = acceptor.accept(stream).await {
                         handshakes.fetch_add(1, Ordering::SeqCst);
                     }
                 });
             }
         });
 
-        for tls_name in ["novg", "dns.example.com"] {
-            let cli = parse(&[
-                "--dns-servers=127.0.0.1",
-                &format!("--dns-protocol=tls:{port}"),
-                &format!("--dns-tls-name={tls_name}"),
-                "--dns-timeout=5s",
-                "--dns-attempts=1",
-            ]);
-            let resolver = Resolver::new(Options::from(&cli)).unwrap();
+        (port, accepted, handshakes)
+    }
 
-            let res = tokio::time::timeout(
-                Duration::from_secs(30),
-                resolver.resolve(RecordType::A, "example.com."),
-            )
-            .await
-            .expect("lookup should not hang");
-            assert!(res.is_err(), "{tls_name}: {res:?}");
+    /// Looks up a name through a DoT server on the local `port` expecting `tls_name`,
+    /// trusting the test certificate if `trust_test_cert` is set
+    async fn lookup_over_tls(port: u16, tls_name: &str, trust_test_cert: bool) {
+        use hickory_proto::rr::RecordType;
+        use hickory_resolver::{TokioResolver, net::runtime::TokioRuntimeProvider};
+
+        use crate::{
+            dns::{
+                Options,
+                resolvers::{Resolver, Resolves},
+            },
+            tests::{TEST_CERT_1, TEST_KEY_1},
+            tls::pem_convert_to_rustls,
+        };
+
+        let cli = parse(&[
+            "--dns-servers=127.0.0.1",
+            &format!("--dns-protocol=tls:{port}"),
+            &format!("--dns-tls-name={tls_name}"),
+            "--dns-timeout=5s",
+            "--dns-attempts=1",
+        ]);
+        let opts = Options::from(&cli);
+
+        let resolver = if trust_test_cert {
+            let ck = pem_convert_to_rustls(TEST_KEY_1.as_bytes(), TEST_CERT_1.as_bytes()).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            assert_eq!(roots.add_parsable_certificates(ck.cert), (1, 0));
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+            let builder =
+                TokioResolver::builder_with_config(opts.cfg, TokioRuntimeProvider::default())
+                    .with_tls_config(tls);
+            Resolver::build(builder, opts.opts, vec![]).unwrap()
+        } else {
+            // The resolver as used in production, with the default trust roots
+            Resolver::new(opts).unwrap()
+        };
+
+        // The server never answers queries, so the lookup fails either way
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            resolver.resolve(RecordType::A, "example.com."),
+        )
+        .await
+        .expect("lookup should not hang");
+        assert!(res.is_err(), "{tls_name}: {res:?}");
+    }
+
+    /// A TLS server whose certificate is not trusted, or is for another name, is refused
+    #[tokio::test]
+    async fn tls_server_with_wrong_certificate_is_refused() {
+        use std::sync::atomic::Ordering;
+
+        // Untrusted certificate: refused, whether the name matches or not
+        for tls_name in ["novg", "dns.example.com"] {
+            let (port, accepted, handshakes) = spawn_tls_server().await;
+            lookup_over_tls(port, tls_name, false).await;
+            assert!(accepted.load(Ordering::SeqCst) > 0, "{tls_name}");
+            assert_eq!(handshakes.load(Ordering::SeqCst), 0, "{tls_name}");
         }
 
-        // The client did connect, but never completed a handshake
+        // Trusted certificate for another name: refused
+        let (port, accepted, handshakes) = spawn_tls_server().await;
+        lookup_over_tls(port, "dns.example.com", true).await;
         assert!(accepted.load(Ordering::SeqCst) > 0);
         assert_eq!(handshakes.load(Ordering::SeqCst), 0);
+
+        // Trusted certificate for the expected name: accepted
+        let (port, _, handshakes) = spawn_tls_server().await;
+        lookup_over_tls(port, "novg", true).await;
+        assert!(handshakes.load(Ordering::SeqCst) > 0);
     }
 }
