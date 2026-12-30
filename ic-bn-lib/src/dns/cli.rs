@@ -18,6 +18,7 @@ pub struct DnsCli {
     /// E.g. "clear:8053". If the port is omitted then the default is used.
     /// Cleartext lets anyone on the network path forge the answers for unsigned zones,
     /// so use it only with a trusted resolver, e.g. a local one.
+    /// Servers that do not support TLS need "clear" to be set explicitly.
     #[clap(env, long, default_value = "tls")]
     pub dns_protocol: Protocol,
 
