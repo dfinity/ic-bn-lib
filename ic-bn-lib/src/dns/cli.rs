@@ -35,8 +35,10 @@ pub struct DnsCli {
     pub dns_attempts: usize,
 
     /// TLS name to expect for TLS and HTTPS protocols (e.g. "dns.google" or "cloudflare-dns.com"),
-    /// for all the servers. If empty (the default), then the servers of Cloudflare, Google and
-    /// Quad9 expect their provider's name, and any other server expects its IP address.
+    /// for all the servers. If empty (the default), then the main servers of Cloudflare, Google
+    /// and Quad9 (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112 and their IPv6
+    /// counterparts) expect their provider's name, and any other server, including the other
+    /// services of these providers, expects its IP address.
     #[clap(env, long, default_value = "", hide_default_value = true)]
     pub dns_tls_name: String,
 
@@ -533,25 +535,34 @@ mod test {
         }
     }
 
-    /// TLS server with the self-signed test certificate (for "novg") on a random local port.
+    /// DoT server with the given certificate on a random local port. It answers every A query
+    /// with 192.0.2.53 and any other query with no records.
     /// Returns the port and the numbers of the connections accepted and handshakes completed.
-    async fn spawn_tls_server() -> (
+    async fn spawn_tls_server(
+        cert: &str,
+        key: &str,
+    ) -> (
         u16,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use hickory_proto::{
+            op::Message,
+            rr::{RData, Record, RecordType, rdata::A},
+        };
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        use tokio::net::TcpListener;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
         use tokio_rustls::TlsAcceptor;
 
-        use crate::tests::{TEST_CERT_1, TEST_KEY_1};
-
-        let certs = CertificateDer::pem_slice_iter(TEST_CERT_1.as_bytes())
+        let certs = CertificateDer::pem_slice_iter(cert.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(TEST_KEY_1.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -574,9 +585,43 @@ mod test {
                 accepted2.fetch_add(1, Ordering::SeqCst);
                 let (acceptor, handshakes) = (acceptor.clone(), handshakes2.clone());
                 tokio::spawn(async move {
-                    // Counted before the connection is closed, so before the client gives up
-                    if let Ok(_stream) = acceptor.accept(stream).await {
-                        handshakes.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    handshakes.fetch_add(1, Ordering::SeqCst);
+
+                    // DNS over TCP: each message is preceded by its length
+                    loop {
+                        let mut len = [0; 2];
+                        if stream.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut buf = vec![0; usize::from(u16::from_be_bytes(len))];
+                        if stream.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+
+                        let request = Message::from_vec(&buf).unwrap();
+                        let mut response =
+                            Message::response(request.metadata.id, request.metadata.op_code);
+                        response.metadata.recursion_desired = request.metadata.recursion_desired;
+                        response.metadata.recursion_available = true;
+                        response.queries = request.queries.clone();
+                        for q in &request.queries {
+                            if q.query_type() == RecordType::A {
+                                response.answers.push(Record::from_rdata(
+                                    q.name().clone(),
+                                    300,
+                                    RData::A(A::new(192, 0, 2, 53)),
+                                ));
+                            }
+                        }
+
+                        let buf = response.to_vec().unwrap();
+                        let len = u16::try_from(buf.len()).unwrap().to_be_bytes();
+                        if stream.write_all(&[&len[..], &buf].concat()).await.is_err() {
+                            return;
+                        }
                     }
                 });
             }
@@ -585,34 +630,41 @@ mod test {
         (port, accepted, handshakes)
     }
 
-    /// Looks up a name through a DoT server on the local `port` expecting `tls_name`,
-    /// trusting the test certificate if `trust_test_cert` is set
-    async fn lookup_over_tls(port: u16, tls_name: &str, trust_test_cert: bool) {
-        use hickory_proto::rr::RecordType;
+    /// Looks up the A records of a name through the DoT server on the local `port`.
+    /// `tls_name` is passed as `--dns-tls-name` if given. If `trusted_cert` is given, then
+    /// only that certificate is trusted, otherwise the default roots are.
+    async fn lookup_over_tls(
+        port: u16,
+        tls_name: Option<&str>,
+        trusted_cert: Option<&str>,
+    ) -> Result<Vec<IpAddr>, hickory_resolver::net::NetError> {
+        use hickory_proto::rr::{RData, RecordType};
         use hickory_resolver::{TokioResolver, net::runtime::TokioRuntimeProvider};
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
 
-        use crate::{
-            dns::{
-                Options,
-                resolvers::{Resolver, Resolves},
-            },
-            tests::{TEST_CERT_1, TEST_KEY_1},
-            tls::pem_convert_to_rustls,
+        use crate::dns::{
+            Options,
+            resolvers::{Resolver, Resolves},
         };
 
-        let cli = parse(&[
-            "--dns-servers=127.0.0.1",
-            &format!("--dns-protocol=tls:{port}"),
-            &format!("--dns-tls-name={tls_name}"),
-            "--dns-timeout=5s",
-            "--dns-attempts=1",
-        ]);
-        let opts = Options::from(&cli);
+        let mut args = vec![
+            "--dns-servers=127.0.0.1".to_string(),
+            format!("--dns-protocol=tls:{port}"),
+            "--dns-timeout=5s".to_string(),
+            "--dns-attempts=1".to_string(),
+            // The server has no DNSSEC records: only the transport is tested here
+            "--dns-dnssec-disabled".to_string(),
+        ];
+        if let Some(v) = tls_name {
+            args.push(format!("--dns-tls-name={v}"));
+        }
+        let opts = Options::from(&parse(&args.iter().map(String::as_str).collect::<Vec<_>>()));
 
-        let resolver = if trust_test_cert {
-            let ck = pem_convert_to_rustls(TEST_KEY_1.as_bytes(), TEST_CERT_1.as_bytes()).unwrap();
+        let resolver = if let Some(cert) = trusted_cert {
             let mut roots = rustls::RootCertStore::empty();
-            assert_eq!(roots.add_parsable_certificates(ck.cert), (1, 0));
+            for cert in CertificateDer::pem_slice_iter(cert.as_bytes()) {
+                roots.add(cert.unwrap()).unwrap();
+            }
             let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
             ))
@@ -630,38 +682,87 @@ mod test {
             Resolver::new(opts).unwrap()
         };
 
-        // The server never answers queries, so the lookup fails either way
-        let res = tokio::time::timeout(
+        let records = tokio::time::timeout(
             Duration::from_secs(30),
             resolver.resolve(RecordType::A, "example.com."),
         )
         .await
-        .expect("lookup should not hang");
-        assert!(res.is_err(), "{tls_name}: {res:?}");
+        .expect("lookup should not hang")?;
+
+        Ok(records
+            .iter()
+            .filter_map(|x| match &x.data {
+                RData::A(v) => Some(IpAddr::V4(v.0)),
+                _ => None,
+            })
+            .collect())
     }
 
-    /// A TLS server whose certificate is not trusted, or is for another name, is refused
+    /// A DoT server is used only if its certificate is trusted and for the expected name
     #[tokio::test]
-    async fn tls_server_with_wrong_certificate_is_refused() {
+    async fn tls_server_certificate_is_verified() {
         use std::sync::atomic::Ordering;
 
-        // Untrusted certificate: refused, whether the name matches or not
-        for tls_name in ["novg", "dns.example.com"] {
-            let (port, accepted, handshakes) = spawn_tls_server().await;
-            lookup_over_tls(port, tls_name, false).await;
-            assert!(accepted.load(Ordering::SeqCst) > 0, "{tls_name}");
-            assert_eq!(handshakes.load(Ordering::SeqCst), 0, "{tls_name}");
+        use crate::tests::{TEST_CERT_1, TEST_KEY_1};
+
+        // `TEST_CERT_1` is self-signed for "novg", this one for 127.0.0.1
+        let ip_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let (ip_cert, ip_key) = (ip_cert.cert.pem(), ip_cert.signing_key.serialize_pem());
+
+        // (served certificate & key, expected name, trusted certificate, accepted)
+        let cases = [
+            // Untrusted certificate, whether the name matches or not
+            (TEST_CERT_1, TEST_KEY_1, Some("novg"), None, false),
+            (
+                TEST_CERT_1,
+                TEST_KEY_1,
+                Some("dns.example.com"),
+                None,
+                false,
+            ),
+            // Trusted certificate for another name
+            (
+                TEST_CERT_1,
+                TEST_KEY_1,
+                Some("dns.example.com"),
+                Some(TEST_CERT_1),
+                false,
+            ),
+            // With no name given, the server's IP is expected, and this certificate lacks it
+            (TEST_CERT_1, TEST_KEY_1, None, Some(TEST_CERT_1), false),
+            // Trusted certificate for the expected name
+            (
+                TEST_CERT_1,
+                TEST_KEY_1,
+                Some("novg"),
+                Some(TEST_CERT_1),
+                true,
+            ),
+            // Trusted certificate for the server's IP, expected when no name is given
+            (
+                ip_cert.as_str(),
+                ip_key.as_str(),
+                None,
+                Some(ip_cert.as_str()),
+                true,
+            ),
+        ];
+
+        for (i, (cert, key, tls_name, trusted_cert, accepted)) in cases.into_iter().enumerate() {
+            let (port, connections, handshakes) = spawn_tls_server(cert, key).await;
+            let res = lookup_over_tls(port, tls_name, trusted_cert).await;
+            assert!(connections.load(Ordering::SeqCst) > 0, "case {i}");
+
+            if accepted {
+                assert_eq!(
+                    res.unwrap_or_else(|e| panic!("case {i}: {e}")),
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))],
+                    "case {i}"
+                );
+            } else {
+                assert!(res.is_err(), "case {i}: {res:?}");
+                assert_eq!(handshakes.load(Ordering::SeqCst), 0, "case {i}");
+            }
         }
-
-        // Trusted certificate for another name: refused
-        let (port, accepted, handshakes) = spawn_tls_server().await;
-        lookup_over_tls(port, "dns.example.com", true).await;
-        assert!(accepted.load(Ordering::SeqCst) > 0);
-        assert_eq!(handshakes.load(Ordering::SeqCst), 0);
-
-        // Trusted certificate for the expected name: accepted
-        let (port, _, handshakes) = spawn_tls_server().await;
-        lookup_over_tls(port, "novg", true).await;
-        assert!(handshakes.load(Ordering::SeqCst) > 0);
     }
 }

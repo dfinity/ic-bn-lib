@@ -179,7 +179,8 @@ impl From<&DnsCli> for ResolverOpts {
     }
 }
 
-/// Returns the TLS name of the given public DNS server (Cloudflare, Google or Quad9), if it is one
+/// Returns the TLS name of the given DNS server if it is one of the main servers of Cloudflare,
+/// Google or Quad9 (as Hickory lists them)
 fn known_tls_name(ip: &IpAddr) -> Option<&'static str> {
     [CLOUDFLARE, GOOGLE, QUAD9]
         .into_iter()
