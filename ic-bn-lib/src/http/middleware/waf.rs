@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
+    collections::BTreeSet,
     fmt,
     net::IpAddr,
     num::{NonZeroU32, NonZeroUsize},
@@ -21,6 +22,7 @@ use axum::{
     routing::post,
 };
 use bytes::Bytes;
+use candid::Principal;
 use clap::Args;
 use futures::future::BoxFuture;
 use governor::{
@@ -58,6 +60,7 @@ use crate::{
             },
         },
     },
+    ic::CanisterId,
     parse_duration,
     tasks::Run,
 };
@@ -871,6 +874,17 @@ pub struct RequestMatcher {
     pub headers: Option<Vec<HeaderMatcher>>,
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub country_code: Option<Regex>,
+    /// Matches if the request is routed to one of these canisters: the `CanisterId` in the
+    /// request extensions, which the service has to put there before the WAF. Without it the
+    /// rule doesn't match, and neither does it with an empty list.
+    ///
+    /// The IDs are read as principals when the ruleset is loaded, so a mistyped one is refused
+    /// (they have a checksum), and compared as such: how the request spells the canister
+    /// doesn't matter. It's the one canister that the service routes the request to, so unlike
+    /// the host or the path there are no other spellings of it (see `Target`), and a match
+    /// counts for the rules that exempt from the later rules too.
+    #[serde_as(as = "Option<BTreeSet<DisplayFromStr>>")]
+    pub canister_ids: Option<BTreeSet<Principal>>,
 }
 
 impl PartialEq for RequestMatcher {
@@ -889,6 +903,7 @@ impl PartialEq for RequestMatcher {
             && self.path.as_ref().map(|x| x.as_str()) == other.path.as_ref().map(|x| x.as_str())
             && self.query.as_ref().map(|x| x.as_str()) == other.query.as_ref().map(|x| x.as_str())
             && self.country_code.as_ref().map(|x| x.as_str()) == other.country_code.as_ref().map(|x| x.as_str())
+            && self.canister_ids == other.canister_ids
     }
 }
 impl Eq for RequestMatcher {}
@@ -912,6 +927,19 @@ impl RequestMatcher {
     fn matches<T>(&self, target: &Target<'_, T>) -> Match {
         let req = target.req;
         let mut result = Match::Full;
+
+        // Check if the canister matches. It's the cheapest check and usually the most
+        // selective one, so the rules for a canister skip the rest for the other canisters.
+        if let Some(v) = &self.canister_ids {
+            // Same as for the country code below: no canister in the request fails the match
+            let Some(canister_id) = req.extensions().get::<CanisterId>() else {
+                return Match::No;
+            };
+
+            if !v.contains(&canister_id.0) {
+                return Match::No;
+            }
+        }
 
         // Check if host matches
         if let Some(v) = &self.host {
@@ -1914,10 +1942,13 @@ mod test {
     use crate::{
         hname,
         http::client::{Client, MockClient},
-        hval, regex,
+        hval, principal, regex,
     };
 
     use super::*;
+
+    const CANISTER_A: &str = "ryjl3-tyaaa-aaaaa-aaaba-cai";
+    const CANISTER_B: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
 
     #[test]
     fn test_status_range() {
@@ -2931,6 +2962,7 @@ mod test {
             "host": "^lala",
             "path": "^/foo",
             "country_code": "^(CH|DE)$",
+            "canister_ids": [CANISTER_B, CANISTER_A],
         })
         .to_string();
 
@@ -2953,6 +2985,10 @@ mod test {
                 path: Some(regex!("^/foo")),
                 query: None,
                 country_code: Some(regex!("^(CH|DE)$")),
+                canister_ids: Some(BTreeSet::from([
+                    principal!(CANISTER_A),
+                    principal!(CANISTER_B)
+                ])),
             }
         );
     }
@@ -2967,6 +3003,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         let req = Request::builder()
@@ -2986,6 +3023,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         // HTTP/2+: host comes from the URI authority
@@ -3070,6 +3108,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         let hosts = [
@@ -3148,6 +3187,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         let req = Request::builder().uri("https://lala/foo").body("").unwrap();
@@ -3173,6 +3213,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         for uri in [
@@ -3194,6 +3235,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         let req = Request::builder().uri("/static/app.js").body("").unwrap();
@@ -3216,6 +3258,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         // Every spelling of the same path matches
@@ -4241,6 +4284,7 @@ mod test {
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         // The router can't decode the value and uses the Host header,
@@ -4942,6 +4986,7 @@ responses:
             methods: None,
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         for uri in ["/foo?debug=1", "/foo?a=b&debug=1", "/foo?debug=1&a=b"] {
@@ -5324,6 +5369,7 @@ responses:
             methods: Some(vec![Method::GET, Method::OPTIONS]),
             headers: None,
             country_code: None,
+            canister_ids: None,
         };
 
         for m in [Method::GET, Method::OPTIONS] {
@@ -5355,6 +5401,7 @@ responses:
                 },
             ]),
             country_code: None,
+            canister_ids: None,
         };
 
         // All header rules match
@@ -5393,6 +5440,7 @@ responses:
                 regex: regex!("^bar$"),
             }]),
             country_code: Some(regex!("^(CH|DE)$")),
+            canister_ids: None,
         };
 
         let build = |cc: &str, method: Method, header: &str| {
@@ -5423,6 +5471,377 @@ responses:
         assert!(!rule.evaluate(&req));
     }
 
+    /// Request with the canister that it's routed to, if there's one
+    fn request_with_canister(uri: &str, canister_id: Option<&str>) -> Request<()> {
+        let mut req = Request::builder().uri(uri).body(()).unwrap();
+        if let Some(v) = canister_id {
+            req.extensions_mut().insert(CanisterId(principal!(v)));
+        }
+
+        req
+    }
+
+    #[test]
+    fn test_request_matcher_canister_ids() {
+        let rule = RequestMatcher {
+            host: None,
+            path: None,
+            query: None,
+            methods: Some(vec![Method::GET]),
+            headers: Some(vec![HeaderMatcher {
+                name: hname!("foo"),
+                regex: regex!("^bar$"),
+            }]),
+            country_code: Some(regex!("^CH$")),
+            canister_ids: Some(BTreeSet::from([
+                principal!(CANISTER_A),
+                principal!("aaaaa-aa"),
+            ])),
+        };
+
+        let build = |canister_id: Option<&str>, method: Method, header: &str, cc: &str| {
+            let mut req = Request::builder()
+                .method(method)
+                .header("foo", header)
+                .extension(CountryCode(cc.try_into().unwrap()))
+                .body("")
+                .unwrap();
+            if let Some(v) = canister_id {
+                req.extensions_mut().insert(CanisterId(principal!(v)));
+            }
+
+            req
+        };
+
+        // Every field matches, for each of the canisters
+        for id in [CANISTER_A, "aaaaa-aa"] {
+            let req = build(Some(id), Method::GET, "bar", "CH");
+            assert!(rule.evaluate(&req), "{id}");
+            // Enough for the rules that exempt too
+            assert!(rule.evaluate_strict(&req), "{id}");
+        }
+
+        // Some other canister, even though the rest matches
+        assert!(!rule.evaluate(&build(Some(CANISTER_B), Method::GET, "bar", "CH")));
+
+        // No CanisterId extension at all
+        assert!(!rule.evaluate(&build(None, Method::GET, "bar", "CH")));
+
+        // The other fields still have to match
+        assert!(!rule.evaluate(&build(Some(CANISTER_A), Method::POST, "bar", "CH")));
+        assert!(!rule.evaluate(&build(Some(CANISTER_A), Method::GET, "nope", "CH")));
+        assert!(!rule.evaluate(&build(Some(CANISTER_A), Method::GET, "bar", "US")));
+
+        // An empty list matches no canister, and no request without one either
+        let rule: RequestMatcher = serde_json::from_value(json!({"canister_ids": []})).unwrap();
+        assert_eq!(rule.canister_ids, Some(BTreeSet::new()));
+        for id in [Some(CANISTER_A), Some("aaaaa-aa"), None] {
+            assert!(!rule.evaluate(&request_with_canister("/", id)), "{id:?}");
+        }
+
+        // Without the list the canister doesn't matter
+        let rule: RequestMatcher = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(rule.canister_ids, None);
+        for id in [Some(CANISTER_A), None] {
+            assert!(
+                rule.evaluate_strict(&request_with_canister("/", id)),
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_ruleset_canister_ids() {
+        let expected = Some(BTreeSet::from([
+            principal!(CANISTER_A),
+            principal!(CANISTER_B),
+        ]));
+
+        // In JSON and in YAML, as a block or a flow list. The order doesn't matter, nor does
+        // the case, and repeated IDs count once.
+        for data in [
+            json!({"requests": [{
+                "match": {"canister_ids": [CANISTER_A, CANISTER_B]},
+                "action": "block",
+            }]})
+            .to_string(),
+            format!(
+                "requests:\n- match:\n    canister_ids:\n    - {CANISTER_B}\n    - {CANISTER_A}\n  action: block\n"
+            ),
+            format!(
+                "requests:\n- match:\n    canister_ids: [{}, \"{CANISTER_B}\", {CANISTER_A}]\n  action: block\n",
+                CANISTER_A.to_uppercase()
+            ),
+        ] {
+            let ruleset = parse_ruleset(data.as_bytes()).unwrap();
+            assert_eq!(
+                ruleset.requests.unwrap()[0].matcher.canister_ids,
+                expected,
+                "{data}"
+            );
+        }
+
+        // So the rulesets that list the same canisters are the same
+        let rule = |ids: &str| {
+            parse_ruleset(
+                format!("requests:\n- match:\n    canister_ids: [{ids}]\n  action: block\n")
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            rule(&format!("{CANISTER_A}, {CANISTER_B}")),
+            rule(&format!("{CANISTER_B}, {CANISTER_A}, {CANISTER_B}"))
+        );
+        assert_ne!(rule(CANISTER_A), rule(CANISTER_B));
+        assert_ne!(rule(CANISTER_A), rule(""));
+
+        // IDs that start with a digit are text as well, like every value in YAML
+        assert_eq!(
+            rule("2vxsx-fae").requests.unwrap()[0].matcher.canister_ids,
+            Some(BTreeSet::from([Principal::anonymous()]))
+        );
+
+        // In the response rules too
+        let ruleset = parse_ruleset(
+            format!(
+                "responses:\n- match_req:\n    canister_ids: [{CANISTER_A}]\n  match_resp: {{}}\n  action: block\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            ruleset.responses.unwrap()[0]
+                .matcher_req
+                .as_ref()
+                .unwrap()
+                .canister_ids,
+            Some(BTreeSet::from([principal!(CANISTER_A)]))
+        );
+
+        // An empty or null value is left out in YAML, like for the other optional values
+        let ruleset =
+            parse_ruleset(b"requests:\n- match:\n    canister_ids:\n  action: block\n").unwrap();
+        assert_eq!(ruleset.requests.unwrap()[0].matcher.canister_ids, None);
+
+        // Anything that isn't a canister ID refuses the whole ruleset, so that a mistyped ID
+        // isn't a rule that silently never matches
+        for (ids, expected) in [
+            // The last character is changed
+            (
+                "[ryjl3-tyaaa-aaaaa-aaaba-caa]",
+                "CRC32 check sequence doesn't match",
+            ),
+            // One of the valid ones doesn't help
+            (
+                "[ryjl3-tyaaa-aaaaa-aaaba-cai, ryjl3-tyaaa-aaaaa-aaaba-caa]",
+                "CRC32 check sequence doesn't match",
+            ),
+            ("[foo.bar]", "Text must be in valid Base32 encoding"),
+            ("['']", "Text is too short"),
+            // The dashes are in the wrong places
+            (
+                "[ryjl3tyaaa-aaaaa-aaaba-cai]",
+                "Text should be separated by -",
+            ),
+            // Regexes aren't supported
+            ("['^ryjl3-tyaaa-aaaaa-aaaba-cai$']", "Base32"),
+            // Has to be a list
+            ("ryjl3-tyaaa-aaaaa-aaaba-cai", "sequence"),
+        ] {
+            assert_parse_ruleset_err(
+                &format!("requests:\n- match:\n    canister_ids: {ids}\n  action: block\n"),
+                expected,
+            );
+        }
+
+        let json = json!({"requests": [{
+            "match": {"canister_ids": ["ryjl3-tyaaa-aaaaa-aaaba-caa"]},
+            "action": "block",
+        }]})
+        .to_string();
+        assert!(parse_ruleset(json.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn test_canister_ids_rules() {
+        let ruleset = parse_ruleset(
+            format!(
+                "requests:
+- match:
+    canister_ids: [{CANISTER_A}]
+  action: pass
+- match:
+    canister_ids: [{CANISTER_B}]
+  action: limit:global:1/1h
+- match: {{}}
+  action: block
+responses:
+- match_req:
+    canister_ids: [{CANISTER_A}]
+  match_resp:
+    status: [500]
+  action: block:502
+"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // Exempted from the later rules, however the path & query are spelled: the canister
+        // has no other spellings, and the rule doesn't match on anything else
+        for uri in ["/", "/admin//x", "/%61dmin?a=%62&c"] {
+            assert_eq!(
+                ruleset.evaluate_request(&request_with_canister(uri, Some(CANISTER_A))),
+                Decision::Pass,
+                "{uri}"
+            );
+        }
+
+        // Allowed by the limit and so exempted, then throttled
+        let req = request_with_canister("/", Some(CANISTER_B));
+        assert_eq!(ruleset.evaluate_request(&req), Decision::Pass);
+        assert!(matches!(
+            ruleset.evaluate_request(&req),
+            Decision::Throttle(_)
+        ));
+
+        // The other canisters and the requests without one get to the last rule
+        for id in [Some("aaaaa-aa"), None] {
+            assert_eq!(
+                ruleset.evaluate_request(&request_with_canister("/", id)),
+                Decision::Block(StatusCode::FORBIDDEN),
+                "{id:?}"
+            );
+        }
+
+        // The response rules match on the canister of the request
+        let resp = |status: u16| Response::builder().status(status).body(()).unwrap();
+        assert_eq!(
+            ruleset.evaluate_response(&request_with_canister("/", Some(CANISTER_A)), &resp(500)),
+            Decision::Block(StatusCode::BAD_GATEWAY)
+        );
+        assert_eq!(
+            ruleset.evaluate_response(&request_with_canister("/", Some(CANISTER_A)), &resp(200)),
+            Decision::Pass
+        );
+        for id in [Some(CANISTER_B), None] {
+            assert_eq!(
+                ruleset.evaluate_response(&request_with_canister("/", id), &resp(500)),
+                Decision::Pass,
+                "{id:?}"
+            );
+        }
+
+        // The rules on the canister alone don't depend on the path, so the paths that can't be
+        // matched unambiguously aren't rejected
+        let ruleset = parse_ruleset(
+            format!("requests:\n- match:\n    canister_ids: [{CANISTER_A}]\n  action: block\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            ruleset.evaluate_request(&request_with_canister("/a/../b", Some(CANISTER_B))),
+            Decision::Pass
+        );
+        assert_eq!(
+            ruleset.evaluate_request(&request_with_canister("/a/../b", Some(CANISTER_A))),
+            Decision::Block(StatusCode::FORBIDDEN)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_waf_canister_ids_with_router() {
+        use axum::{
+            middleware::{Next, from_fn},
+            routing::get,
+        };
+
+        let layer = WafLayer::new(
+            Arc::new(ArcSwapOption::from_pointee(
+                parse_ruleset(
+                    format!(
+                        "requests:
+- match:
+    canister_ids: [{CANISTER_A}]
+  action: pass
+- match:
+    canister_ids: [{CANISTER_B}]
+    path: ^/limited$
+  action: limit:global:1/1h
+- match: {{}}
+  action: block
+responses:
+- match_req:
+    canister_ids: [{CANISTER_A}]
+  match_resp:
+    status: [200]
+  action: block:451
+"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap(),
+            )),
+            None,
+            Duration::ZERO,
+            false,
+        );
+
+        // The service resolves the canister before the WAF gets the request, here from a header
+        let resolve = from_fn(|mut req: AxumRequest, next: Next| async move {
+            let id = req
+                .headers()
+                .get("x-canister")
+                .and_then(|x| x.to_str().ok())
+                .map(|x| CanisterId(principal!(x)));
+            if let Some(v) = id {
+                req.extensions_mut().insert(v);
+            }
+
+            next.run(req).await
+        });
+
+        let mut router = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/limited", get(|| async { "ok" }))
+            .route("/failing", get(|| async { StatusCode::IM_A_TEAPOT }))
+            .layer(layer)
+            .layer(resolve);
+
+        for (uri, canister_id, status) in [
+            // Passed by the request rules, and then matched by the response rule
+            (
+                "/",
+                Some(CANISTER_A),
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            ),
+            ("/failing", Some(CANISTER_A), StatusCode::IM_A_TEAPOT),
+            // Allowed by the limit, then throttled
+            ("/limited", Some(CANISTER_B), StatusCode::OK),
+            ("/limited", Some(CANISTER_B), StatusCode::TOO_MANY_REQUESTS),
+            // The limit is only for that path of that canister
+            ("/", Some(CANISTER_B), StatusCode::FORBIDDEN),
+            ("/limited", Some("aaaaa-aa"), StatusCode::FORBIDDEN),
+            // No canister
+            ("/", None, StatusCode::FORBIDDEN),
+            ("/limited", None, StatusCode::FORBIDDEN),
+        ] {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            if let Some(v) = canister_id {
+                req.headers_mut()
+                    .insert("x-canister", HeaderValue::from_static(v));
+            }
+
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{uri} {canister_id:?}");
+        }
+    }
+
     #[test]
     fn test_request_matcher_full_match() {
         let rule = RequestMatcher {
@@ -5441,6 +5860,7 @@ responses:
                 },
             ]),
             country_code: Some(regex!("^(CH|DE)$")),
+            canister_ids: None,
         };
 
         let build = |method: Method, uri: &str| {
@@ -5529,6 +5949,7 @@ responses:
                 regex: regex!("session=evil"),
             }]),
             country_code: None,
+            canister_ids: None,
         };
 
         let resp_rule = ResponseMatcher {
@@ -5620,6 +6041,7 @@ responses:
                 },
             ]),
             country_code: None,
+            canister_ids: None,
         };
         let b = RequestMatcher {
             host: None,
@@ -5637,6 +6059,7 @@ responses:
                 },
             ]),
             country_code: None,
+            canister_ids: None,
         };
         assert_eq!(a, b);
     }
