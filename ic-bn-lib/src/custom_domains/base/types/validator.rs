@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use candid::Principal;
 use fqdn::{FQDN, fqdn};
 use futures::{StreamExt, stream::FuturesUnordered};
-use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata::CAA};
+use hickory_resolver::{
+    config::ProtocolConfig,
+    proto::rr::{Name, RData, Record, RecordType, rdata::CAA},
+};
 use reqwest::{Method, Request, Url};
 use tracing::{Span, debug, info, instrument, warn};
 
@@ -137,6 +140,20 @@ impl Validator {
             return Err(ValidationError::UnexpectedError(anyhow!(
                 "At least one validation domain is required"
             )));
+        }
+
+        // The answers prove who controls a domain, and nothing authenticates them for unsigned zones
+        if dns_opts
+            .cfg
+            .name_servers()
+            .iter()
+            .flat_map(|x| &x.connections)
+            .any(|x| matches!(x.protocol, ProtocolConfig::Udp | ProtocolConfig::Tcp))
+        {
+            warn!(
+                "Custom domains: DNS servers are queried in cleartext, so the answers for unsigned zones \
+                can be forged on the network path. Use TLS or HTTPS unless the servers are trusted and local"
+            );
         }
 
         dns_opts.opts.cache_size = 0;

@@ -149,6 +149,7 @@ mockall = { workspace = true }
 mock-io = { workspace = true }
 pocket-ic = { workspace = true }
 rand_regex = { workspace = true }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }
 

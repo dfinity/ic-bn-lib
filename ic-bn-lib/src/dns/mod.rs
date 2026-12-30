@@ -11,8 +11,8 @@ use std::{
 use anyhow::{Context, anyhow};
 use hickory_resolver::{
     config::{
-        ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig,
-        ResolverOpts,
+        CLOUDFLARE, ConnectionConfig, GOOGLE, LookupIpStrategy, NameServerConfig, QUAD9,
+        ResolveHosts, ResolverConfig, ResolverOpts,
     },
     net::{DnsError as HickoryDnsError, NetError},
 };
@@ -179,11 +179,26 @@ impl From<&DnsCli> for ResolverOpts {
     }
 }
 
+/// Returns the TLS name of the given DNS server if it is one of the main servers of Cloudflare,
+/// Google or Quad9 (as Hickory lists them)
+fn known_tls_name(ip: &IpAddr) -> Option<&'static str> {
+    [CLOUDFLARE, GOOGLE, QUAD9]
+        .into_iter()
+        .find(|x| x.ips.contains(ip))
+        .map(|x| x.server_name)
+}
+
 impl From<&DnsCli> for ResolverConfig {
     fn from(c: &DnsCli) -> Self {
         let mut cfg = Self::default();
 
         for srv in &c.dns_servers {
+            // The server's certificate is verified against this name
+            let tls_name: Arc<str> = Some(c.dns_tls_name.as_str())
+                .filter(|x| !x.is_empty())
+                .or_else(|| known_tls_name(srv))
+                .map_or_else(|| Arc::from(srv.to_string()), Arc::from);
+
             let connections = match c.dns_protocol {
                 Protocol::Clear(port) => vec![
                     {
@@ -198,12 +213,12 @@ impl From<&DnsCli> for ResolverConfig {
                     },
                 ],
                 Protocol::Tls(port) => vec![{
-                    let mut cfg = ConnectionConfig::tls(Arc::from(c.dns_tls_name.as_str()));
+                    let mut cfg = ConnectionConfig::tls(tls_name);
                     cfg.port = port;
                     cfg
                 }],
                 Protocol::Https(port) => vec![{
-                    let mut cfg = ConnectionConfig::https(Arc::from(c.dns_tls_name.as_str()), None);
+                    let mut cfg = ConnectionConfig::https(tls_name, None);
                     cfg.port = port;
                     cfg
                 }],
